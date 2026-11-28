@@ -245,3 +245,16 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Alpha & Premultiplication Audit (Milestone 28 Part 2):** `Blur` filters all four premultiplied channels while `Glow` keeps RGB-only bloom and base alpha; zero-highlight `Glow` `effect_only` routes through the mask-aware composite; `Grade`/`ColorCorrect`/`Saturation` use exact mix endpoints and never leak RGB at zero/non-finite alpha; `Merge2` Multiply keeps two super-blacks negative; `Unpremult` round-trips tiny signed alpha; missing-alpha planes are implicit `1.0` inside the bbox and `0.0` outside in `BlackOutside`; `Transform`/`Reformat`/`CornerPin2D`/downsample resolve each bilinear tap independently across the outer half-pixel strip; `uniform_mask_value` matches `mask_value`; Viewer banner text is vertically centered.
 
 - [x] **Milestone 28 final commit:** live GUI verification passed on `v0.7.0-testing`; Alpha & Premultiplication audit fixes and centered Viewer error banner committed.
+
+### Milestone 29 — Extensible Shape Data Model & Interactive `Roto`
+
+- [x] **`tanova-render/src/roto.rs`:** `RotoPoint`, `RotoKeyframe`, `RotoShape`, `RotoDocument` data model; keyframe evaluation with smoothstep interpolation; `set_key`/`remove_key`/`has_key_at`/`keyframe_times`; zero-whitespace pure-ASCII TCL-safe `encode`/`decode`.
+- [x] **`rasterize_roto_matte`:** 4x supersampled antialiased scanline rasterizer with even-odd fill, cubic Bezier flattening, separable Gaussian feathering, exterior-tile uniform fast path (0 governor bytes), uniform-tile collapse.
+- [x] **`Roto` cartridge (`tanova-nodes/src/roto.rs`):** 1 optional input; `roto_data`/`output`/`feather`/`opacity`/`invert`/`format_width`/`format_height` knobs; wired composite onto upstream RGBA/alpha; standalone format generation with shared matte tiles across R/G/B/A.
+- [x] **Interactive Viewer Bezier tool:** spline painting, vertex/tangent handles, close-on-vertex-0, add-point-on-empty-space, drag-to-reshape in full-res logical units, `Enter` close, `Backspace`/`Delete` remove vertex (node retained), auto-key at playhead frame.
+- [x] **`Roto` properties:** `roto_data` hidden; `output` ComboBox, `opacity` slider, `feather` DragValue; Shape Controls bar.
+- [x] **Canvas:** `Roto` in spawnable kinds; single-key `O` shortcut; pill hint updated.
+- [x] **Timeline:** Roto shape keyframes appear as gold ticks.
+- [x] **Docs:** `CHANGELOG.md` Milestone 29 entry; this `V1_BUCKET.md` section.
+
+- [x] **Milestone 29 final commit:** live GUI verification passed on `v0.7.0-testing`; all Roto fixes and interactive tool verified (left uncommitted by design per directive).

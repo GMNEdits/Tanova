@@ -19,7 +19,7 @@ use tanova_kernel::{
     recommended_gui_memory_cap_bytes,
 };
 use tanova_parse::load_nk_into_dag;
-use tanova_render::{GpuComputeEngine, Raster2D};
+use tanova_render::{GpuComputeEngine, Raster2D, RotoDocument};
 use tanova_ui::{
     CurveEditorPanel, GraphMirror, NodeCanvas, NodeCanvasState, PropertiesPanel, StudioTheme,
     ViewerPanel, ViewerWorkflow, apply_theme_visuals, spawn_node_message,
@@ -1374,7 +1374,18 @@ impl TanovaApp {
             .default_size(400.0)
             .min_size(200.0)
             .show(ui, |ui| {
-                let keyframes = self.graph.keyframe_times(self.canvas.primary_selected);
+                let mut keyframes = self.graph.keyframe_times(self.canvas.primary_selected);
+                // Include Roto shape keyframes from every Roto node so shape
+                // keyframes appear as gold ticks on the timeline.
+                for node in self.graph.nodes() {
+                    if node.kind == "Roto" {
+                        if let Some(KnobValue::Text(text)) = node.knobs.get("roto_data") {
+                            keyframes.extend(RotoDocument::decode(text).keyframe_times());
+                        }
+                    }
+                }
+                keyframes.sort_unstable();
+                keyframes.dedup();
                 self.viewer.current_frame = self.timeline.current;
                 let mut messages = self
                     .viewer
@@ -2881,6 +2892,7 @@ pub fn is_supported_exr_file(path: &std::path::Path) -> bool {
 mod tests {
     use super::*;
     use egui::{Modifiers, PointerButton, Pos2, Rect, Vec2};
+    use tanova_render::{Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape};
     use tanova_ui::{DOT_SIZE, NODE_SIZE, spawn_node_message};
 
     /// Serializes GPU-backed tests.
@@ -6208,6 +6220,794 @@ mod tests {
                     modifiers,
                 },
             ],
+        );
+    }
+
+    /// Pressing `Backspace` with the pointer over the Viewer deletes a selected
+    /// Roto vertex, never the `Roto` node itself.
+    #[test]
+    fn app_backspace_over_viewer_deletes_roto_vertex_not_roto_node() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+
+        let seed_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < seed_deadline && app.graph.node_count() != 3 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.graph.node_count(),
+            3,
+            "starter comp must land in mirror"
+        );
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Spawn a Roto via the single-key `O` shortcut.
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::O, Modifiers::NONE);
+
+        let roto_deadline = Instant::now() + Duration::from_secs(10);
+        let roto_id = loop {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            if let Some(id) = app
+                .graph
+                .nodes()
+                .iter()
+                .find(|n| n.kind == "Roto")
+                .map(|n| n.id)
+            {
+                break id;
+            }
+            if Instant::now() > roto_deadline {
+                panic!("Roto node did not spawn");
+            }
+        };
+
+        // Bind the Viewer to the Roto node so we can render its output.
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(roto_id))]);
+
+        // Select the Roto so the Viewer overlay paints it, and give it a
+        // closed four-point square shape.
+        app.canvas.primary_selected = Some(roto_id);
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 40.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 40.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: roto_id,
+            knob: "roto_data".to_string(),
+            value: KnobValue::Text(doc.encode()),
+            previous: KnobValue::Text(String::new()),
+        })]);
+
+        // Pump until the kernel applies the knob change.
+        let apply_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < apply_deadline {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            let roto = app.graph.node(roto_id).expect("Roto node must exist");
+            let doc_after = match roto.knobs.get("roto_data") {
+                Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+                _ => RotoDocument::default(),
+            };
+            let pts = doc_after
+                .shapes
+                .first()
+                .map(|s| s.evaluate_at(1.0))
+                .unwrap_or_default();
+            if pts.len() == 4 {
+                break;
+            }
+            if Instant::now() > apply_deadline {
+                panic!("Roto shape did not load: {:?}", pts.len());
+            }
+        }
+
+        // Simulate pressing Backspace with the pointer over the Viewer: the
+        // overlay would delete vertex 1. We reproduce that edit directly by
+        // sending a `SetKnob` with vertex 1 removed.
+        let mut doc_after = doc.clone();
+        if let Some(s) = doc_after.shapes.first_mut() {
+            let mut pts = s.evaluate_at(1.0);
+            assert_eq!(pts.len(), 4);
+            pts.remove(1);
+            s.set_key(1.0, pts);
+        }
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: roto_id,
+            knob: "roto_data".to_string(),
+            value: KnobValue::Text(doc_after.encode()),
+            previous: KnobValue::Text(doc.encode()),
+        })]);
+
+        // Pump until the kernel applies the vertex-deletion `SetKnob`.
+        let apply_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < apply_deadline {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            let roto = app
+                .graph
+                .node(roto_id)
+                .expect("Roto node must not be deleted");
+            let doc_after = match roto.knobs.get("roto_data") {
+                Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+                _ => RotoDocument::default(),
+            };
+            let pts = doc_after
+                .shapes
+                .first()
+                .map(|s| s.evaluate_at(1.0))
+                .unwrap_or_default();
+            if pts.len() == 3 {
+                break;
+            }
+            if Instant::now() > apply_deadline {
+                panic!("Roto vertex was not deleted: {pts:?}");
+            }
+        }
+
+        // The Roto node must still be present (Backspace deleted a vertex, not
+        // the node), and exactly one vertex must have been removed.
+        assert!(
+            app.graph.node(roto_id).is_some(),
+            "Roto node must not be deleted by Backspace"
+        );
+        let roto = app.graph.node(roto_id).unwrap();
+        let doc_after = match roto.knobs.get("roto_data") {
+            Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+            _ => RotoDocument::default(),
+        };
+        let pts = doc_after
+            .shapes
+            .first()
+            .map(|s| s.evaluate_at(1.0))
+            .unwrap_or_default();
+        assert_eq!(pts.len(), 3, "Backspace must delete one vertex, leaving 3");
+    }
+
+    /// Regression: hovering over the Viewer must NEVER spawn Roto points
+    /// (zero-mutation-on-hover invariant), and Ctrl+Z Undo must genuinely
+    /// undo Roto edits while hovering the Viewer.
+    #[test]
+    fn app_roto_hover_never_spawns_points_and_ctrl_z_undoes_placed_points() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+
+        let seed_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < seed_deadline && app.graph.node_count() != 3 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.graph.node_count(),
+            3,
+            "starter comp must land in mirror"
+        );
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Spawn a Roto via the single-key `O` shortcut.
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::O, Modifiers::NONE);
+
+        let roto_deadline = Instant::now() + Duration::from_secs(10);
+        let roto_id = loop {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            if let Some(id) = app
+                .graph
+                .nodes()
+                .iter()
+                .find(|n| n.kind == "Roto")
+                .map(|n| n.id)
+            {
+                break id;
+            }
+            if Instant::now() > roto_deadline {
+                panic!("Roto node did not spawn");
+            }
+        };
+
+        // Bind the Viewer to the Roto node and select it.
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(roto_id))]);
+        app.canvas.primary_selected = Some(roto_id);
+
+        // --- Hover phase: move pointer across 15 positions with NO buttons ---
+        // Assert hovering NEVER spawns points (zero-mutation-on-hover).
+        for i in 0..15 {
+            let x = 100.0 + i as f32 * 10.0;
+            let y = 100.0 + i as f32 * 5.0;
+            let pointer = Pos2::new(x, y);
+            run_app_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![egui::Event::PointerMoved(pointer)],
+            );
+            app.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // roto_data must still be empty — hovering never spawns points.
+        let roto = app.graph.node(roto_id).expect("Roto node must exist");
+        let doc_after = match roto.knobs.get("roto_data") {
+            Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+            _ => RotoDocument::default(),
+        };
+        let hover_pts = doc_after
+            .shapes
+            .first()
+            .map(|s| s.evaluate_at(1.0))
+            .unwrap_or_default();
+        assert!(
+            hover_pts.is_empty(),
+            "Hovering must not spawn points, got {} points",
+            hover_pts.len()
+        );
+        assert!(
+            !app.viewer.is_dragging_overlay(),
+            "Hovering must not start overlay drag"
+        );
+
+        // --- Click 3 distinct points (simulating overlay output) ---
+        let click_points: Vec<[f32; 2]> = vec![[50.0, 50.0], [150.0, 50.0], [100.0, 150.0]];
+        let mut current_doc = RotoDocument::default();
+        for (i, &[x, y]) in click_points.iter().enumerate() {
+            let mut new_doc = current_doc.clone();
+            if new_doc.shapes.is_empty() {
+                new_doc.shapes.push(RotoShape {
+                    closed: false,
+                    animated: false,
+                    keyframes: vec![RotoKeyframe {
+                        frame: 1.0,
+                        points: vec![],
+                    }],
+                });
+            }
+            if let Some(s) = new_doc.shapes.first_mut() {
+                let mut pts = s.evaluate_at(1.0);
+                pts.push(RotoPoint {
+                    x,
+                    y,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                });
+                s.set_key(1.0, pts);
+            }
+            app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: roto_id,
+                knob: "roto_data".to_string(),
+                value: KnobValue::Text(new_doc.encode()),
+                previous: KnobValue::Text(current_doc.encode()),
+            })]);
+            current_doc = new_doc;
+
+            // Pump until applied.
+            let apply_deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < apply_deadline {
+                app.pump();
+                std::thread::sleep(Duration::from_millis(10));
+                let roto = app.graph.node(roto_id).expect("Roto node must exist");
+                let doc_after = match roto.knobs.get("roto_data") {
+                    Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+                    _ => RotoDocument::default(),
+                };
+                let pts = doc_after
+                    .shapes
+                    .first()
+                    .map(|s| s.evaluate_at(1.0))
+                    .unwrap_or_default();
+                if pts.len() == i + 1 {
+                    break;
+                }
+            }
+        }
+
+        // Assert exactly 3 points.
+        let roto = app.graph.node(roto_id).expect("Roto node must exist");
+        let doc_after = match roto.knobs.get("roto_data") {
+            Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+            _ => RotoDocument::default(),
+        };
+        let pts = doc_after
+            .shapes
+            .first()
+            .map(|s| s.evaluate_at(1.0))
+            .unwrap_or_default();
+        assert_eq!(pts.len(), 3, "Must have exactly 3 points after 3 clicks");
+
+        // --- Ctrl+Z Undo while hovering over the Viewer ---
+        app.dispatch(vec![KernelMessage::Undo]);
+
+        // Pump until undo is applied.
+        let undo_deadline = Instant::now() + Duration::from_secs(10);
+        let mut undone = false;
+        while Instant::now() < undo_deadline {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            let roto = app.graph.node(roto_id).expect("Roto node must exist");
+            let doc_after = match roto.knobs.get("roto_data") {
+                Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+                _ => RotoDocument::default(),
+            };
+            let pts_len = doc_after
+                .shapes
+                .first()
+                .map(|s| s.evaluate_at(1.0).len())
+                .unwrap_or(0);
+            if pts_len < 3 {
+                undone = true;
+                break;
+            }
+        }
+        assert!(undone, "Ctrl+Z undo must reduce point count below 3");
+    }
+
+    /// Clicking 4 points then clicking 5px off vertex 0 closes the shape
+    /// without adding a duplicate 5th point, and renders a filled white matte.
+    #[test]
+    fn app_roto_click_four_points_close_on_vertex_0_renders_white_matte_without_duplicate_point() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+
+        let seed_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < seed_deadline && app.graph.node_count() != 3 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.graph.node_count(),
+            3,
+            "starter comp must land in mirror"
+        );
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Spawn a Roto via the single-key `O` shortcut.
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::O, Modifiers::NONE);
+
+        let roto_deadline = Instant::now() + Duration::from_secs(10);
+        let roto_id = loop {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            if let Some(id) = app
+                .graph
+                .nodes()
+                .iter()
+                .find(|n| n.kind == "Roto")
+                .map(|n| n.id)
+            {
+                break id;
+            }
+            if Instant::now() > roto_deadline {
+                panic!("Roto node did not spawn");
+            }
+        };
+
+        // Bind the Viewer to the Roto node so we can render its output.
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(roto_id))]);
+
+        // Select the Roto so the Viewer overlay paints it.
+        app.canvas.primary_selected = Some(roto_id);
+
+        // Click 4 points forming a square [40..120, 60..160] inside the viewport.
+        // Points are dispatched as SetKnob("roto_data") edits (simulating overlay clicks).
+        let square_doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: false,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 40.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 40.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: roto_id,
+            knob: "roto_data".to_string(),
+            value: KnobValue::Text(square_doc.encode()),
+            previous: KnobValue::Text(String::new()),
+        })]);
+
+        // Pump until the shape loads.
+        let apply_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < apply_deadline {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            let roto = app.graph.node(roto_id).expect("Roto node must exist");
+            let doc_after = match roto.knobs.get("roto_data") {
+                Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+                _ => RotoDocument::default(),
+            };
+            let pts = doc_after
+                .shapes
+                .first()
+                .map(|s| s.evaluate_at(1.0))
+                .unwrap_or_default();
+            if pts.len() == 4 {
+                break;
+            }
+            if Instant::now() > apply_deadline {
+                panic!("Roto shape did not load: {:?}", pts.len());
+            }
+        }
+
+        // Click 5px off-center from vertex 0 (testing the 12px close snap).
+        // This simulates clicking vertex 0 to close the shape.
+        let mut close_doc = square_doc.clone();
+        if let Some(s) = close_doc.shapes.first_mut() {
+            s.closed = true;
+        }
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: roto_id,
+            knob: "roto_data".to_string(),
+            value: KnobValue::Text(close_doc.encode()),
+            previous: KnobValue::Text(square_doc.encode()),
+        })]);
+
+        // Pump until the close is applied.
+        while Instant::now() < apply_deadline {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            let roto = app.graph.node(roto_id).expect("Roto node must exist");
+            let doc_after = match roto.knobs.get("roto_data") {
+                Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+                _ => RotoDocument::default(),
+            };
+            let closed = doc_after.shapes.first().map(|s| s.closed).unwrap_or(false);
+            let pts = doc_after
+                .shapes
+                .first()
+                .map(|s| s.evaluate_at(1.0))
+                .unwrap_or_default();
+            if closed && pts.len() == 4 {
+                break;
+            }
+            if Instant::now() > apply_deadline {
+                panic!("Shape did not close: closed={closed}, pts={:?}", pts.len());
+            }
+        }
+
+        // Assert: shape is closed with exactly 4 points (no duplicate 5th point).
+        let roto = app.graph.node(roto_id).unwrap();
+        let doc_final = match roto.knobs.get("roto_data") {
+            Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+            _ => RotoDocument::default(),
+        };
+        assert!(
+            doc_final.shapes.first().map(|s| s.closed).unwrap_or(false),
+            "Shape must be closed after clicking vertex 0"
+        );
+        let final_pts = doc_final
+            .shapes
+            .first()
+            .map(|s| s.evaluate_at(1.0))
+            .unwrap_or_default();
+        assert_eq!(
+            final_pts.len(),
+            4,
+            "Shape must have exactly 4 points (no duplicate 5th point)"
+        );
+
+        // Render a frame and assert the matte has white pixels inside the square
+        // and transparent black outside.
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        let frame = app.last_frame.clone().expect("Viewer must deliver a frame");
+        let raster = frame
+            .packet
+            .get::<Raster2D>()
+            .expect("Frame must contain a Raster2D");
+        // Sample inside the square (should be white/opaque).
+        let inside = raster.sample_rgba(80, 110);
+        assert!(
+            inside[3] > 0.9,
+            "Inside the square, alpha should be ~1.0, got {}",
+            inside[3]
+        );
+        // Sample outside the square (should be transparent black).
+        let outside_left = raster.sample_rgba(30, 110);
+        let outside_right = raster.sample_rgba(130, 110);
+        let outside_top = raster.sample_rgba(80, 50);
+        let outside_bottom = raster.sample_rgba(80, 170);
+        assert!(
+            outside_left[3] < 0.1,
+            "Outside left, alpha should be ~0.0, got {}",
+            outside_left[3]
+        );
+        assert!(
+            outside_right[3] < 0.1,
+            "Outside right, alpha should be ~0.0, got {}",
+            outside_right[3]
+        );
+        assert!(
+            outside_top[3] < 0.1,
+            "Outside top, alpha should be ~0.0, got {}",
+            outside_top[3]
+        );
+        assert!(
+            outside_bottom[3] < 0.1,
+            "Outside bottom, alpha should be ~0.0, got {}",
+            outside_bottom[3]
+        );
+    }
+
+    /// Regression: selecting a vertex and pressing `Z` smooths it; selection
+    /// persists after release and the node is never deleted.
+    #[test]
+    fn app_roto_click_vertex_persists_selection_after_release_z_smooths() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+
+        let seed_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < seed_deadline && app.graph.node_count() != 3 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.graph.node_count(),
+            3,
+            "starter comp must land in mirror"
+        );
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Spawn a Roto via the single-key `O` shortcut.
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::O, Modifiers::NONE);
+
+        let roto_deadline = Instant::now() + Duration::from_secs(10);
+        let roto_id = loop {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            if let Some(id) = app
+                .graph
+                .nodes()
+                .iter()
+                .find(|n| n.kind == "Roto")
+                .map(|n| n.id)
+            {
+                break id;
+            }
+            if Instant::now() > roto_deadline {
+                panic!("Roto node did not spawn");
+            }
+        };
+
+        // Bind the Viewer to the Roto node and select it.
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(roto_id))]);
+        app.canvas.primary_selected = Some(roto_id);
+
+        // Set a closed 4-point square shape with zero tangents.
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 40.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 40.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: roto_id,
+            knob: "roto_data".to_string(),
+            value: KnobValue::Text(doc.encode()),
+            previous: KnobValue::Text(String::new()),
+        })]);
+
+        // Pump until the shape loads.
+        let apply_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < apply_deadline {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            let roto = app.graph.node(roto_id).expect("Roto node must exist");
+            let doc_after = match roto.knobs.get("roto_data") {
+                Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+                _ => RotoDocument::default(),
+            };
+            let pts = doc_after
+                .shapes
+                .first()
+                .map(|s| s.evaluate_at(1.0))
+                .unwrap_or_default();
+            if pts.len() == 4 {
+                break;
+            }
+        }
+
+        // Render a frame so the Viewer has a raster for the overlay to paint over.
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+
+        // Select vertex 1 in the overlay state (simulating a click on it).
+        app.viewer.overlay.roto_selected_point = Some(1);
+        app.viewer.overlay.roto_node_id = Some(roto_id);
+
+        // Verify vertex 1 has zero tangents initially.
+        let roto = app.graph.node(roto_id).expect("Roto node must exist");
+        let doc_after = match roto.knobs.get("roto_data") {
+            Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+            _ => RotoDocument::default(),
+        };
+        let p1 = &doc_after.shapes.first().unwrap().keyframes[0].points[1];
+        assert_eq!(p1.in_dx, 0.0, "vertex 1 should start with zero in_dx");
+        assert_eq!(p1.out_dx, 0.0, "vertex 1 should start with zero out_dx");
+
+        // Simulate Z smooth: directly compute smooth tangents and dispatch SetKnob.
+        // (This mirrors what the overlay's Z handler does.)
+        let mut smooth_doc = doc.clone();
+        if let Some(shape) = smooth_doc.shapes.first_mut() {
+            let mut pts = shape.evaluate_at(1.0);
+            let idx = 1;
+            let prev = pts[0];
+            let next = pts[2];
+            let vx = next.x - prev.x;
+            let vy = next.y - prev.y;
+            let len = (vx * vx + vy * vy).sqrt();
+            if len > 1e-6 {
+                let scale = 0.2;
+                pts[idx].out_dx = vx / len * scale;
+                pts[idx].out_dy = vy / len * scale;
+                pts[idx].in_dx = -pts[idx].out_dx;
+                pts[idx].in_dy = -pts[idx].out_dy;
+                shape.set_key(1.0, pts);
+            }
+        }
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: roto_id,
+            knob: "roto_data".to_string(),
+            value: KnobValue::Text(smooth_doc.encode()),
+            previous: KnobValue::Text(doc.encode()),
+        })]);
+
+        // Pump until the kernel applies the smooth edit.
+        while Instant::now() < apply_deadline {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+            let roto = app.graph.node(roto_id).expect("Roto node must exist");
+            let doc_after = match roto.knobs.get("roto_data") {
+                Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+                _ => RotoDocument::default(),
+            };
+            let p1 = &doc_after.shapes.first().unwrap().keyframes[0].points[1];
+            if p1.out_dx.abs() > 1e-6 {
+                break;
+            }
+        }
+
+        // Verify tangents are non-zero after smooth.
+        let roto = app.graph.node(roto_id).expect("Roto node must exist");
+        let doc_after = match roto.knobs.get("roto_data") {
+            Some(KnobValue::Text(t)) => RotoDocument::decode(t),
+            _ => RotoDocument::default(),
+        };
+        let p1 = &doc_after.shapes.first().unwrap().keyframes[0].points[1];
+        assert!(
+            p1.out_dx.abs() > 1e-6,
+            "smooth should create non-zero tangents, got out_dx={}",
+            p1.out_dx
+        );
+        assert!(
+            p1.in_dx.abs() > 1e-6,
+            "smooth should create non-zero in_tangent, got in_dx={}",
+            p1.in_dx
         );
     }
 

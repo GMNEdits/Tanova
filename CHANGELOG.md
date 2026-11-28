@@ -36,7 +36,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Mask uniformity:** `uniform_mask_value` checks an empty region / empty bbox intersection (`Some(0.0)`) and a region crossing the bbox boundary (`None`) before the `Some(1.0)` fallback, matching `mask_value`.
 - **Viewer error banner text:** drawn at `banner_rect.left() + 10.0` with `Align2::LEFT_CENTER`, vertically centered against the banner.
 
+**Phase 9 — Extensible Shape Data Model & Interactive `Roto` (Milestone 29).**
+
+### Added
+
+- **`tanova-render/src/roto.rs`:** `RotoPoint`, `RotoKeyframe`, `RotoShape`, `RotoDocument` — an extensible Bezier shape data model with keyframe evaluation (smoothstep interpolation, clamp at edges, safe handling of differing point counts), `set_key`/`remove_key`/`has_key_at`/`keyframe_times`/`edit_points` methods, and zero-whitespace pure-ASCII TCL-safe serialization (`encode`/`decode`) with no `{`/`}`/`"`/newlines. Shapes default to `animated = false` (static; no timeline ticks) until explicitly keyed via `[+Key Shape]` or `SetKnobCurve`; static shapes edit `keyframes[0]` in place without becoming animated.
+- **`rasterize_roto_matte`:** fast antialiased scanline rasterizer with 4x supersampled even-odd coverage, cubic Bezier flattening (bounded 20-segment subdivision), optional 2-pass separable Gaussian feathering, exterior-tile uniform fast path (zero governor bytes), and uniform-tile collapse.
+- **`Roto` cartridge (`tanova-nodes/src/roto.rs`):** 1 optional input (`PortId(0)`), knobs `roto_data`/`output`/`feather`/`opacity`/`invert`/`format_width`/`format_height`. Wired: composites the matte onto upstream RGB (or alpha). Standalone: generates its own format (honoring explicit knobs or the project format), sharing matte tiles across R/G/B/A for premultiplied white mattes.
+- **Interactive Viewer Bezier tool:** `Roto` overlay paints the spline, vertex handles (5.5px) and tangent arms/handles; hit-tests tangents then vertices; clicks vertex 0 to close an open shape, clicks empty space to add a point, drags to reshape in full-resolution logical units, `Enter` closes, `Backspace`/`Delete` removes a vertex without deleting the node, auto-keys at the playhead frame when animated.
+- **`Roto` properties:** `roto_data` hidden from the text loop; `output` as `rgba`/`alpha` ComboBox, `opacity` slider, `feather` DragValue; Shape Controls bar with `[Close/Open Shape]`, `[+Key/Del Shape Key]`, `[Clear Shape]`.
+- **Canvas:** `Roto` added to `CONTEXT_MENU_KINDS`/spawnable kinds and the single-key **`O`** shortcut (Nuke muscle memory), bottom pill hint updated.
+- **Timeline:** Roto shape keyframes (`roto_data` keyframe_times) appear as gold ticks on the Viewer timeline bar.
+- **`tanova-cli --bench-1080p`:** new `Roto (feather=8)` row at 1920×1080 for both 1:1 and 1:2 Proxy.
+
+### Fixed
+
+- `dag.rs` `stamp_project_format_defaults`/`stamp_format_extent` now stamps `format_width`/`format_height` onto newly spawned `"Roto"` nodes at `(1920, 1080)` defaults.
+- `GraphMirror` `AddNode` optimistic path stamps Roto format defaults from the project format.
+- **Live-GUI panic fix:** eliminated all `.unwrap()`/`.expect()` calls in `tanova-ui/src/overlay.rs` `show_roto` — clicking empty space on a fresh `Roto` (`roto_data == ""`) no longer panics; a shape is created safely, vertex 0 is selected, and `NewPointTangent(0)` is latched.
+- **Live-GUI drag hardening:** stale drag indices are reset when the selected node changes or `idx >= points.len()`; dragged logical coordinates are clamped to `[-fw..=2*fw, -fh..=2*fh]`; clicking outside `viewport_rect` (toolbar, timeline) never creates a Roto point.
+- **PropertiesPanel fix:** `Roto` `opacity` renders as a `140px` `0.0..=1.0` slider; `feather` renders as a `0.0..=64.0` DragValue; the Shape Controls bar (`[Close/Open Shape]`, `[+Key/Del Shape Key]`, `[Clear Shape]`) is visible below the knob grid.
+- **Canvas hint fix:** bottom-left shortcut pill now includes `O` (`Keys: R W C G B T M O . Z | ...`).
+
 ## [0.6.5] - 2026-11-26
+
 
 **Phase 8 — Project Format Versioning, Atomic Save & Crash Recovery (Milestone 25).**
 

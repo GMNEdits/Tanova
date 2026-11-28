@@ -11,6 +11,7 @@ pub mod coords;
 pub mod matrix;
 pub mod ops;
 pub mod pool;
+pub mod roto;
 pub mod shader;
 pub mod tile;
 
@@ -23,6 +24,10 @@ pub use ops::{
     DefocusOp, GradeOp, MergeOp, MergeRequest, blur_padded_rgba, blur_padded_tile, defocus_raster,
     downsample_raster, grade_raster, is_rgba_channel, mask_value, merge_pixel, merge_raster,
     perspective_warp_raster, rgba_at, transform_gathered_rgba, transform_gathered_tile,
+};
+pub use roto::{
+    RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape, flatten_roto_shape,
+    rasterize_roto_matte,
 };
 pub use shader::{
     BlurParams, DISPATCH_SIZE, EvalContextGpu, GpuComputeEngine, GradeParams, MergeParams,

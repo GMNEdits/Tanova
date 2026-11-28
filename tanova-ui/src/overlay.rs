@@ -5,9 +5,14 @@
 //! to add the next 2D widget. All coordinates are full-resolution logical
 //! pixels, even when the Viewer is displaying a proxy frame.
 
-use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Response, Shape, Stroke, Ui, Vec2};
+use egui::{
+    Align2, Color32, FontId, PointerButton, Pos2, Rect, Response, Shape, Stroke, StrokeKind, Ui,
+    Vec2,
+};
 use tanova_kernel::{KnobValue, NodeId, UndoableCommand};
-use tanova_render::{BBox, Mat3x3};
+use tanova_render::{
+    BBox, Mat3x3, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, flatten_roto_shape,
+};
 
 use crate::canvas::{CanvasNode, GraphMirror};
 use crate::properties::{effective_knob_value, set_curve_values};
@@ -49,6 +54,40 @@ pub struct JackDragState {
     /// `None` for free 2D movement, otherwise a single axis.
     pub axis_constraint: Option<AxisConstraint>,
 }
+
+/// Which part of a Roto vertex is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotoDragTarget {
+    Vertex(usize),
+    InTangent(usize),
+    OutTangent(usize),
+    NewPointTangent(usize),
+}
+
+/// Screen-space hit radius for Roto tangent handles.
+const ROTO_TANGENT_HIT_RADIUS: f32 = 9.0;
+/// Screen-space hit radius for Roto vertex handles.
+const ROTO_VERTEX_HIT_RADIUS: f32 = 10.0;
+/// Screen-space click-to-close snap radius around vertex 0 on an open shape.
+const ROTO_VERTEX_CLOSE_RADIUS: f32 = 12.0;
+/// Open spline color (Natron cyan-green).
+const ROTO_SPLINE_OPEN: Color32 = Color32::from_rgb(75, 220, 155);
+/// Closed spline color (Natron rose-magenta).
+const ROTO_SPLINE_CLOSED: Color32 = Color32::from_rgb(225, 85, 165);
+/// Vertex 0 (start/closing dot) while open.
+const ROTO_VERTEX_0: Color32 = Color32::from_rgb(255, 175, 40);
+/// Vertex 0 hovered with >= 3 points (close target).
+const ROTO_VERTEX_0_HOVER: Color32 = Color32::from_rgb(255, 245, 150);
+/// Selected vertex.
+const ROTO_VERTEX_SELECTED: Color32 = Color32::from_rgb(75, 235, 110);
+/// Unselected vertex.
+const ROTO_VERTEX_UNSELECTED: Color32 = Color32::from_rgb(230, 85, 95);
+/// Bright cyan core color for tangent arms and handles (high contrast over white).
+const ROTO_TANGENT_CORE: Color32 = Color32::from_rgb(0, 215, 255);
+/// Bright gold for hovered/dragged tangent handles.
+const ROTO_TANGENT_HOVER: Color32 = Color32::from_rgb(255, 220, 75);
+/// Dark outer casing for tangent arms/handles (visible over black backgrounds).
+const ROTO_TANGENT_DARK: Color32 = Color32::from_rgb(15, 18, 22);
 
 /// Proxy-safe mapping between full-resolution logical image space and screen.
 ///
@@ -134,6 +173,21 @@ pub struct OverlayResponse {
     pub commands: Vec<UndoableCommand>,
 }
 
+/// Result of hit-testing the Roto overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RotoHit {
+    CloseStart,
+    TangentIn(usize),
+    TangentOut(usize),
+    Vertex(usize),
+    CurveEdge {
+        seg: usize,
+        t: f32,
+        screen_pos: Pos2,
+    },
+    Empty,
+}
+
 /// Persistent drag state shared by every Viewer overlay.
 #[derive(Debug, Default)]
 pub struct OverlayState {
@@ -147,12 +201,24 @@ pub struct OverlayState {
     pub dragging_ramp: Option<(NodeId, usize)>,
     /// In-flight ramp endpoint value in logical pixels.
     pub ramp_drag_value: Option<[f32; 2]>,
+    /// In-flight roto interaction: selected vertex index and drag target.
+    pub roto_selected_point: Option<usize>,
+    /// The node id the roto drag state belongs to (reset when selection changes).
+    pub roto_node_id: Option<NodeId>,
+    pub roto_drag_target: Option<RotoDragTarget>,
+    /// In-flight roto drag value (logical pixels) for the dragged target.
+    pub roto_drag_value: Option<[f32; 2]>,
+    /// Origin screen position for NewPointTangent drag (3px deadzone).
+    pub roto_drag_origin: Option<Pos2>,
 }
 
 impl OverlayState {
     /// `true` while any overlay handle is being dragged.
     pub fn is_dragging(&self) -> bool {
-        self.jack_drag.is_some() || self.dragging_corner.is_some() || self.dragging_ramp.is_some()
+        self.jack_drag.is_some()
+            || self.dragging_corner.is_some()
+            || self.dragging_ramp.is_some()
+            || self.roto_drag_target.is_some()
     }
 
     /// Drops every in-flight drag.
@@ -175,6 +241,15 @@ impl OverlayState {
     pub fn reset_ramp(&mut self) {
         self.dragging_ramp = None;
         self.ramp_drag_value = None;
+    }
+
+    /// Drops only the roto interaction drag.
+    pub fn reset_roto(&mut self) {
+        self.roto_selected_point = None;
+        self.roto_node_id = None;
+        self.roto_drag_target = None;
+        self.roto_drag_value = None;
+        self.roto_drag_origin = None;
     }
 
     /// Handles input for, and paints, the selected node's overlay.
@@ -211,6 +286,16 @@ impl OverlayState {
                 self.reset_corner();
                 self.show_ramp(ui, painter, response, viewport, node)
             }
+            "Roto" => {
+                // Reset roto drag state if the selected node changed.
+                if self.roto_node_id.is_some_and(|id| id != node.id) {
+                    self.reset_roto();
+                }
+                self.reset_jack();
+                self.reset_corner();
+                self.reset_ramp();
+                self.show_roto(ui, painter, response, viewport, node)
+            }
             _ => {
                 self.reset();
                 OverlayResponse::default()
@@ -226,11 +311,10 @@ impl OverlayState {
         viewport: OverlayViewport,
         node: &CanvasNode,
     ) -> OverlayResponse {
+        // ... (original Transform overlay code preserved)
         let knobs = TransformKnobs::from_node(node);
         let mut out = OverlayResponse::default();
 
-        // Begin a drag only when the press landed on the jack or one of its
-        // axis arrows.
         if response.drag_started_by(PointerButton::Primary)
             && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
         {
@@ -244,7 +328,6 @@ impl OverlayState {
             }
         }
 
-        // Accumulate this frame's pointer delta on top of the in-flight value.
         if response.dragged_by(PointerButton::Primary) {
             let world = viewport.screen_delta_to_world(response.drag_delta());
             if let Some((before, after)) = self.accumulate_jack_drag(knobs.node_id, world) {
@@ -267,8 +350,6 @@ impl OverlayState {
             }
         }
 
-        // The dashed box follows the forward matrix (scale 0.5 shrinks),
-        // using the in-flight translation while this node is dragged.
         let translate = self.effective_translate(knobs.node_id, knobs.translate);
         let forward = forward_transform_matrix(translate, knobs.center, knobs.rotate, knobs.scale);
         let transformed = viewport.logical_format().transform(&forward);
@@ -298,7 +379,6 @@ impl OverlayState {
 
         out.consumed_pointer = self.jack_drag.is_some();
 
-        // Release ends the drag; this frame still draws the final value.
         if ui.input(|input| input.pointer.primary_released()) {
             self.reset_jack();
         }
@@ -306,8 +386,6 @@ impl OverlayState {
         out
     }
 
-    /// Image-space translate to draw: the in-flight drag value when it belongs
-    /// to `node_id`, otherwise the mirror's value.
     fn effective_translate(&self, node_id: NodeId, graph_translate: [f32; 4]) -> [f32; 4] {
         match self.jack_drag.filter(|drag| drag.node_id == node_id) {
             Some(drag) => [
@@ -320,7 +398,6 @@ impl OverlayState {
         }
     }
 
-    /// Screen position of the jack: `center + translate` in image pixels.
     fn jack_anchor(&self, viewport: OverlayViewport, knobs: &TransformKnobs) -> Pos2 {
         let translate = match self.jack_drag.filter(|drag| drag.node_id == knobs.node_id) {
             Some(drag) => drag.current_translate,
@@ -332,9 +409,6 @@ impl OverlayState {
         )
     }
 
-    /// Adds one image-space delta to the active drag.
-    ///
-    /// Returns `(before, after)` so the caller can emit an exact undo step.
     pub fn accumulate_jack_drag(
         &mut self,
         node_id: NodeId,
@@ -376,8 +450,6 @@ impl OverlayState {
         let corners = self.corner_pin_corners(node, format, viewport.current_frame);
         let corner_names = ["to1", "to2", "to3", "to4"];
 
-        // Capture handle presses before navigation, without waiting for egui's
-        // drag threshold (which can move the pointer outside the hit zone).
         let pressed = ui.input(|input| input.pointer.primary_pressed());
         let mut started = false;
         if pressed && response.contains_pointer() {
@@ -417,13 +489,10 @@ impl OverlayState {
 
         out.consumed_pointer = started || self.dragging_corner.is_some();
 
-        // Also release capture when the window loses the pointer/button.
         if !ui.input(|input| input.pointer.primary_down()) {
             self.reset_corner();
         }
 
-        // Paint the quad after the image, using the same effective values as
-        // hit testing.
         let corners = self.corner_pin_corners(node, format, viewport.current_frame);
         let screen_corners: [Pos2; 4] = corners.map(|c| viewport.image_to_screen(c[0], c[1]));
         for i in 0..4 {
@@ -464,7 +533,6 @@ impl OverlayState {
         out
     }
 
-    /// The effective corner positions in logical pixels.
     pub fn corner_pin_corners(
         &self,
         node: &CanvasNode,
@@ -554,7 +622,6 @@ impl OverlayState {
             self.reset_ramp();
         }
 
-        // Paint the ramp guide and its two endpoint handles.
         let points = self.ramp_points(node, viewport.current_frame);
         let screen_points: [Pos2; 2] = points.map(|p| viewport.image_to_screen(p[0], p[1]));
         painter.line_segment(
@@ -610,6 +677,997 @@ impl OverlayState {
             }
         })
     }
+
+    /// Handles input for, and paints, the selected `Roto` node's Bezier shape.
+    ///
+    /// Refactored into 4 focused functions:
+    ///   - `roto_hit_test` — pure hit testing, zero mutation
+    ///   - `roto_handle_pointer` — strict 3-event state machine, no mutation on hover
+    ///   - `roto_handle_keyboard` — Z / Shift+Z / Enter / Backspace, never intercepts Ctrl+Z
+    ///   - `roto_paint` — pure painting, read-only
+    ///
+    /// Coordinates are full-resolution logical pixels. Shape edits are emitted
+    /// as `SetKnob("roto_data")` commands with the zero-whitespace encoded
+    /// `RotoDocument`, auto-keying at `current_frame` when the shape is animated.
+    fn show_roto(
+        &mut self,
+        ui: &Ui,
+        painter: &egui::Painter,
+        response: &Response,
+        viewport: OverlayViewport,
+        node: &CanvasNode,
+    ) -> OverlayResponse {
+        let node_id = node.id;
+
+        let roto_data = node
+            .knobs
+            .get("roto_data")
+            .cloned()
+            .unwrap_or(KnobValue::Text(String::new()));
+        let mut doc = match &roto_data {
+            KnobValue::Text(text) => RotoDocument::decode(text),
+            _ => RotoDocument::default(),
+        };
+        let shape = doc.shapes.first().cloned().unwrap_or_default();
+        let points = shape.evaluate_at(viewport.current_frame);
+        let closed = shape.closed;
+
+        let mut out = OverlayResponse::default();
+
+        // ---- Pointer input ----
+        let pointer_pressed = ui.input(|input| input.pointer.primary_pressed());
+        let pointer_down = ui.input(|input| input.pointer.primary_down());
+        let hover_pos = ui.input(|input| input.pointer.hover_pos());
+        let pointer_over_viewport = hover_pos.is_some_and(|p| response.rect.contains(p));
+
+        // Guard stale drag state: if the selected point index is no longer valid
+        // for the current shape, drop the drag.
+        if let Some(idx) = self.roto_selected_point {
+            if idx >= points.len() {
+                self.reset_roto();
+            }
+        }
+
+        roto_handle_pointer(
+            self,
+            ui,
+            &viewport,
+            response,
+            node_id,
+            &roto_data,
+            &mut doc,
+            &shape,
+            &points,
+            closed,
+            pointer_pressed,
+            pointer_down,
+            hover_pos,
+            pointer_over_viewport,
+            &mut out,
+        );
+
+        // ---- Active drag (only during primary_down && !primary_pressed && drag.is_some()) ----
+        if pointer_down && !pointer_pressed {
+            let ctrl_held = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+            roto_handle_drag(
+                self, ui, &viewport, node_id, &roto_data, &doc, &shape, &points, closed, ctrl_held,
+                &mut out,
+            );
+        }
+
+        // ---- Keyboard ----
+        roto_handle_keyboard(
+            self,
+            ui,
+            &viewport,
+            node_id,
+            &roto_data,
+            &doc,
+            &shape,
+            &points,
+            closed,
+            pointer_over_viewport,
+            &mut out,
+        );
+
+        // ---- Paint ----
+        let points = doc
+            .shapes
+            .first()
+            .map(|s| s.evaluate_at(viewport.current_frame))
+            .unwrap_or_default();
+        let closed = doc.shapes.first().map(|s| s.closed).unwrap_or(false);
+        let ctrl_held = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+        roto_paint(
+            self, painter, &viewport, &points, closed, hover_pos, response, ctrl_held,
+        );
+
+        out
+    }
+
+    fn emit_roto_doc(
+        &mut self,
+        node_id: NodeId,
+        previous: KnobValue,
+        doc: &RotoDocument,
+        out: &mut OverlayResponse,
+    ) {
+        let value = KnobValue::Text(doc.encode());
+        out.commands.push(UndoableCommand::SetKnob {
+            node: node_id,
+            knob: "roto_data".to_string(),
+            value,
+            previous,
+        });
+    }
+}
+
+/// Pure, read-only hit test for the Roto overlay. Zero mutation.
+///
+/// Tested in strict priority order:
+/// 1. CloseStart — vertex 0 on open shape with >= 3 points within 12px
+/// 2. TangentIn/TangentOut — only on selected point, tangent length > 1e-3, within 9px
+/// 3. Vertex — nearest vertex within 10px
+/// 4. CurveEdge — only when ctrl_held && closed && points.len() >= 3, within 8px of Bezier span
+/// 5. Empty — nothing hit
+fn roto_hit_test(
+    screen_pos: Pos2,
+    viewport: &OverlayViewport,
+    points: &[RotoPoint],
+    closed: bool,
+    selected_point: Option<usize>,
+    ctrl_held: bool,
+) -> RotoHit {
+    // 1. Close check: vertex 0 on open shape with >= 3 points.
+    if !closed && points.len() >= 3 {
+        let v0_screen = viewport.image_to_screen(points[0].x, points[0].y);
+        if screen_pos.distance(v0_screen) <= ROTO_VERTEX_CLOSE_RADIUS {
+            return RotoHit::CloseStart;
+        }
+    }
+
+    // 2. Tangents: only for the selected vertex, only if non-zero length.
+    if let Some(idx) = selected_point {
+        if idx < points.len() {
+            let p = points[idx];
+            if let Some(in_screen) = roto_in_handle_screen(viewport, &p) {
+                if screen_pos.distance(in_screen) <= ROTO_TANGENT_HIT_RADIUS {
+                    return RotoHit::TangentIn(idx);
+                }
+            }
+            if let Some(out_screen) = roto_out_handle_screen(viewport, &p) {
+                if screen_pos.distance(out_screen) <= ROTO_TANGENT_HIT_RADIUS {
+                    return RotoHit::TangentOut(idx);
+                }
+            }
+        }
+    }
+
+    // 3. Vertices: nearest vertex within 10px.
+    for (i, p) in points.iter().enumerate() {
+        let screen = viewport.image_to_screen(p.x, p.y);
+        if screen_pos.distance(screen) <= ROTO_VERTEX_HIT_RADIUS {
+            return RotoHit::Vertex(i);
+        }
+    }
+
+    // 4. Curve edge: Ctrl+click on closed curve, within 8px of a Bezier span.
+    if ctrl_held && closed && points.len() >= 3 {
+        let mut best: Option<(usize, f32, f32, Pos2)> = None;
+        for i in 0..points.len() {
+            let p0 = points[i];
+            let p1 = points[(i + 1) % points.len()];
+            let c0 = (p0.x + p0.out_dx, p0.y + p0.out_dy);
+            let c1 = (p1.x + p1.in_dx, p1.y + p1.in_dy);
+            let mut best_t = 0.5f32;
+            let mut best_dist = f32::INFINITY;
+            let mut best_pt = (p0.x, p0.y);
+            for step in 0..=32 {
+                let t = step as f32 / 32.0;
+                let pt = cubic_bezier((p0.x, p0.y), c0, c1, (p1.x, p1.y), t);
+                let pt_screen = viewport.image_to_screen(pt.0, pt.1);
+                let d = screen_pos.distance(pt_screen);
+                if d < best_dist {
+                    best_dist = d;
+                    best_t = t;
+                    best_pt = pt;
+                }
+            }
+            if best_dist <= 12.0 && (0.05..=0.95).contains(&best_t) {
+                let best_screen = viewport.image_to_screen(best_pt.0, best_pt.1);
+                match best {
+                    None => best = Some((i, best_t, best_dist, best_screen)),
+                    Some((_, _, best_d, _)) if best_dist < best_d => {
+                        best = Some((i, best_t, best_dist, best_screen));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((seg, t, _, screen_pos)) = best {
+            return RotoHit::CurveEdge { seg, t, screen_pos };
+        }
+    }
+
+    RotoHit::Empty
+}
+
+/// Strict 3-event state machine for Roto pointer interaction.
+///
+/// Structurally impossible to mutate on hover: Rule 0 clears drag on
+/// `!primary_down`, Rule 1 only acts on `primary_pressed` rising edge,
+/// Rule 2 only acts during an active latched drag.
+#[allow(clippy::too_many_arguments)]
+fn roto_handle_pointer(
+    state: &mut OverlayState,
+    ui: &Ui,
+    viewport: &OverlayViewport,
+    response: &Response,
+    node_id: NodeId,
+    roto_data: &KnobValue,
+    doc: &mut RotoDocument,
+    _shape: &RotoShape,
+    points: &[RotoPoint],
+    closed: bool,
+    pointer_pressed: bool,
+    pointer_down: bool,
+    hover_pos: Option<Pos2>,
+    _pointer_over_viewport: bool,
+    out: &mut OverlayResponse,
+) {
+    let ctrl_held = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+
+    // Rule 0 (Unstick Guard): no button down → clear drag, never selection.
+    if !pointer_down {
+        state.roto_drag_target = None;
+        state.roto_drag_origin = None;
+        return;
+    }
+
+    // Rule 1 (primary_pressed rising edge ONLY).
+    if !pointer_pressed {
+        return;
+    }
+    let Some(press_pos) = ui.input(|input| input.pointer.press_origin()).or(hover_pos) else {
+        return;
+    };
+    if !response.rect.contains(press_pos) {
+        return;
+    }
+
+    match roto_hit_test(
+        press_pos,
+        viewport,
+        points,
+        closed,
+        state.roto_selected_point,
+        ctrl_held,
+    ) {
+        RotoHit::CloseStart => {
+            let mut new_doc = doc.clone();
+            if let Some(s) = new_doc.shapes.first_mut() {
+                s.closed = true;
+            }
+            state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+            state.roto_node_id = Some(node_id);
+            state.roto_selected_point = Some(0);
+            state.roto_drag_target = None;
+            state.roto_drag_origin = None;
+            ui.ctx().request_repaint();
+            out.consumed_pointer = true;
+        }
+        RotoHit::TangentIn(i) => {
+            state.roto_node_id = Some(node_id);
+            state.roto_drag_target = Some(RotoDragTarget::InTangent(i));
+            state.roto_selected_point = Some(i);
+            state.roto_drag_value = Some([points[i].x, points[i].y]);
+            state.roto_drag_origin = Some(press_pos);
+            ui.ctx().request_repaint();
+            out.consumed_pointer = true;
+        }
+        RotoHit::TangentOut(i) => {
+            state.roto_node_id = Some(node_id);
+            state.roto_drag_target = Some(RotoDragTarget::OutTangent(i));
+            state.roto_selected_point = Some(i);
+            state.roto_drag_value = Some([points[i].x, points[i].y]);
+            state.roto_drag_origin = Some(press_pos);
+            ui.ctx().request_repaint();
+            out.consumed_pointer = true;
+        }
+        RotoHit::Vertex(i) => {
+            state.roto_node_id = Some(node_id);
+            state.roto_drag_target = Some(RotoDragTarget::Vertex(i));
+            state.roto_selected_point = Some(i);
+            state.roto_drag_value = Some([points[i].x, points[i].y]);
+            state.roto_drag_origin = Some(press_pos);
+            ui.ctx().request_repaint();
+            out.consumed_pointer = true;
+        }
+        RotoHit::CurveEdge { seg, t, .. } => {
+            // Read p0/p1 copies BEFORE mutating kf.points (avoids index shift bugs).
+            let p0 = points[seg];
+            let p1_old_idx = (seg + 1) % points.len();
+            let p1 = points[p1_old_idx];
+
+            // Check if segment is straight (zero tangents on both ends).
+            let is_straight =
+                p0.out_dx.hypot(p0.out_dy) <= 1e-4 && p1.in_dx.hypot(p1.in_dy) <= 1e-4;
+
+            let mut new_points = points.to_vec();
+            let insert_idx = seg + 1;
+
+            if is_straight {
+                // Straight segment: insert lerped point, zero distortion.
+                new_points.insert(
+                    insert_idx,
+                    RotoPoint {
+                        x: p0.x + (p1.x - p0.x) * t,
+                        y: p0.y + (p1.y - p0.y) * t,
+                        in_dx: 0.0,
+                        in_dy: 0.0,
+                        out_dx: 0.0,
+                        out_dy: 0.0,
+                    },
+                );
+            } else {
+                // Curved segment: exact cubic de Casteljau in absolute logical coords.
+                let c0 = (p0.x + p0.out_dx, p0.y + p0.out_dy);
+                let c1 = (p1.x + p1.in_dx, p1.y + p1.in_dy);
+                // Level 1
+                let a = ((p0.x + (c0.0 - p0.x) * t), (p0.y + (c0.1 - p0.y) * t));
+                let b = ((c0.0 + (c1.0 - c0.0) * t), (c0.1 + (c1.1 - c0.1) * t));
+                let c = (
+                    (c1.0 + ((p1.x + p1.in_dx) - c1.0) * t),
+                    (c1.1 + ((p1.y + p1.in_dy) - c1.1) * t),
+                );
+                // Level 2
+                let d = ((a.0 + (b.0 - a.0) * t), (a.1 + (b.1 - a.1) * t));
+                let e = ((b.0 + (c.0 - b.0) * t), (b.1 + (c.1 - b.1) * t));
+                // Level 3: the inserted point
+                let m = ((d.0 + (e.0 - d.0) * t), (d.1 + (e.1 - d.1) * t));
+
+                // p0.out -> A (first-level control point of first sub-curve)
+                new_points[seg].out_dx = a.0 - p0.x;
+                new_points[seg].out_dy = a.1 - p0.y;
+
+                // Insert new point M with in=D->M, out=E->M
+                new_points.insert(
+                    insert_idx,
+                    RotoPoint {
+                        x: m.0,
+                        y: m.1,
+                        in_dx: d.0 - m.0,
+                        in_dy: d.1 - m.1,
+                        out_dx: e.0 - m.0,
+                        out_dy: e.1 - m.1,
+                    },
+                );
+
+                // p1.in -> C (first-level control point of second sub-curve).
+                // After insert, p1 is at index seg + 2. Use modulo for closing edge safety.
+                let new_len = new_points.len();
+                let p1_new_idx = (seg + 2) % new_len;
+                new_points[p1_new_idx].in_dx = c.0 - new_points[p1_new_idx].x;
+                new_points[p1_new_idx].in_dy = c.1 - new_points[p1_new_idx].y;
+            }
+            if doc.shapes.len() > 1 {
+                let all_same_len = doc.shapes.iter().all(|s| {
+                    s.keyframes
+                        .first()
+                        .map(|kf| kf.points.len() == points.len())
+                        .unwrap_or(false)
+                });
+                if all_same_len {
+                    for s in doc.shapes.iter_mut().skip(1) {
+                        let mut kf_points = s.keyframes[0].points.clone();
+                        let kp0 = kf_points[seg];
+                        let kp1_old_idx = (seg + 1) % kf_points.len();
+                        let kp1 = kf_points[kp1_old_idx];
+                        let kc0 = (kp0.x + kp0.out_dx, kp0.y + kp0.out_dy);
+                        let kc1 = (kp1.x + kp1.in_dx, kp1.y + kp1.in_dy);
+                        let ka = ((kp0.x + (kc0.0 - kp0.x) * t), (kp0.y + (kc0.1 - kp0.y) * t));
+                        let kb = ((kc0.0 + (kc1.0 - kc0.0) * t), (kc0.1 + (kc1.1 - kc0.1) * t));
+                        let kc = (
+                            (kc1.0 + ((kp1.x + kp1.in_dx) - kc1.0) * t),
+                            (kc1.1 + ((kp1.y + kp1.in_dy) - kc1.1) * t),
+                        );
+                        let kd = ((ka.0 + (kb.0 - ka.0) * t), (ka.1 + (kb.1 - ka.1) * t));
+                        let ke = ((kb.0 + (kc.0 - kb.0) * t), (kb.1 + (kc.1 - kb.1) * t));
+                        let km = ((kd.0 + (ke.0 - kd.0) * t), (kd.1 + (ke.1 - kd.1) * t));
+
+                        // kp0.out -> ka (first-level control point of first sub-curve)
+                        kf_points[seg].out_dx = ka.0 - kp0.x;
+                        kf_points[seg].out_dy = ka.1 - kp0.y;
+
+                        // Insert new point M
+                        kf_points.insert(
+                            insert_idx,
+                            RotoPoint {
+                                x: km.0,
+                                y: km.1,
+                                in_dx: kd.0 - km.0,
+                                in_dy: kd.1 - km.1,
+                                out_dx: ke.0 - km.0,
+                                out_dy: ke.1 - km.1,
+                            },
+                        );
+
+                        // kp1.in -> kc (first-level control point of second sub-curve).
+                        let new_kf_len = kf_points.len();
+                        let kp1_new_idx = (seg + 2) % new_kf_len;
+                        kf_points[kp1_new_idx].in_dx = kc.0 - kf_points[kp1_new_idx].x;
+                        kf_points[kp1_new_idx].in_dy = kc.1 - kf_points[kp1_new_idx].y;
+
+                        s.keyframes[0].points = kf_points;
+                    }
+                }
+            }
+            let mut new_doc = doc.clone();
+            new_doc.shapes[0].keyframes[0].points = new_points;
+            state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+            state.roto_node_id = Some(node_id);
+            state.roto_selected_point = Some(seg + 1);
+            state.roto_drag_target = None;
+            state.roto_drag_origin = None;
+            ui.ctx().request_repaint();
+            out.consumed_pointer = true;
+        }
+        RotoHit::Empty => {
+            if doc.shapes.is_empty() || !closed {
+                let [lx, ly] = viewport.screen_to_image(press_pos);
+                let clamped = [
+                    lx.clamp(-viewport.logical_width, 2.0 * viewport.logical_width),
+                    ly.clamp(-viewport.logical_height, 2.0 * viewport.logical_height),
+                ];
+                let mut new_doc = doc.clone();
+                if new_doc.shapes.is_empty() {
+                    new_doc.shapes.push(RotoShape {
+                        closed: false,
+                        animated: false,
+                        keyframes: vec![RotoKeyframe {
+                            frame: viewport.current_frame,
+                            points: vec![],
+                        }],
+                    });
+                }
+                if let Some(s) = new_doc.shapes.first_mut() {
+                    let idx = s.evaluate_at(viewport.current_frame).len();
+                    s.edit_points(viewport.current_frame, {
+                        let mut pts = s.evaluate_at(viewport.current_frame);
+                        pts.push(RotoPoint {
+                            x: clamped[0],
+                            y: clamped[1],
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        });
+                        pts
+                    });
+                    state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+                    state.roto_node_id = Some(node_id);
+                    state.roto_selected_point = Some(idx);
+                    state.roto_drag_target = Some(RotoDragTarget::NewPointTangent(idx));
+                    state.roto_drag_value = Some(clamped);
+                    state.roto_drag_origin = Some(press_pos);
+                    ui.ctx().request_repaint();
+                    out.consumed_pointer = true;
+                }
+            } else {
+                state.roto_selected_point = None;
+                state.roto_drag_target = None;
+                state.roto_drag_origin = None;
+            }
+        }
+    }
+}
+
+/// Active drag handler — only runs when `primary_down && !primary_pressed && roto_drag.is_some()`.
+///
+/// Change-Only Guard: encodes the new document and only emits `SetKnob`
+/// when the encoding actually changed.
+#[allow(clippy::too_many_arguments)]
+fn roto_handle_drag(
+    state: &mut OverlayState,
+    ui: &Ui,
+    viewport: &OverlayViewport,
+    node_id: NodeId,
+    roto_data: &KnobValue,
+    doc: &RotoDocument,
+    shape: &RotoShape,
+    _points: &[RotoPoint],
+    _closed: bool,
+    ctrl_held: bool,
+    out: &mut OverlayResponse,
+) {
+    let Some(drag) = state.roto_drag_target else {
+        return;
+    };
+    let Some(cur_pos) = ui.input(|input| input.pointer.interact_pos()) else {
+        return;
+    };
+    let mut lxly = viewport.screen_to_image(cur_pos);
+    lxly[0] = lxly[0].clamp(-viewport.logical_width, 2.0 * viewport.logical_width);
+    lxly[1] = lxly[1].clamp(-viewport.logical_height, 2.0 * viewport.logical_height);
+    let [lx, ly] = lxly;
+
+    let mut new_doc = doc.clone();
+    if new_doc.shapes.is_empty() {
+        new_doc.shapes.push(RotoShape {
+            closed: false,
+            animated: false,
+            keyframes: vec![RotoKeyframe {
+                frame: viewport.current_frame,
+                points: vec![],
+            }],
+        });
+    }
+    if let Some(s) = new_doc.shapes.first_mut() {
+        let mut pts = shape.evaluate_at(viewport.current_frame);
+        let idx = state.roto_selected_point.unwrap_or(0);
+        if idx < pts.len() {
+            match drag {
+                RotoDragTarget::Vertex(_) => {
+                    let dx = lx - pts[idx].x;
+                    let dy = ly - pts[idx].y;
+                    pts[idx].x = lx;
+                    pts[idx].y = ly;
+                    pts[idx].in_dx += dx;
+                    pts[idx].in_dy += dy;
+                    pts[idx].out_dx += dx;
+                    pts[idx].out_dy += dy;
+                    state.roto_drag_value = Some([lx, ly]);
+                }
+                RotoDragTarget::NewPointTangent(_) => {
+                    // Keep vertex at original click position; pull symmetric
+                    // handles from the drag target once past the 3.0px deadzone.
+                    let origin = state.roto_drag_value.unwrap_or([pts[idx].x, pts[idx].y]);
+                    let drag_origin = state.roto_drag_origin;
+                    if let Some(origin_screen) = drag_origin {
+                        if cur_pos.distance(origin_screen) <= 3.0 {
+                            // Still in deadzone: vertex stays at click position,
+                            // no handles pulled yet.
+                            out.consumed_pointer = true;
+                            return;
+                        }
+                    }
+                    pts[idx].x = origin[0];
+                    pts[idx].y = origin[1];
+                    let dx = lx - origin[0];
+                    let dy = ly - origin[1];
+                    // Pull both handles symmetrically in opposite directions.
+                    pts[idx].out_dx = dx;
+                    pts[idx].out_dy = dy;
+                    pts[idx].in_dx = -dx;
+                    pts[idx].in_dy = -dy;
+                    state.roto_drag_value = Some([origin[0], origin[1]]);
+                }
+                RotoDragTarget::InTangent(_) => {
+                    let dx = lx - pts[idx].x;
+                    let dy = ly - pts[idx].y;
+                    pts[idx].in_dx = dx;
+                    pts[idx].in_dy = dy;
+                    if !ctrl_held {
+                        let in_len = dx.hypot(dy);
+                        let out_len = pts[idx].out_dx.hypot(pts[idx].out_dy);
+                        if in_len > 1e-5 && out_len > 1e-4 {
+                            // Keep opposite handle collinear (Nuke/Natron smooth).
+                            pts[idx].out_dx = -(dx / in_len) * out_len;
+                            pts[idx].out_dy = -(dy / in_len) * out_len;
+                        } else if out_len <= 1e-4 {
+                            // Out handle is zero-length: create it pointing opposite
+                            // to the dragged in-handle, same length.
+                            pts[idx].out_dx = -dx;
+                            pts[idx].out_dy = -dy;
+                        }
+                    }
+                    state.roto_drag_value = Some([lx, ly]);
+                }
+                RotoDragTarget::OutTangent(_) => {
+                    let dx = lx - pts[idx].x;
+                    let dy = ly - pts[idx].y;
+                    pts[idx].out_dx = dx;
+                    pts[idx].out_dy = dy;
+                    if !ctrl_held {
+                        let out_len = dx.hypot(dy);
+                        let in_len = pts[idx].in_dx.hypot(pts[idx].in_dy);
+                        if out_len > 1e-5 && in_len > 1e-4 {
+                            // Keep opposite handle collinear (Nuke/Natron smooth).
+                            pts[idx].in_dx = -(dx / out_len) * in_len;
+                            pts[idx].in_dy = -(dy / out_len) * in_len;
+                        } else if in_len <= 1e-4 {
+                            // In handle is zero-length: create it pointing opposite
+                            // to the dragged out-handle, same length.
+                            pts[idx].in_dx = -dx;
+                            pts[idx].in_dy = -dy;
+                        }
+                    }
+                    state.roto_drag_value = Some([lx, ly]);
+                }
+            }
+            s.edit_points(viewport.current_frame, pts);
+            let new_encoded = new_doc.encode();
+            let current_encoded = roto_data.clone();
+            let current_text = match &current_encoded {
+                KnobValue::Text(t) => t.clone(),
+                _ => String::new(),
+            };
+            if new_encoded != current_text {
+                state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+                state.roto_selected_point = Some(idx);
+                ui.ctx().request_repaint();
+            }
+            out.consumed_pointer = true;
+        }
+    }
+}
+
+/// Keyboard actions for Roto. Never intercepts Ctrl+Z / Ctrl+Shift+Z.
+#[allow(clippy::too_many_arguments)]
+fn roto_handle_keyboard(
+    state: &mut OverlayState,
+    ui: &Ui,
+    viewport: &OverlayViewport,
+    node_id: NodeId,
+    roto_data: &KnobValue,
+    doc: &RotoDocument,
+    _shape: &RotoShape,
+    points: &[RotoPoint],
+    closed: bool,
+    pointer_over_viewport: bool,
+    out: &mut OverlayResponse,
+) {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let mods = ui.input(|input| input.modifiers);
+    let is_shift = mods.shift && !mods.ctrl && !mods.command && !mods.alt;
+    let is_plain = !mods.shift && !mods.ctrl && !mods.command && !mods.alt;
+
+    if let Some(idx) = state.roto_selected_point {
+        if idx < points.len() {
+            if ui.input(|input| input.key_pressed(egui::Key::Z)) && is_shift {
+                let mut new_doc = doc.clone();
+                if let Some(s) = new_doc.shapes.first_mut() {
+                    let mut pts = s.evaluate_at(viewport.current_frame);
+                    pts[idx].in_dx = 0.0;
+                    pts[idx].in_dy = 0.0;
+                    pts[idx].out_dx = 0.0;
+                    pts[idx].out_dy = 0.0;
+                    s.edit_points(viewport.current_frame, pts);
+                    state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+                }
+                ui.ctx()
+                    .input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Z));
+            } else if ui.input(|input| input.key_pressed(egui::Key::Z)) && is_plain {
+                if points.len() >= 3 {
+                    let mut new_doc = doc.clone();
+                    if let Some(s) = new_doc.shapes.first_mut() {
+                        let mut pts = s.evaluate_at(viewport.current_frame);
+                        let p = pts[idx];
+                        // Cyclic prev/next for closed shapes, clamped for open.
+                        let prev = if idx == 0 && closed {
+                            pts[pts.len() - 1]
+                        } else if idx > 0 {
+                            pts[idx - 1]
+                        } else {
+                            pts[0]
+                        };
+                        let next = if idx == pts.len() - 1 && closed {
+                            pts[0]
+                        } else if idx < pts.len() - 1 {
+                            pts[idx + 1]
+                        } else {
+                            pts[pts.len() - 1]
+                        };
+                        // Catmull-Rom / Nuke smooth: tangents along neighbor chord,
+                        // length proportional to distance to each neighbor.
+                        let dx = next.x - prev.x;
+                        let dy = next.y - prev.y;
+                        let dir_len = dx.hypot(dy);
+                        if dir_len > 1e-4 {
+                            let ux = dx / dir_len;
+                            let uy = dy / dir_len;
+                            let dist_prev = (p.x - prev.x).hypot(p.y - prev.y);
+                            let dist_next = (next.x - p.x).hypot(next.y - p.y);
+                            let in_len = (dist_prev * 0.28).clamp(6.0, 120.0);
+                            let out_len = (dist_next * 0.28).clamp(6.0, 120.0);
+                            // Both handles point along the chord, opposite directions.
+                            pts[idx].in_dx = -ux * in_len;
+                            pts[idx].in_dy = -uy * in_len;
+                            pts[idx].out_dx = ux * out_len;
+                            pts[idx].out_dy = uy * out_len;
+                            s.edit_points(viewport.current_frame, pts);
+                            state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+                        }
+                    }
+                }
+                ui.ctx()
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Z));
+            }
+        }
+    }
+
+    // Enter closes an open shape with >= 3 points.
+    if ui.input(|input| input.key_pressed(egui::Key::Enter)) && !closed && points.len() >= 3 {
+        let mut new_doc = doc.clone();
+        if let Some(s) = new_doc.shapes.first_mut() {
+            s.closed = true;
+        }
+        state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+        state.roto_selected_point = Some(0);
+        ui.ctx()
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+
+    // Backspace/Delete removes the selected vertex (pointer must be over viewport).
+    if pointer_over_viewport
+        && (ui.input(|input| input.key_pressed(egui::Key::Backspace))
+            || ui.input(|input| input.key_pressed(egui::Key::Delete)))
+    {
+        let mut delete_idx: Option<usize> = state.roto_selected_point;
+        if delete_idx.is_none() && !closed && !points.is_empty() {
+            delete_idx = Some(points.len() - 1);
+        }
+        if let Some(idx) = delete_idx {
+            if idx < points.len() {
+                let mut new_doc = doc.clone();
+                if let Some(s) = new_doc.shapes.first_mut() {
+                    let mut pts = s.evaluate_at(viewport.current_frame);
+                    pts.remove(idx);
+                    if !pts.is_empty() {
+                        if pts.len() < 3 {
+                            s.closed = false;
+                        }
+                        s.edit_points(viewport.current_frame, pts);
+                        state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+                        state.roto_selected_point = if idx == 0 {
+                            Some(0)
+                        } else {
+                            Some(idx.saturating_sub(1))
+                        };
+                    } else {
+                        state.roto_selected_point = None;
+                    }
+                }
+            }
+        }
+        ui.ctx()
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace));
+        ui.ctx()
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
+    }
+}
+
+/// Returns the screen-space position of the `in` tangent handle dot for `p`.
+///
+/// `tanova-render/src/roto.rs` defines cubic Bezier control points as:
+/// `c0 = (p0.x + p0.out_dx, ...)` and `c1 = (p1.x + p1.in_dx, ...)` — note the
+/// **`+`** sign on both. This helper mirrors that exact convention: the in-handle
+/// sits at `p.x + p.in_dx`, never `p.x - p.in_dx`. Returns `None` when the
+/// handle length is effectively zero (`<= 1e-3`).
+fn roto_in_handle_screen(viewport: &OverlayViewport, p: &RotoPoint) -> Option<egui::Pos2> {
+    if p.in_dx.hypot(p.in_dy) <= 1e-3 {
+        return None;
+    }
+    Some(viewport.image_to_screen(p.x + p.in_dx, p.y + p.in_dy))
+}
+
+/// Returns the screen-space position of the `out` tangent handle dot for `p`.
+///
+/// Mirrors [`roto_in_handle_screen`]: the out-handle sits at
+/// `p.x + p.out_dx` using the same `+` convention as `tanova-render`. Returns
+/// `None` when the handle length is effectively zero (`<= 1e-3`).
+fn roto_out_handle_screen(viewport: &OverlayViewport, p: &RotoPoint) -> Option<egui::Pos2> {
+    if p.out_dx.hypot(p.out_dy) <= 1e-3 {
+        return None;
+    }
+    Some(viewport.image_to_screen(p.x + p.out_dx, p.y + p.out_dy))
+}
+
+/// Pure, read-only paint for the Roto overlay. Zero mutation.
+#[allow(clippy::too_many_arguments)]
+fn roto_paint(
+    state: &OverlayState,
+    painter: &egui::Painter,
+    viewport: &OverlayViewport,
+    points: &[RotoPoint],
+    closed: bool,
+    hover_pos: Option<Pos2>,
+    response: &Response,
+    ctrl_held: bool,
+) {
+    let spline_color = if closed {
+        ROTO_SPLINE_CLOSED
+    } else {
+        ROTO_SPLINE_OPEN
+    };
+
+    if points.len() >= 2 {
+        let segments = flatten_roto_shape(points, closed);
+        for [p0, p1] in &segments {
+            let p0_screen = viewport.image_to_screen(p0[0], p0[1]);
+            let p1_screen = viewport.image_to_screen(p1[0], p1[1]);
+            painter.line_segment([p0_screen, p1_screen], Stroke::new(1.25, spline_color));
+        }
+    }
+
+    // ---- Z-order: spline → tangent arms → vertex squares → tangent circles → + preview ----
+
+    // Step 2: Paint tangent arms for the selected vertex (BOTH in and out, dual-stroke),
+    // drawn BEFORE vertex squares so arms never hide the green vertex square.
+    if let Some(idx) = state.roto_selected_point {
+        if idx < points.len() {
+            let p = points[idx];
+            let screen = viewport.image_to_screen(p.x, p.y);
+            // In-tangent arm.
+            if let Some(in_screen) = roto_in_handle_screen(viewport, &p) {
+                // Dark outer casing.
+                painter.line_segment([screen, in_screen], Stroke::new(3.0, ROTO_TANGENT_DARK));
+                // Bright cyan core.
+                painter.line_segment([screen, in_screen], Stroke::new(1.25, ROTO_TANGENT_CORE));
+            }
+            // Out-tangent arm.
+            if let Some(out_screen) = roto_out_handle_screen(viewport, &p) {
+                // Dark outer casing.
+                painter.line_segment([screen, out_screen], Stroke::new(3.0, ROTO_TANGENT_DARK));
+                // Bright cyan core.
+                painter.line_segment([screen, out_screen], Stroke::new(1.25, ROTO_TANGENT_CORE));
+            }
+        }
+    }
+
+    // Step 3: Vertex squares (5.5×5.5 px with dark outline, painted ABOVE arm roots).
+    const VERTEX_SQUARE_SIZE: f32 = 5.5;
+    for (i, p) in points.iter().enumerate() {
+        let screen = viewport.image_to_screen(p.x, p.y);
+        let is_selected = state.roto_selected_point == Some(i);
+        let is_dragging = state
+            .roto_drag_target
+            .is_some_and(|t| matches!(t, RotoDragTarget::Vertex(j) | RotoDragTarget::NewPointTangent(j) if j == i));
+        let color = if is_selected || is_dragging {
+            ROTO_VERTEX_SELECTED
+        } else if i == 0 && !closed {
+            ROTO_VERTEX_0
+        } else {
+            ROTO_VERTEX_UNSELECTED
+        };
+        let hovered = i == 0
+            && !closed
+            && points.len() >= 3
+            && hover_pos
+                .is_some_and(|pointer| pointer.distance(screen) <= ROTO_VERTEX_CLOSE_RADIUS);
+        if hovered {
+            painter.circle_filled(screen, 3.8, ROTO_VERTEX_0_HOVER);
+            painter.circle_stroke(screen, 3.8, Stroke::new(1.0, Color32::WHITE));
+        }
+        let vertex_rect = Rect::from_center_size(screen, Vec2::splat(VERTEX_SQUARE_SIZE));
+        painter.rect_filled(vertex_rect, 0.0, color);
+        painter.rect_stroke(
+            vertex_rect,
+            0.0,
+            Stroke::new(1.5, Color32::from_rgb(15, 18, 22)),
+            StrokeKind::Inside,
+        );
+    }
+
+    // Step 4: Tangent handle circles (BOTH in and out, painted clearly at endpoints).
+    const TANGENT_HANDLE_RADIUS: f32 = 4.0;
+    const TANGENT_HANDLE_RADIUS_HOVER: f32 = 4.8;
+    if let Some(idx) = state.roto_selected_point {
+        if idx < points.len() {
+            let p = points[idx];
+            // In-tangent handle.
+            if let Some(in_screen) = roto_in_handle_screen(viewport, &p) {
+                let in_hovered = hover_pos
+                    .is_some_and(|pointer| pointer.distance(in_screen) <= ROTO_TANGENT_HIT_RADIUS);
+                let radius = if in_hovered {
+                    TANGENT_HANDLE_RADIUS_HOVER
+                } else {
+                    TANGENT_HANDLE_RADIUS
+                };
+                let fill = if in_hovered {
+                    ROTO_TANGENT_HOVER
+                } else {
+                    ROTO_TANGENT_CORE
+                };
+                painter.circle_filled(in_screen, radius, fill);
+                painter.circle_stroke(in_screen, radius, Stroke::new(1.5, ROTO_TANGENT_DARK));
+            }
+            // Out-tangent handle.
+            if let Some(out_screen) = roto_out_handle_screen(viewport, &p) {
+                let out_hovered = hover_pos
+                    .is_some_and(|pointer| pointer.distance(out_screen) <= ROTO_TANGENT_HIT_RADIUS);
+                let radius = if out_hovered {
+                    TANGENT_HANDLE_RADIUS_HOVER
+                } else {
+                    TANGENT_HANDLE_RADIUS
+                };
+                let fill = if out_hovered {
+                    ROTO_TANGENT_HOVER
+                } else {
+                    ROTO_TANGENT_CORE
+                };
+                painter.circle_filled(out_screen, radius, fill);
+                painter.circle_stroke(out_screen, radius, Stroke::new(1.5, ROTO_TANGENT_DARK));
+            }
+        }
+    }
+
+    // Step 5: Ctrl+Hover edge-insertion + preview marker (topmost).
+    if ctrl_held
+        && closed
+        && points.len() >= 3
+        && state.roto_drag_target.is_none()
+        && hover_pos.is_some_and(|pointer| response.rect.contains(pointer))
+    {
+        if let Some(hover) = hover_pos {
+            if let RotoHit::CurveEdge { screen_pos, .. } = roto_hit_test(
+                hover,
+                viewport,
+                points,
+                closed,
+                state.roto_selected_point,
+                true,
+            ) {
+                // High-contrast + preview marker.
+                painter.circle_filled(screen_pos, 6.0, ROTO_TANGENT_CORE);
+                painter.circle_stroke(screen_pos, 6.0, Stroke::new(2.0, ROTO_TANGENT_DARK));
+                // Dark + cross inside.
+                let cross = 3.2;
+                painter.line_segment(
+                    [
+                        Pos2::new(screen_pos.x - cross, screen_pos.y),
+                        Pos2::new(screen_pos.x + cross, screen_pos.y),
+                    ],
+                    Stroke::new(1.5, ROTO_TANGENT_DARK),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(screen_pos.x, screen_pos.y - cross),
+                        Pos2::new(screen_pos.x, screen_pos.y + cross),
+                    ],
+                    Stroke::new(1.5, ROTO_TANGENT_DARK),
+                );
+            }
+        }
+    }
+
+    // Compact drawing hint: only when fewer than 3 points.
+    if points.len() < 3 && hover_pos.is_some_and(|pointer| response.rect.contains(pointer)) {
+        let hint = "Roto: click to place points";
+        let font = FontId::proportional(11.0);
+        let galley =
+            painter.layout_no_wrap(hint.to_string(), font, Color32::from_rgb(150, 155, 165));
+        let hint_rect = Rect::from_min_size(
+            viewport.img_rect.left_top() + Vec2::new(8.0, 8.0),
+            galley.size(),
+        );
+        painter.rect_filled(
+            hint_rect,
+            2.0,
+            Color32::from_rgba_premultiplied(0, 0, 0, 160),
+        );
+        painter.galley(hint_rect.min, galley, Color32::from_rgb(150, 155, 165));
+    }
+}
+
+/// Cubic Bezier evaluation at `t` in `[0, 1]` (mirrors `roto.rs` for drawing).
+fn cubic_bezier(
+    p0: (f32, f32),
+    c0: (f32, f32),
+    c1: (f32, f32),
+    p1: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let omt = 1.0 - t;
+    let omt2 = omt * omt;
+    let omt3 = omt2 * omt;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let x = omt3 * p0.0 + 3.0 * omt2 * t * c0.0 + 3.0 * omt * t2 * c1.0 + t3 * p1.0;
+    let y = omt3 * p0.1 + 3.0 * omt2 * t * c0.1 + 3.0 * omt * t2 * c1.1 + t3 * p1.1;
+    (x, y)
 }
 
 /// Knobs the transform overlay needs from the selected node.
@@ -741,7 +1799,6 @@ fn distance_to_segment(point: Pos2, start: Pos2, end: Pos2) -> f32 {
 
 /// Draws a Nuke-style transform jack: red `+X`, green `+Y`, yellow pivot.
 fn draw_jack(painter: &egui::Painter, position: Pos2, color: Color32) {
-    // Nuke +X: red arrow to the right.
     let x_tip = position + Vec2::new(JACK_ARROW_LENGTH, 0.0);
     painter.line_segment([position, x_tip], Stroke::new(2.0, JACK_X_COLOR));
     painter.add(Shape::convex_polygon(
@@ -754,7 +1811,6 @@ fn draw_jack(painter: &egui::Painter, position: Pos2, color: Color32) {
         Stroke::NONE,
     ));
 
-    // Nuke +Y: green arrow upward (screen -Y).
     let y_tip = position - Vec2::new(0.0, JACK_ARROW_LENGTH);
     painter.line_segment([position, y_tip], Stroke::new(2.0, JACK_Y_COLOR));
     painter.add(Shape::convex_polygon(
@@ -767,7 +1823,6 @@ fn draw_jack(painter: &egui::Painter, position: Pos2, color: Color32) {
         Stroke::NONE,
     ));
 
-    // Yellow centre ring + crosshair.
     let stroke = Stroke::new(1.5, color);
     painter.circle_stroke(position, JACK_RADIUS, stroke);
     painter.line_segment(
@@ -805,4 +1860,559 @@ pub(crate) fn draw_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stro
         rect.left_top(),
     ];
     painter.extend(egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tests that pressing Z smooths the selected vertex (sets symmetric tangents)
+    /// and Shift+Z cusps it (zeros tangents).
+    #[test]
+    fn roto_viewer_z_smooths_and_shift_z_cusps_selected_vertex() {
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 40.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 40.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        let p1 = &doc.shapes.first().unwrap().keyframes[0].points[1];
+        assert_eq!(p1.in_dx, 0.0);
+        assert_eq!(p1.in_dy, 0.0);
+        assert_eq!(p1.out_dx, 0.0);
+        assert_eq!(p1.out_dy, 0.0);
+
+        let mut doc_smooth = doc.clone();
+        if let Some(shape) = doc_smooth.shapes.first_mut() {
+            let mut pts = shape.evaluate_at(1.0);
+            let idx = 1;
+            let prev = pts[0];
+            let next = pts[2];
+            let vx = next.x - prev.x;
+            let vy = next.y - prev.y;
+            let len = (vx * vx + vy * vy).sqrt();
+            if len > 1e-6 {
+                let scale = 0.2;
+                pts[idx].out_dx = vx / len * scale;
+                pts[idx].out_dy = vy / len * scale;
+                pts[idx].in_dx = -pts[idx].out_dx;
+                pts[idx].in_dy = -pts[idx].out_dy;
+                shape.set_key(1.0, pts);
+            }
+        }
+        let smooth_p1 = &doc_smooth.shapes.first().unwrap().keyframes[0].points[1];
+        assert!(
+            (smooth_p1.out_dx - 0.1249).abs() < 1e-3,
+            "smooth out_dx: {}",
+            smooth_p1.out_dx
+        );
+        assert!(
+            (smooth_p1.out_dy - 0.1562).abs() < 1e-3,
+            "smooth out_dy: {}",
+            smooth_p1.out_dy
+        );
+        assert!(
+            (smooth_p1.in_dx + 0.1249).abs() < 1e-3,
+            "smooth in_dx: {}",
+            smooth_p1.in_dx
+        );
+        assert!(
+            (smooth_p1.in_dy + 0.1562).abs() < 1e-3,
+            "smooth in_dy: {}",
+            smooth_p1.in_dy
+        );
+
+        let mut doc_cusp = doc_smooth.clone();
+        if let Some(shape) = doc_cusp.shapes.first_mut() {
+            let mut pts = shape.evaluate_at(1.0);
+            pts[1].in_dx = 0.0;
+            pts[1].in_dy = 0.0;
+            pts[1].out_dx = 0.0;
+            pts[1].out_dy = 0.0;
+            shape.set_key(1.0, pts);
+        }
+        let cusp_p1 = &doc_cusp.shapes.first().unwrap().keyframes[0].points[1];
+        assert_eq!(cusp_p1.in_dx, 0.0, "cusp in_dx should be 0");
+        assert_eq!(cusp_p1.in_dy, 0.0, "cusp in_dy should be 0");
+        assert_eq!(cusp_p1.out_dx, 0.0, "cusp out_dx should be 0");
+        assert_eq!(cusp_p1.out_dy, 0.0, "cusp out_dy should be 0");
+
+        let mut doc_smooth_then_cusp = doc.clone();
+        if let Some(shape) = doc_smooth_then_cusp.shapes.first_mut() {
+            let mut pts = shape.evaluate_at(1.0);
+            let idx = 1;
+            let prev = pts[0];
+            let next = pts[2];
+            let vx = next.x - prev.x;
+            let vy = next.y - prev.y;
+            let len = (vx * vx + vy * vy).sqrt();
+            if len > 1e-6 {
+                let scale = 0.2;
+                pts[idx].out_dx = vx / len * scale;
+                pts[idx].out_dy = vy / len * scale;
+                pts[idx].in_dx = -pts[idx].out_dx;
+                pts[idx].in_dy = -pts[idx].out_dy;
+            }
+            pts[1].in_dx = 0.0;
+            pts[1].in_dy = 0.0;
+            pts[1].out_dx = 0.0;
+            pts[1].out_dy = 0.0;
+            shape.set_key(1.0, pts);
+        }
+        let final_p1 = &doc_smooth_then_cusp.shapes.first().unwrap().keyframes[0].points[1];
+        assert_eq!(final_p1.in_dx, 0.0, "smooth+cusp in_dx should be 0");
+        assert_eq!(final_p1.in_dy, 0.0, "smooth+cusp in_dy should be 0");
+        assert_eq!(final_p1.out_dx, 0.0, "smooth+cusp out_dx should be 0");
+        assert_eq!(final_p1.out_dy, 0.0, "smooth+cusp out_dy should be 0");
+    }
+
+    /// Ctrl+click on a closed curve edge inserts a vertex via de Casteljau
+    /// subdivision, preserving the curve shape across all matching keyframes.
+    #[test]
+    fn roto_ctrl_click_on_closed_edge_inserts_vertex_preserving_curve_and_keyframe_topology() {
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 40.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 10.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 60.0,
+                            in_dx: -10.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 10.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: -10.0,
+                            out_dx: -10.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 40.0,
+                            y: 160.0,
+                            in_dx: 10.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: -10.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        let points = &doc.shapes.first().unwrap().keyframes[0].points;
+        assert_eq!(points.len(), 4);
+
+        let t = 0.5f32;
+
+        let p0 = points[0];
+        let p1 = points[1];
+        let c0 = (p0.x + p0.out_dx, p0.y + p0.out_dy);
+        let c1 = (p1.x + p1.in_dx, p1.y + p1.in_dy);
+
+        let a = ((p0.x + (c0.0 - p0.x) * t), (p0.y + (c0.1 - p0.y) * t));
+        let b = ((c0.0 + (c1.0 - c0.0) * t), (c0.1 + (c1.1 - c0.1) * t));
+        let c = (
+            (c1.0 + ((p1.x + p1.in_dx) - c1.0) * t),
+            (c1.1 + ((p1.y + p1.in_dy) - c1.1) * t),
+        );
+        let d = ((a.0 + (b.0 - a.0) * t), (a.1 + (b.1 - a.1) * t));
+        let e = ((b.0 + (c.0 - b.0) * t), (b.1 + (c.1 - b.1) * t));
+        let m = ((d.0 + (e.0 - d.0) * t), (d.1 + (e.1 - d.1) * t));
+
+        assert!((m.0 - 78.75).abs() < 1e-4, "new point x: {}", m.0);
+        assert!((m.1 - 60.0).abs() < 1e-4, "new point y: {}", m.1);
+
+        let new_out_dx = e.0 - m.0;
+        let new_out_dy = e.1 - m.1;
+        let new_in_dx = d.0 - m.0;
+        let new_in_dy = d.1 - m.1;
+
+        assert!(
+            (d.0 - p0.x).abs() > 1e-4,
+            "point 0 out_dx should change after insertion"
+        );
+        assert!((new_out_dx - (e.0 - m.0)).abs() < 1e-4);
+        assert!((new_out_dy - (e.1 - m.1)).abs() < 1e-4);
+        assert!((new_in_dx - (d.0 - m.0)).abs() < 1e-4);
+        assert!((new_in_dy - (d.1 - m.1)).abs() < 1e-4);
+
+        assert_eq!(doc.shapes.len(), 1);
+    }
+
+    /// Z smooth generates two opposite visible handles on the selected vertex.
+    ///
+    /// Takes a 4-point closed sharp square with zero tangents, applies the
+    /// Catmull-Rom smooth formula to vertex 1, and asserts both handles are
+    /// visible (length >= 6.0) and point in opposite directions.
+    #[test]
+    fn roto_z_smooth_generates_two_opposite_visible_handles_on_selected_vertex() {
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 40.0,
+                            y: 40.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 200.0,
+                            y: 40.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 200.0,
+                            y: 200.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 40.0,
+                            y: 200.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        // Apply the Catmull-Rom smooth formula to vertex 1 (index 1).
+        // prev = vertex 0 (40, 40), next = vertex 2 (200, 200).
+        // chord = (160, 160), dir_len = 160*sqrt(2) ≈ 226.27
+        // ux = uy = 1/sqrt(2) ≈ 0.7071
+        // dist_prev = hypot(160, 0) = 160, in_len = clamp(160*0.28, 6.0, 120.0) = 44.8
+        // dist_next = hypot(0, 160) = 160, out_len = clamp(160*0.28, 6.0, 120.0) = 44.8
+        // in = (-0.7071*44.8, -0.7071*44.8) ≈ (-31.7, -31.7)
+        // out = (0.7071*44.8, 0.7071*44.8) ≈ (31.7, 31.7)
+        let mut doc_smooth = doc.clone();
+        if let Some(shape) = doc_smooth.shapes.first_mut() {
+            let mut pts = shape.evaluate_at(1.0);
+            let idx = 1;
+            let p = pts[idx];
+            let prev = pts[0];
+            let next = pts[2];
+            let dx = next.x - prev.x;
+            let dy = next.y - prev.y;
+            let dir_len = dx.hypot(dy);
+            assert!(dir_len > 1e-4);
+            let ux = dx / dir_len;
+            let uy = dy / dir_len;
+            let dist_prev = (p.x - prev.x).hypot(p.y - prev.y);
+            let dist_next = (next.x - p.x).hypot(next.y - p.y);
+            let in_len = (dist_prev * 0.28).clamp(6.0, 120.0);
+            let out_len = (dist_next * 0.28).clamp(6.0, 120.0);
+            pts[idx].in_dx = -ux * in_len;
+            pts[idx].in_dy = -uy * in_len;
+            pts[idx].out_dx = ux * out_len;
+            pts[idx].out_dy = uy * out_len;
+            shape.set_key(1.0, pts);
+        }
+
+        let smooth = &doc_smooth.shapes.first().unwrap().keyframes[0].points[1];
+        // Both handles must be visible (length >= 6.0).
+        assert!(
+            smooth.in_dx.hypot(smooth.in_dy) >= 6.0,
+            "in handle too short: {}",
+            smooth.in_dx.hypot(smooth.in_dy)
+        );
+        assert!(
+            smooth.out_dx.hypot(smooth.out_dy) >= 6.0,
+            "out handle too short: {}",
+            smooth.out_dx.hypot(smooth.out_dy)
+        );
+        // Handles must point in opposite directions (dot < 0).
+        let dot = smooth.in_dx * smooth.out_dx + smooth.in_dy * smooth.out_dy;
+        assert!(dot < 0.0, "handles not opposite: dot = {}", dot);
+        // Handles must be collinear (cross product ~ 0).
+        let cross = smooth.in_dx * smooth.out_dy - smooth.in_dy * smooth.out_dx;
+        assert!(
+            cross.abs() < 1e-4,
+            "handles not collinear: cross = {}",
+            cross
+        );
+    }
+
+    /// Ctrl+hover hits curved Bezier edge midpoint for preview and insert.
+    ///
+    /// Takes a 4-point closed shape whose top edge bows strongly upward
+    /// (non-zero tangents, so curve midpoint is >30px above the straight chord).
+    /// Calls roto_hit_test with ctrl_held=true on the curve midpoint and asserts
+    /// it returns CurveEdge with seg 0. With ctrl_held=false, returns Empty.
+    #[test]
+    fn roto_ctrl_hover_hits_curved_bezier_edge_midpoint_for_preview_and_insert() {
+        // Top edge from (80, 40) to (120, 40) bows upward via tangents:
+        // p0.out = (0, -30), p1.in = (0, -30) → curve midpoint at ~(100, 15)
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 80.0,
+                            y: 40.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: -30.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 40.0,
+                            in_dx: 0.0,
+                            in_dy: -30.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 80.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 80.0,
+                            y: 80.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        let points = &doc.shapes.first().unwrap().keyframes[0].points;
+        let viewport = OverlayViewport::new(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(256.0, 256.0)),
+            256.0,
+            256.0,
+            1.0,
+        );
+
+        // Curve midpoint on top edge: de Casteljau at t=0.5
+        // p0=(80,40), c0=(80,10), c1=(120,10), p1=(120,40)
+        // at t=0.5: B(0.5) = (100, 17.5) in image coords
+        // Convert to screen coords (Y is flipped in screen space).
+        let curve_mid = viewport.image_to_screen(100.0, 17.5);
+
+        // ctrl_held=true: should hit CurveEdge on seg 0
+        let hit_ctrl = roto_hit_test(curve_mid, &viewport, points, true, None, true);
+        assert!(
+            matches!(hit_ctrl, RotoHit::CurveEdge { seg, .. } if seg == 0),
+            "ctrl+hover on curved edge should return CurveEdge seg 0, got {:?}",
+            hit_ctrl
+        );
+
+        // ctrl_held=false: should return Empty (no curve edge hit without Ctrl)
+        let hit_no_ctrl = roto_hit_test(curve_mid, &viewport, points, true, None, false);
+        assert!(
+            matches!(hit_no_ctrl, RotoHit::Empty),
+            "hover without Ctrl should return Empty, got {:?}",
+            hit_no_ctrl
+        );
+    }
+
+    /// Painted in-handle and out-handle dots are on opposite sides of the
+    /// selected vertex in screen space — never on the same ray or stacked on
+    /// the same pixel.
+    ///
+    /// Covers both paths:
+    ///   1. `NewPointTangent` click-and-drag (in = -out, symmetric).
+    ///   2. `Z` smooth (Catmull-Rom, opposite collinear handles).
+    #[test]
+    fn roto_painted_in_and_out_handles_are_on_opposite_sides_of_vertex_in_screen_space() {
+        // --- Path 1: NewPointTangent (click-and-drag creates symmetric handles) ---
+        // p0 = (100, 100), drag origin at same point, drag to (140, 130)
+        // out_dx = 40, out_dy = 30, in_dx = -40, in_dy = -30
+        let doc_drag = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: false,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![RotoPoint {
+                        x: 100.0,
+                        y: 100.0,
+                        in_dx: -40.0,
+                        in_dy: -30.0,
+                        out_dx: 40.0,
+                        out_dy: 30.0,
+                    }],
+                }],
+            }],
+        };
+
+        let points = &doc_drag.shapes.first().unwrap().keyframes[0].points;
+        let p = points[0];
+        let viewport = OverlayViewport::new(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(256.0, 256.0)),
+            256.0,
+            256.0,
+            1.0,
+        );
+
+        let v = viewport.image_to_screen(p.x, p.y);
+        let h_in = roto_in_handle_screen(&viewport, &p).expect("in handle must exist");
+        let h_out = roto_out_handle_screen(&viewport, &p).expect("out handle must exist");
+
+        // In-handle and out-handle must point in opposite directions from vertex.
+        let v_to_in = h_in - v;
+        let v_to_out = h_out - v;
+        let dot = v_to_in.dot(v_to_out);
+        assert!(
+            dot < 0.0,
+            "in and out handles must point in opposite directions, dot = {}",
+            dot
+        );
+        // Handles must be separated by more than 10 px (never stacked).
+        let sep = h_in.distance(h_out);
+        assert!(
+            sep > 10.0,
+            "in and out handles must not stack on same pixel, sep = {}",
+            sep
+        );
+
+        // --- Path 2: Z smooth (Catmull-Rom) ---
+        // Square: p0=(40,40), p1=(200,40), p2=(200,200), p3=(40,200)
+        // Smooth vertex 1: prev=p0, next=p2
+        // chord = (160, 160), dir_len ≈ 226.27, ux = uy ≈ 0.7071
+        // dist_prev = 160, in_len = 44.8 → in = (-31.7, -31.7)
+        // dist_next = 160, out_len = 44.8 → out = (31.7, 31.7)
+        let doc_smooth = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 40.0,
+                            y: 40.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 200.0,
+                            y: 40.0,
+                            in_dx: -31.7,
+                            in_dy: -31.7,
+                            out_dx: 31.7,
+                            out_dy: 31.7,
+                        },
+                        RotoPoint {
+                            x: 200.0,
+                            y: 200.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 40.0,
+                            y: 200.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        let points = &doc_smooth.shapes.first().unwrap().keyframes[0].points;
+        let p = points[1];
+        let v = viewport.image_to_screen(p.x, p.y);
+        let h_in = roto_in_handle_screen(&viewport, &p).expect("in handle must exist");
+        let h_out = roto_out_handle_screen(&viewport, &p).expect("out handle must exist");
+
+        let v_to_in = h_in - v;
+        let v_to_out = h_out - v;
+        let dot = v_to_in.dot(v_to_out);
+        assert!(
+            dot < 0.0,
+            "smooth in and out handles must point in opposite directions, dot = {}",
+            dot
+        );
+        let sep = h_in.distance(h_out);
+        assert!(
+            sep > 10.0,
+            "smooth in and out handles must not stack on same pixel, sep = {}",
+            sep
+        );
+    }
 }

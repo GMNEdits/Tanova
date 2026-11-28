@@ -14,7 +14,9 @@ use tanova_kernel::{
     ProxyScale, RenderEpoch, Time, View, find_cartridge,
 };
 use tanova_parse::{ParsedScript, load_nk_into_dag};
-use tanova_render::{DisplayTransform, Raster2D, ViewerChannel};
+use tanova_render::{
+    DisplayTransform, Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, ViewerChannel,
+};
 
 type CliError = Box<dyn Error + Send + Sync>;
 
@@ -431,7 +433,7 @@ fn bench_op(
 
 type BenchRow = (&'static str, (u64, usize));
 
-fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 5], CliError> {
+fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 6], CliError> {
     let grade = bench_op("Grade", 1920, 1080, scale, |dag, op| {
         dag.set_knob(op, "multiply", KnobValue::Color([1.2; 4]))
     })?;
@@ -455,12 +457,60 @@ fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 5], CliError> {
         dag.set_knob(op, "tolerance", KnobValue::Float(0.2))?;
         dag.set_knob(op, "mix", KnobValue::Float(1.0))
     })?;
+    // Closed oval roto with feather=8, wired to the CheckerBoard2 source.
+    let roto = bench_op("Roto", 1920, 1080, scale, |dag, op| {
+        let points = vec![
+            RotoPoint {
+                x: 960.0,
+                y: 240.0,
+                in_dx: 0.0,
+                in_dy: -165.7,
+                out_dx: 220.9,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 1360.0,
+                y: 540.0,
+                in_dx: -220.9,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 165.7,
+            },
+            RotoPoint {
+                x: 960.0,
+                y: 840.0,
+                in_dx: 0.0,
+                in_dy: 165.7,
+                out_dx: -220.9,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 560.0,
+                y: 540.0,
+                in_dx: 220.9,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: -165.7,
+            },
+        ];
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe { frame: 1.0, points }],
+            }],
+        };
+        dag.set_knob(op, "roto_data", KnobValue::Text(doc.encode()))?;
+        dag.set_knob(op, "feather", KnobValue::Float(8.0))?;
+        dag.set_knob(op, "output", KnobValue::Text("rgba".into()))
+    })?;
     Ok([
         ("Grade", grade),
         ("Blur (size=12)", blur),
         ("Defocus (8.0)", defocus),
         ("CornerPin2D", corner_pin),
         ("Glow (size=12)", glow),
+        ("Roto (feather=8)", roto),
     ])
 }
 

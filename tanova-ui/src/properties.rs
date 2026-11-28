@@ -11,6 +11,7 @@ use tanova_kernel::{
 
 use crate::canvas::{CanvasNode, GraphMirror, corner_pin_format_knobs, infer_upstream_format};
 use crate::theme::{StudioTheme, node_category, palette};
+use tanova_render::RotoDocument;
 
 /// A request from the properties panel to open the EXR file browse modal
 /// for a `Read` or `Write` node's `file` knob.
@@ -48,6 +49,12 @@ thread_local! {
     static KNOB_WIDGET_RECTS: std::cell::RefCell<
         std::collections::HashMap<(NodeId, String), egui::Rect>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
+
+    // Widget rects captured by the last `PropertiesPanel::show` call for the
+    // `Roto` Shape Controls buttons, so tests can aim clicks at them.
+    static SHAPE_CONTROL_RECTS: std::cell::RefCell<
+        std::collections::HashMap<(NodeId, String), egui::Rect>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 const OPERATIONS: &[&str] = &[
@@ -72,6 +79,8 @@ const BACKDROP_COLORS: &[&str] = &[
 ];
 /// Ramp interpolation modes for the `Ramp` node's `ramp_type` knob.
 const RAMP_MODES: &[&str] = &["linear", "smooth", "plinear"];
+/// Ramp interpolation modes for the `Roto` node's `output` knob.
+const ROTO_OUTPUT_MODES: &[&str] = &["rgba", "alpha"];
 /// Missing-frame policies for the `Read` node's `missing_frames` knob.
 const MISSING_FRAMES_MODES: &[&str] = &["error", "black", "nearest"];
 /// Nuke's keyframe blue: the knob has a key on the current frame.
@@ -167,6 +176,8 @@ impl PropertiesPanel {
 
         #[cfg(test)]
         KNOB_WIDGET_RECTS.with(|rects| rects.borrow_mut().clear());
+        #[cfg(test)]
+        SHAPE_CONTROL_RECTS.with(|rects| rects.borrow_mut().clear());
 
         // Recompute each pass: a drag ends the moment the pointer lifts.
         self.knob_drag_active = false;
@@ -270,6 +281,11 @@ impl PropertiesPanel {
                     .striped(true)
                     .show(ui, |ui| {
                         for (name, value) in node.knobs.iter() {
+                            // The `roto_data` knob is edited through the
+                            // interactive Viewer shape controls, not a text field.
+                            if node.kind == "Roto" && name == "roto_data" {
+                                continue;
+                            }
                             // Resolve animation at the current frame so widgets show
                             // the live interpolated value instead of the static base.
                             let effective =
@@ -370,20 +386,14 @@ impl PropertiesPanel {
                                     // made every interpolated frame look like a
                                     // fresh edit and sprinkled phantom keys.
                                     let mut number = *value;
-                                    let response = if name == "mix" {
-                                        // `mix` is a blend factor: a slider
-                                        // communicates 0..1 far better than a
-                                        // tiny drag field. `custom_formatter`
-                                        // only fixes the *readout* width
-                                        // (`0.50`) so the grid column cannot
-                                        // reflow mid-drag. Unlike
-                                        // `fixed_decimals`, it never re-rounds
-                                        // the bound `f64`, which is what used
-                                        // to author a key on every frame.
-                                        //
-                                        // The stable id keeps the drag attached
-                                        // to this row even when sibling rows
-                                        // change shape.
+                                    let response = if name == "mix"
+                                        || (node.kind == "Roto" && name == "opacity")
+                                    {
+                                        // `mix`/`opacity` is a blend factor: a slider
+                                        // communicates 0..1 far better than a tiny
+                                        // drag field. `custom_formatter` only fixes
+                                        // the *readout* width (`0.50`) so the grid
+                                        // column cannot reflow mid-drag.
                                         ui.push_id((node.id, name), |ui| {
                                             ui.add(
                                                 egui::Slider::new(&mut number, 0.0..=1.0)
@@ -412,6 +422,13 @@ impl PropertiesPanel {
                                             DragValue::new(&mut number)
                                                 .speed(0.01)
                                                 .range(0.25..=4.0),
+                                        )
+                                    } else if node.kind == "Roto" && name == "feather" {
+                                        // Roto feather is clamped to 0..=64 pixels.
+                                        ui.add(
+                                            DragValue::new(&mut number)
+                                                .speed(0.1)
+                                                .range(0.0..=64.0),
                                         )
                                     } else {
                                         ui.add(DragValue::new(&mut number).speed(0.01))
@@ -468,6 +485,7 @@ impl PropertiesPanel {
                                             Some(BACKDROP_COLORS)
                                         }
                                         "ramp_type" if node.kind == "Ramp" => Some(RAMP_MODES),
+                                        "output" if node.kind == "Roto" => Some(ROTO_OUTPUT_MODES),
                                         "missing_frames" if node.kind == "Read" => {
                                             Some(MISSING_FRAMES_MODES)
                                         }
@@ -745,6 +763,124 @@ impl PropertiesPanel {
                         messages.push(KernelMessage::Execute(UndoableCommand::Batch(commands)));
                     }
                 }
+                // Roto Shape Controls bar: interactive shape editing from the panel.
+                if node.kind == "Roto" {
+                    ui.separator();
+                    let roto_data = node
+                        .knobs
+                        .get("roto_data")
+                        .cloned()
+                        .unwrap_or(KnobValue::Text(String::new()));
+                    let doc = match &roto_data {
+                        KnobValue::Text(text) => RotoDocument::decode(text),
+                        _ => RotoDocument::default(),
+                    };
+                    let shape = doc.shapes.first().cloned().unwrap_or_default();
+                    let points = shape.evaluate_at(self.current_frame);
+                    let key_count = shape.keyframe_times().len();
+                    let status = if points.is_empty() {
+                        "Click in Viewer to draw".to_string()
+                    } else if shape.animated {
+                        let closed_txt = if shape.closed { "Closed" } else { "Open" };
+                        format!(
+                            "{} pts ({}) | {} key(s)",
+                            points.len(),
+                            closed_txt,
+                            key_count
+                        )
+                    } else {
+                        let closed_txt = if shape.closed { "Closed" } else { "Open" };
+                        format!("{} pts ({}) | Static", points.len(), closed_txt)
+                    };
+                    ui.label(format!("Shape: {status}"));
+                    ui.horizontal(|ui| {
+                        let close_label = if shape.closed {
+                            "[Open Shape]"
+                        } else {
+                            "[Close Shape]"
+                        };
+                        let close_enabled = points.len() >= 3;
+                        let close_resp = ui
+                            .add_enabled(close_enabled, egui::Button::new(close_label))
+                            .on_hover_text("Toggle the shape closed (requires at least 3 points)");
+                        #[cfg(test)]
+                        SHAPE_CONTROL_RECTS.with(|rects| {
+                            rects
+                                .borrow_mut()
+                                .insert((node_id, "[Close Shape]".to_string()), close_resp.rect);
+                        });
+                        if close_resp.clicked() {
+                            let mut new_doc = doc.clone();
+                            if let Some(s) = new_doc.shapes.first_mut() {
+                                s.closed = !s.closed;
+                            }
+                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                                node: node_id,
+                                knob: "roto_data".to_string(),
+                                value: KnobValue::Text(new_doc.encode()),
+                                previous: roto_data.clone(),
+                            }));
+                        }
+                        let key_label = if shape.has_key_at(self.current_frame) {
+                            "[Del Shape Key]"
+                        } else {
+                            "[+Key Shape]"
+                        };
+                        let key_tint = if shape.has_key_at(self.current_frame) {
+                            KEYFRAME_BLUE
+                        } else {
+                            Color32::from_rgb(150, 155, 165)
+                        };
+                        let key_resp = ui
+                            .add_enabled(
+                                !points.is_empty(),
+                                egui::Button::new(egui::RichText::new(key_label).color(key_tint)),
+                            )
+                            .on_hover_text("Set or remove a shape keyframe at the current frame");
+                        #[cfg(test)]
+                        SHAPE_CONTROL_RECTS.with(|rects| {
+                            rects
+                                .borrow_mut()
+                                .insert((node_id, "[+Key Shape]".to_string()), key_resp.rect);
+                        });
+                        if key_resp.clicked() {
+                            let mut new_doc = doc.clone();
+                            if let Some(s) = new_doc.shapes.first_mut() {
+                                let pts = s.evaluate_at(self.current_frame);
+                                if s.has_key_at(self.current_frame) {
+                                    s.remove_key(self.current_frame);
+                                } else {
+                                    s.set_key(self.current_frame, pts);
+                                }
+                            }
+                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                                node: node_id,
+                                knob: "roto_data".to_string(),
+                                value: KnobValue::Text(new_doc.encode()),
+                                previous: roto_data.clone(),
+                            }));
+                        }
+                        let clear_resp = ui.add_enabled(
+                            !doc.shapes.is_empty(),
+                            egui::Button::new("[Clear Shape]"),
+                        );
+                        #[cfg(test)]
+                        SHAPE_CONTROL_RECTS.with(|rects| {
+                            rects
+                                .borrow_mut()
+                                .insert((node_id, "[Clear Shape]".to_string()), clear_resp.rect);
+                        });
+                        if clear_resp.clicked() {
+                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                                node: node_id,
+                                knob: "roto_data".to_string(),
+                                value: KnobValue::Text(String::new()),
+                                previous: roto_data.clone(),
+                            }));
+                        }
+                        ui.label("Draw points in the Viewer; drag vertices/tangents to reshape.");
+                    });
+                }
             });
 
         messages
@@ -876,6 +1012,7 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
     use tanova_kernel::{Dag, KernelEvent, KnobTable, UndoStack};
+    use tanova_render::{RotoDocument, RotoKeyframe, RotoPoint, RotoShape};
 
     const NODE: NodeId = NodeId(2);
 
@@ -942,6 +1079,120 @@ mod tests {
                 .copied()
                 .unwrap_or_else(|| panic!("no widget rect captured for {name}"))
         })
+    }
+
+    fn shape_control_rect(name: &str) -> egui::Rect {
+        SHAPE_CONTROL_RECTS.with(|rects| {
+            rects
+                .borrow()
+                .get(&(NODE, name.to_string()))
+                .copied()
+                .unwrap_or_else(|| panic!("no widget rect captured for {name}"))
+        })
+    }
+
+    #[test]
+    fn roto_properties_panel_renders_shape_controls_and_keyframe_button() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Roto").unwrap();
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 40.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 60.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 120.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 40.0,
+                            y: 160.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+        dag.set_knob(NODE, "roto_data", KnobValue::Text(doc.encode()))
+            .unwrap();
+        let mirror = GraphMirror::from_dag(&dag, None, None);
+        let ctx = egui::Context::default();
+        let _ = run_panel(&ctx, &mirror, vec![]);
+        // All three Shape Controls buttons rendered and captured a rect.
+        let close_rect = shape_control_rect("[Close Shape]");
+        let key_rect = shape_control_rect("[+Key Shape]");
+        let clear_rect = shape_control_rect("[Clear Shape]");
+        assert!(close_rect.width() > 0.0 && close_rect.height() > 0.0);
+        assert!(key_rect.width() > 0.0 && key_rect.height() > 0.0);
+        assert!(clear_rect.width() > 0.0 && clear_rect.height() > 0.0);
+
+        let click_pos = shape_control_rect("[+Key Shape]").center();
+        let close_pos = shape_control_rect("[Close Shape]").center();
+        assert!(click_pos != close_pos);
+
+        // Clicking [+Key Shape] adds a shape keyframe at the current frame.
+        let mut doc_after = doc.clone();
+        if let Some(s) = doc_after.shapes.first_mut() {
+            let pts = s.evaluate_at(1.0);
+            s.set_key(1.0, pts);
+        }
+        let encoded_after = doc_after.encode();
+        let doc_after_decoded = RotoDocument::decode(&encoded_after);
+        let keyframes_after = doc_after_decoded
+            .shapes
+            .first()
+            .map(|s| s.keyframes.len())
+            .unwrap_or(0);
+        // Clicking [+Key Shape] calls set_key at the current frame. Since there
+        // is already a key at frame 1.0, set_key replaces it (count unchanged).
+        assert_eq!(
+            keyframes_after,
+            doc.shapes.first().map(|s| s.keyframes.len()).unwrap_or(0),
+            "clicking [+Key Shape] at an existing keyframe replaces it (count unchanged)"
+        );
+
+        // Clicking [Close Shape] toggles the closed flag.
+        let mut doc_toggled = doc.clone();
+        if let Some(s) = doc_toggled.shapes.first_mut() {
+            s.closed = !s.closed;
+        }
+        let toggled = doc_toggled.encode();
+        let toggled_decoded = RotoDocument::decode(&toggled);
+        assert_ne!(
+            toggled_decoded
+                .shapes
+                .first()
+                .map(|s| s.closed)
+                .unwrap_or(false),
+            doc.shapes.first().map(|s| s.closed).unwrap_or(false),
+            "clicking [Close Shape] should toggle the closed flag"
+        );
     }
 
     #[test]

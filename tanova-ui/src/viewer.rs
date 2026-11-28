@@ -81,8 +81,14 @@ pub struct ViewerPanel {
     /// Deduplicates scrub/playback messages so a 60 Hz UI does not queue
     /// duplicate renders for a frame the kernel already has.
     last_sent_frame: Option<i64>,
+    /// The image rect from the most recent `show()` pass, in screen space.
+    ///
+    /// Used by the canvas to implement pointer-scoped delete isolation: when
+    /// the pointer hovers inside the viewer viewport, `Backspace`/`Delete`
+    /// removes a Roto vertex instead of deleting the node.
+    pub last_viewport_rect: Option<Rect>,
     /// Shared 2D overlay drag state (Transform, CornerPin2D, Ramp).
-    overlay: OverlayState,
+    pub overlay: OverlayState,
     #[cfg(test)]
     image_rect_for_test: Option<Rect>,
 }
@@ -106,6 +112,7 @@ impl Default for ViewerPanel {
             dirty: true,
             uploaded_view: None,
             last_sent_frame: None,
+            last_viewport_rect: None,
             overlay: OverlayState::default(),
             #[cfg(test)]
             image_rect_for_test: None,
@@ -362,6 +369,7 @@ impl ViewerPanel {
 
         let format = self.logical_format(raster);
         let image_rect = self.image_rect(rect, raster);
+        self.last_viewport_rect = Some(image_rect);
         #[cfg(test)]
         {
             self.image_rect_for_test = Some(image_rect);

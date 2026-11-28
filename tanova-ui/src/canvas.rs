@@ -64,6 +64,7 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "BackdropNode",
     "Mirror",
     "Ramp",
+    "Roto",
     "CornerPin2D",
     "Defocus",
     "Glow",
@@ -1849,6 +1850,7 @@ impl NodeCanvas {
                         Key::B,
                         Key::T,
                         Key::M,
+                        Key::O,
                         Key::Period,
                         Key::Z,
                     ]
@@ -2172,7 +2174,7 @@ impl NodeCanvas {
 
         // Bottom-left shortcut hint. A framed pill keeps it readable over node
         // cards instead of colliding with their labels.
-        let hint = "Keys: R W C G B T M . Z | Tab: search | 1/2: view | D: bypass | F: frame | Shift+X: swap";
+        let hint = "Keys: R W C G B T M O . Z | Tab: search | 1/2: view | D: bypass | F: frame | Shift+X: swap";
         let hint_color = Color32::from_gray(165);
         let galley =
             painter.layout_no_wrap(hint.to_string(), FontId::proportional(11.0), hint_color);
@@ -2713,6 +2715,7 @@ pub fn nuke_key_to_node_kind(key: Key) -> Option<&'static str> {
         Key::B => Some("Blur"),
         Key::T => Some("Transform"),
         Key::M => Some("Merge2"),
+        Key::O => Some("Roto"),
         Key::Period => Some("Dot"),
         Key::Z => Some("BackdropNode"),
         _ => None,

@@ -35,7 +35,9 @@ pub fn node_category(kind: &str) -> NodeCategory {
         | "Saturation" | "CheckerBoard2" | "Ramp" => NodeCategory::Color,
         "Merge2" | "Switch" | "Shuffle" => NodeCategory::Merge,
         "Blur" | "TimeOffset" | "FrameHold" | "Glow" | "Defocus" => NodeCategory::Filter,
-        "Transform" | "Crop" | "Reformat" | "Mirror" | "CornerPin2D" => NodeCategory::Transform,
+        "Transform" | "Crop" | "Reformat" | "Mirror" | "CornerPin2D" | "Roto" => {
+            NodeCategory::Transform
+        }
         "Viewer" => NodeCategory::Viewer,
         _ => NodeCategory::Other,
     }
@@ -235,6 +237,7 @@ mod tests {
         assert_eq!(node_category("Merge2"), NodeCategory::Merge);
         assert_eq!(node_category("Blur"), NodeCategory::Filter);
         assert_eq!(node_category("Transform"), NodeCategory::Transform);
+        assert_eq!(node_category("Roto"), NodeCategory::Transform);
         assert_eq!(node_category("Viewer"), NodeCategory::Viewer);
         assert_eq!(node_category("UnknownGizmo"), NodeCategory::Other);
 

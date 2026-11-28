@@ -676,8 +676,10 @@ impl Dag {
     }
 
     fn stamp_format_extent(kind: &str, knobs: &mut KnobTable, format: ProjectFormat) {
-        if matches!(kind, "Constant" | "CheckerBoard2" | "Ramp" | "Reformat")
-            && knobs.get("format_width") == Some(&KnobValue::Int(DEFAULT_FORMAT_WIDTH))
+        if matches!(
+            kind,
+            "Constant" | "CheckerBoard2" | "Ramp" | "Reformat" | "Roto"
+        ) && knobs.get("format_width") == Some(&KnobValue::Int(DEFAULT_FORMAT_WIDTH))
             && knobs.get("format_height") == Some(&KnobValue::Int(DEFAULT_FORMAT_HEIGHT))
         {
             knobs.insert("format_width", KnobValue::Int(i64::from(format.width)));

@@ -44,7 +44,7 @@ fn single_tile_raster(color: [f32; 4]) -> Raster2D {
 fn registry_links_every_core_cartridge() {
     ensure_linked();
     let kinds = registered_cartridge_kinds();
-    assert_eq!(kinds.len(), 29);
+    assert_eq!(kinds.len(), 30);
     for expected in [
         "BackdropNode",
         "Blur",
@@ -60,6 +60,7 @@ fn registry_links_every_core_cartridge() {
         "Glow",
         "Grade",
         "Premult",
+        "Roto",
         "Unpremult",
         "ColorCorrect",
         "Invert",
