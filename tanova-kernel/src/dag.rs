@@ -405,15 +405,14 @@ impl Dag {
     ///
     /// Returns `true` if an entry was evicted, `false` if the cache is empty.
     pub fn evict_one_lowest_priority(&mut self) -> bool {
-        if self.cache.is_empty() {
-            return false;
-        }
-        let (victim_hash, victim_priority) = self
+        let Some((victim_hash, victim_priority)) = self
             .cache
             .iter()
             .min_by(|(_, a), (_, b)| a.priority.total_cmp(&b.priority))
             .map(|(hash, entry)| (*hash, entry.priority))
-            .expect("cache is non-empty");
+        else {
+            return false;
+        };
         self.global_clock = victim_priority;
         self.cache.remove(&victim_hash).is_some()
     }
@@ -1399,6 +1398,8 @@ impl Dag {
             ctx.time().map(|time| canonical_f64(time).to_bits()),
             ctx.view().map(str::to_string),
             scale.to_bits(),
+            ctx.project_dir()
+                .map(|path| path.as_os_str().to_os_string()),
         );
         if let Some(hash) = memo.get(&memo_key) {
             return Ok(*hash);
@@ -1501,7 +1502,13 @@ impl Dag {
 
 /// Memoization key for [`Dag::hash_node`]: a node plus the render state that
 /// affects its upstream selection.
-type HashKey = (NodeId, Option<u64>, Option<String>, u32);
+type HashKey = (
+    NodeId,
+    Option<u64>,
+    Option<String>,
+    u32,
+    Option<std::ffi::OsString>,
+);
 
 fn is_format_extent_knob(name: &str) -> bool {
     matches!(
@@ -1607,6 +1614,13 @@ fn feed_eval_context(hasher: &mut blake3::Hasher, ctx: &EvalContext) {
         None => {
             hasher.update(&[0]);
         }
+    }
+
+    if let Some(dir) = ctx.project_dir() {
+        let bytes = dir.as_os_str().as_encoded_bytes();
+        hasher.update(b"project-dir");
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
     }
 }
 
@@ -1822,6 +1836,50 @@ mod tests {
             .expect("redo should apply");
         let node = dag.node(NodeId(1)).expect("node re-created");
         assert_eq!((node.x, node.y), (12.5, -4.0));
+    }
+
+    #[test]
+    fn project_dir_changes_hash_and_absence_preserves_legacy_bytes() {
+        use crate::ProjectDir;
+
+        let mut dag = Dag::new();
+        let id = NodeId(1);
+        let kind = "ProjectDirHashProbe";
+        dag.add_node(id, kind).expect("probe node");
+        let mut context = EvalContext::new();
+
+        // Reconstruct the pre-ProjectDir hash for an enabled leaf at default
+        // scale without time or view.
+        let mut legacy = blake3::Hasher::new();
+        legacy.update(b"tanova-op-v1");
+        legacy.update(&(kind.len() as u64).to_le_bytes());
+        legacy.update(kind.as_bytes());
+        legacy.update(&[0]);
+        dag.node(id)
+            .expect("probe node")
+            .knobs
+            .feed_hash(&mut legacy);
+        legacy.update(b"ctx");
+        legacy.update(&[0]);
+        legacy.update(&0u64.to_le_bytes());
+        let expected = OpHash::from(legacy.finalize());
+        assert_eq!(
+            dag.compute_op_hash(id, &context).expect("legacy hash"),
+            expected
+        );
+
+        context.insert(ProjectDir("show/a".into()));
+        let first = dag.compute_op_hash(id, &context).expect("project A hash");
+        context.insert(ProjectDir("show/b".into()));
+        let second = dag.compute_op_hash(id, &context).expect("project B hash");
+        assert_ne!(first, expected);
+        assert_ne!(first, second);
+        context.remove::<ProjectDir>();
+        assert_eq!(
+            dag.compute_op_hash(id, &context)
+                .expect("hash without directory"),
+            expected
+        );
     }
 
     #[test]

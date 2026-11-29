@@ -166,6 +166,10 @@ pub struct View(pub String);
 #[derive(Debug, Clone, Copy)]
 pub struct RenderForExport;
 
+/// Directory containing the active `.tnv`/`.nk` project file (used to resolve relative media paths).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProjectDir(pub std::path::PathBuf);
+
 /// The active project format, carried top-down so every source cartridge
 /// (e.g. `Constant`) produces rasters at the project resolution instead of
 /// its own default format.
@@ -331,13 +335,12 @@ impl AnimationCurve {
     /// Evaluates the curve at `frame`, clamping to the end keyframes outside
     /// the curve's time range.
     pub fn evaluate(&self, frame: f64) -> f64 {
-        if self.keys.is_empty() {
+        let Some(last) = self.keys.last() else {
             return 0.0;
-        }
+        };
         if self.keys.len() == 1 || frame <= self.keys[0].frame {
             return self.keys[0].value;
         }
-        let last = self.keys.last().expect("non-empty curve");
         if frame >= last.frame {
             return last.value;
         }
@@ -538,6 +541,11 @@ impl EvalContext {
     /// kernel can enforce its cap before the allocator runs.
     pub fn governor(&self) -> Option<&MemoryGovernor> {
         self.get::<MemoryGovernor>()
+    }
+
+    /// The active project's directory, if one was provided.
+    pub fn project_dir(&self) -> Option<&std::path::Path> {
+        self.get::<ProjectDir>().map(|dir| dir.0.as_path())
     }
 
     /// The active project format, if one was provided.

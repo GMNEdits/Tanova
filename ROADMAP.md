@@ -127,3 +127,10 @@ Extensible per-node data model; interactive `Roto` shape drawing with Viewer ove
 - **[v0.6.0] - 2026-11-22:** Phase 7 Studio Compositing, Spatial Warping & Curve Editor (Milestones 23–24). See `CHANGELOG.md`.
 - **[v0.5.0] - 2026-11-19:** Phase 6 Production Compositing Engine (Milestones 20–22).
 
+
+# TANOVA ROADMAP - PHASE 11 (v0.7.5): STUDIO WORKSPACE, PLAYBACK CACHE, CURVES & COLOR
+
+- **Milestone 32 - Studio File & Workspace UX:** Project-relative media paths, Recent Projects, a "Show all files" browser toggle, and smart duplicate/paste placement.
+- **Milestone 33 - Viewer Playback & Render Efficiency:** Bounded Viewer playback RAM cache with a green timeline bar, top-down ROI culling, and small-format `Blur`/`Defocus` border-tile optimization.
+- **Milestone 34 - Curve Editor Depth:** Draggable Bezier tangents, `{curve ...}` slope serialization, and multi-key box selection.
+- **Milestone 35 - Pure-Rust Color Pipeline:** Linear, sRGB, Rec.709, and camera log on `Read`, `Viewer`, and `Write`, plus a 1D/3D `.cube` `LUT` cartridge.

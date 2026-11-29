@@ -23,8 +23,8 @@ use tanova_render::{GpuComputeEngine, Raster2D, RotoDocument};
 use tanova_ui::{
     ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, GraphMirror, NodeCanvas,
     NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig, RenderDialogState,
-    StudioTheme, ViewerPanel, ViewerWorkflow, apply_theme_visuals, show_render_dialog,
-    spawn_node_message,
+    StudioTheme, ViewerPanel, ViewerWorkflow, apply_theme_visuals, compute_smart_paste_offset,
+    is_backdrop_node, node_world_size, show_render_dialog, spawn_node_message,
 };
 
 /// Errors crossing the app boundary (eframe requires `Send + Sync`).
@@ -415,6 +415,7 @@ struct TanovaApp {
     pub last_script_error: Option<String>,
     /// Open file browser modal, if any.
     pub file_modal: Option<FileModalState>,
+    pub file_browser_show_all: bool,
     /// Action blocked by unsaved changes, if any.
     pub pending_unsaved: Option<PendingUnsavedAction>,
     /// Whether the app is allowed to close (set after user confirms discard).
@@ -428,9 +429,6 @@ struct TanovaApp {
     /// Persistent OS clipboard handle, kept alive across frames so X11/Wayland
     /// never drops clipboard ownership when a temporary `Clipboard` is dropped.
     pub os_clipboard: Option<arboard::Clipboard>,
-    /// Paste offset cascade: each `Ctrl+V` shifts the next paste by `40pt`.
-    /// Resets to `0` on every `Ctrl+C`.
-    pub paste_cascade: u32,
     /// The properties panel, holds `pending_write_render` across frames.
     pub properties: PropertiesPanel,
     pub render_dialog: Option<RenderDialogState>,
@@ -497,12 +495,12 @@ impl TanovaApp {
             is_dirty: false,
             last_script_error: None,
             file_modal: None,
+            file_browser_show_all: false,
             pending_unsaved: None,
             allow_close: false,
             test_clipboard: None,
             internal_clipboard: None,
             os_clipboard: arboard::Clipboard::new().ok(),
-            paste_cascade: 0,
             properties: PropertiesPanel::default(),
             render_dialog: None,
             last_render_status: None,
@@ -1006,7 +1004,6 @@ impl TanovaApp {
         if do_copy {
             if let Some(tcl) = self.export_selection_to_tcl() {
                 self.write_clipboard_text(ctx, tcl);
-                self.paste_cascade = 0;
             }
         }
         if do_paste {
@@ -1017,14 +1014,28 @@ impl TanovaApp {
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| self.read_clipboard_text());
             if let Some(tcl) = tcl {
-                self.paste_cascade += 1;
-                let off = 40.0 * self.paste_cascade as f32;
-                let _ = self.paste_tcl_snippet(&tcl, (off, off));
+                let anchor = self.canvas.last_canvas_rect.and_then(|canvas| {
+                    let pointer = ctx.input(|input| input.pointer.hover_pos())?;
+                    if !canvas.contains(pointer) {
+                        return None;
+                    }
+                    let world = self.canvas.screen_to_world(canvas, pointer);
+                    let over_node = self.graph.nodes().iter().any(|node| {
+                        !is_backdrop_node(&node.kind)
+                            && egui::Rect::from_min_size(
+                                egui::pos2(node.x, node.y),
+                                node_world_size(node),
+                            )
+                            .contains(world)
+                    });
+                    (!over_node).then_some(world)
+                });
+                let _ = self.smart_paste_tcl_snippet(&tcl, anchor);
             }
         }
         if do_duplicate {
             if let Some(tcl) = self.export_selection_to_tcl() {
-                let _ = self.paste_tcl_snippet(&tcl, (40.0, 40.0));
+                let _ = self.smart_paste_tcl_snippet(&tcl, None);
             }
         }
 
@@ -1186,6 +1197,7 @@ impl TanovaApp {
     pub fn execute_new_script(&mut self) {
         let mut dag = Dag::new();
         dag.set_project_format(self.graph.project_format());
+        let _ = self.kernel.send(KernelMessage::SetProjectDir(None));
         let _ = self.kernel.send(KernelMessage::ReplaceDag {
             dag: Box::new(dag),
             viewer_target: None,
@@ -1234,6 +1246,9 @@ impl TanovaApp {
         self.autosave_dirty = false;
         self.clear_recovery_snapshot();
 
+        self.kernel
+            .send(KernelMessage::SetProjectDir(project_directory(&path)))
+            .map_err(|error| format!("kernel send failed: {error}"))?;
         self.kernel
             .send(KernelMessage::ReplaceDag {
                 dag: Box::new(dag),
@@ -2070,6 +2085,7 @@ impl TanovaApp {
     /// Called when the user triggers Save As. Opens the file modal in SaveAs
     /// mode.
     fn request_save_as(&mut self, _ctx: &egui::Context, follow_up: Option<PendingUnsavedAction>) {
+        self.file_browser_show_all = false;
         let directory = self
             .script_path
             .as_ref()
@@ -2091,6 +2107,7 @@ impl TanovaApp {
 
     /// Opens the file modal in Open mode.
     fn open_file_modal(&mut self) {
+        self.file_browser_show_all = false;
         let directory = self
             .script_path
             .as_ref()
@@ -2106,6 +2123,7 @@ impl TanovaApp {
     /// Opens an EXR file browse modal for a `Read` or `Write` node's `file`
     /// knob, seeded with the current path.
     fn open_exr_browse_modal(&mut self, req: tanova_ui::FileBrowseRequest) {
+        self.file_browser_show_all = false;
         let directory = std::path::Path::new(&req.current_path)
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
@@ -2261,9 +2279,6 @@ impl TanovaApp {
                         ui.separator();
                         ui.checkbox(detect_sequence, "Detect frame sequence (%04d)");
 
-                        // File filter label for EXR mode.
-                        ui.label("OpenEXR Files (.exr)");
-
                         // Confirm button row for EXR modes.
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -2319,9 +2334,6 @@ impl TanovaApp {
                             &mut false, // detect_sequence
                             new_folder_name,
                         );
-
-                        // File filter label for EXR mode.
-                        ui.label("OpenEXR Files (.exr)");
 
                         // Confirm button row for EXR modes.
                         ui.separator();
@@ -2422,6 +2434,14 @@ impl TanovaApp {
         new_folder_name: &mut String,
     ) {
         ui.label(format!("Directory: {}", directory.display()));
+        ui.horizontal(|ui| {
+            ui.label(if is_exr {
+                "OpenEXR files (.exr)"
+            } else {
+                "Script files (.tnv, .nk)"
+            });
+            ui.checkbox(&mut app.file_browser_show_all, "Show all files");
+        });
         ui.separator();
 
         // Read directory entries, skipping hidden dot-entries.
@@ -2468,34 +2488,41 @@ impl TanovaApp {
                             app.last_script_error = None;
                             *outcome = ModalOutcome::KeepOpen;
                         }
-                    } else if is_exr {
-                        if is_supported_exr_file(&path) {
-                            let label = format!("[EXR] {}", name);
-                            let resp = ui.button(label);
-                            if resp.clicked() {
-                                *file_input = name;
-                                app.last_script_error = None;
-                                *outcome = ModalOutcome::KeepOpen;
-                            }
-                        }
-                    } else if is_supported_script_file(&path) {
-                        let label = if path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("tnv"))
-                        {
-                            format!("[TNV] {}", name)
+                    } else {
+                        let is_script = is_supported_script_file(&path);
+                        let is_openexr = is_supported_exr_file(&path);
+                        let visible = if app.file_browser_show_all {
+                            path.is_file()
+                        } else if is_exr {
+                            is_openexr
                         } else {
-                            format!("[NK] {}", name)
+                            is_script
                         };
-                        let resp = ui.button(label);
+                        if !visible {
+                            continue;
+                        }
+                        let prefix = if is_openexr {
+                            "[EXR]"
+                        } else if is_script {
+                            if path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("tnv"))
+                            {
+                                "[TNV]"
+                            } else {
+                                "[NK]"
+                            }
+                        } else {
+                            "[FILE]"
+                        };
+                        let resp = ui.button(format!("{prefix} {}", name.escape_default()));
                         if resp.clicked() {
                             *file_input = name;
                             app.last_script_error = None;
                             *outcome = ModalOutcome::KeepOpen;
                         }
-                        // Double-click immediately opens in Open mode.
-                        if !is_save_as && resp.double_clicked() {
-                            *outcome = ModalOutcome::ConfirmOpen { path: path.clone() };
+                        if !is_exr && !is_save_as && is_script && resp.double_clicked() {
+                            *outcome = ModalOutcome::ConfirmOpen { path };
                         }
                     }
                 }
@@ -2774,7 +2801,8 @@ impl TanovaApp {
         let mut dag = Dag::new();
         dag.set_project_format(self.graph.project_format());
         if let Ok(parsed) = load_nk_into_dag(&content, &mut dag) {
-            let recovery_source = parsed.recovery_source.clone();
+            let recovery_source = parsed.recovery_source;
+            let source_dir = recovery_source.as_deref().and_then(project_directory);
             let viewer_target = match self.workflow {
                 ViewerWorkflow::Nuke => dag
                     .nodes()
@@ -2795,6 +2823,7 @@ impl TanovaApp {
             // Track the existing snapshot so it can be removed on save/new/
             // open/exit; do NOT delete it here (second-crash safety).
             self.recovery_snapshot_path = Some(snapshot.clone());
+            let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
             let _ = self.kernel.send(KernelMessage::ReplaceDag {
                 dag: Box::new(dag),
                 viewer_target,
@@ -2954,6 +2983,30 @@ impl TanovaApp {
         Some(temp_dag.export_to_tcl())
     }
 
+    /// Places an incoming group relative to the cursor or beside its source.
+    pub fn smart_paste_tcl_snippet(
+        &mut self,
+        tcl: &str,
+        preferred_anchor_world: Option<egui::Pos2>,
+    ) -> Result<Vec<NodeId>, String> {
+        let mut dag = Dag::new();
+        load_nk_into_dag(tcl, &mut dag).map_err(|error| error.to_string())?;
+        let rects: Vec<_> = dag
+            .nodes()
+            .filter(|node| !matches!(node.kind.as_str(), "Viewer" | "Root" | "BackdropNode"))
+            .map(|node| {
+                let size = if node.kind == "Dot" {
+                    tanova_ui::DOT_SIZE
+                } else {
+                    tanova_ui::NODE_SIZE
+                };
+                egui::Rect::from_min_size(egui::pos2(node.x, node.y), size)
+            })
+            .collect();
+        let offset = compute_smart_paste_offset(&self.graph, &rects, preferred_anchor_world);
+        self.paste_tcl_snippet(tcl, offset)
+    }
+
     /// Parses a TCL snippet, remaps its `NodeId`s to fresh never-reused ids,
     /// applies it as one atomic `UndoableCommand::Batch`, and selects the
     /// newly created nodes.
@@ -3082,6 +3135,12 @@ pub fn ensure_script_extension(path: PathBuf) -> PathBuf {
             p
         }
     }
+}
+
+fn project_directory(path: &std::path::Path) -> Option<PathBuf> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
 }
 
 /// Returns `true` when `path` has a `.tnv` or `.nk` extension (case-insensitive).
@@ -5161,8 +5220,11 @@ mod tests {
         assert_eq!(app.graph.node_count(), 4, "paste must spawn one new node");
         let dup = app.graph.node(NodeId(4)).expect("duplicate Grade #4");
         assert_eq!(dup.kind, "Grade");
-        assert!((dup.x - 80.0).abs() < 1e-4, "Grade #4 at x=80");
-        assert!((dup.y - 204.0).abs() < 1e-4, "Grade #4 at y=204");
+        let original = app.graph.node(GRADE).expect("original Grade");
+        let bounds = |node: &tanova_ui::CanvasNode| {
+            egui::Rect::from_min_size(Pos2::new(node.x, node.y), node_world_size(node))
+        };
+        assert!(!bounds(dup).intersects(bounds(original)));
     }
 
     /// `Write` node interactive evaluation is a pure passthrough (no disk I/O);
@@ -9549,6 +9611,126 @@ mod tests {
         });
         assert!(!app.is_dirty);
         assert!(app.graph.node(write).is_some());
+        app.shutdown();
+    }
+    #[test]
+    fn file_browser_show_all_toggle_renders_ascii_labels_for_extra_files() {
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let dir = std::env::temp_dir().join(format!("tanova-show-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test directory");
+        for file in [
+            "scene.tnv",
+            "old.nk",
+            "plate.exr",
+            "notes.txt",
+            ".hidden.txt",
+        ] {
+            std::fs::write(dir.join(file), b"fixture").expect("fixture file");
+        }
+        app.open_file_modal();
+        let Some(FileModalState::Open { directory, .. }) = &mut app.file_modal else {
+            panic!("Open modal");
+        };
+        *directory = dir.clone();
+
+        fn label_position(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| label_position(shape, label))
+                }
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut pass = |events| {
+            let mut output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(950.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_file_modal(ctx),
+            );
+            output.textures_delta.clear();
+            std::mem::take(&mut output.shapes)
+        };
+        pass(vec![]);
+        pass(vec![]);
+        let initial = pass(vec![]);
+        let label = |shapes: &[egui::epaint::ClippedShape], name| {
+            shapes
+                .iter()
+                .find_map(|shape| label_position(&shape.shape, name))
+        };
+        assert!(label(&initial, "[TNV] scene.tnv").is_some());
+        assert!(label(&initial, "[NK] old.nk").is_some());
+        assert!(label(&initial, "[EXR] plate.exr").is_none());
+        assert!(label(&initial, "[FILE] notes.txt").is_none());
+        let pos = label(&initial, "Show all files").expect("checkbox");
+        pass(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            pass(vec![egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let all = pass(vec![]);
+        assert!(label(&all, "[EXR] plate.exr").is_some());
+        assert!(label(&all, "[FILE] notes.txt").is_some());
+        assert!(label(&all, "[FILE] .hidden.txt").is_none());
+        assert!(
+            "[FILE] notes.txt"
+                .bytes()
+                .all(|b| b == b' ' || b.is_ascii_graphic())
+        );
+        assert!(app.file_browser_show_all);
+        app.open_file_modal();
+        assert!(!app.file_browser_show_all);
+        std::fs::remove_dir_all(dir).expect("remove fixtures");
+        app.shutdown();
+    }
+
+    #[test]
+    fn repeated_duplicate_shortcut_places_each_node_without_overlap() {
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.graph.node_count() != 3 {
+            app.pump();
+            assert!(Instant::now() < deadline, "starter graph");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        app.canvas.primary_selected = Some(GRADE);
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        for count in 4..=6 {
+            press_canvas_key(&mut app, &ctx, screen, egui::Key::D, ctrl());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.graph.node_count() != count {
+                app.pump();
+                assert!(Instant::now() < deadline, "duplicate {count}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let nodes = app.graph.nodes();
+            let bounds = |node: &tanova_ui::CanvasNode| {
+                Rect::from_min_size(Pos2::new(node.x, node.y), node_world_size(node))
+            };
+            let duplicate = app.graph.node(NodeId(count as u64)).expect("duplicate");
+            assert_eq!(duplicate.kind, "Grade");
+            assert!(
+                nodes
+                    .iter()
+                    .filter(|node| node.id != duplicate.id)
+                    .all(|node| !bounds(duplicate).intersects(bounds(node)))
+            );
+        }
         app.shutdown();
     }
 }

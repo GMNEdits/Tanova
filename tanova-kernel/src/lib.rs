@@ -13,9 +13,10 @@ pub mod registry;
 pub mod types;
 
 pub use bus::{
-    ExternalCachePurger, FrameExporter, FrameNotification, FramePathResolver, KernelEvent,
-    KernelHandle, KernelMessage, NodeErrorInfo, NodeId, NodePerfSample, PortId, UndoStack,
-    UndoableCommand, atomic_write_string,
+    ContextFrameExporter, ContextFrameExporterFn, ContextFramePathResolver,
+    ContextFramePathResolverFn, ExternalCachePurger, FrameExporter, FrameNotification,
+    FramePathResolver, KernelEvent, KernelHandle, KernelMessage, NodeErrorInfo, NodeId,
+    NodePerfSample, PortId, UndoStack, UndoableCommand, atomic_write_string,
 };
 pub use command::{EdgeSnapshot, NodeSnapshot};
 pub use dag::{Dag, DagNode, Edge, OpHash, TANOVA_SCHEMA_VERSION};
@@ -26,8 +27,8 @@ pub use governor::{
 pub use knobs::{KnobTable, KnobValue};
 pub use registry::{NodeCartridgeDescriptor, find_cartridge, registered_cartridge_kinds};
 pub use types::{
-    AnimationCurve, EvalContext, InterpMode, Keyframe, NodeError, NodeTrait, Packet, ProjectFormat,
-    ProxyScale, RenderForExport, Time, TypeMap, View,
+    AnimationCurve, EvalContext, InterpMode, Keyframe, NodeError, NodeTrait, Packet, ProjectDir,
+    ProjectFormat, ProxyScale, RenderForExport, Time, TypeMap, View,
 };
 
 #[cfg(test)]

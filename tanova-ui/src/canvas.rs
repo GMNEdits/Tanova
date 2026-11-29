@@ -3162,6 +3162,49 @@ pub fn node_world_size(node: &CanvasNode) -> Vec2 {
     NODE_SIZE
 }
 
+/// Places a pasted group without changing the spacing between its members.
+pub fn compute_smart_paste_offset(
+    mirror: &GraphMirror,
+    incoming_rects: &[Rect],
+    preferred_anchor_world: Option<Pos2>,
+) -> (f32, f32) {
+    let Some((&first, rest)) = incoming_rects.split_first() else {
+        return (0.0, 0.0);
+    };
+    let bounds = rest.iter().fold(first, |bounds, &rect| bounds.union(rect));
+    let obstacles: Vec<_> = mirror
+        .nodes()
+        .iter()
+        .filter(|node| !is_backdrop_node(&node.kind))
+        .map(|node| {
+            Rect::from_min_size(Pos2::new(node.x, node.y), node_world_size(node)).expand(8.0)
+        })
+        .collect();
+    let base = preferred_anchor_world.map_or_else(
+        || Vec2::new(bounds.width() + 28.0, 0.0),
+        |anchor| anchor - bounds.center(),
+    );
+    let step_x = (bounds.width() + 28.0).max(48.0);
+    let step_y = (bounds.height() + 28.0).max(48.0);
+    for index in 0..63 {
+        let offset = base + Vec2::new((index % 8) as f32 * step_x, (index / 8) as f32 * step_y);
+        if incoming_rects.iter().all(|rect| {
+            let shifted = rect.translate(offset);
+            obstacles
+                .iter()
+                .all(|obstacle| !shifted.intersects(*obstacle))
+        }) {
+            return (offset.x, offset.y);
+        }
+    }
+    // The last candidate clears the whole graph even when the grid is full.
+    let right = obstacles
+        .iter()
+        .map(|rect| rect.max.x)
+        .fold(bounds.max.x, f32::max);
+    ((right - bounds.min.x + 28.0).max(base.x), base.y)
+}
+
 /// Computes the uniform minimap transform for mapping world space into
 /// `minimap_rect`.
 ///
@@ -6592,6 +6635,51 @@ mod tests {
         assert!(
             CONTEXT_MENU_KINDS.contains(&"ChromaKey"),
             "ChromaKey in context menu"
+        );
+    }
+
+    #[test]
+    fn smart_paste_avoids_cards_centers_groups_and_ignores_backdrops() {
+        let mut mirror = GraphMirror::default();
+        let source = Rect::from_min_size(Pos2::new(0.0, 0.0), NODE_SIZE);
+        let add = |mirror: &mut GraphMirror, id, kind: &str, pos: Pos2| {
+            mirror.apply_command(&UndoableCommand::AddNode {
+                id: NodeId(id),
+                kind: kind.into(),
+                x: pos.x,
+                y: pos.y,
+            });
+        };
+        add(&mut mirror, 1, "Constant", source.min);
+        add(&mut mirror, 2, "BackdropNode", Pos2::new(180.0, 0.0));
+        assert_eq!(compute_smart_paste_offset(&mirror, &[], None), (0.0, 0.0));
+        assert_eq!(
+            compute_smart_paste_offset(&mirror, &[source], None),
+            (196.0, 0.0)
+        );
+        assert_eq!(
+            compute_smart_paste_offset(&mirror, &[source], Some(Pos2::new(280.0, 36.0))),
+            (196.0, 0.0)
+        );
+        for index in 0..70 {
+            let (x, y) = compute_smart_paste_offset(&mirror, &[source], None);
+            let shifted = source.translate(Vec2::new(x, y));
+            for node in mirror
+                .nodes()
+                .iter()
+                .filter(|node| !is_backdrop_node(&node.kind))
+            {
+                let rect = Rect::from_min_size(Pos2::new(node.x, node.y), node_world_size(node));
+                assert!(!shifted.intersects(rect.expand(8.0)));
+            }
+            add(&mut mirror, index + 3, "Constant", shifted.min);
+        }
+        let second = source.translate(Vec2::new(0.0, 100.0));
+        let anchor = Pos2::new(-500.0, -500.0);
+        let (x, y) = compute_smart_paste_offset(&mirror, &[source, second], Some(anchor));
+        assert_eq!(
+            source.union(second).translate(Vec2::new(x, y)).center(),
+            anchor
         );
     }
 }

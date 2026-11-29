@@ -19,7 +19,7 @@ use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
 use crate::registry::find_cartridge;
 use crate::types::{
-    AnimationCurve, EvalContext, NodeError, Packet, ProxyScale, RenderForExport, Time,
+    AnimationCurve, EvalContext, NodeError, Packet, ProjectDir, ProxyScale, RenderForExport, Time,
 };
 
 /// Identifies a node instance in the graph.
@@ -48,6 +48,20 @@ pub type FramePathResolverFn = Arc<dyn Fn(&KnobTable, f64) -> PathBuf + Send + S
 /// Optional export context hook for checking whether a frame already exists.
 #[derive(Clone)]
 pub struct FramePathResolver(pub FramePathResolverFn);
+
+/// Exports a frame using the Write job's snapshotted render context.
+pub type ContextFrameExporterFn =
+    Arc<dyn Fn(&Packet, &KnobTable, &EvalContext, f64) -> Result<PathBuf, NodeError> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ContextFrameExporter(pub ContextFrameExporterFn);
+
+/// Resolves a frame's output path using the Write job's render context.
+pub type ContextFramePathResolverFn =
+    Arc<dyn Fn(&KnobTable, &EvalContext, f64) -> PathBuf + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ContextFramePathResolver(pub ContextFramePathResolverFn);
 
 /// Monotonic counter keeping temp-file names unique within one process.
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -287,7 +301,7 @@ impl UndoableCommand {
     pub fn from_vec(cmds: Vec<UndoableCommand>) -> Option<UndoableCommand> {
         match cmds.len() {
             0 => None,
-            1 => Some(cmds.into_iter().next().unwrap()),
+            1 => cmds.into_iter().next(),
             _ => Some(UndoableCommand::Batch(cmds)),
         }
     }
@@ -435,6 +449,8 @@ pub enum KernelMessage {
     BumpEpoch,
     /// Replace the base render context (render state, GPU engine, ...).
     SetBaseContext(EvalContext),
+    /// Changes the project directory used to resolve relative media paths.
+    SetProjectDir(Option<PathBuf>),
     /// Choose which node the viewer displays; `None` clears the viewer.
     SetViewerNode(Option<NodeId>),
     /// Atomically route a Nuke-style physical `Viewer` node at `target_node`.
@@ -1357,8 +1373,8 @@ struct WriteRequest {
 struct ActiveWriteJob {
     request: WriteRequest,
     knobs: KnobTable,
-    exporter: FrameExporter,
-    resolver: Option<FramePathResolver>,
+    exporter: ContextFrameExporter,
+    resolver: Option<ContextFramePathResolver>,
     context: EvalContext,
     total_frames: usize,
     next_frame: i64,
@@ -1386,8 +1402,14 @@ impl ActiveWriteJob {
             .knobs
             .clone();
         let exporter = base_ctx
-            .get::<FrameExporter>()
+            .get::<ContextFrameExporter>()
             .cloned()
+            .or_else(|| {
+                let legacy = base_ctx.get::<FrameExporter>()?.clone();
+                Some(ContextFrameExporter(Arc::new(
+                    move |packet, knobs, _, time| (legacy.0)(packet, knobs, time),
+                )))
+            })
             .ok_or_else(|| "no FrameExporter registered in EvalContext".to_string())?;
         request.step = request.step.max(1);
         request.last = request.last.max(request.first);
@@ -1401,7 +1423,15 @@ impl ActiveWriteJob {
         let total_frames = usize::try_from(count)
             .map_err(|_| "Write frame count exceeds platform limits".to_string())?;
         let resolver = if request.skip_existing {
-            base_ctx.get::<FramePathResolver>().cloned()
+            base_ctx
+                .get::<ContextFramePathResolver>()
+                .cloned()
+                .or_else(|| {
+                    let legacy = base_ctx.get::<FramePathResolver>()?.clone();
+                    Some(ContextFramePathResolver(Arc::new(move |knobs, _, time| {
+                        (legacy.0)(knobs, time)
+                    })))
+                })
         } else {
             None
         };
@@ -1445,11 +1475,12 @@ impl ActiveWriteJob {
 
         let frame = self.next_frame;
         let time = frame as f64;
+        self.context.insert(Time(time));
         let start = Instant::now();
         let existing = self
             .resolver
             .as_ref()
-            .map(|resolver| (resolver.0)(&self.knobs, time))
+            .map(|resolver| (resolver.0)(&self.knobs, &self.context, time))
             .filter(|path| {
                 path.metadata()
                     .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
@@ -1459,7 +1490,6 @@ impl ActiveWriteJob {
             (path, true, 0.0)
         } else {
             dag.clear_cache();
-            self.context.insert(Time(time));
             let current_epoch = epoch.bump();
             // Check after bumping as well, so a concurrent cancellation cannot
             // be masked by the frame starting with a newer epoch.
@@ -1483,7 +1513,7 @@ impl ActiveWriteJob {
                 Err(NodeError::Preempted) => return None,
                 Err(error) => return Some(WriteOutcome::Failed(error.to_string())),
             };
-            match (self.exporter.0)(&packet, &self.knobs, time) {
+            match (self.exporter.0)(&packet, &self.knobs, &self.context, time) {
                 Ok(path) => {
                     self.frames_written += 1;
                     self.last_path = Some(path.clone());
@@ -1685,6 +1715,27 @@ fn kernel_loop(
     }
 }
 
+fn set_project_dir(
+    dir: Option<PathBuf>,
+    ctx: &mut EvalContext,
+    dag: &mut Dag,
+    epoch: &RenderEpoch,
+    events: &Sender<KernelEvent>,
+    render_dirty: &mut bool,
+) {
+    if dir.as_deref() == ctx.project_dir() {
+        return;
+    }
+    if let Some(dir) = dir {
+        ctx.insert(ProjectDir(dir));
+    } else {
+        ctx.remove::<ProjectDir>();
+    }
+    dag.clear_cache();
+    let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
+    *render_dirty = true;
+}
+
 /// Context bundle for [`apply_kernel_message`], keeping the argument count
 /// under clippy's limit while giving the helper access to all live state.
 /// Applies a single kernel message to the live DAG/undo state, mirroring the
@@ -1827,6 +1878,9 @@ fn apply_kernel_message(
         KernelMessage::BumpEpoch => {
             let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
         }
+        KernelMessage::SetProjectDir(dir) => {
+            set_project_dir(dir, base_ctx, dag, epoch, events, render_dirty);
+        }
         KernelMessage::SetBaseContext(context) => {
             dag.set_project_format(context.project_format());
             *base_ctx = context;
@@ -1873,6 +1927,7 @@ fn apply_kernel_message(
             let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: false });
         }
         KernelMessage::NewScript => {
+            base_ctx.remove::<ProjectDir>();
             *dag = Dag::new();
             undo.clear_and_mark_clean();
             *viewer_node = None;
@@ -1905,6 +1960,11 @@ fn apply_kernel_message(
             let tcl = dag.export_to_tcl();
             match atomic_write_string(&path, &tcl) {
                 Ok(()) => {
+                    let dir = path
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(std::path::Path::to_path_buf);
+                    set_project_dir(dir, base_ctx, dag, epoch, events, render_dirty);
                     undo.mark_saved();
                     let _ = events.send(KernelEvent::ScriptSaved { path: path.clone() });
                     let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: false });
@@ -4035,5 +4095,151 @@ mod tests {
         );
         assert!(exports.is_empty());
         assert!(evaluations.is_empty());
+    }
+
+    #[test]
+    fn set_project_directory_invalidates_cached_viewer_and_skips_identical_updates() {
+        struct ProjectProbe;
+        impl crate::types::NodeTrait for ProjectProbe {
+            fn evaluate(&self, ctx: &EvalContext, _: &[Packet]) -> Result<Packet, NodeError> {
+                let mut packet = Packet::new();
+                packet.insert(ctx.project_dir().map(std::path::Path::to_path_buf));
+                Ok(packet)
+            }
+
+            fn serialize_to_tcl(&self) -> String {
+                "ProjectProbe {}".into()
+            }
+        }
+
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let mut dag = Dag::new();
+        dag.add_node_with_implementation(WRITE_PROBE, "ProjectProbe", Arc::new(ProjectProbe))
+            .expect("probe");
+        let mut ctx = EvalContext::new();
+        let governor = MemoryGovernor::new(1024);
+        let epoch = RenderEpoch::new();
+        dag.evaluate_pull(WRITE_PROBE, &ctx, &governor, &epoch, epoch.current())
+            .expect("cached pull");
+        assert!(!dag.cache_mut().is_empty());
+        let (events, event_rx) = unbounded();
+        let mut dirty = false;
+        set_project_dir(
+            Some("show/a".into()),
+            &mut ctx,
+            &mut dag,
+            &epoch,
+            &events,
+            &mut dirty,
+        );
+        assert!(dag.cache_mut().is_empty());
+        assert!(dirty);
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(KernelEvent::EpochChanged(1))
+        ));
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(WRITE_PROBE),
+            })
+            .expect("graph");
+        let receive = || {
+            kernel
+                .frames()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("viewer frame")
+        };
+        assert_eq!(receive().packet.get::<Option<PathBuf>>(), Some(&None));
+        for dir in [
+            Some(PathBuf::from("show/a")),
+            Some(PathBuf::from("show/b")),
+            None,
+        ] {
+            kernel
+                .send(KernelMessage::SetProjectDir(dir.clone()))
+                .expect("directory");
+            assert_eq!(receive().packet.get::<Option<PathBuf>>(), Some(&dir));
+        }
+        kernel
+            .send(KernelMessage::SetProjectDir(None))
+            .expect("same directory");
+        assert!(matches!(
+            kernel.frames().recv_timeout(Duration::from_millis(100)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ));
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn context_write_callbacks_take_precedence_and_receive_project_directory() {
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let (evaluated, evaluations) = unbounded();
+        let (_release, resume) = unbounded();
+        let mut dag = Dag::new();
+        dag.add_node_with_implementation(
+            WRITE_PROBE,
+            "Write",
+            Arc::new(WriteProbe {
+                evaluated,
+                blocked_frame: None,
+                release: resume,
+            }),
+        )
+        .expect("probe");
+        let mut ctx = EvalContext::new();
+        ctx.insert(FrameExporter(Arc::new(|_, _, _| {
+            panic!("legacy exporter invoked")
+        })));
+        ctx.insert(FramePathResolver(Arc::new(|_, _| {
+            panic!("legacy resolver invoked")
+        })));
+        let (callbacks, observed) = unbounded();
+        let resolver_callbacks = callbacks.clone();
+        ctx.insert(ContextFramePathResolver(Arc::new(move |_, ctx, time| {
+            resolver_callbacks
+                .send((
+                    "resolver",
+                    ctx.project_dir().map(std::path::Path::to_path_buf),
+                    ctx.time(),
+                    time,
+                ))
+                .expect("resolver observer");
+            PathBuf::new()
+        })));
+        ctx.insert(ContextFrameExporter(Arc::new(move |_, _, ctx, time| {
+            callbacks
+                .send((
+                    "exporter",
+                    ctx.project_dir().map(std::path::Path::to_path_buf),
+                    ctx.time(),
+                    time,
+                ))
+                .expect("exporter observer");
+            Ok("frame.exr".into())
+        })));
+        kernel
+            .send(KernelMessage::SetBaseContext(ctx))
+            .expect("context");
+        kernel
+            .send(KernelMessage::SetProjectDir(Some("show/project".into())))
+            .expect("project");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: None,
+            })
+            .expect("graph");
+        start_write(&kernel, 1, 1, true);
+        for name in ["resolver", "exporter"] {
+            assert_eq!(
+                observed
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("callback"),
+                (name, Some("show/project".into()), Some(1.0), 1.0)
+            );
+        }
+        assert_eq!(evaluations.try_iter().collect::<Vec<_>>(), [1]);
+        kernel.shutdown();
     }
 }

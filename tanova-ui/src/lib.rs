@@ -15,8 +15,9 @@ pub mod workflow;
 
 pub use canvas::{
     CanvasEdge, CanvasNode, DOT_SIZE, GraphMirror, NODE_SIZE, NodeCanvas, NodeCanvasState,
-    PortSide, WireDrag, input_port_side, is_backdrop_node, is_dot_node, node_world_size,
-    nuke_key_to_node_kind, nuke_workflow_binding_message, spawn_node_message, viewer_message,
+    PortSide, WireDrag, compute_smart_paste_offset, input_port_side, is_backdrop_node, is_dot_node,
+    node_world_size, nuke_key_to_node_kind, nuke_workflow_binding_message, spawn_node_message,
+    viewer_message,
 };
 pub use curve_editor::CurveEditorPanel;
 pub use overlay::ChromaKeyPickState;
