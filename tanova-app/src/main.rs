@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -81,6 +81,34 @@ fn project_badge_text(name: &str, dirty: bool) -> String {
     label
 }
 
+fn printable_ascii(text: &str) -> String {
+    let mut printable = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii_graphic() || ch == ' ' {
+            printable.push(ch);
+        } else if ch.is_whitespace() {
+            printable.push(' ');
+        } else {
+            printable.extend(ch.escape_default());
+        }
+    }
+    printable
+}
+
+fn truncate_error_ascii(error: &str, limit: usize) -> String {
+    let mut text = printable_ascii(error);
+    if text.len() > limit {
+        let ellipsis = "...";
+        if limit < ellipsis.len() {
+            text.truncate(limit);
+        } else {
+            text.truncate(limit - ellipsis.len());
+            text.push_str(ellipsis);
+        }
+    }
+    text
+}
+
 fn export_badge_text(status: &str) -> String {
     if status.starts_with("Rendered frame ") {
         return "Exporting".into();
@@ -98,6 +126,7 @@ fn export_badge_text(status: &str) -> String {
 pub enum PendingUnsavedAction {
     NewScript,
     OpenScript,
+    OpenRecent(PathBuf),
     QuitApp,
 }
 
@@ -253,21 +282,26 @@ fn main() -> Result<(), AppError> {
     }
 }
 
-/// Opens the interactive eframe window.
-fn run_desktop() -> Result<(), AppError> {
-    let options = eframe::NativeOptions {
+fn desktop_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Tanova")
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([720.0, 480.0])
             .with_active(true),
         renderer: eframe::Renderer::Wgpu,
+        // On Linux egui-winit can swallow Ctrl+V when its clipboard has no
+        // text. Keep the original shortcut and use Tanova's clipboard reader.
+        clipboard_shortcuts: !cfg!(target_os = "linux"),
         ..Default::default()
-    };
+    }
+}
 
+/// Opens the interactive eframe window.
+fn run_desktop() -> Result<(), AppError> {
     eframe::run_native(
         "Tanova",
-        options,
+        desktop_options(),
         Box::new(|cc| {
             let gpu = gpu_from_render_state(cc)?;
             let kernel = KernelHandle::spawn_with_governor(MemoryGovernor::new(
@@ -276,6 +310,10 @@ fn run_desktop() -> Result<(), AppError> {
             .map_err(kernel_error)?;
             let mut app = TanovaApp::new(kernel, gpu);
             app.recovery_dir = TanovaApp::default_recovery_dir();
+            app.recent_projects_path = tanova_io::default_recent_projects_path();
+            if let Some(path) = &app.recent_projects_path {
+                app.recent_projects = tanova_io::RecentProjects::load_from_file(path);
+            }
             app.check_for_recovery_snapshot();
             Ok(Box::new(app))
         }),
@@ -416,6 +454,11 @@ struct TanovaApp {
     /// Open file browser modal, if any.
     pub file_modal: Option<FileModalState>,
     pub file_browser_show_all: bool,
+    pub file_browser_new_folder: String,
+    pub file_browser_dir_input: String,
+    pub file_browser_store_relative: bool,
+    pub recent_projects: tanova_io::RecentProjects,
+    pub recent_projects_path: Option<PathBuf>,
     /// Action blocked by unsaved changes, if any.
     pub pending_unsaved: Option<PendingUnsavedAction>,
     /// Whether the app is allowed to close (set after user confirms discard).
@@ -496,6 +539,11 @@ impl TanovaApp {
             last_script_error: None,
             file_modal: None,
             file_browser_show_all: false,
+            file_browser_new_folder: String::new(),
+            file_browser_dir_input: String::new(),
+            file_browser_store_relative: true,
+            recent_projects: tanova_io::RecentProjects::new(),
+            recent_projects_path: None,
             pending_unsaved: None,
             allow_close: false,
             test_clipboard: None,
@@ -554,6 +602,12 @@ impl TanovaApp {
         )));
         context.insert(tanova_kernel::FramePathResolver(Arc::new(
             tanova_nodes::resolve_write_output_path,
+        )));
+        context.insert(tanova_kernel::ContextFrameExporter(Arc::new(
+            tanova_nodes::export_packet_with_write_knobs_in_context,
+        )));
+        context.insert(tanova_kernel::ContextFramePathResolver(Arc::new(
+            tanova_nodes::resolve_write_output_path_in_context,
         )));
         self.graph
             .set_project_format(ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32));
@@ -677,6 +731,7 @@ impl TanovaApp {
                 // the path, clear the dirty flag, and drop any recovery
                 // snapshot now that the work is durably stored.
                 self.script_path = Some(path.clone());
+                self.record_recent_project(path);
                 self.is_dirty = false;
                 self.save_in_flight = false;
                 self.last_auto_save = None;
@@ -694,8 +749,11 @@ impl TanovaApp {
                     self.last_render_status = Some(format!("Render failed: {message}"));
                 }
                 self.last_script_error = Some(message.clone());
-                // A failed save is no longer in flight, so a retry can proceed.
-                self.save_in_flight = false;
+                // A failed save must not run its deferred action.
+                if self.save_in_flight {
+                    self.save_in_flight = false;
+                    self.pending_post_save = None;
+                }
             }
             KernelEvent::WriteStarted { total_frames, .. } => {
                 self.last_render_status = Some(format!("Rendering {total_frames} frame(s)"));
@@ -1257,7 +1315,50 @@ impl TanovaApp {
             .map_err(|e| format!("kernel send failed: {e}"))?;
 
         self.last_render_status = None;
+        self.record_recent_project(&path);
         Ok(())
+    }
+
+    fn active_project_dir(&self) -> Option<PathBuf> {
+        let path = std::path::absolute(self.script_path.as_deref()?).ok()?;
+        project_directory(&path)
+    }
+
+    fn persist_recent_projects(&self) {
+        if let Some(path) = &self.recent_projects_path {
+            let _ = self.recent_projects.save_to_file(path);
+        }
+    }
+
+    pub fn record_recent_project(&mut self, path: &Path) {
+        if path.file_name().is_some_and(|name| name == "autosave.tnv") {
+            return;
+        }
+        if let Ok(path) = std::path::absolute(path) {
+            self.recent_projects.record(path);
+            self.persist_recent_projects();
+        }
+    }
+
+    pub fn request_open_recent(&mut self, path: PathBuf) {
+        if !path.is_file() {
+            self.recent_projects.remove(&path);
+            self.persist_recent_projects();
+            self.last_script_error = Some(format!(
+                "Recent project not found: {}",
+                path.to_string_lossy().escape_default()
+            ));
+        } else if self.is_dirty {
+            self.pending_unsaved = Some(PendingUnsavedAction::OpenRecent(path));
+        } else {
+            self.open_recent_project(path);
+        }
+    }
+
+    fn open_recent_project(&mut self, path: PathBuf) {
+        if let Err(error) = self.execute_open_path(path) {
+            self.last_script_error = Some(error);
+        }
     }
 
     /// Sends the current graph to the kernel for atomic saving to `path`
@@ -1275,6 +1376,29 @@ impl TanovaApp {
 }
 
 impl eframe::App for TanovaApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Restore the cut and copy events that TextEdit expects when Linux
+        // native clipboard shortcut translation is disabled.
+        #[cfg(target_os = "linux")]
+        for event in &mut raw_input.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                let command = modifiers.command_only();
+                if *key == egui::Key::Copy || (command && *key == egui::Key::C) {
+                    *event = egui::Event::Copy;
+                } else if *key == egui::Key::Cut || (command && *key == egui::Key::X) {
+                    *event = egui::Event::Cut;
+                }
+            }
+        }
+        self.bridge_clipboard_paste(ctx, &mut raw_input.events);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -1383,6 +1507,7 @@ impl TanovaApp {
                 match action {
                     PendingUnsavedAction::NewScript => self.execute_new_script(),
                     PendingUnsavedAction::OpenScript => self.open_file_modal(),
+                    PendingUnsavedAction::OpenRecent(path) => self.open_recent_project(path),
                     PendingUnsavedAction::QuitApp => {
                         self.allow_close = true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1413,16 +1538,6 @@ impl TanovaApp {
                     )
                 })
             });
-        }
-
-        // Bridge Ctrl+V into egui::Event::Paste for focused text inputs
-        // (the file modal's `File:` field) on backends that don't emit it
-        // automatically. On the plain canvas we do not inject `Event::Paste`:
-        // `Ctrl+V` on the canvas is handled directly by `handle_shortcuts`
-        // via `read_clipboard_text()`, so bridging here would only risk a
-        // stray text event.
-        if self.file_modal.is_some() || ui.ctx().egui_wants_keyboard_input() {
-            self.bridge_clipboard_paste(ui.ctx());
         }
 
         // Handle OS window close request (the "X" button) with the dirty
@@ -1668,13 +1783,22 @@ impl TanovaApp {
                         )
                         .on_hover_text(status);
                     }
-                    for (label, detail) in [
-                        ("App error", &self.failure),
-                        ("Script error", &self.last_script_error),
-                    ] {
-                        if let Some(detail) = detail {
-                            ui.colored_label(egui::Color32::from_rgb(235, 90, 90), label)
-                                .on_hover_text(detail);
+                    if let Some(detail) = &self.failure {
+                        ui.colored_label(egui::Color32::from_rgb(235, 90, 90), "App error")
+                            .on_hover_text(detail);
+                    }
+                    if let Some(err) = &self.last_script_error {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(240, 100, 95),
+                            format!("Error: {}", truncate_error_ascii(err, 68)),
+                        )
+                        .on_hover_text(printable_ascii(err));
+                        if ui
+                            .small_button("[x]")
+                            .on_hover_text("Dismiss error")
+                            .clicked()
+                        {
+                            self.last_script_error = None;
                         }
                     }
                 });
@@ -1791,6 +1915,16 @@ impl TanovaApp {
             ));
     }
 
+    fn format_exr_knob_path(&self, abs_path: &Path) -> String {
+        if self.file_browser_store_relative
+            && let Some(project_dir) = self.active_project_dir()
+            && let Some(relative) = tanova_io::try_make_project_relative(abs_path, &project_dir, 2)
+        {
+            return tanova_io::format_portable_path(&relative);
+        }
+        abs_path.to_string_lossy().into_owned()
+    }
+
     /// Handles `ConfirmReadExr`: applies `"file"` (and optionally `"first"` /
     /// `"last"` via sequence detection) as `SetKnob` commands on the node.
     fn handle_confirm_read_exr(&mut self, node_id: NodeId, path: PathBuf, detect_sequence: bool) {
@@ -1815,7 +1949,7 @@ impl TanovaApp {
                     UndoableCommand::SetKnob {
                         node: node_id,
                         knob: "file".to_string(),
-                        value: KnobValue::Text(pattern_path.to_string_lossy().into_owned()),
+                        value: KnobValue::Text(self.format_exr_knob_path(&pattern_path)),
                         previous: previous_file.clone(),
                     },
                     UndoableCommand::SetKnob {
@@ -1861,7 +1995,7 @@ impl TanovaApp {
             UndoableCommand::SetKnob {
                 node: node_id,
                 knob: "file".to_string(),
-                value: KnobValue::Text(path.to_string_lossy().into_owned()),
+                value: KnobValue::Text(self.format_exr_knob_path(&path)),
                 previous: previous_file,
             },
             UndoableCommand::SetKnob {
@@ -1896,7 +2030,7 @@ impl TanovaApp {
         self.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
             node: node_id,
             knob: "file".to_string(),
-            value: KnobValue::Text(path.to_string_lossy().into_owned()),
+            value: KnobValue::Text(self.format_exr_knob_path(&path)),
             previous: previous_file,
         })]);
     }
@@ -2010,6 +2144,36 @@ impl TanovaApp {
                 self.request_open_script(ui.ctx());
                 ui.close();
             }
+            ui.menu_button("Open Recent", |ui| {
+                if self.recent_projects.is_empty() {
+                    ui.add_enabled(false, egui::Button::new("(No recent projects)"));
+                }
+                for path in self.recent_projects.entries().to_vec() {
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    let parent = path.parent().and_then(Path::file_name);
+                    let label = match parent {
+                        Some(parent) => format!(
+                            "{} ({})",
+                            name.to_string_lossy().escape_default(),
+                            parent.to_string_lossy().escape_default()
+                        ),
+                        None => name.to_string_lossy().escape_default().to_string(),
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text(path.to_string_lossy().escape_default().to_string())
+                        .clicked()
+                    {
+                        self.request_open_recent(path);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Clear Recent").clicked() {
+                    self.recent_projects.clear();
+                    self.persist_recent_projects();
+                }
+            });
             if ui.button("Save (Ctrl+S)").clicked() {
                 match &self.script_path {
                     Some(path) => self.execute_save_to_path(path.clone(), None),
@@ -2087,10 +2251,9 @@ impl TanovaApp {
     fn request_save_as(&mut self, _ctx: &egui::Context, follow_up: Option<PendingUnsavedAction>) {
         self.file_browser_show_all = false;
         let directory = self
-            .script_path
-            .as_ref()
-            .and_then(|p| p.parent().map(PathBuf::from))
+            .active_project_dir()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        self.reset_file_browser_inputs(&directory);
         let file_input = self
             .script_path
             .as_ref()
@@ -2109,10 +2272,9 @@ impl TanovaApp {
     fn open_file_modal(&mut self) {
         self.file_browser_show_all = false;
         let directory = self
-            .script_path
-            .as_ref()
-            .and_then(|p| p.parent().map(PathBuf::from))
+            .active_project_dir()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        self.reset_file_browser_inputs(&directory);
         self.file_modal = Some(FileModalState::Open {
             directory,
             file_input: String::new(),
@@ -2124,14 +2286,19 @@ impl TanovaApp {
     /// knob, seeded with the current path.
     fn open_exr_browse_modal(&mut self, req: tanova_ui::FileBrowseRequest) {
         self.file_browser_show_all = false;
-        let directory = std::path::Path::new(&req.current_path)
+        self.file_browser_store_relative = true;
+        let project_dir = self.active_project_dir();
+        let current_path =
+            tanova_io::resolve_project_path(&req.current_path, project_dir.as_deref());
+        let directory = current_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
             });
-        let file_input = std::path::Path::new(&req.current_path)
+        self.reset_file_browser_inputs(&directory);
+        let file_input = current_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
@@ -2166,6 +2333,17 @@ impl TanovaApp {
             }
             _ => {}
         }
+    }
+
+    fn reset_file_browser_inputs(&mut self, directory: &Path) {
+        self.file_browser_dir_input = directory.to_string_lossy().into_owned();
+        self.file_browser_new_folder.clear();
+    }
+
+    fn navigate_file_browser(&mut self, directory: &mut PathBuf, target: PathBuf) {
+        self.file_browser_dir_input = target.to_string_lossy().into_owned();
+        *directory = target;
+        self.last_script_error = None;
     }
 
     /// Called when the user triggers Quit or the OS window close. Respects the
@@ -2206,16 +2384,6 @@ impl TanovaApp {
         let mut window_open = true;
         let mut outcome = ModalOutcome::KeepOpen;
 
-        // Extract follow_up from SaveAs mode before the window borrows modal.
-        // Clone so modal retains it for the KeepOpen case.
-        let follow_up: Option<PendingUnsavedAction> = match &modal {
-            FileModalState::SaveAs { follow_up, .. } => follow_up.clone(),
-            _ => None,
-        };
-
-        // Snapshot any pre-existing error so the modal can display it.
-        let last_script_error = self.last_script_error.clone();
-
         egui::Window::new(title)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
@@ -2223,7 +2391,7 @@ impl TanovaApp {
             .default_width(420.0)
             .open(&mut window_open)
             .show(ctx, |ui| {
-                match &mut modal {
+                let (directory, file_input, just_opened, new_folder_name) = match &mut modal {
                     FileModalState::Open {
                         directory,
                         file_input,
@@ -2234,142 +2402,87 @@ impl TanovaApp {
                         file_input,
                         just_opened,
                         ..
-                    } => {
-                        Self::draw_file_browser_rows(
-                            ui,
-                            ctx,
-                            directory,
-                            file_input,
-                            just_opened,
-                            &mut outcome,
-                            self,
-                            &last_script_error,
-                            is_save_as,
-                            follow_up,
-                            false,              // is_exr
-                            &mut false,         // detect_sequence
-                            &mut String::new(), // new_folder_name
-                        );
-                    }
+                    } => (directory, file_input, just_opened, None),
                     FileModalState::BrowseReadExr {
-                        node_id,
                         directory,
                         file_input,
-                        detect_sequence,
-                        new_folder_name,
                         just_opened,
-                    } => {
-                        Self::draw_file_browser_rows(
-                            ui,
-                            ctx,
-                            directory,
-                            file_input,
-                            just_opened,
-                            &mut outcome,
-                            self,
-                            &last_script_error,
-                            false, // is_save_as
-                            None,  // follow_up
-                            true,  // is_exr
-                            detect_sequence,
-                            new_folder_name,
-                        );
-
-                        // Sequence checkbox (Read mode only).
-                        ui.separator();
-                        ui.checkbox(detect_sequence, "Detect frame sequence (%04d)");
-
-                        // Confirm button row for EXR modes.
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            let confirm_clicked = ui.button("Open").clicked();
-                            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                && !file_input.trim().is_empty();
-                            if confirm_clicked || enter_pressed {
-                                let trimmed = file_input.trim();
-                                let full_path = if PathBuf::from(trimmed).is_relative() {
-                                    directory.join(trimmed)
-                                } else {
-                                    PathBuf::from(trimmed)
-                                };
-                                outcome = ModalOutcome::ConfirmReadExr {
-                                    node_id: *node_id,
-                                    path: full_path,
-                                    detect_sequence: *detect_sequence,
-                                };
-                            }
-                            if ui.button("Cancel").clicked() {
-                                outcome = ModalOutcome::Cancel;
-                            }
-                        });
-
-                        // Display any script error inside the modal.
-                        if let Some(err) = &last_script_error {
-                            ui.separator();
-                            ui.colored_label(
-                                egui::Color32::from_rgb(235, 90, 90),
-                                format!("Error: {err}"),
-                            );
-                        }
+                        new_folder_name,
+                        ..
                     }
-                    FileModalState::BrowseWriteExr {
-                        node_id,
+                    | FileModalState::BrowseWriteExr {
                         directory,
                         file_input,
-                        new_folder_name,
                         just_opened,
-                    } => {
-                        Self::draw_file_browser_rows(
-                            ui,
-                            ctx,
-                            directory,
-                            file_input,
-                            just_opened,
-                            &mut outcome,
-                            self,
-                            &last_script_error,
-                            false,      // is_save_as
-                            None,       // follow_up
-                            true,       // is_exr
-                            &mut false, // detect_sequence
-                            new_folder_name,
-                        );
+                        new_folder_name,
+                        ..
+                    } => (directory, file_input, just_opened, Some(new_folder_name)),
+                };
+                let file_enter = self.draw_file_browser_rows(
+                    ui,
+                    directory,
+                    file_input,
+                    just_opened,
+                    &mut outcome,
+                    is_save_as,
+                    is_exr_read || is_exr_write,
+                    new_folder_name,
+                );
+                let path = directory.join(file_input.trim());
 
-                        // Confirm button row for EXR modes.
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            let confirm_clicked = ui.button("Save").clicked();
-                            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                && !file_input.trim().is_empty();
-                            if confirm_clicked || enter_pressed {
-                                let trimmed = file_input.trim();
-                                let full_path = if PathBuf::from(trimmed).is_relative() {
-                                    directory.join(trimmed)
-                                } else {
-                                    PathBuf::from(trimmed)
-                                };
-                                outcome = ModalOutcome::ConfirmWriteExr {
-                                    node_id: *node_id,
-                                    path: full_path,
-                                };
-                            }
-                            if ui.button("Cancel").clicked() {
-                                outcome = ModalOutcome::Cancel;
-                            }
-                        });
-
-                        // Display any script error inside the modal.
-                        if let Some(err) = &last_script_error {
-                            ui.separator();
-                            ui.colored_label(
-                                egui::Color32::from_rgb(235, 90, 90),
-                                format!("Error: {err}"),
-                            );
-                        }
-                    }
+                if let FileModalState::BrowseReadExr {
+                    detect_sequence, ..
+                } = &mut modal
+                {
+                    ui.separator();
+                    ui.checkbox(detect_sequence, "Detect frame sequence (%04d)");
                 }
 
-                // Escape key closes the modal.
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let confirm = ui.button(if is_save_as || is_exr_write {
+                        "Save"
+                    } else {
+                        "Open"
+                    });
+                    if matches!(outcome, ModalOutcome::KeepOpen)
+                        && (confirm.clicked() || file_enter)
+                    {
+                        outcome = match &modal {
+                            FileModalState::Open { .. } => ModalOutcome::ConfirmOpen { path },
+                            FileModalState::SaveAs { follow_up, .. } => ModalOutcome::ConfirmSave {
+                                path,
+                                follow_up: follow_up.clone(),
+                            },
+                            FileModalState::BrowseReadExr {
+                                node_id,
+                                detect_sequence,
+                                ..
+                            } => ModalOutcome::ConfirmReadExr {
+                                node_id: *node_id,
+                                path,
+                                detect_sequence: *detect_sequence,
+                            },
+                            FileModalState::BrowseWriteExr { node_id, .. } => {
+                                ModalOutcome::ConfirmWriteExr {
+                                    node_id: *node_id,
+                                    path,
+                                }
+                            }
+                        };
+                    }
+                    if ui.button("Cancel").clicked() {
+                        outcome = ModalOutcome::Cancel;
+                    }
+                });
+
+                if let Some(err) = &self.last_script_error {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 90, 90),
+                        format!("Error: {}", printable_ascii(err)),
+                    );
+                }
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     outcome = ModalOutcome::Cancel;
                 }
@@ -2395,7 +2508,8 @@ impl TanovaApp {
                 self.execute_save_to_path(path, follow_up);
             }
             ModalOutcome::ConfirmOpen { path } => {
-                if self.execute_open_path(path).is_err() {
+                if let Err(error) = self.execute_open_path(path) {
+                    self.last_script_error = Some(error);
                     self.file_modal = Some(modal);
                 }
             }
@@ -2412,35 +2526,97 @@ impl TanovaApp {
         }
     }
 
-    /// Shared rendering for the file-browser rows (directory label, file list,
-    /// parent directory, `+ Create Folder`, file input row, error display).
-    ///
-    /// `is_exr` selects `.exr` filtering and `[EXR]` labels; `is_save_as`
-    /// selects `.tnv`/`.nk` filtering and `[TNV]`/`[NK]` labels.
+    /// Draws the shared browser controls and reports Enter on the filename field.
     #[allow(clippy::too_many_arguments)]
     fn draw_file_browser_rows(
+        &mut self,
         ui: &mut egui::Ui,
-        ctx: &egui::Context,
         directory: &mut PathBuf,
         file_input: &mut String,
         just_opened: &mut bool,
         outcome: &mut ModalOutcome,
-        app: &mut TanovaApp,
-        last_script_error: &Option<String>,
         is_save_as: bool,
-        follow_up: Option<PendingUnsavedAction>,
         is_exr: bool,
-        _detect_sequence: &mut bool,
-        new_folder_name: &mut String,
-    ) {
-        ui.label(format!("Directory: {}", directory.display()));
+        new_folder_name: Option<&mut String>,
+    ) -> bool {
+        let ctx = ui.ctx().clone();
+        let path_id = ui.make_persistent_id("browser_path");
+        let folder_id = ui.make_persistent_id("browser_folder");
+        let file_id = ui.make_persistent_id("browser_file");
+        let focused = ctx.memory(|mem| mem.focused());
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+        ui.horizontal(|ui| {
+            ui.label("Path:");
+            let dir_edit = ui.add(
+                egui::TextEdit::singleline(&mut self.file_browser_dir_input)
+                    .id(path_id)
+                    .desired_width(290.0),
+            );
+            let go_clicked = ui.button("Go").clicked();
+            if go_clicked || (focused == Some(path_id) && dir_edit.lost_focus() && enter) {
+                let typed = self.file_browser_dir_input.replace(['\n', '\r'], "");
+                let typed = typed.trim();
+                let expanded = match (typed, typed.strip_prefix("~/"), std::env::home_dir()) {
+                    ("~", _, Some(home)) => home,
+                    (_, Some(rest), Some(home)) => home.join(rest),
+                    _ => PathBuf::from(typed),
+                };
+                let target = tanova_io::normalize_lexical_path(&directory.join(expanded));
+                if target.is_dir() {
+                    self.navigate_file_browser(directory, target);
+                } else if let Some(parent) = target.parent().filter(|parent| {
+                    target.is_file() || ((is_save_as || is_exr) && parent.is_dir())
+                }) {
+                    if let Some(name) = target.file_name() {
+                        *file_input = name.to_string_lossy().into_owned();
+                    }
+                    self.navigate_file_browser(directory, parent.to_path_buf());
+                } else {
+                    self.last_script_error =
+                        Some(format!("Directory not found: {}", target.display()));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let home = std::env::home_dir().filter(|home| home.is_dir());
+            let project = self.active_project_dir();
+            #[cfg(unix)]
+            let tmp = Some(PathBuf::from("/tmp")).filter(|path| path.is_dir());
+            for (label, target) in [
+                ("[Home]", home),
+                #[cfg(unix)]
+                ("[/tmp]", tmp),
+                ("[Project]", project),
+            ] {
+                if ui
+                    .add_enabled(target.is_some(), egui::Button::new(label))
+                    .clicked()
+                    && let Some(target) = target
+                {
+                    self.navigate_file_browser(directory, target);
+                }
+            }
+        });
         ui.horizontal(|ui| {
             ui.label(if is_exr {
                 "OpenEXR files (.exr)"
             } else {
                 "Script files (.tnv, .nk)"
             });
-            ui.checkbox(&mut app.file_browser_show_all, "Show all files");
+            ui.checkbox(&mut self.file_browser_show_all, "Show all files");
+            if is_exr {
+                ui.add_enabled(
+                    self.script_path.is_some(),
+                    egui::Checkbox::new(
+                        &mut self.file_browser_store_relative,
+                        "Store relative to project",
+                    ),
+                )
+                .on_disabled_hover_text(
+                    "Save the project (.tnv) first to store relative media paths",
+                );
+            }
         });
         ui.separator();
 
@@ -2462,8 +2638,7 @@ impl TanovaApp {
         if directory.parent().is_some_and(|parent| parent != directory) {
             if ui.button("[..] Parent Directory").clicked() {
                 if let Some(parent) = directory.parent() {
-                    *directory = parent.to_path_buf();
-                    app.last_script_error = None;
+                    self.navigate_file_browser(directory, parent.to_path_buf());
                 }
                 *outcome = ModalOutcome::KeepOpen;
             }
@@ -2483,15 +2658,17 @@ impl TanovaApp {
                         .to_string();
 
                     if path.is_dir() {
-                        if ui.button(format!("[DIR] {}", name)).clicked() {
-                            *directory = path.clone();
-                            app.last_script_error = None;
+                        if ui
+                            .button(format!("[DIR] {}", printable_ascii(&name)))
+                            .clicked()
+                        {
+                            self.navigate_file_browser(directory, path);
                             *outcome = ModalOutcome::KeepOpen;
                         }
                     } else {
                         let is_script = is_supported_script_file(&path);
                         let is_openexr = is_supported_exr_file(&path);
-                        let visible = if app.file_browser_show_all {
+                        let visible = if self.file_browser_show_all {
                             path.is_file()
                         } else if is_exr {
                             is_openexr
@@ -2518,7 +2695,7 @@ impl TanovaApp {
                         let resp = ui.button(format!("{prefix} {}", name.escape_default()));
                         if resp.clicked() {
                             *file_input = name;
-                            app.last_script_error = None;
+                            self.last_script_error = None;
                             *outcome = ModalOutcome::KeepOpen;
                         }
                         if !is_exr && !is_save_as && is_script && resp.double_clicked() {
@@ -2529,111 +2706,81 @@ impl TanovaApp {
             });
 
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("New Folder:");
-            let folder_edit =
-                ui.add(egui::TextEdit::singleline(new_folder_name).desired_width(180.0));
-            let create_clicked = ui
-                .button("+ Create Folder")
-                .on_hover_text("Create a new folder in this directory")
-                .clicked();
-            let enter_pressed =
-                folder_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (create_clicked || enter_pressed) && !new_folder_name.trim().is_empty() {
-                let sub = directory.join(new_folder_name.trim());
-                match std::fs::create_dir_all(&sub) {
-                    Ok(()) => {
-                        *directory = sub;
-                        new_folder_name.clear();
-                        app.last_script_error = None;
-                        *outcome = ModalOutcome::KeepOpen;
-                    }
-                    Err(e) => {
-                        app.last_script_error = Some(e.to_string());
-                        *outcome = ModalOutcome::KeepOpen;
-                    }
+        let new_folder_name = new_folder_name.unwrap_or(&mut self.file_browser_new_folder);
+        let created = ui
+            .horizontal(|ui| {
+                ui.label("New Folder:");
+                let folder_edit = ui.add(
+                    egui::TextEdit::singleline(new_folder_name)
+                        .id(folder_id)
+                        .desired_width(180.0),
+                );
+                let create_clicked = ui
+                    .button("+ Create Folder")
+                    .on_hover_text("Create a new folder in this directory")
+                    .clicked();
+                let folder_enter = focused == Some(folder_id) && folder_edit.lost_focus() && enter;
+                new_folder_name.retain(|ch| ch != '\r' && ch != '\n');
+                let name = new_folder_name.trim();
+                if !(create_clicked || folder_enter) || name.is_empty() {
+                    return None;
                 }
+                let sub = directory.join(name);
+                let result = std::fs::create_dir_all(&sub).map(|()| sub);
+                if result.is_ok() {
+                    new_folder_name.clear();
+                }
+                Some(result)
+            })
+            .inner;
+        match created {
+            Some(Ok(sub)) => {
+                self.navigate_file_browser(directory, tanova_io::normalize_lexical_path(&sub))
             }
-        });
+            Some(Err(err)) => self.last_script_error = Some(err.to_string()),
+            None => {}
+        }
 
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("File:");
-            let text_edit_resp =
-                ui.add(egui::TextEdit::singleline(file_input).desired_width(200.0));
-            // Auto-focus and select-all on first frame so
-            // typing immediately replaces the default filename.
-            if *just_opened {
-                text_edit_resp.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ctx, text_edit_resp.id) {
-                    let ccursor_range = egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(file_input.chars().count()),
-                    );
-                    state.cursor.set_char_range(Some(ccursor_range));
-                    state.store(ctx, text_edit_resp.id);
+        let file_enter = ui
+            .horizontal(|ui| {
+                ui.label("File:");
+                let text_edit = ui.add(
+                    egui::TextEdit::singleline(file_input)
+                        .id(file_id)
+                        .desired_width(200.0),
+                );
+                // The filename is the default input on the first frame.
+                let file_enter = enter
+                    && ((focused == Some(file_id) && text_edit.lost_focus())
+                        || (*just_opened
+                            && focused != Some(path_id)
+                            && focused != Some(folder_id)));
+                if *just_opened {
+                    text_edit.request_focus();
+                    if let Some(mut state) = egui::TextEdit::load_state(&ctx, file_id) {
+                        let range = egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(file_input.chars().count()),
+                        );
+                        state.cursor.set_char_range(Some(range));
+                        state.store(&ctx, file_id);
+                    }
+                    *just_opened = false;
                 }
-                *just_opened = false;
-            }
-            if text_edit_resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                // The user typed a path/name directly — handled by confirm below.
-            }
-            // [Paste] button beside the File: input.
-            if ui
-                .button("[Paste]")
-                .on_hover_text("Paste filename from clipboard")
-                .clicked()
-            {
-                if let Some(pasted) = app.read_clipboard_text() {
+                if ui
+                    .button("[Paste]")
+                    .on_hover_text("Paste filename from clipboard")
+                    .clicked()
+                    && let Some(pasted) = self.read_clipboard_text()
+                {
                     *file_input = pasted.trim().to_string();
                 }
-            }
-        });
-
-        // Sanitize pasted newlines so they never corrupt a filename.
-        file_input.retain(|c| c != '\n' && c != '\r');
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            // Confirm button (non-EXR modes).
-            if !is_exr {
-                let confirm_clicked = if is_save_as {
-                    ui.button("Save").clicked()
-                } else {
-                    ui.button("Open").clicked()
-                };
-                let enter_pressed =
-                    ui.input(|i| i.key_pressed(egui::Key::Enter)) && !file_input.trim().is_empty();
-                if confirm_clicked || enter_pressed {
-                    let trimmed = file_input.trim();
-                    let full_path = if PathBuf::from(trimmed).is_relative() {
-                        directory.join(trimmed)
-                    } else {
-                        PathBuf::from(trimmed)
-                    };
-                    if is_save_as {
-                        *outcome = ModalOutcome::ConfirmSave {
-                            path: full_path,
-                            follow_up,
-                        };
-                    } else {
-                        *outcome = ModalOutcome::ConfirmOpen { path: full_path };
-                    }
-                }
-            }
-            if ui.button("Cancel").clicked() {
-                *outcome = ModalOutcome::Cancel;
-            }
-        });
-
-        // Display any script error inside the modal.
-        if let Some(err) = last_script_error {
-            ui.separator();
-            ui.colored_label(
-                egui::Color32::from_rgb(235, 90, 90),
-                format!("Error: {err}"),
-            );
-        }
+                file_enter
+            })
+            .inner;
+        file_input.retain(|ch| ch != '\n' && ch != '\r');
+        file_enter && !file_input.trim().is_empty()
     }
 
     /// Renders the unsaved-changes confirmation modal.
@@ -2686,6 +2833,7 @@ impl TanovaApp {
             match action {
                 PendingUnsavedAction::NewScript => self.execute_new_script(),
                 PendingUnsavedAction::OpenScript => self.open_file_modal(),
+                PendingUnsavedAction::OpenRecent(path) => self.open_recent_project(path),
                 PendingUnsavedAction::QuitApp => {
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2900,33 +3048,46 @@ impl TanovaApp {
         ctx.copy_text(text);
     }
 
-    /// Bridges Ctrl+V into `egui::Event::Paste` on backends (e.g. Linux
-    /// X11/Wayland) that don't emit `Event::Paste` automatically for `Ctrl+V`.
-    ///
-    /// Called at the top of `draw()` before any panel or modal so the paste
-    /// reaches the focused text input. We only inject `Event::Paste` when it
-    /// is absent from the event queue; `egui::TextEdit` does not consume
-    /// `Event::Paste`, so injecting both an event and manually mutating the
-    /// text would double-paste.
-    pub fn bridge_clipboard_paste(&mut self, ctx: &egui::Context) {
-        let should_paste = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Key {
-                        key: egui::Key::V,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if modifiers.ctrl || modifiers.command
-                )
-            }) && !i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-        });
-        if should_paste {
-            if let Some(text) = self.read_clipboard_text() {
-                if !text.is_empty() {
-                    ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+    /// Supplies the latest clipboard text before egui dispatches input.
+    fn bridge_clipboard_paste(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        let dedicated_paste = |event: &egui::Event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Paste,
+                    pressed: true,
+                    ..
                 }
+            )
+        };
+        let text_input = self.file_modal.is_some() || ctx.egui_wants_keyboard_input();
+        let should_paste = events.iter().any(|event| {
+            dedicated_paste(event)
+                || (text_input
+                    && (matches!(event, egui::Event::Paste(_))
+                        || matches!(
+                            event,
+                            egui::Event::Key { key, physical_key, pressed: true, modifiers, .. }
+                                if (*key == egui::Key::V || *physical_key == Some(egui::Key::V))
+                                    && (modifiers.ctrl || modifiers.command)
+                        )))
+        });
+        if should_paste
+            && let Some(text) = self.read_clipboard_text().filter(|text| !text.is_empty())
+        {
+            let mut fresh = Some(text.replace("\r\n", "\n"));
+            events.retain_mut(|event| {
+                if let egui::Event::Paste(payload) = event {
+                    if let Some(text) = fresh.take() {
+                        *payload = text;
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            });
+            if let Some(text) = fresh {
+                events.push(egui::Event::Paste(text));
             }
         }
     }
@@ -4792,24 +4953,20 @@ mod tests {
 
         // Frame 2: send a raw Ctrl+V key event (without Event::Paste) through
         // the clipboard bridge and modal UI.
-        ctx.run_pass(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events: vec![egui::Event::Key {
-                    key: egui::Key::V,
-                    physical_key: Some(egui::Key::V),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::CTRL,
-                }],
-                ..Default::default()
-            },
-            |ctx| {
-                app.bridge_clipboard_paste(ctx);
-                app.draw_file_modal(ctx);
-            },
-        )
-        .drop_without_applying_deltas();
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::V,
+                physical_key: Some(egui::Key::V),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        ctx.run_pass(input, |ctx| app.draw_file_modal(ctx))
+            .drop_without_applying_deltas();
 
         // The clipboard text should have replaced "Untitled.tnv" exactly once.
         if let Some(FileModalState::SaveAs { file_input, .. }) = &app.file_modal {
@@ -9613,6 +9770,422 @@ mod tests {
         assert!(app.graph.node(write).is_some());
         app.shutdown();
     }
+    fn wait_for_project_event(app: &mut TanovaApp, ready: impl Fn(&TanovaApp) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.pump();
+            if ready(app) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{:?}", app.last_script_error);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn browsed_relative_sequence_renders_after_moving_project_folder() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let root =
+            std::env::temp_dir().join(format!("tanova-moved-project-{}", std::process::id()));
+        let original = root.join("original");
+        let moved = root.join("moved");
+        let script = original.join("project.tnv");
+        let plate = original.join("plates/shot.0001.exr");
+        let format = tanova_render::Format::new("test", 2, 2, 1.0);
+        let mut raster = tanova_render::Raster2D::for_format(format);
+        use tanova_render::Channel;
+        let pixels = [0.25, 0.5, 0.75, 1.0];
+        for (channel, value) in [
+            Channel::RgbaRed,
+            Channel::RgbaGreen,
+            Channel::RgbaBlue,
+            Channel::RgbaAlpha,
+        ]
+        .into_iter()
+        .zip(pixels)
+        {
+            raster
+                .set_pixel(channel, 0, 0, value, None)
+                .expect("set pixel");
+        }
+        tanova_io::write_exr_to_path(&plate, &raster, "rgba").expect("write plate");
+        std::fs::write(
+            &script,
+            "Read {\n name Plate\n}\nViewer {\n name Viewer1\n}\n",
+        )
+        .expect("write project");
+        app.execute_open_path(script.clone()).expect("open project");
+        let read = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "Read")
+            .expect("Read")
+            .id;
+        let viewer = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "Viewer")
+            .expect("Viewer")
+            .id;
+        app.handle_confirm_read_exr(read, plate, true);
+        let relative = KnobValue::Text("plates/shot.%04d.exr".into());
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(read).and_then(|node| node.knobs.get("file")) == Some(&relative)
+        });
+        app.open_exr_browse_modal(tanova_ui::FileBrowseRequest {
+            node_id: read,
+            node_kind: "Read".into(),
+            current_path: "plates/shot.%04d.exr".into(),
+        });
+        assert!(matches!(
+            app.file_modal.take(),
+            Some(FileModalState::BrowseReadExr { directory, file_input, .. })
+                if directory == original.join("plates") && file_input == "shot.%04d.exr"
+        ));
+
+        app.execute_save_to_path(script, None);
+        wait_for_project_event(&mut app, |app| !app.save_in_flight);
+        assert!(!app.is_dirty);
+        assert!(app.last_script_error.is_none());
+        std::fs::rename(&original, &moved).expect("move project folder");
+        let old_epoch = app.epoch;
+        app.execute_open_path(moved.join("project.tnv"))
+            .expect("open moved project");
+        wait_for_project_event(&mut app, |app| {
+            app.last_frame.as_ref().is_some_and(|frame| {
+                frame.epoch > old_epoch
+                    && frame.node == Some(viewer)
+                    && frame
+                        .packet
+                        .get::<tanova_render::Raster2D>()
+                        .is_some_and(|raster| {
+                            raster.format.width == 2 && raster.sample_rgba(0, 0) == pixels
+                        })
+            })
+        });
+        assert!(app.graph.node_errors.is_empty());
+        assert!(app.last_script_error.is_none());
+        std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
+    #[test]
+    fn recent_projects_persist_on_save_and_open_and_remove_missing_entries() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        assert!(app.recent_projects_path.is_none());
+        let root = std::env::temp_dir().join(format!("tanova-recent-app-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixtures");
+        let store = root.join("recent.txt");
+        let saved = root.join("saved.tnv");
+        let opened = root.join("opened.tnv");
+        app.recent_projects_path = Some(store.clone());
+        app.execute_save_to_path(saved.clone(), None);
+        wait_for_project_event(&mut app, |app| !app.save_in_flight);
+        assert_eq!(
+            tanova_io::RecentProjects::load_from_file(&store).entries(),
+            std::slice::from_ref(&saved)
+        );
+
+        std::fs::copy(&saved, &opened).expect("copy project");
+        let saved_epoch = app.epoch;
+        app.execute_open_path(opened.clone()).expect("open project");
+        wait_for_project_event(&mut app, |app| app.epoch > saved_epoch);
+        app.record_recent_project(&root.join("autosave.tnv"));
+        let expected = [opened.clone(), saved.clone()];
+        assert_eq!(app.recent_projects.entries(), &expected);
+        assert_eq!(
+            tanova_io::RecentProjects::load_from_file(&store).entries(),
+            &expected
+        );
+        let source = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "Constant")
+            .expect("Constant");
+        let previous = source
+            .knobs
+            .get("format_width")
+            .expect("format width")
+            .clone();
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: source.id,
+            knob: "format_width".into(),
+            value: KnobValue::Int(64),
+            previous,
+        })]);
+        wait_for_project_event(&mut app, |app| app.is_dirty);
+        app.request_open_recent(saved.clone());
+        assert_eq!(
+            app.pending_unsaved,
+            Some(PendingUnsavedAction::OpenRecent(saved.clone()))
+        );
+        assert_eq!(app.script_path.as_ref(), Some(&opened));
+
+        let follow_up = app.pending_unsaved.take();
+        app.execute_save_to_path(saved.join("cannot-write.tnv"), follow_up);
+        wait_for_project_event(&mut app, |app| !app.save_in_flight);
+        assert!(app.last_script_error.is_some());
+        assert!(app.pending_post_save.is_none());
+        assert!(app.is_dirty);
+        assert_eq!(app.script_path.as_ref(), Some(&opened));
+
+        std::fs::remove_file(&opened).expect("delete project");
+        app.request_open_recent(opened.clone());
+        assert_eq!(
+            app.last_script_error,
+            Some(format!("Recent project not found: {}", opened.display()))
+        );
+        assert_eq!(app.recent_projects.entries(), std::slice::from_ref(&saved));
+        assert_eq!(
+            tanova_io::RecentProjects::load_from_file(&store).entries(),
+            &[saved]
+        );
+        std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
+    #[test]
+    fn bridge_clipboard_paste_replaces_stale_eframe_paste_event_with_fresh_clipboard() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        app.open_file_modal();
+        app.test_clipboard = Some("fresh_text".into());
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            events: vec![
+                egui::Event::Paste("old_text".into()),
+                egui::Event::Paste("duplicate".into()),
+            ],
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        assert!(
+            matches!(input.events.as_slice(), [egui::Event::Paste(text)] if text == "fresh_text")
+        );
+    }
+
+    fn file_browser_pass(
+        ctx: &egui::Context,
+        app: &mut TanovaApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(app, ctx, &mut input);
+        ctx.run_pass(input, |ctx| app.draw_file_modal(ctx))
+    }
+
+    fn file_browser_control_position(
+        ctx: &egui::Context,
+        app: &mut TanovaApp,
+        label: &str,
+    ) -> Pos2 {
+        fn find_text(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find_text(shape, label)),
+                _ => None,
+            }
+        }
+        file_browser_pass(ctx, app, vec![]).drop_without_applying_deltas();
+        let output = file_browser_pass(ctx, app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| find_text(&shape.shape, label));
+        output.drop_without_applying_deltas();
+        pos.expect(label)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn browse_write_exr_plain_ctrl_v_pastes_fresh_text_once_in_each_focused_field() {
+        assert!(!desktop_options().clipboard_shortcuts);
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let ctx = egui::Context::default();
+        let ctrl_v = |shift, released: bool| egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: Some(egui::Key::V),
+            pressed: !released,
+            repeat: false,
+            modifiers: egui::Modifiers { shift, ..ctrl() },
+        };
+        let assert_fields = |app: &TanovaApp, filename: &str, folder: &str| {
+            assert!(
+                matches!(
+                    &app.file_modal,
+                    Some(FileModalState::BrowseWriteExr { file_input, new_folder_name, .. })
+                        if file_input == filename && new_folder_name == folder
+                ),
+                "{:?}",
+                app.file_modal
+            );
+        };
+
+        app.open_exr_browse_modal(tanova_ui::FileBrowseRequest {
+            node_id: NodeId(4),
+            node_kind: "Write".into(),
+            current_path: "render.%04d.exr".into(),
+        });
+        app.test_clipboard = Some("plate.exr".into());
+        file_browser_pass(&ctx, &mut app, vec![]).drop_without_applying_deltas();
+        // With native translation enabled, an empty clipboard read left only the key release.
+        file_browser_pass(&ctx, &mut app, vec![ctrl_v(false, true)]).drop_without_applying_deltas();
+        assert_fields(&app, "render.exr", "");
+        // Linux now forwards the original key press, so no backend Paste is required.
+        file_browser_pass(&ctx, &mut app, vec![ctrl_v(false, false)])
+            .drop_without_applying_deltas();
+        assert_fields(&app, "plate.exr", "");
+
+        let folder = file_browser_control_position(&ctx, &mut app, "New Folder:");
+        let pos = folder + egui::vec2(100.0, 0.0);
+        file_browser_pass(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)])
+            .drop_without_applying_deltas();
+        for pressed in [true, false] {
+            file_browser_pass(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+            .drop_without_applying_deltas();
+        }
+        app.test_clipboard = Some("renders".into());
+        // Also cover backends that deliver Paste alone instead of a Key press.
+        file_browser_pass(&ctx, &mut app, vec![egui::Event::Paste("stale".into())])
+            .drop_without_applying_deltas();
+        assert_fields(&app, "plate.exr", "renders");
+        app.test_clipboard = Some("-plain".into());
+        file_browser_pass(&ctx, &mut app, vec![ctrl_v(false, false)])
+            .drop_without_applying_deltas();
+        assert_fields(&app, "plate.exr", "renders-plain");
+        app.test_clipboard = Some("-shift".into());
+        file_browser_pass(&ctx, &mut app, vec![ctrl_v(true, false)]).drop_without_applying_deltas();
+        assert_fields(&app, "plate.exr", "renders-plain-shift");
+    }
+
+    #[test]
+    fn file_modal_path_bar_jumps_directly_to_typed_directory_and_save_as_creates_folder() {
+        fn click(ctx: &egui::Context, app: &mut TanovaApp, pos: Pos2) {
+            file_browser_pass(ctx, app, vec![egui::Event::PointerMoved(pos)])
+                .drop_without_applying_deltas();
+            for pressed in [true, false] {
+                file_browser_pass(
+                    ctx,
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                )
+                .drop_without_applying_deltas();
+            }
+        }
+        fn enter(ctx: &egui::Context, app: &mut TanovaApp) {
+            for pressed in [true, false] {
+                file_browser_pass(
+                    ctx,
+                    app,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: Some(egui::Key::Enter),
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                )
+                .drop_without_applying_deltas();
+            }
+        }
+
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let dir = std::env::temp_dir().join(format!("tanova-modal-folder-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create fixture");
+        let ctx = egui::Context::default();
+        app.open_file_modal();
+        app.file_browser_dir_input = dir.to_string_lossy().into_owned();
+        let go = file_browser_control_position(&ctx, &mut app, "Go");
+        click(&ctx, &mut app, go);
+        assert!(
+            matches!(&app.file_modal, Some(FileModalState::Open { directory, .. }) if directory == &dir)
+        );
+
+        app.request_save_as(&ctx, None);
+        let path_label = file_browser_control_position(&ctx, &mut app, "Path:");
+        click(&ctx, &mut app, path_label + egui::vec2(90.0, 0.0));
+        app.file_browser_dir_input = dir.join("New Project.tnv").to_string_lossy().into_owned();
+        enter(&ctx, &mut app);
+        assert!(
+            matches!(&app.file_modal, Some(FileModalState::SaveAs { directory, file_input, .. })
+            if directory == &dir && file_input == "New Project.tnv")
+        );
+
+        let folder_label = file_browser_control_position(&ctx, &mut app, "New Folder:");
+        click(&ctx, &mut app, folder_label + egui::vec2(100.0, 0.0));
+        file_browser_pass(&ctx, &mut app, vec![egui::Event::Text("new".into())])
+            .drop_without_applying_deltas();
+        assert_eq!(app.file_browser_new_folder, "new");
+        app.test_clipboard = Some("-project".into());
+        file_browser_pass(&ctx, &mut app, vec![egui::Event::Paste("stale".into())])
+            .drop_without_applying_deltas();
+        file_browser_pass(&ctx, &mut app, vec![]).drop_without_applying_deltas();
+        assert_eq!(app.file_browser_new_folder, "new-project");
+        let create = file_browser_control_position(&ctx, &mut app, "+ Create Folder");
+        click(&ctx, &mut app, create);
+        let created = dir.join("new-project");
+        assert!(created.is_dir());
+        assert_eq!(app.file_browser_dir_input, created.to_string_lossy());
+        assert!(app.file_browser_new_folder.is_empty());
+        assert!(
+            matches!(&app.file_modal, Some(FileModalState::SaveAs { directory, file_input, .. })
+            if directory == &created && file_input == "New Project.tnv")
+        );
+
+        let folder_label = file_browser_control_position(&ctx, &mut app, "New Folder:");
+        click(&ctx, &mut app, folder_label + egui::vec2(100.0, 0.0));
+        file_browser_pass(&ctx, &mut app, vec![egui::Event::Text("nested".into())])
+            .drop_without_applying_deltas();
+        enter(&ctx, &mut app);
+        assert!(
+            matches!(&app.file_modal, Some(FileModalState::SaveAs { directory, .. })
+            if directory == &created.join("nested"))
+        );
+        assert!(!created.join("New Project.tnv").exists());
+        std::fs::remove_dir_all(dir).expect("remove fixtures");
+    }
+
+    #[test]
+    fn error_banner_formats_actual_message_as_pure_ascii() {
+        let error = "Recent project not found: /tmp/scene-\u{00e9}\n\t\u{0007}.tnv";
+        let text = format!("Error: {}", truncate_error_ascii(error, 68));
+        assert!(text.starts_with("Error: Recent project not found"));
+        assert!(text.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
+        let truncated = truncate_error_ascii(&error.repeat(3), 68);
+        assert_eq!(truncated.len(), 68);
+        assert!(truncated.ends_with("..."));
+    }
+
     #[test]
     fn file_browser_show_all_toggle_renders_ascii_labels_for_extra_files() {
         let (_gpu_lock, gpu) = test_gpu();

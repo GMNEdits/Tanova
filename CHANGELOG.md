@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Milestone 32 — Studio File & Workspace UX.**
+
+### Added
+
+- **Project-Relative Media Paths (`tanova-io`, `tanova-kernel`, `tanova-nodes`, `tanova-cli`, `tanova-app`):**
+  - Pure-`std` lexical path helpers in `tanova-io/src/path.rs`: `normalize_lexical_path`, `resolve_project_path`, `try_make_project_relative` (with 2-parent-hop cap and cross-drive/root guard), and `format_portable_path`.
+  - `ProjectDir` on `EvalContext` (`tanova-kernel`) with `OpHash` differentiation when `Some`, `KernelMessage::SetProjectDir` cache invalidation, and automatic directory sync on `NewScript`, `Open`, `SaveScript`, and `Restore Session`.
+  - Additive `ContextFrameExporter` and `ContextFramePathResolver` callbacks (with legacy fallback) so `Write` exports and `skip_existing` resume resolve relative paths in `ActiveWriteJob`.
+  - Project-relative path resolution in `ReadNode`, `Write` (`resolve_write_output_path_in_context` / `export_packet_with_write_knobs_in_context`), and `tanova-cli --script`, plus the `"Store relative to project"` toggle in the EXR browser (opening relative knobs directly in their resolved directory).
+- **Recent Projects (`tanova-io/src/recent.rs`, `tanova-app`):**
+  - Atomic pure-`std` `RecentProjects` store (`MAX_RECENT_PROJECTS = 10`, same-directory temp file + `sync_all` + `rename`, `default_recent_projects_path`, isolated to `None` in `--check-headless` and unit tests).
+  - `File -> Open Recent` submenu with full-path hover tooltips, `Clear Recent`, automatic self-healing removal of missing files with an error notice, and `PendingUnsavedAction::OpenRecent` unsaved-changes guard (never recording `autosave.tnv`).
+- **File Browser Navigation & Filtering (`tanova-app`):**
+  - `"Show all files"` checkbox in the file browser displaying non-project/EXR files with pure-ASCII `[FILE]` prefixes.
+  - Editable `Path:` address bar with `Go`/`Enter` navigation (`~` expansion, relative resolution, file/parent jumping), one-click quick-jump buttons (`[Home]`, `[/tmp]`, `[Project]`), and `+ Create Folder` directly inside `Save As`.
+- **Smart Duplicate & Paste Placement (`tanova-ui/src/canvas.rs`, `tanova-app`):**
+  - Collision-aware `compute_smart_paste_offset` (ignoring `BackdropNode` obstacles) placing repeated `Ctrl+D` duplicates side-by-side without overlaps and centering `Ctrl+V` pastes at the canvas cursor when hovering over empty space.
+
+### Fixed
+
+- **Linux Plain `Ctrl+V` Clipboard Paste (`tanova-app/src/main.rs`):** Disabled `eframe`'s native Linux clipboard shortcut translation (which silently swallowed plain `Ctrl+V` when `egui-winit`'s `clipboard` feature was disabled and its app-local buffer was empty) and handled fresh OS clipboard paste via `arboard` in `raw_input_hook`, fixing plain `Ctrl+V` across `Path:`, `New Folder:`, `File:`, and Properties inputs without double-pasting or breaking canvas `Ctrl+C`/`Ctrl+V`.
+- **Disappearing `New Folder:` Text & Modal `Enter` Scoping (`tanova-app/src/main.rs`):** Persisted `file_browser_new_folder` across frames in `Save As` (replacing a per-frame temporary `String::new()`) and scoped `Enter` strictly to the active input (`Path:` navigates, `New Folder:` creates folder, `File:` confirms).
+- **Readable Inline Error Banner (`tanova-app/src/main.rs`):** Replaced the generic `"Script error"` dock label with the actual sanitized pure-ASCII error message (full text on hover) and a clickable `[x]` dismiss button.
+
+### Known issues and limitations
+
+- Unsaved (`Untitled.tnv`) projects keep absolute media paths until saved; media located more than 2 parent directories above the `.tnv` file (or on a different Windows drive letter) intentionally remains absolute.
+- Using `Save As` to move a `.tnv` into a different directory updates `ProjectDir` for subsequent evaluation, but does not automatically rewrite existing relative path strings already stored inside `Read`/`Write` knobs.
+- Smart duplicate/paste avoids overlapping non-`BackdropNode` cards, but does not automatically resize an enclosing `BackdropNode` to fit newly duplicated nodes inside it.
+- Popup modals (`File Browser`, `Unsaved Changes`, `Crash Recovery`, `Render Dialog`, `Tab` search) still use stock `egui::Window` styling (scheduled for the upcoming Modal UI Polish pass).
+
 ## [0.7.0] - 2026-11-29
 
 **Phase 9 — Masking, Keying & Error UX (Milestone 28).**

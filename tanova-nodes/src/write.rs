@@ -99,33 +99,65 @@ pub fn export_packet_with_write_knobs(
     knobs: &KnobTable,
     frame: f64,
 ) -> Result<PathBuf, NodeError> {
+    export_packet_to_path(packet, knobs, resolve_write_output_path(knobs, frame))
+}
+
+/// Exports a single frame with media paths relative to the active project.
+pub fn export_packet_with_write_knobs_in_context(
+    packet: &Packet,
+    knobs: &KnobTable,
+    ctx: &EvalContext,
+    frame: f64,
+) -> Result<PathBuf, NodeError> {
+    export_packet_to_path(
+        packet,
+        knobs,
+        resolve_write_output_path_in_context(knobs, ctx, frame),
+    )
+}
+
+fn export_packet_to_path(
+    packet: &Packet,
+    knobs: &KnobTable,
+    resolved_path: PathBuf,
+) -> Result<PathBuf, NodeError> {
     let raster = packet
         .get::<Raster2D>()
         .ok_or_else(|| NodeError::ExecutionFailed("Write input has no Raster2D image".into()))?;
-
-    let file = text_knob(knobs, "file", DEFAULT_FILE);
-    if file.is_empty() {
+    if resolved_path.as_os_str().is_empty() {
         return Err(NodeError::ExecutionFailed(
             "Write `file` knob is empty".into(),
         ));
     }
     let channels = text_knob(knobs, "channels", DEFAULT_CHANNELS);
-
-    let resolved_path = resolve_write_output_path(knobs, frame);
     write_exr_to_path(&resolved_path, raster, &channels)?;
     Ok(resolved_path)
 }
 
 /// Resolves the same output path used by the encoder, including plain filenames.
 pub fn resolve_write_output_path(knobs: &KnobTable, frame: f64) -> PathBuf {
+    resolve_write_path_from_str(&text_knob(knobs, "file", DEFAULT_FILE), frame)
+}
+
+/// Resolves the encoder's output path relative to the active project.
+pub fn resolve_write_output_path_in_context(
+    knobs: &KnobTable,
+    ctx: &EvalContext,
+    frame: f64,
+) -> PathBuf {
     let file = text_knob(knobs, "file", DEFAULT_FILE);
+    let pattern = tanova_io::resolve_project_path(&file, ctx.project_dir());
+    resolve_write_path_from_str(&pattern.to_string_lossy(), frame)
+}
+
+fn resolve_write_path_from_str(file: &str, frame: f64) -> PathBuf {
     if file.is_empty() {
         return PathBuf::new();
     }
-    let expanded = resolve_sequence_path(&file, frame);
+    let expanded = resolve_sequence_path(file, frame);
     if expanded != file {
         let path = PathBuf::from(expanded);
-        let extension = Path::new(&file)
+        let extension = Path::new(file)
             .extension()
             .and_then(|extension| extension.to_str());
         if extension.is_none_or(|extension| resolve_sequence_path(extension, frame) != extension) {
@@ -136,7 +168,7 @@ pub fn resolve_write_output_path(knobs: &KnobTable, frame: f64) -> PathBuf {
         return path;
     }
 
-    let path = Path::new(&file);
+    let path = Path::new(file);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ext = path
@@ -212,6 +244,43 @@ mod tests {
             assert_eq!(exported, resolved);
             assert!(exported.is_file());
         }
+        std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
+    #[test]
+    fn context_resolver_and_exporter_share_project_relative_destination() {
+        let root =
+            std::env::temp_dir().join(format!("tanova-write-project-{}", std::process::id()));
+        let mut ctx = EvalContext::new();
+        ctx.insert(tanova_kernel::ProjectDir(root.clone()));
+        let mut knobs = default_knobs();
+        knobs.insert("file", KnobValue::Text("renders/out.exr".into()));
+        let mut packet = Packet::new();
+        packet.insert(Raster2D::for_format(tanova_render::Format::new(
+            "test", 2, 2, 1.0,
+        )));
+
+        let expected = root.join("renders/out.0001.exr");
+        assert_eq!(
+            resolve_write_output_path_in_context(&knobs, &ctx, 1.0),
+            expected
+        );
+        let written = export_packet_with_write_knobs_in_context(&packet, &knobs, &ctx, 1.0)
+            .expect("write project EXR");
+        assert_eq!(written, expected);
+        assert!(written.is_file());
+        assert_eq!(
+            resolve_write_output_path(&knobs, 1.0),
+            Path::new("renders/out.0001.exr")
+        );
+
+        knobs.insert("file", KnobValue::Text(String::new()));
+        assert!(
+            resolve_write_output_path_in_context(&knobs, &ctx, 1.0)
+                .as_os_str()
+                .is_empty()
+        );
+        assert!(export_packet_with_write_knobs_in_context(&packet, &knobs, &ctx, 1.0).is_err());
         std::fs::remove_dir_all(root).expect("remove fixtures");
     }
 

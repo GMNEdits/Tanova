@@ -126,9 +126,9 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*\`Write\` Sequence Resume / Checkpoint (Milestone 31, commit `d8ff939`):\*\* Resume an interrupted sequence by skipping existing nonempty frames.
 
-\- \[ \] \*\*File Browser \& Workspace UX:\*\* Add an \*\*"All files"\*\* toggle (beyond \`.tnv\`/\`.nk\`/\`.exr\`) and a \*\*Recent Projects\*\* list.
+\- \[x\] \*\*File Browser \& Workspace UX:\*\* Add an \*\*"All files"\*\* toggle (beyond \`.tnv\`/\`.nk\`/\`.exr\`) and a \*\*Recent Projects\*\* list.
 
-\- \[ \] \*\*Smart Duplicate / Paste Placement:\*\* Place duplicated or pasted nodes near the cursor (or with a configurable offset) instead of the hardcoded \`(40, 40)\` cascade offset.
+\- \[x\] \*\*Smart Duplicate / Paste Placement:\*\* Place duplicated or pasted nodes near the cursor (or with a configurable offset) instead of the hardcoded \`(40, 40)\` cascade offset.
 
 \- \[ \] \*\*Upstream (Mid-Graph) Node Cache Tuning:\*\* Strengthen existing Blake3 \`OpHash\` mid-graph caching (currently entry-count bounded at \`64\`) with byte-aware eviction and verify unchanged upstream nodes (\`Roto\`, \`Defocus\`, \`Read\`) are reused reliably when tweaking downstream nodes (and without nuking reusable static upstream nodes needlessly during \`Write\`).
 
@@ -140,7 +140,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*Node Error Badges \& Missing-Media UX (Milestone 28):\*\* Clear red error highlight + hover reason on broken nodes (missing file, bad LUT, degenerate warp, plugin error) instead of silent black frames.
 
-\- \[ \] \*\*Project-Relative Media Paths:\*\* Support paths relative to the \`.tnv\` file alongside absolute paths so moving a project folder doesn't break \`Read\` nodes.
+\- \[x\] \*\*Project-Relative Media Paths:\*\* Support paths relative to the \`.tnv\` file alongside absolute paths so moving a project folder doesn't break \`Read\` nodes.
 
 \### Bucket B — Shared Viewer Tools, Masking \& Keying
 

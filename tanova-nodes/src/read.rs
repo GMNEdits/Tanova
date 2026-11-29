@@ -79,7 +79,7 @@ impl NodeTrait for ReadNode {
     fn evaluate(&self, ctx: &EvalContext, _inputs: &[Packet]) -> Result<Packet, NodeError> {
         let knobs = ctx.knobs().unwrap_or(&self.knobs);
         let file = text_knob(knobs, "file", DEFAULT_FILE);
-        if file.is_empty() {
+        if file.trim().is_empty() {
             return Err(NodeError::Other("No file selected".to_string()));
         }
 
@@ -92,7 +92,8 @@ impl NodeTrait for ReadNode {
         };
         let missing = text_knob(knobs, "missing_frames", DEFAULT_MISSING_FRAMES);
         let time = ctx.time().unwrap_or(first as f64);
-        let path = resolve_frame_path(&file, time, first, last, &missing);
+        let pattern = tanova_io::resolve_project_path(&file, ctx.project_dir());
+        let path = resolve_frame_path(&pattern.to_string_lossy(), time, first, last, &missing);
         let governor = ctx.governor().cloned();
         let scale = ctx.proxy_scale();
         let read_frame = |raster: &Raster2D| {
@@ -287,6 +288,28 @@ mod tests {
 
     fn solid_raster(color: [f32; 4]) -> Raster2D {
         uniform_raster(Format::new("test", 1, 1, 1.0), color)
+    }
+
+    #[test]
+    fn relative_sequence_reads_exact_and_nearest_frames_from_project_dir() {
+        let dir = temp_dir("project-relative");
+        let plates = dir.join("plates");
+        std::fs::create_dir(&plates).expect("create plates");
+        write_rgba_file(plates.join("shot.0003.exr"), 2, 2, |_, _| {
+            (0.25_f32, 0.5_f32, 0.75_f32, 1.0_f32)
+        })
+        .expect("write fixture");
+
+        for (time, missing) in [(3.0, "error"), (4.0, "nearest")] {
+            let mut ctx = context(read_knobs("plates/shot.%04d.exr", 1, 5, missing), time);
+            ctx.insert(tanova_kernel::ProjectDir(dir.clone()));
+            let packet = ReadNode::new()
+                .evaluate(&ctx, &[])
+                .expect("read project EXR");
+            let raster = packet.get::<Raster2D>().expect("raster");
+            assert_eq!(raster.sample_rgba(0, 0), [0.25, 0.5, 0.75, 1.0]);
+        }
+        std::fs::remove_dir_all(dir).expect("remove fixtures");
     }
 
     #[test]

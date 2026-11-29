@@ -68,7 +68,8 @@ pub use unpremult::UnpremultNode;
 pub use viewer::ViewerNode;
 pub use write::{
     WriteNode, default_knobs as write_default_knobs, export_packet_with_write_knobs,
-    resolve_write_output_path,
+    export_packet_with_write_knobs_in_context, resolve_write_output_path,
+    resolve_write_output_path_in_context,
 };
 
 /// Forces this crate, and therefore its `inventory` constructors, to be linked.

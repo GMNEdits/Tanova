@@ -90,7 +90,12 @@ fn run() -> Result<(), CliError> {
         .script
         .ok_or("missing --script <path.nk> (or use --check-headless)")?;
     let script = std::fs::read_to_string(&script_path)?;
-    let (raster, _parsed, target) = render_script(&script, args.frame, args.node.as_deref())?;
+    let (raster, _parsed, target) = render_script(
+        &script,
+        args.frame,
+        args.node.as_deref(),
+        script_path.parent().filter(|p| !p.as_os_str().is_empty()),
+    )?;
 
     println!(
         "rendered node #{} ({}x{}) at frame {}",
@@ -186,6 +191,7 @@ fn render_script(
     script: &str,
     frame: f64,
     node: Option<&str>,
+    project_dir: Option<&Path>,
 ) -> Result<(Raster2D, ParsedScript, NodeId), CliError> {
     let mut dag = Dag::new();
     let parsed = load_nk_into_dag(script, &mut dag)?;
@@ -194,6 +200,9 @@ fn render_script(
     let mut ctx = EvalContext::new();
     ctx.insert(Time(frame));
     ctx.insert(View("main".to_string()));
+    if let Some(dir) = project_dir {
+        ctx.insert(tanova_kernel::ProjectDir(dir.to_path_buf()));
+    }
 
     let governor = MemoryGovernor::new(512 * 1024 * 1024);
     let epoch = RenderEpoch::new();
@@ -238,7 +247,7 @@ fn write_ppm(path: &Path, raster: &Raster2D) -> Result<(), CliError> {
 
 fn run_headless_check() -> Result<(), CliError> {
     println!("check-headless: parsing the embedded multi-node script");
-    let (raster, parsed, target) = render_script(CHECK_SCRIPT, 1.0, None)?;
+    let (raster, parsed, target) = render_script(CHECK_SCRIPT, 1.0, None, None)?;
 
     let merge = parsed
         .names
