@@ -122,9 +122,9 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \### Bucket A — Export, Caching, Architecture \& Reliability UX
 
-\- \[ \] \*\*\`Write\` Render Progress Dialog \& Interruptible Export:\*\* Refactor \`Write\` (currently blocks the kernel loop synchronously in \`bus.rs\`, making cancel impossible) to be interruptible per frame, adding a Render Dialog with frame range (\`start..end\`, step), live frame counter, elapsed/ETA, instant \*\*Cancel\*\*, auto-create output folders, free-disk-space error checks, and atomic \`.tmp\`-then-rename per frame.
+\- \[x\] \*\*\`Write\` Render Progress Dialog \& Interruptible Export (Milestone 31, commit `d8ff939`):\*\* Configure the range, step, and proxy scale, monitor elapsed time and ETA, and cancel an export. Output directories are created automatically, free space is checked when available, and each EXR frame is written atomically.
 
-\- \[ \] \*\*\`Write\` Sequence Resume / Checkpoint:\*\* Allow interrupted batch renders to skip already-completed frames and resume cleanly instead of restarting from frame 1.
+\- \[x\] \*\*\`Write\` Sequence Resume / Checkpoint (Milestone 31, commit `d8ff939`):\*\* Resume an interrupted sequence by skipping existing nonempty frames.
 
 \- \[ \] \*\*File Browser \& Workspace UX:\*\* Add an \*\*"All files"\*\* toggle (beyond \`.tnv\`/\`.nk\`/\`.exr\`) and a \*\*Recent Projects\*\* list.
 

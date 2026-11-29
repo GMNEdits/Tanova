@@ -76,6 +76,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PropertiesPanel fix:** `Roto` `opacity` renders as a `140px` `0.0..=1.0` slider; `feather` renders as a `0.0..=64.0` DragValue; the Shape Controls bar (`[Close/Open Shape]`, `[+Key/Del Shape Key]`, `[Clear Shape]`) is visible below the knob grid.
 - **Canvas hint fix:** bottom-left shortcut pill now includes `O` (`Keys: R W C G B T M O . Z | ...`).
 
+**Milestone 31 — Write Render Progress Dialog, Interruptible Export & Atomic EXR Resume.**
+
+### Added
+
+- **Interruptible Write export.** The kernel advances `ActiveWriteJob` one frame per tick and services control messages between frames. `StartWriteRender` and `CancelWriteRender` drive `WriteStarted`, `WriteProgress`, `WriteCancelled`, and `WriteFailed`. A shared `AtomicBool` and `RenderEpoch` allow cancellation during a DAG pull.
+- **Nuke-style Render Progress Dialog.** The centered modal in `tanova-ui/src/render_dialog.rs` has Configure, Rendering, and Finished phases. It offers `[Write Range]`, `[Timeline]`, and `[Current]` presets, 1:1, 1:2, and 1:4 export, live progress, an ETA based on an exponential moving average of newly rendered frames, `Esc` cancellation, and `[Resume Remaining]`.
+- **Sequence resume and disk-space preflight.** `resolve_write_output_path` and `FramePathResolver` share the output naming rules so `skip_existing` can skip nonempty frames before evaluating the graph. Unix free-space checks use `df -kP` when available.
+
+### Fixed
+
+- **EXR output integrity.** Each frame is encoded to a same-directory temporary file and atomically renamed into place. A failed encode or rename preserves the previous destination. Sequence patterns support `%d`, `%0Nd`, and arbitrary runs of `#`. Plain filenames use the same frame rounding as sequence patterns.
+- **Viewer state during export.** The isolated export context preserves interactive `Time`, `ProxyScale`, and `RenderForExport` state on completion, cancellation, failure, and shutdown.
+- **CI and dependency checks.** GitHub Actions runs on `v*-testing` branches and retains the Vulkan and Mesa headless dependencies and split `cargo-deny` matrix. The `deny.toml` allowlist satisfies all locked workspace dependency license expressions, including the bundled fonts.
+
+### Known issues and limitations
+
+- Cancellation cooperates with DAG evaluation. An EXR encode already underway finishes its atomic write before the job exits.
+- Resume treats any nonempty destination file as complete. File contents and matching render settings are unverified.
+- Free-space preflight is best effort. Filesystems can fill between the check and the write.
+
 ## [0.6.5] - 2026-11-26
 
 
