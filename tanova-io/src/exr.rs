@@ -5,8 +5,10 @@
 //! in this module indexes a channel or a pixel without a bounds check, and
 //! every failure is reported as a [`NodeError`] so the kernel can keep running.
 
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use exr::prelude::{
     AnyChannel, AnyChannels, Encoding, FlatSamples, Image, ImageAttributes, IntegerBounds, Layer,
@@ -34,6 +36,100 @@ pub fn load_exr(path: &str, governor: Option<&MemoryGovernor>) -> Result<Raster2
     raster_from_image(image, governor)
 }
 
+static NEXT_WRITE_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// Returns available bytes when the platform's disk-space tool reports them.
+pub fn check_free_disk_space(target_path: &Path, min_bytes: u64) -> Result<Option<u64>, NodeError> {
+    #[cfg(unix)]
+    {
+        let Some(dir) = target_path.ancestors().find_map(|path| {
+            let path = if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            };
+            path.is_dir().then_some(path)
+        }) else {
+            return Ok(None);
+        };
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let Ok(output) = std::process::Command::new("df")
+            .env("LC_ALL", "C")
+            .arg("-kP")
+            .arg(&dir)
+            .output()
+        else {
+            return Ok(None);
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(available) = stdout
+            .lines()
+            .nth(1)
+            .and_then(|line| {
+                let mut fields = line.split_whitespace();
+                fields.nth(3)?.parse::<u64>().ok()
+            })
+            .and_then(|kib| kib.checked_mul(1024))
+        else {
+            return Ok(None);
+        };
+        if available < min_bytes {
+            return Err(NodeError::ExecutionFailed(format!(
+                "Insufficient disk space on {}: {available} bytes available, {min_bytes} needed",
+                dir.display()
+            )));
+        }
+        Ok(Some(available))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target_path, min_bytes);
+        Ok(None)
+    }
+}
+
+fn write_io_error(path: &Path, action: &str, error: io::Error) -> NodeError {
+    let detail = if error.kind() == io::ErrorKind::StorageFull
+        || (cfg!(unix) && error.raw_os_error() == Some(28))
+    {
+        "Disk full: "
+    } else {
+        ""
+    };
+    NodeError::ExecutionFailed(format!("{action} {}: {detail}{error}", path.display()))
+}
+
+fn write_atomically(
+    path: &Path,
+    encode: impl FnOnce(&mut BufWriter<std::fs::File>) -> Result<(), NodeError>,
+) -> Result<(), NodeError> {
+    let serial = NEXT_WRITE_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".tanova_tmp_{}_{serial}.tmp", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| write_io_error(path, "Create EXR temporary file for", error))?;
+    let mut writer = BufWriter::new(file);
+    let result = encode(&mut writer).and_then(|()| {
+        writer
+            .flush()
+            .and_then(|()| writer.get_ref().sync_all())
+            .map_err(|error| write_io_error(path, "Flush EXR", error))
+    });
+    drop(writer);
+    let result = result.and_then(|()| {
+        std::fs::rename(&temp, path).map_err(|error| write_io_error(path, "Replace EXR", error))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Writes a [`Raster2D`] to an OpenEXR file at `path`.
 ///
 /// The raster uses Bottom-Left origin (`+Y` up); OpenEXR scanlines run
@@ -48,18 +144,18 @@ pub fn write_exr_to_path(
     // Create parent directories.
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                NodeError::ExecutionFailed(format!(
-                    "failed to create directory `{}`: {e}",
-                    parent.display()
-                ))
-            })?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| write_io_error(parent, "Create output directory", error))?;
         }
     }
 
     let bounds = raster.format.to_bbox();
     let width = bounds.width().max(1) as usize;
     let height = bounds.height().max(1) as usize;
+
+    // Compression makes the final size uncertain. Use a modest floor before
+    // allocating the frame, then report any actual storage errors from I/O.
+    check_free_disk_space(path, 1024 * 1024)?;
 
     // Build f32 pixel data for each channel, inverting Y from Bottom-Left
     // (Tanova) to Top-Left (OpenEXR).
@@ -151,12 +247,17 @@ pub fn write_exr_to_path(
     );
 
     let image = Image::new(image_attributes, layer);
-    (&image)
-        .write()
-        .to_file(path)
-        .map_err(|e| NodeError::ExecutionFailed(e.to_string()))?;
-
-    Ok(())
+    write_atomically(path, |writer| {
+        (&image)
+            .write()
+            .to_buffered(writer)
+            .map_err(|error| match error {
+                exr::error::Error::Io(error) => write_io_error(path, "Encode EXR", error),
+                error => {
+                    NodeError::ExecutionFailed(format!("Encode EXR {}: {error}", path.display()))
+                }
+            })
+    })
 }
 
 fn raster_from_image(
@@ -349,6 +450,45 @@ mod tests {
     fn temp_exr(tag: &str) -> PathBuf {
         let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("tanova-exr-{}-{tag}-{id}.exr", std::process::id()))
+    }
+
+    #[test]
+    fn atomic_exr_creates_parents_and_preserves_destination_on_failure() {
+        let root = temp_exr("atomic");
+        let parent = root.join("nested");
+        let path = parent.join("plate.exr");
+        let raster = Raster2D::new(
+            Format::new("test", 2, 2, 1.0),
+            BBox::new(0, 0, 2, 2),
+            EdgeMode::BlackOutside,
+        );
+        write_exr_to_path(&path, &raster, "rgba").expect("atomic EXR");
+        let original = std::fs::read(&path).expect("written EXR");
+        assert!(!original.is_empty());
+        let error = write_atomically(&path, |writer| {
+            writer
+                .write_all(b"partial")
+                .expect("partial temporary data");
+            Err(write_io_error(
+                &path,
+                "Encode EXR",
+                io::Error::from(io::ErrorKind::StorageFull),
+            ))
+        })
+        .expect_err("injected failure");
+        assert!(error.to_string().contains("Disk full"));
+        assert_eq!(std::fs::read(&path).expect("original EXR"), original);
+
+        let blocked = parent.join("blocked.exr");
+        std::fs::create_dir(&blocked).expect("block rename");
+        write_exr_to_path(&blocked, &raster, "rgba").expect_err("rename to directory fails");
+        assert!(blocked.is_dir());
+        let files: Vec<_> = std::fs::read_dir(&parent)
+            .expect("output directory")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        std::fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[test]

@@ -111,35 +111,41 @@ pub fn export_packet_with_write_knobs(
     }
     let channels = text_knob(knobs, "channels", DEFAULT_CHANNELS);
 
-    let resolved_path = if file.contains('%') || file.contains('#') {
-        // Nuke-style sequence token: resolve via the standard resolver.
-        let resolved_str = resolve_sequence_path(&file, frame);
-        let mut resolved_path = PathBuf::from(resolved_str);
-        if resolved_path.extension().is_none() {
-            resolved_path.set_extension("exr");
-        }
-        resolved_path
-    } else {
-        // Plain filename: auto-number each frame as {base_stem}.{:04}.{ext}.
-        let path = Path::new(&file);
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let stem = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("exr");
-
-        // Strip trailing frame suffix (dot+digits or underscore+digits) from
-        // the stem so the user can select an existing frame and still get
-        // clean auto-numbering.
-        let base_stem = strip_trailing_frame_suffix(&stem);
-
-        parent.join(format!("{base_stem}.{:04}.{ext}", frame as i32))
-    };
-
+    let resolved_path = resolve_write_output_path(knobs, frame);
     write_exr_to_path(&resolved_path, raster, &channels)?;
     Ok(resolved_path)
+}
+
+/// Resolves the same output path used by the encoder, including plain filenames.
+pub fn resolve_write_output_path(knobs: &KnobTable, frame: f64) -> PathBuf {
+    let file = text_knob(knobs, "file", DEFAULT_FILE);
+    if file.is_empty() {
+        return PathBuf::new();
+    }
+    let expanded = resolve_sequence_path(&file, frame);
+    if expanded != file {
+        let path = PathBuf::from(expanded);
+        let extension = Path::new(&file)
+            .extension()
+            .and_then(|extension| extension.to_str());
+        if extension.is_none_or(|extension| resolve_sequence_path(extension, frame) != extension) {
+            let mut path = path.into_os_string();
+            path.push(".exr");
+            return PathBuf::from(path);
+        }
+        return path;
+    }
+
+    let path = Path::new(&file);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("exr");
+    let base_stem = strip_trailing_frame_suffix(&stem);
+    let frame = frame.round() as i64;
+    parent.join(format!("{base_stem}.{frame:04}.{ext}"))
 }
 
 /// Strips a trailing frame suffix from a stem: either `.<digits>` or
@@ -178,6 +184,36 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_output_path_matches_export_for_patterns_and_rounding() {
+        let root = std::env::temp_dir().join(format!("tanova-write-path-{}", std::process::id()));
+        let mut packet = Packet::new();
+        packet.insert(Raster2D::for_format(tanova_render::Format::new(
+            "test", 2, 2, 1.0,
+        )));
+        for (pattern, expected) in [
+            ("shot.%02d.exr", "shot.13.exr"),
+            ("shot.%05d", "shot.00013.exr"),
+            ("shot.#####.exr", "shot.00013.exr"),
+            ("shot.%d.exr", "shot.13.exr"),
+            ("shot.0042.exr", "shot.0013.exr"),
+            ("shot_0042.exr", "shot.0013.exr"),
+            ("shot.%literal.exr", "shot.%literal.0013.exr"),
+        ] {
+            let mut knobs = default_knobs();
+            knobs.insert(
+                "file",
+                KnobValue::Text(root.join(pattern).to_string_lossy().into_owned()),
+            );
+            let resolved = resolve_write_output_path(&knobs, 12.8);
+            assert_eq!(resolved, root.join(expected));
+            let exported = export_packet_with_write_knobs(&packet, &knobs, 12.8).expect("EXR");
+            assert_eq!(exported, resolved);
+            assert!(exported.is_file());
+        }
+        std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
 
     #[test]
     fn default_write_knobs() {

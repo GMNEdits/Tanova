@@ -125,6 +125,7 @@ pub struct PropertiesPanel {
     /// A `Write` node waiting to render its sequence to disk, set when the
     /// artist clicks `[Render Sequence to Disk]` and consumed by the app.
     pub pending_write_render: Option<NodeId>,
+    render_in_progress: bool,
     /// A `Read`/`Write` node waiting for an EXR file browse, set when the
     /// artist clicks `Browse...` on the `file` knob and consumed by the app.
     pub pending_file_browse: Option<FileBrowseRequest>,
@@ -157,12 +158,17 @@ impl PropertiesPanel {
             theme: StudioTheme::default(),
             current_frame: 1.0,
             pending_write_render: None,
+            render_in_progress: false,
             pending_file_browse: None,
             knob_drag_active: false,
             pending_chromakey_pick: None,
             active_chromakey_pick: None,
         }
     }
+    pub fn set_render_in_progress(&mut self, active: bool) {
+        self.render_in_progress = active;
+    }
+
     /// Consumes and returns the pending write-render node, if any.
     pub fn take_pending_write_render(&mut self) -> Option<NodeId> {
         self.pending_write_render.take()
@@ -300,7 +306,15 @@ impl PropertiesPanel {
         // scroll area so the action never scrolls out of reach.
         if node.kind == "Write" {
             ui.separator();
-            if ui.button("[Render Sequence to Disk]").clicked() {
+            let label = if self.render_in_progress {
+                "[Render in Progress...]"
+            } else {
+                "[Render Sequence to Disk]"
+            };
+            if ui
+                .add_enabled(!self.render_in_progress, egui::Button::new(label))
+                .clicked()
+            {
                 self.pending_write_render = Some(node_id);
             }
         }

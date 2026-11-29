@@ -5,8 +5,9 @@
 //! can live on its own thread while the UI stays stateless.
 
 use std::io::Write as _;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,13 @@ pub type FrameExporterFn = std::sync::Arc<
 /// (which requires `Clone + Send + Sync`).
 #[derive(Clone)]
 pub struct FrameExporter(pub FrameExporterFn);
+
+/// Resolves the destination the exporter would write for a given frame.
+pub type FramePathResolverFn = Arc<dyn Fn(&KnobTable, f64) -> PathBuf + Send + Sync>;
+
+/// Optional export context hook for checking whether a frame already exists.
+#[derive(Clone)]
+pub struct FramePathResolver(pub FramePathResolverFn);
 
 /// Monotonic counter keeping temp-file names unique within one process.
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -472,6 +480,17 @@ pub enum KernelMessage {
     /// Render a `Write` node's frame sequence to disk via the registered
     /// `FrameExporter`. Does not mark the project dirty.
     ExecuteWriteNode { node: NodeId },
+    /// Start an interruptible sequence with explicit options.
+    StartWriteRender {
+        node: NodeId,
+        first: i64,
+        last: i64,
+        step: i64,
+        proxy_scale: f32,
+        skip_existing: bool,
+    },
+    /// Cancel the currently active Write render.
+    CancelWriteRender,
     /// Ask the kernel thread to exit.
     Shutdown,
     /// Purge the DAG cache and any injected external cache (e.g. disk cache),
@@ -520,6 +539,39 @@ pub enum KernelEvent {
     },
     /// A script save or load failed.
     ScriptError {
+        message: String,
+    },
+    /// An export has been accepted.
+    WriteStarted {
+        node: NodeId,
+        total_frames: usize,
+        first: i64,
+        last: i64,
+        step: i64,
+    },
+    /// A frame was written or resumed from a nonempty file.
+    WriteProgress {
+        node: NodeId,
+        frame: i64,
+        completed_frames: usize,
+        total_frames: usize,
+        skipped: bool,
+        path: PathBuf,
+        frame_ms: f64,
+    },
+    /// An export was interrupted.
+    WriteCancelled {
+        node: NodeId,
+        frames_written: usize,
+        frames_skipped: usize,
+        last_path: Option<PathBuf>,
+    },
+    /// Evaluation or encoding failed for a frame.
+    WriteFailed {
+        node: NodeId,
+        frame: i64,
+        frames_written: usize,
+        frames_skipped: usize,
         message: String,
     },
     /// A `Write` node rendered one frame to disk.
@@ -1014,6 +1066,39 @@ impl UndoStack {
     }
 }
 
+#[derive(Clone, Default)]
+struct WriteCancellation {
+    flag: Arc<AtomicBool>,
+    signal_lock: Arc<Mutex<()>>,
+}
+
+impl WriteCancellation {
+    fn signal(
+        &self,
+        epoch: &RenderEpoch,
+        messages: &Sender<KernelMessage>,
+        message: KernelMessage,
+    ) {
+        let _guard = self
+            .signal_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.flag.store(true, Ordering::SeqCst);
+        epoch.bump();
+        let _ = messages.send(message);
+    }
+
+    fn reset_for_start(&self) {
+        // If a signal is already underway, wait until its message is queued.
+        // The worker drains that message before ticking the new job.
+        let _guard = self
+            .signal_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Owner-side handle to a running kernel thread.
 ///
 /// Dropping the handle (or calling [`KernelHandle::shutdown`]) stops the
@@ -1024,6 +1109,7 @@ pub struct KernelHandle {
     frames: Receiver<FrameNotification>,
     /// The worker's render epoch, shared so the UI can preempt a stale render.
     epoch: RenderEpoch,
+    write_cancel: WriteCancellation,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1042,15 +1128,27 @@ impl KernelHandle {
         let epoch = RenderEpoch::new();
 
         let worker_epoch = epoch.clone();
+        let write_cancel = WriteCancellation::default();
+        let worker_cancel = write_cancel.clone();
         let thread = thread::Builder::new()
             .name("tanova-kernel".into())
-            .spawn(move || kernel_loop(message_rx, event_tx, frame_tx, governor, worker_epoch))?;
+            .spawn(move || {
+                kernel_loop(
+                    message_rx,
+                    event_tx,
+                    frame_tx,
+                    governor,
+                    worker_epoch,
+                    &worker_cancel,
+                );
+            })?;
 
         Ok(Self {
             messages: message_tx,
             events: event_rx,
             frames: frame_rx,
             epoch,
+            write_cancel,
             thread: Some(thread),
         })
     }
@@ -1084,12 +1182,21 @@ impl KernelHandle {
         &self.frames
     }
 
+    /// Requests cancellation of the active Write, including an in-flight DAG pull.
+    pub fn cancel_write_render(&self) {
+        self.write_cancel.signal(
+            &self.epoch,
+            &self.messages,
+            KernelMessage::CancelWriteRender,
+        );
+    }
+
     /// Asks the worker to stop and waits for it to exit.
     pub fn shutdown(mut self) {
         // Bump the render epoch first so any in-flight preemptible render
         // aborts immediately instead of blocking on `join()`.
-        self.epoch.bump();
-        let _ = self.messages.send(KernelMessage::Shutdown);
+        self.write_cancel
+            .signal(&self.epoch, &self.messages, KernelMessage::Shutdown);
         self.join();
     }
 
@@ -1104,8 +1211,8 @@ impl Drop for KernelHandle {
     fn drop(&mut self) {
         // Bump the render epoch first so any in-flight preemptible render
         // aborts immediately instead of blocking on `join()`.
-        self.epoch.bump();
-        let _ = self.messages.send(KernelMessage::Shutdown);
+        self.write_cancel
+            .signal(&self.epoch, &self.messages, KernelMessage::Shutdown);
         self.join();
     }
 }
@@ -1237,39 +1344,265 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
 }
 
 /// Body of the `tanova-kernel` thread.
+struct WriteRequest {
+    node: NodeId,
+    first: i64,
+    last: i64,
+    step: i64,
+    proxy_scale: f32,
+    skip_existing: bool,
+    legacy: bool,
+}
+
+struct ActiveWriteJob {
+    request: WriteRequest,
+    knobs: KnobTable,
+    exporter: FrameExporter,
+    resolver: Option<FramePathResolver>,
+    context: EvalContext,
+    total_frames: usize,
+    next_frame: i64,
+    frames_written: usize,
+    frames_skipped: usize,
+    last_path: Option<PathBuf>,
+}
+
+enum WriteOutcome {
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+impl ActiveWriteJob {
+    fn start(
+        mut request: WriteRequest,
+        dag: &Dag,
+        base_ctx: &EvalContext,
+        events: &Sender<KernelEvent>,
+    ) -> Result<Self, String> {
+        let knobs = dag
+            .node(request.node)
+            .ok_or_else(|| format!("Write node #{} not found in graph", request.node.0))?
+            .knobs
+            .clone();
+        let exporter = base_ctx
+            .get::<FrameExporter>()
+            .cloned()
+            .ok_or_else(|| "no FrameExporter registered in EvalContext".to_string())?;
+        request.step = request.step.max(1);
+        request.last = request.last.max(request.first);
+        // FrameExporter and Time use f64. Keep integer filenames distinct.
+        const MAX_EXACT_FRAME: i64 = 1 << 53;
+        if request.first < -MAX_EXACT_FRAME || request.last > MAX_EXACT_FRAME {
+            return Err("Write frame numbers must be exactly representable as f64".into());
+        }
+        let count =
+            (i128::from(request.last) - i128::from(request.first)) / i128::from(request.step) + 1;
+        let total_frames = usize::try_from(count)
+            .map_err(|_| "Write frame count exceeds platform limits".to_string())?;
+        let resolver = if request.skip_existing {
+            base_ctx.get::<FramePathResolver>().cloned()
+        } else {
+            None
+        };
+
+        // Isolate export time/proxy and the export marker from live Viewer edits.
+        let mut context = base_ctx.clone();
+        context.insert(ProxyScale(ProxyScale::sanitized(request.proxy_scale)));
+        context.insert(RenderForExport);
+        let _ = events.send(KernelEvent::WriteStarted {
+            node: request.node,
+            total_frames,
+            first: request.first,
+            last: request.last,
+            step: request.step,
+        });
+        Ok(Self {
+            next_frame: request.first,
+            request,
+            knobs,
+            exporter,
+            resolver,
+            context,
+            total_frames,
+            frames_written: 0,
+            frames_skipped: 0,
+            last_path: None,
+        })
+    }
+
+    fn tick(
+        &mut self,
+        dag: &mut Dag,
+        governor: &MemoryGovernor,
+        epoch: &RenderEpoch,
+        cancel: &AtomicBool,
+        events: &Sender<KernelEvent>,
+    ) -> Option<WriteOutcome> {
+        if cancel.load(Ordering::SeqCst) {
+            return Some(WriteOutcome::Cancelled);
+        }
+
+        let frame = self.next_frame;
+        let time = frame as f64;
+        let start = Instant::now();
+        let existing = self
+            .resolver
+            .as_ref()
+            .map(|resolver| (resolver.0)(&self.knobs, time))
+            .filter(|path| {
+                path.metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+            });
+        let (path, skipped, frame_ms) = if let Some(path) = existing {
+            self.frames_skipped += 1;
+            (path, true, 0.0)
+        } else {
+            dag.clear_cache();
+            self.context.insert(Time(time));
+            let current_epoch = epoch.bump();
+            // Check after bumping as well, so a concurrent cancellation cannot
+            // be masked by the frame starting with a newer epoch.
+            if cancel.load(Ordering::SeqCst) {
+                return Some(WriteOutcome::Cancelled);
+            }
+            let result = dag.evaluate_pull(
+                self.request.node,
+                &self.context,
+                governor,
+                epoch,
+                current_epoch,
+            );
+            if cancel.load(Ordering::SeqCst) {
+                return Some(WriteOutcome::Cancelled);
+            }
+            let packet = match result {
+                Ok(packet) => packet,
+                // Other live messages can bump the shared Viewer epoch.
+                // Poll the queue and retry this frame if the job survives.
+                Err(NodeError::Preempted) => return None,
+                Err(error) => return Some(WriteOutcome::Failed(error.to_string())),
+            };
+            match (self.exporter.0)(&packet, &self.knobs, time) {
+                Ok(path) => {
+                    self.frames_written += 1;
+                    self.last_path = Some(path.clone());
+                    (path, false, start.elapsed().as_secs_f64() * 1000.0)
+                }
+                Err(error) => return Some(WriteOutcome::Failed(error.to_string())),
+            }
+        };
+
+        let completed_frames = self.frames_written + self.frames_skipped;
+        let _ = events.send(KernelEvent::WriteProgress {
+            node: self.request.node,
+            frame,
+            completed_frames,
+            total_frames: self.total_frames,
+            skipped,
+            path: path.clone(),
+            frame_ms,
+        });
+        let legacy_frame =
+            |value: i64| value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let _ = events.send(KernelEvent::WriteFrameRendered {
+            node: self.request.node,
+            frame: legacy_frame(frame),
+            first: legacy_frame(self.request.first),
+            last: legacy_frame(self.request.last),
+            path,
+        });
+        if cancel.load(Ordering::SeqCst) {
+            Some(WriteOutcome::Cancelled)
+        } else if completed_frames == self.total_frames {
+            Some(WriteOutcome::Completed)
+        } else {
+            self.next_frame += self.request.step;
+            None
+        }
+    }
+
+    fn finish(
+        self,
+        outcome: WriteOutcome,
+        dag: &mut Dag,
+        events: &Sender<KernelEvent>,
+        governor: &MemoryGovernor,
+    ) {
+        dag.clear_cache();
+        let node = self.request.node;
+        let completed = KernelEvent::WriteCompleted {
+            node,
+            frames_written: self.frames_written,
+            last_path: self.last_path.clone(),
+        };
+        match outcome {
+            WriteOutcome::Completed => {
+                let _ = events.send(completed);
+            }
+            WriteOutcome::Cancelled => {
+                let _ = events.send(KernelEvent::WriteCancelled {
+                    node,
+                    frames_written: self.frames_written,
+                    frames_skipped: self.frames_skipped,
+                    last_path: self.last_path,
+                });
+            }
+            WriteOutcome::Failed(error) => {
+                let frame = self.next_frame;
+                let message = format!("Write failed at frame {frame}: {error}");
+                let _ = events.send(KernelEvent::WriteFailed {
+                    node,
+                    frame,
+                    frames_written: self.frames_written,
+                    frames_skipped: self.frames_skipped,
+                    message: message.clone(),
+                });
+                let _ = events.send(KernelEvent::ScriptError { message });
+                // Existing ExecuteWriteNode consumers use this to close out
+                // the legacy request even after a partial failure.
+                if self.request.legacy {
+                    let _ = events.send(completed);
+                }
+            }
+        }
+        let _ = events.send(KernelEvent::MemoryStats {
+            allocated_bytes: governor.allocated_bytes(),
+            max_bytes: governor.max_bytes(),
+        });
+    }
+}
+
 fn kernel_loop(
     messages: Receiver<KernelMessage>,
     events: Sender<KernelEvent>,
     frames: Sender<FrameNotification>,
     governor: MemoryGovernor,
     epoch: RenderEpoch,
+    write_cancel: &WriteCancellation,
 ) {
     let mut undo = UndoStack::new();
     let mut dag = Dag::new();
     let mut base_ctx = EvalContext::new();
     let mut viewer_node: Option<NodeId> = None;
-    // What the UI is currently displaying; `None` means the viewer is blank.
     let mut displayed_target: Option<NodeId> = None;
     let mut render_dirty = false;
-    // Number of consecutive `Preempted` outcomes. Resets to 0 on a completed
-    // render or when there is no viewer. While >= 1 the next render uses a
-    // fresh unshared `RenderEpoch` so it cannot be preempted again —
-    // guaranteeing at most one render is ever abandoned before a live frame
-    // completes and emits `FrameReady`.
-    let mut consecutive_preemptions: u32 = 0;
+    let mut active_write: Option<ActiveWriteJob> = None;
+    let mut viewer_preempted = false;
 
-    while let Ok(first) = messages.recv() {
+    loop {
+        // Idle kernels sleep. Export ticks and Viewer retries first poll all
+        // queued work without waiting for a new message.
+        let mut pending = if active_write.is_some() || viewer_preempted || render_dirty {
+            Vec::new()
+        } else if let Ok(first) = messages.recv() {
+            vec![first]
+        } else {
+            break;
+        };
+        pending.extend(messages.try_iter());
         let mut shutdown = false;
-        // Draining only once per render is not enough: while this thread is
-        // applying a batch the UI keeps streaming drag frames, and each of
-        // those would otherwise pay for its own GPU render. Keep absorbing
-        // messages until the queue is actually empty, then render exactly once
-        // for the newest combined state.
-        let mut pending = vec![first];
         while !pending.is_empty() {
-            // Coalesce consecutive same-target mutations within the batch so a
-            // burst of drag events evaluates only the latest value, keeping the
-            // render backlog low and the undo stack clean.
             for message in coalesce_batch(std::mem::take(&mut pending)) {
                 apply_kernel_message(
                     &mut dag,
@@ -1283,127 +1616,72 @@ fn kernel_loop(
                     &frames,
                     &mut render_dirty,
                     &mut shutdown,
+                    &mut active_write,
+                    write_cancel,
                     message,
                 );
+                if shutdown {
+                    break;
+                }
             }
-
-            // Messages that arrived while this slice was applying join the
-            // next slice instead of triggering their own render.
-            while let Ok(message) = messages.try_recv() {
-                pending.push(message);
+            if shutdown {
+                break;
             }
+            pending.extend(messages.try_iter());
         }
-
         if shutdown {
             break;
+        }
+
+        if let Some(job) = active_write.as_mut() {
+            if let Some(outcome) =
+                job.tick(&mut dag, &governor, &epoch, &write_cancel.flag, &events)
+                && let Some(job) = active_write.take()
+            {
+                job.finish(outcome, &mut dag, &events, &governor);
+                render_dirty = true;
+            }
+            continue;
         }
 
         if !render_dirty {
+            viewer_preempted = false;
             continue;
         }
         render_dirty = false;
-
-        // A node can disappear through Execute, Undo, or Redo; `render_viewer`
-        // unbinds a dead target and clears the image instead of freezing it.
-        //
-        // Anti-starvation: while the UI keeps streaming `SetKnob`s the shared
-        // epoch gets bumped on every drag frame, which can preempt every
-        // render before it completes. Drain newly arrived messages before each
-        // retry so we render the newest state, and once we've been preempted
-        // once, switch to a fresh unshared `RenderEpoch` that cannot be bumped
-        // externally — guaranteeing at most one render is ever abandoned
-        // before a live frame completes and delivers `FrameReady`.
-        let mut render_time = Duration::ZERO;
-        loop {
-            let render_start = Instant::now();
-            let epoch_to_use = if consecutive_preemptions >= 1 {
-                &RenderEpoch::new()
-            } else {
-                &epoch
-            };
-            match render_viewer(
-                &mut dag,
-                &mut viewer_node,
-                &mut displayed_target,
-                &base_ctx,
-                &governor,
-                epoch_to_use,
-                &events,
-            ) {
-                RenderOutcome::Frame(notification) => {
-                    let _ = frames.send(notification);
-                    consecutive_preemptions = 0;
-                    render_time = render_start.elapsed();
-                    let _ = events.send(KernelEvent::MemoryStats {
-                        allocated_bytes: governor.allocated_bytes(),
-                        max_bytes: governor.max_bytes(),
-                    });
-                    break;
-                }
-                RenderOutcome::Unchanged => {
-                    consecutive_preemptions = 0;
-                    render_time = render_start.elapsed();
-                    let _ = events.send(KernelEvent::MemoryStats {
-                        allocated_bytes: governor.allocated_bytes(),
-                        max_bytes: governor.max_bytes(),
-                    });
-                    break;
-                }
-                RenderOutcome::Preempted => {
-                    consecutive_preemptions += 1;
-                    // Drain messages that arrived while this render was in
-                    // flight, coalesce them, and apply so the retry renders
-                    // the newest state instead of stale values.
-                    let mut drained = Vec::new();
-                    while let Ok(message) = messages.try_recv() {
-                        drained.push(message);
-                    }
-                    if !drained.is_empty() {
-                        for message in coalesce_batch(drained) {
-                            apply_kernel_message(
-                                &mut dag,
-                                &mut undo,
-                                &events,
-                                &mut viewer_node,
-                                &mut displayed_target,
-                                &mut base_ctx,
-                                &epoch,
-                                &governor,
-                                &frames,
-                                &mut render_dirty,
-                                &mut shutdown,
-                                message,
-                            );
-                        }
-                    }
-                    if shutdown {
-                        break;
-                    }
-                    if !render_dirty {
-                        // Nothing new to render: stop retrying and wait for
-                        // the next message instead of spinning.
-                        break;
-                    }
-                    render_dirty = false;
-                    // Retry the render. When `consecutive_preemptions >= 1`
-                    // the loop top picks the fresh unshared epoch.
-                }
+        let start = Instant::now();
+        // A private epoch on retry avoids starving the Viewer under rapid edits.
+        let retry_epoch = viewer_preempted.then(RenderEpoch::new);
+        let viewer_epoch = retry_epoch.as_ref().unwrap_or(&epoch);
+        match render_viewer(
+            &mut dag,
+            &mut viewer_node,
+            &mut displayed_target,
+            &base_ctx,
+            &governor,
+            viewer_epoch,
+            &events,
+        ) {
+            RenderOutcome::Frame(notification) => {
+                let _ = frames.send(notification);
+            }
+            RenderOutcome::Unchanged => {}
+            RenderOutcome::Preempted => {
+                viewer_preempted = true;
+                continue;
             }
         }
-
-        if shutdown {
-            break;
-        }
-
-        // GPU queue contention: on integrated GPUs the render holds the device
-        // queue while downloading pixels, starving the UI thread. Yielding for
-        // one 60 FPS frame releases the queue so egui can redraw between
-        // renders. Fast renders yield the full 16 ms slice; renders taking
-        // longer than 16 ms only pause for a 2 ms floor.
-        let sleep_dur = Duration::from_millis(16)
-            .saturating_sub(render_time)
-            .max(Duration::from_millis(2));
-        thread::sleep(sleep_dur);
+        viewer_preempted = false;
+        let _ = events.send(KernelEvent::MemoryStats {
+            allocated_bytes: governor.allocated_bytes(),
+            max_bytes: governor.max_bytes(),
+        });
+        // Yield to the UI when sharing an integrated GPU.
+        thread::sleep(
+            Duration::from_millis(16)
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(2)),
+        );
     }
 }
 
@@ -1428,8 +1706,78 @@ fn apply_kernel_message(
     frames: &Sender<FrameNotification>,
     render_dirty: &mut bool,
     shutdown: &mut bool,
+    active_write: &mut Option<ActiveWriteJob>,
+    write_cancel: &WriteCancellation,
     message: KernelMessage,
 ) {
+    if matches!(
+        message,
+        KernelMessage::CancelWriteRender
+            | KernelMessage::Shutdown
+            | KernelMessage::Execute(_)
+            | KernelMessage::Undo
+            | KernelMessage::Redo
+            | KernelMessage::NewScript
+            | KernelMessage::ReplaceDag { .. }
+            | KernelMessage::RouteNukeViewer { .. }
+            | KernelMessage::SetBaseContext(_)
+    ) && let Some(job) = active_write.take()
+    {
+        job.finish(WriteOutcome::Cancelled, dag, events, governor);
+        *render_dirty = true;
+    }
+
+    let request = match message {
+        KernelMessage::ExecuteWriteNode { node } => {
+            let frame_knob = |name| match dag.node(node).and_then(|node| node.knobs.get(name)) {
+                Some(KnobValue::Int(value)) => *value,
+                _ => 1,
+            };
+            Some(WriteRequest {
+                node,
+                first: frame_knob("first"),
+                last: frame_knob("last"),
+                step: 1,
+                proxy_scale: 1.0,
+                skip_existing: false,
+                legacy: true,
+            })
+        }
+        KernelMessage::StartWriteRender {
+            node,
+            first,
+            last,
+            step,
+            proxy_scale,
+            skip_existing,
+        } => Some(WriteRequest {
+            node,
+            first,
+            last,
+            step,
+            proxy_scale,
+            skip_existing,
+            legacy: false,
+        }),
+        _ => None,
+    };
+    if let Some(request) = request {
+        if active_write.is_some() {
+            let _ = events.send(KernelEvent::ScriptError {
+                message: "A render is already in progress".into(),
+            });
+        } else {
+            write_cancel.reset_for_start();
+            match ActiveWriteJob::start(request, dag, base_ctx, events) {
+                Ok(job) => *active_write = Some(job),
+                Err(message) => {
+                    let _ = events.send(KernelEvent::ScriptError { message });
+                }
+            }
+        }
+        return;
+    }
+
     match message {
         KernelMessage::Execute(command) => {
             if apply_and_record(dag, undo, events, command) == Some(true) {
@@ -1594,108 +1942,9 @@ fn apply_kernel_message(
                 }
             }
         }
-        KernelMessage::ExecuteWriteNode { node } => {
-            // Rendering to disk must not mark the project dirty: do not touch
-            // `undo` or emit `DirtyStateChanged`.
-            let Some(dag_node) = dag.node(node) else {
-                let _ = events.send(KernelEvent::ScriptError {
-                    message: format!("Write node #{} not found in graph", node.0),
-                });
-                return;
-            };
-            let knobs = dag_node.knobs.clone();
-
-            let Some(exporter) = base_ctx.get::<FrameExporter>().cloned() else {
-                let _ = events.send(KernelEvent::ScriptError {
-                    message: "no FrameExporter registered in EvalContext".to_string(),
-                });
-                return;
-            };
-
-            let first = knobs
-                .get("first")
-                .and_then(|v| match v {
-                    KnobValue::Int(i) => Some(*i as i32),
-                    _ => None,
-                })
-                .unwrap_or(1);
-            let mut last = knobs
-                .get("last")
-                .and_then(|v| match v {
-                    KnobValue::Int(i) => Some(*i as i32),
-                    _ => None,
-                })
-                .unwrap_or(1);
-            if last < first {
-                last = first;
-            }
-
-            let saved_time = base_ctx.time();
-            let saved_proxy = base_ctx.proxy_scale();
-            // Write ALWAYS exports full 1:1 resolution even when the Viewer is
-            // in 1:2 or 1:4 Proxy mode: force the base context to full res for
-            // the whole sequence, then restore the interactive scale when done.
-            base_ctx.insert(ProxyScale(1.0));
-            let previous_export = base_ctx.insert(RenderForExport);
-            let mut frames_written = 0usize;
-            let mut last_path: Option<std::path::PathBuf> = None;
-
-            for f in first..=last {
-                dag.cache_mut().clear();
-                base_ctx.insert(Time(f as f64));
-                let current_epoch = epoch.bump();
-                match dag.evaluate_pull(node, base_ctx, governor, epoch, current_epoch) {
-                    Ok(packet) => match (exporter.0)(&packet, &knobs, f as f64) {
-                        Ok(path) => {
-                            frames_written += 1;
-                            last_path = Some(path.clone());
-                            let _ = events.send(KernelEvent::WriteFrameRendered {
-                                node,
-                                frame: f,
-                                first,
-                                last,
-                                path,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = events.send(KernelEvent::ScriptError {
-                                message: format!("Write failed at frame {f}: {e}"),
-                            });
-                            break;
-                        }
-                    },
-                    Err(e) => {
-                        let _ = events.send(KernelEvent::ScriptError {
-                            message: format!("Write failed at frame {f}: {e}"),
-                        });
-                        break;
-                    }
-                }
-            }
-
-            // Restore the original time, proxy scale, and clear the cache so the
-            // next viewer render is unaffected by the sequence evaluation.
-            if let Some(t) = saved_time {
-                base_ctx.insert(Time(t));
-            } else {
-                base_ctx.remove::<Time>();
-            }
-            base_ctx.insert(ProxyScale(saved_proxy));
-            if previous_export.is_none() {
-                base_ctx.remove::<RenderForExport>();
-            }
-            dag.cache_mut().clear();
-
-            let _ = events.send(KernelEvent::WriteCompleted {
-                node,
-                frames_written,
-                last_path,
-            });
-            let _ = events.send(KernelEvent::MemoryStats {
-                allocated_bytes: governor.allocated_bytes(),
-                max_bytes: governor.max_bytes(),
-            });
-        }
+        KernelMessage::ExecuteWriteNode { .. }
+        | KernelMessage::StartWriteRender { .. }
+        | KernelMessage::CancelWriteRender => {}
         KernelMessage::Shutdown => {
             *shutdown = true;
         }
@@ -3476,5 +3725,315 @@ mod tests {
         );
 
         kernel.shutdown();
+    }
+    struct WriteProbe {
+        evaluated: Sender<i64>,
+        blocked_frame: Option<i64>,
+        release: Receiver<()>,
+    }
+
+    impl crate::types::NodeTrait for WriteProbe {
+        fn evaluate(&self, ctx: &EvalContext, _: &[Packet]) -> Result<Packet, NodeError> {
+            let exporting = ctx.contains::<RenderForExport>();
+            let frame = ctx.time().unwrap_or_default();
+            if exporting {
+                self.evaluated
+                    .send(frame as i64)
+                    .expect("evaluation observer");
+                if self.blocked_frame == Some(frame as i64) {
+                    self.release
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release pull");
+                }
+            }
+            let mut packet = Packet::new();
+            packet.insert((frame, ctx.proxy_scale(), exporting));
+            Ok(packet)
+        }
+
+        fn serialize_to_tcl(&self) -> String {
+            "Write {}".into()
+        }
+    }
+
+    const WRITE_PROBE: NodeId = NodeId(1);
+
+    fn write_probe(
+        blocked_frame: Option<i64>,
+        resolver: Option<FramePathResolver>,
+        exporter: FrameExporter,
+    ) -> (KernelHandle, Receiver<i64>, Sender<()>) {
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let (evaluated, evaluations) = unbounded();
+        let (release, resume) = unbounded();
+        let mut context = EvalContext::new();
+        context.insert(Time(42.0));
+        context.insert(ProxyScale(0.25));
+        context.insert(exporter);
+        if let Some(resolver) = resolver {
+            context.insert(resolver);
+        }
+        let mut dag = Dag::new();
+        dag.add_node_with_implementation(
+            WRITE_PROBE,
+            "Write",
+            Arc::new(WriteProbe {
+                evaluated,
+                blocked_frame,
+                release: resume,
+            }),
+        )
+        .expect("probe");
+        kernel
+            .send(KernelMessage::SetBaseContext(context))
+            .expect("context");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(WRITE_PROBE),
+            })
+            .expect("graph");
+        assert_viewer_context(&kernel);
+        while kernel.events().try_recv().is_ok() {}
+        (kernel, evaluations, release)
+    }
+
+    fn assert_viewer_context(kernel: &KernelHandle) {
+        let frame = kernel
+            .frames()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Viewer refresh");
+        assert_eq!(frame.proxy_scale, 0.25);
+        assert_eq!(
+            frame.packet.get::<(f64, f32, bool)>(),
+            Some(&(42.0, 0.25, false))
+        );
+    }
+
+    fn start_write(kernel: &KernelHandle, last: i64, step: i64, skip_existing: bool) {
+        kernel
+            .send(KernelMessage::StartWriteRender {
+                node: WRITE_PROBE,
+                first: 1,
+                last,
+                step,
+                proxy_scale: 0.5,
+                skip_existing,
+            })
+            .expect("start");
+    }
+
+    fn write_event(kernel: &KernelHandle) -> KernelEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = kernel
+                .events()
+                .recv_deadline(deadline)
+                .expect("export event");
+            match event {
+                KernelEvent::MemoryStats { .. }
+                | KernelEvent::PerfSnapshot(_)
+                | KernelEvent::NodeErrors(_) => {}
+                KernelEvent::DirtyStateChanged { .. }
+                | KernelEvent::Applied(_)
+                | KernelEvent::Undone(_) => panic!("export changed undo or dirty state: {event:?}"),
+                _ => return event,
+            }
+        }
+    }
+
+    fn probe_exporter() -> (FrameExporter, Receiver<i64>) {
+        let (exported, exports) = unbounded();
+        let exporter = FrameExporter(Arc::new(move |packet, _, time| {
+            assert_eq!(packet.get::<(f64, f32, bool)>(), Some(&(time, 0.5, true)));
+            exported.send(time as i64).expect("export observer");
+            Ok(PathBuf::from(format!("frame.{time}.exr")))
+        }));
+        (exporter, exports)
+    }
+
+    #[test]
+    fn write_ticks_step_and_restore_viewer_context() {
+        let (exporter, exports) = probe_exporter();
+        let (kernel, evaluations, _release) = write_probe(None, None, exporter);
+        // Skip requested without a resolver, so the exporter still sees all frames.
+        start_write(&kernel, 6, 2, true);
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteStarted {
+                node: WRITE_PROBE,
+                first: 1,
+                last: 6,
+                step: 2,
+                total_frames: 3,
+            }
+        ));
+        for (index, frame) in [1, 3, 5].into_iter().enumerate() {
+            assert!(matches!(write_event(&kernel), KernelEvent::WriteProgress {
+                frame: actual, completed_frames, total_frames: 3, skipped: false, ..
+            } if actual == frame && completed_frames == index + 1));
+            assert!(
+                matches!(write_event(&kernel), KernelEvent::WriteFrameRendered {
+                frame: actual, ..
+            } if i64::from(actual) == frame)
+            );
+        }
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteCompleted {
+                frames_written: 3,
+                ..
+            }
+        ));
+        assert_eq!(evaluations.try_iter().collect::<Vec<_>>(), [1, 3, 5]);
+        assert_eq!(exports.try_iter().collect::<Vec<_>>(), [1, 3, 5]);
+        assert_viewer_context(&kernel);
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn write_cancellation_during_pull_skips_export_and_preserves_dirty_state() {
+        let (exporter, exports) = probe_exporter();
+        let (kernel, evaluations, release) = write_probe(Some(2), None, exporter);
+        start_write(&kernel, 4, 1, false);
+        assert_eq!(
+            evaluations
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first"),
+            1
+        );
+        assert_eq!(
+            evaluations
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second"),
+            2
+        );
+        kernel.cancel_write_render();
+        release.send(()).expect("unblock pull");
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteStarted { .. }
+        ));
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteProgress { frame: 1, .. }
+        ));
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteFrameRendered { frame: 1, .. }
+        ));
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteCancelled {
+                frames_written: 1,
+                frames_skipped: 0,
+                last_path: Some(_),
+                ..
+            }
+        ));
+        assert_viewer_context(&kernel);
+        kernel.send(KernelMessage::Undo).expect("undo");
+        kernel.send(KernelMessage::RequestRender).expect("barrier");
+        assert_viewer_context(&kernel);
+        assert!(kernel.events().try_iter().all(|event| matches!(
+            event,
+            KernelEvent::MemoryStats { .. }
+                | KernelEvent::PerfSnapshot(_)
+                | KernelEvent::NodeErrors(_)
+        )));
+        assert_eq!(exports.try_iter().collect::<Vec<_>>(), [1]);
+        assert!(evaluations.is_empty());
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn write_resume_skips_only_nonempty_files_without_pulling() {
+        let root = std::env::temp_dir().join(format!("tanova-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("fixture directory");
+        std::fs::write(root.join("1.exr"), b"existing").expect("completed file");
+        std::fs::write(root.join("2.exr"), b"").expect("empty file");
+        let resolver_root = root.clone();
+        let resolver = FramePathResolver(Arc::new(move |_, time| {
+            resolver_root.join(format!("{time}.exr"))
+        }));
+        let (exporter, exports) = probe_exporter();
+        let (kernel, evaluations, _release) = write_probe(None, Some(resolver), exporter);
+        start_write(&kernel, 3, 1, true);
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteStarted {
+                total_frames: 3,
+                ..
+            }
+        ));
+        assert!(matches!(write_event(&kernel), KernelEvent::WriteProgress {
+            frame: 1, completed_frames: 1, skipped: true, frame_ms: 0.0, path, ..
+        } if path == root.join("1.exr")));
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteFrameRendered { frame: 1, .. }
+        ));
+        for frame in [2, 3] {
+            assert!(matches!(write_event(&kernel), KernelEvent::WriteProgress {
+                frame: actual, skipped: false, ..
+            } if actual == i64::from(frame)));
+            assert!(
+                matches!(write_event(&kernel), KernelEvent::WriteFrameRendered {
+                frame: actual, ..
+            } if actual == frame)
+            );
+        }
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteCompleted {
+                frames_written: 2,
+                ..
+            }
+        ));
+        assert_eq!(evaluations.try_iter().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(exports.try_iter().collect::<Vec<_>>(), [2, 3]);
+        kernel.shutdown();
+        std::fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn shutdown_interrupts_active_write_without_exporting_remaining_frames() {
+        let (exporter, exports) = probe_exporter();
+        let (kernel, evaluations, release) = write_probe(Some(1), None, exporter);
+        start_write(&kernel, 10, 1, false);
+        assert_eq!(
+            evaluations
+                .recv_timeout(Duration::from_secs(5))
+                .expect("pull"),
+            1
+        );
+        let events = kernel.events().clone();
+        let cancelled = Arc::clone(&kernel.write_cancel.flag);
+        let shutdown = thread::spawn(move || kernel.shutdown());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancelled.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown did not signal cancellation"
+            );
+            thread::yield_now();
+        }
+        release.send(()).expect("unblock pull");
+        shutdown.join().expect("shutdown worker");
+        let remaining: Vec<_> = events.try_iter().collect();
+        assert!(remaining.iter().any(|event| matches!(
+            event,
+            KernelEvent::WriteCancelled {
+                frames_written: 0,
+                ..
+            }
+        )));
+        assert!(
+            !remaining
+                .iter()
+                .any(|event| matches!(event, KernelEvent::WriteCompleted { .. }))
+        );
+        assert!(exports.is_empty());
+        assert!(evaluations.is_empty());
     }
 }

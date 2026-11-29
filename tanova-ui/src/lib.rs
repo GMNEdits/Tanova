@@ -8,6 +8,7 @@ pub mod canvas;
 pub mod curve_editor;
 pub mod overlay;
 pub mod properties;
+pub mod render_dialog;
 pub mod theme;
 pub mod viewer;
 pub mod workflow;
@@ -20,6 +21,9 @@ pub use canvas::{
 pub use curve_editor::CurveEditorPanel;
 pub use overlay::ChromaKeyPickState;
 pub use properties::{ChromaKeyPickAction, FileBrowseRequest, PropertiesPanel};
+pub use render_dialog::{
+    RenderDialogAction, RenderDialogConfig, RenderDialogState, RenderRequest, show_render_dialog,
+};
 pub use theme::{
     NodeCategory, StudioTheme, ThemePalette, apply_theme_visuals, backdrop_tint_color,
     node_category, palette,

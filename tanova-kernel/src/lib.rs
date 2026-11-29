@@ -13,9 +13,9 @@ pub mod registry;
 pub mod types;
 
 pub use bus::{
-    ExternalCachePurger, FrameExporter, FrameNotification, KernelEvent, KernelHandle,
-    KernelMessage, NodeErrorInfo, NodeId, NodePerfSample, PortId, UndoStack, UndoableCommand,
-    atomic_write_string,
+    ExternalCachePurger, FrameExporter, FrameNotification, FramePathResolver, KernelEvent,
+    KernelHandle, KernelMessage, NodeErrorInfo, NodeId, NodePerfSample, PortId, UndoStack,
+    UndoableCommand, atomic_write_string,
 };
 pub use command::{EdgeSnapshot, NodeSnapshot};
 pub use dag::{Dag, DagNode, Edge, OpHash, TANOVA_SCHEMA_VERSION};

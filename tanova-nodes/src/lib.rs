@@ -66,7 +66,10 @@ pub use time_offset::TimeOffsetNode;
 pub use transform::TransformNode;
 pub use unpremult::UnpremultNode;
 pub use viewer::ViewerNode;
-pub use write::{WriteNode, default_knobs as write_default_knobs, export_packet_with_write_knobs};
+pub use write::{
+    WriteNode, default_knobs as write_default_knobs, export_packet_with_write_knobs,
+    resolve_write_output_path,
+};
 
 /// Forces this crate, and therefore its `inventory` constructors, to be linked.
 ///

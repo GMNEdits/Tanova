@@ -323,6 +323,10 @@ impl GraphMirror {
             | KernelEvent::DirtyStateChanged { .. }
             | KernelEvent::ScriptSaved { .. }
             | KernelEvent::ScriptError { .. }
+            | KernelEvent::WriteStarted { .. }
+            | KernelEvent::WriteProgress { .. }
+            | KernelEvent::WriteCancelled { .. }
+            | KernelEvent::WriteFailed { .. }
             | KernelEvent::WriteFrameRendered { .. }
             | KernelEvent::WriteCompleted { .. }
             | KernelEvent::MemoryStats { .. } => {}
@@ -985,20 +989,25 @@ impl NodeCanvas {
         let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
         let mut painter = ui.painter_at(rect);
 
-        let pointer_pos = ui.ctx().input(|input| {
-            input
-                .pointer
-                .hover_pos()
-                .or_else(|| input.pointer.latest_pos())
-        });
+        let pointer_pos = (!modal_open)
+            .then(|| {
+                ui.ctx().input(|input| {
+                    input
+                        .pointer
+                        .hover_pos()
+                        .or_else(|| input.pointer.latest_pos())
+                })
+            })
+            .flatten();
         let pointer_delta = ui.input(|input| input.pointer.delta());
-        let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
-        let primary_down = ui.input(|input| input.pointer.primary_down());
-        let primary_released = ui.input(|input| input.pointer.primary_released());
-        let middle_down = ui.input(|input| input.pointer.button_down(PointerButton::Middle));
+        let primary_pressed = !modal_open && ui.input(|input| input.pointer.primary_pressed());
+        let primary_down = !modal_open && ui.input(|input| input.pointer.primary_down());
+        let primary_released = !modal_open && ui.input(|input| input.pointer.primary_released());
+        let middle_down =
+            !modal_open && ui.input(|input| input.pointer.button_down(PointerButton::Middle));
         let scroll = ui.input(|input| input.smooth_scroll_delta.y);
         let shift = ui.input(|input| input.modifiers.shift);
-        let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
+        let escape_pressed = !modal_open && ui.input(|input| input.key_pressed(Key::Escape));
 
         // Minimap input priority: compute the minimap rect here (same geometry
         // as the drawing pass) so a click/drag inside it is handled before
@@ -1145,7 +1154,7 @@ impl NodeCanvas {
 
         let over_canvas =
             pointer_pos.is_some_and(|pointer| rect.contains(pointer)) || pointer_pos.is_none();
-        if tab_just_pressed && state.active_wire_drag.is_none() {
+        if tab_just_pressed && !modal_open && state.active_wire_drag.is_none() {
             if state.tab_search.is_some() {
                 state.tab_search = None;
             } else if over_canvas {

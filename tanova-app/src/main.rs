@@ -22,8 +22,9 @@ use tanova_parse::load_nk_into_dag;
 use tanova_render::{GpuComputeEngine, Raster2D, RotoDocument};
 use tanova_ui::{
     ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, GraphMirror, NodeCanvas,
-    NodeCanvasState, PropertiesPanel, StudioTheme, ViewerPanel, ViewerWorkflow,
-    apply_theme_visuals, spawn_node_message,
+    NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig, RenderDialogState,
+    StudioTheme, ViewerPanel, ViewerWorkflow, apply_theme_visuals, show_render_dialog,
+    spawn_node_message,
 };
 
 /// Errors crossing the app boundary (eframe requires `Send + Sync`).
@@ -432,6 +433,7 @@ struct TanovaApp {
     pub paste_cascade: u32,
     /// The properties panel, holds `pending_write_render` across frames.
     pub properties: PropertiesPanel,
+    pub render_dialog: Option<RenderDialogState>,
 
     /// Last render status message (pure ASCII).
     pub last_render_status: Option<String>,
@@ -502,6 +504,7 @@ impl TanovaApp {
             os_clipboard: arboard::Clipboard::new().ok(),
             paste_cascade: 0,
             properties: PropertiesPanel::default(),
+            render_dialog: None,
             last_render_status: None,
             last_sent_time: None,
             in_flight_knob_edits: 0,
@@ -550,6 +553,9 @@ impl TanovaApp {
         // the kernel invokes it on `ExecuteWriteNode`.
         context.insert(tanova_kernel::FrameExporter(std::sync::Arc::new(
             tanova_nodes::export_packet_with_write_knobs,
+        )));
+        context.insert(tanova_kernel::FramePathResolver(Arc::new(
+            tanova_nodes::resolve_write_output_path,
         )));
         self.graph
             .set_project_format(ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32));
@@ -629,6 +635,8 @@ impl TanovaApp {
                     | KernelEvent::Redone(_)
                     | KernelEvent::CommandFailed { .. }
                     | KernelEvent::WriteCompleted { .. }
+                    | KernelEvent::WriteCancelled { .. }
+                    | KernelEvent::WriteFailed { .. }
             ) {
                 command_acknowledged = true;
             }
@@ -658,6 +666,9 @@ impl TanovaApp {
 
     /// Folds one kernel event into the UI mirror.
     fn fold_event(&mut self, event: KernelEvent) {
+        if let Some(dialog) = &mut self.render_dialog {
+            dialog.apply_event(&event);
+        }
         match &event {
             KernelEvent::EpochChanged(epoch) => self.epoch = *epoch,
             KernelEvent::DirtyStateChanged { is_dirty } => {
@@ -677,21 +688,63 @@ impl TanovaApp {
                 // available (needed for save-then-quit).
             }
             KernelEvent::ScriptError { message } => {
+                if let Some(dialog) = &mut self.render_dialog
+                    && dialog.is_starting()
+                {
+                    dialog.start_failed(message.clone());
+                    self.awaiting_kernel = false;
+                    self.last_render_status = Some(format!("Render failed: {message}"));
+                }
                 self.last_script_error = Some(message.clone());
                 // A failed save is no longer in flight, so a retry can proceed.
                 self.save_in_flight = false;
             }
+            KernelEvent::WriteStarted { total_frames, .. } => {
+                self.last_render_status = Some(format!("Rendering {total_frames} frame(s)"));
+            }
+            KernelEvent::WriteProgress {
+                frame,
+                completed_frames,
+                total_frames,
+                skipped,
+                path,
+                ..
+            } => {
+                let verb = if *skipped { "Skipped" } else { "Rendered" };
+                self.last_render_status = Some(format!(
+                    "{verb} frame {frame} ({completed_frames}/{total_frames}) -> {}",
+                    path.display()
+                ));
+            }
+            KernelEvent::WriteCancelled {
+                frames_written,
+                frames_skipped,
+                ..
+            } => {
+                self.last_render_status = Some(format!(
+                    "Render cancelled ({frames_written} written, {frames_skipped} skipped)"
+                ));
+            }
+            KernelEvent::WriteFailed { message, .. } => {
+                self.last_render_status = Some(format!("Render failed: {message}"));
+            }
             KernelEvent::WriteFrameRendered {
-                node: _,
+                node,
                 frame,
                 first,
                 last,
                 path,
             } => {
-                self.last_render_status = Some(format!(
-                    "Rendered frame {frame} of {first}..{last} -> {}",
-                    path.display()
-                ));
+                if !self
+                    .render_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.node_id() == *node && dialog.is_rendering())
+                {
+                    self.last_render_status = Some(format!(
+                        "Rendered frame {frame} of {first}..{last} -> {}",
+                        path.display()
+                    ));
+                }
             }
             KernelEvent::WriteCompleted {
                 node: _,
@@ -834,6 +887,7 @@ impl TanovaApp {
         if ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
             || self.file_modal.is_some()
+            || self.render_dialog.is_some()
             || self.pending_unsaved.is_some()
             || self.pending_recovery.is_some()
         {
@@ -1057,7 +1111,13 @@ impl TanovaApp {
             let waits_for_kernel =
                 !matches!(&message, KernelMessage::Execute(command) if command.is_layout_only());
             if let Err(error) = self.kernel.send(message) {
-                self.failure = Some(format!("kernel send failed: {error}"));
+                let message = format!("kernel send failed: {error}");
+                if matches!(error.0, KernelMessage::StartWriteRender { .. })
+                    && let Some(dialog) = &mut self.render_dialog
+                {
+                    dialog.start_failed(message.clone());
+                }
+                self.failure = Some(message);
             } else if waits_for_kernel {
                 self.awaiting_kernel = true;
             }
@@ -1248,6 +1308,56 @@ impl TanovaApp {
         }
     }
 
+    fn open_write_render_dialog(&mut self, node_id: NodeId) {
+        if self.render_dialog.is_some() {
+            return;
+        }
+        let Some(node) = self.graph.node(node_id).filter(|node| node.kind == "Write") else {
+            return;
+        };
+        let text = |name, default: &str| match node.knobs.get(name) {
+            Some(KnobValue::Text(value)) => value.clone(),
+            _ => default.to_owned(),
+        };
+        let frame = |name| match node.knobs.get(name) {
+            Some(KnobValue::Int(value)) => *value,
+            _ => 1,
+        };
+        self.render_dialog = Some(RenderDialogState::open(RenderDialogConfig {
+            node_id,
+            node_label: format!("{} #{}", node.kind, node.id.0),
+            output_path: text("file", tanova_nodes::write::DEFAULT_FILE),
+            channels: text("channels", tanova_nodes::write::DEFAULT_CHANNELS),
+            write_range: [frame("first"), frame("last")],
+            timeline_range: [self.timeline.start, self.timeline.end],
+            current_frame: self.timeline.current.round() as i64,
+        }));
+    }
+
+    fn draw_write_render_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.render_dialog else {
+            return;
+        };
+        match show_render_dialog(ctx, dialog, self.canvas.theme) {
+            Some(RenderDialogAction::StartRender(request)) => {
+                let message = KernelMessage::StartWriteRender {
+                    node: request.node_id,
+                    first: request.first,
+                    last: request.last,
+                    step: request.step,
+                    proxy_scale: request.proxy_scale,
+                    skip_existing: request.skip_existing,
+                };
+                dialog.start(request);
+                ctx.request_repaint();
+                self.dispatch(vec![message]);
+            }
+            Some(RenderDialogAction::CancelRender) => self.kernel.cancel_write_render(),
+            Some(RenderDialogAction::Close) => self.render_dialog = None,
+            None => {}
+        }
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.pump();
 
@@ -1275,6 +1385,21 @@ impl TanovaApp {
         // updates when panel_fill actually changes).
         apply_theme_visuals(ui.ctx(), self.canvas.theme);
 
+        let render_modal_open = self.render_dialog.is_some();
+        if render_modal_open {
+            self.draw_write_render_dialog(ui.ctx());
+            // Viewer shortcuts also read raw events. The foreground modal
+            // has already handled its own input for this pass.
+            ui.ctx().input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+                    )
+                })
+            });
+        }
+
         // Bridge Ctrl+V into egui::Event::Paste for focused text inputs
         // (the file modal's `File:` field) on backends that don't emit it
         // automatically. On the plain canvas we do not inject `Event::Paste`:
@@ -1292,10 +1417,11 @@ impl TanovaApp {
         }
 
         // Global keyboard shortcuts for file operations.
-        self.handle_file_shortcuts(ui.ctx());
-
-        self.handle_shortcuts(ui.ctx());
-        self.advance_timeline();
+        if !render_modal_open {
+            self.handle_file_shortcuts(ui.ctx());
+            self.handle_shortcuts(ui.ctx());
+            self.advance_timeline();
+        }
 
         // Top status bar: app name, File menu, script name with dirty marker,
         // stats, viewer mode.
@@ -1449,6 +1575,11 @@ impl TanovaApp {
             .show(ui, |ui| {
                 self.properties
                     .set_active_chromakey_pick(self.viewer.overlay.active_chromakey_pick_node());
+                self.properties.set_render_in_progress(
+                    self.render_dialog
+                        .as_ref()
+                        .is_some_and(RenderDialogState::is_rendering),
+                );
                 self.properties.theme = self.canvas.theme;
                 self.properties.current_frame = self.timeline.current;
                 let messages = self.properties.show(
@@ -1460,9 +1591,7 @@ impl TanovaApp {
                 self.dispatch(messages);
 
                 if let Some(write_node_id) = self.properties.take_pending_write_render() {
-                    self.dispatch(vec![KernelMessage::ExecuteWriteNode {
-                        node: write_node_id,
-                    }]);
+                    self.open_write_render_dialog(write_node_id);
                 }
 
                 if let Some(req) = self.properties.take_pending_file_browse() {
@@ -1498,7 +1627,10 @@ impl TanovaApp {
                 }
             });
 
-        let modal_open = self.file_modal.is_some() || self.pending_unsaved.is_some();
+        let modal_open = self.file_modal.is_some()
+            || self.pending_unsaved.is_some()
+            || self.render_dialog.is_some()
+            || render_modal_open;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -1594,6 +1726,17 @@ impl TanovaApp {
         // Unsaved-changes confirmation modal.
         if let Some(action) = self.pending_unsaved.clone() {
             self.draw_unsaved_changes_modal(ui.ctx(), action);
+        }
+
+        if !render_modal_open && self.render_dialog.is_some() {
+            self.draw_write_render_dialog(ui.ctx());
+        }
+        if self
+            .render_dialog
+            .as_ref()
+            .is_some_and(RenderDialogState::is_rendering)
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
 
         // The kernel runs on its own thread; poll it at display cadence.
@@ -1873,7 +2016,10 @@ impl TanovaApp {
 
     /// Handles Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+Q shortcuts.
     fn handle_file_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.file_modal.is_some() || self.pending_unsaved.is_some() {
+        if self.file_modal.is_some()
+            || self.pending_unsaved.is_some()
+            || self.render_dialog.is_some()
+        {
             return;
         }
         let input = ctx.input(|i| i.clone());
@@ -9094,5 +9240,315 @@ mod tests {
             wait(&mut app, |app| !app.is_dirty && color(app, chroma) == &blue);
             app.kernel.shutdown();
         }
+    }
+    #[test]
+    fn write_dialog_renders_cancels_and_resumes_through_egui() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Plate {
+            reached: std::sync::mpsc::Sender<()>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            blocked_once: AtomicBool,
+        }
+        impl tanova_kernel::NodeTrait for Plate {
+            fn evaluate(
+                &self,
+                ctx: &EvalContext,
+                _: &[Packet],
+            ) -> Result<Packet, tanova_kernel::NodeError> {
+                let time = ctx.time().unwrap_or_default();
+                if ctx.contains::<tanova_kernel::RenderForExport>()
+                    && time == 2.0
+                    && !self.blocked_once.swap(true, Ordering::SeqCst)
+                {
+                    self.reached.send(()).expect("test receives frame");
+                    self.release
+                        .lock()
+                        .expect("release channel")
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("test releases frame");
+                }
+                let mut packet = Packet::new();
+                packet.insert((
+                    time,
+                    ctx.proxy_scale(),
+                    ctx.contains::<tanova_kernel::RenderForExport>(),
+                ));
+                packet.insert(Raster2D::for_format(tanova_render::Format::new(
+                    "test", 4, 4, 1.0,
+                )));
+                Ok(packet)
+            }
+
+            fn serialize_to_tcl(&self) -> String {
+                "TestPlate {}".into()
+            }
+        }
+
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn draw(
+            ctx: &egui::Context,
+            app: &mut TanovaApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0));
+            let mut output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            output.textures_delta.clear();
+            output
+        }
+
+        fn text_center(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| text_center(shape, label))
+                }
+                _ => None,
+            }
+        }
+
+        fn click(ctx: &egui::Context, app: &mut TanovaApp, label: &str) {
+            draw(ctx, app, vec![]);
+            let output = draw(ctx, app, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    text_center(&shape.shape, label).filter(|pos| shape.clip_rect.contains(*pos))
+                })
+                .unwrap_or_else(|| {
+                    let labels: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => {
+                                Some((text.galley.text(), text.pos, shape.clip_rect))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    panic!("visible button {label}: {labels:?}");
+                });
+            draw(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(
+                    ctx,
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+        }
+
+        fn wait(app: &mut TanovaApp, ready: impl Fn(&TanovaApp) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.pump();
+                if ready(app) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "kernel did not settle: {:?}",
+                    app.last_render_status
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn key(key: egui::Key, modifiers: Modifiers) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }
+        }
+
+        let (_gpu_lock, gpu) = test_gpu();
+        tanova_nodes::ensure_linked();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait(&mut app, |app| app.viewer.has_frame());
+        let ctx = egui::Context::default();
+        let dir = TestDir(
+            std::env::temp_dir().join(format!("tanova-render-dialog-{}", std::process::id())),
+        );
+        let output = dir.0.join("nested");
+        let (reached, blocked) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let source = NodeId(200);
+        let write = NodeId(201);
+        let mut dag = Dag::new();
+        dag.add_node_with_implementation(
+            source,
+            "TestPlate",
+            Arc::new(Plate {
+                reached,
+                release: std::sync::Mutex::new(resume),
+                blocked_once: AtomicBool::default(),
+            }),
+        )
+        .expect("source");
+        dag.add_node(write, "Write").expect("Write");
+        dag.connect_edge(Edge::new(source, PortId(0), write, PortId(0)))
+            .expect("input");
+        dag.set_knob(
+            write,
+            "file",
+            KnobValue::Text(output.join("shot.%02d.exr").to_string_lossy().into_owned()),
+        )
+        .expect("output path");
+        dag.set_knob(write, "last", KnobValue::Int(3))
+            .expect("frame range");
+        app.graph = GraphMirror::from_dag(&dag, Some(source), None);
+        app.canvas.primary_selected = Some(write);
+        app.canvas.selected_nodes.insert(write);
+        app.timeline.current = 42.0;
+        app.dispatch(vec![
+            KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(source),
+            },
+            KernelMessage::SetTime(42.0),
+            KernelMessage::SetProxyScale(0.25),
+        ]);
+        let interactive_state = |app: &TanovaApp| {
+            app.last_frame
+                .as_ref()
+                .and_then(|f| f.packet.get::<(f64, f32, bool)>())
+                == Some(&(42.0, 0.25, false))
+        };
+        wait(&mut app, interactive_state);
+        assert!(!app.is_dirty);
+
+        for _ in 0..3 {
+            draw(&ctx, &mut app, vec![]);
+        }
+        click(&ctx, &mut app, "[Render Sequence to Disk]");
+        assert!(
+            app.render_dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.is_rendering())
+        );
+        let canvas = app.canvas.last_canvas_rect.expect("canvas");
+        let nodes_before = app.graph.nodes().len();
+        draw(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(canvas.center()),
+                key(egui::Key::K, Modifiers::NONE),
+                key(egui::Key::O, Modifiers::NONE),
+                key(egui::Key::Space, Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.graph.nodes().len(), nodes_before);
+        assert!(!app.timeline.playing);
+        assert_eq!(app.canvas.primary_selected, Some(write));
+        assert!(
+            app.render_dialog.is_some(),
+            "background keys must not dismiss dialog"
+        );
+
+        click(&ctx, &mut app, "[Render]");
+        blocked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("second frame evaluating");
+        wait(&mut app, |app| {
+            app.last_render_status
+                .as_deref()
+                .is_some_and(|status| status.contains("(1/3)"))
+        });
+        let first_path = output.join("shot.01.exr");
+        let first = std::fs::read(&first_path).expect("first atomic output");
+        assert!(!first.is_empty());
+        assert!(!output.join("shot.02.exr").exists());
+        draw(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Escape, Modifiers::NONE)],
+        );
+        release.send(()).expect("release cancelled pull");
+        wait(&mut app, |app| {
+            app.last_render_status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("Render cancelled"))
+        });
+        assert!(interactive_state(&app));
+        assert!(!app.is_dirty);
+        assert!(!output.join("shot.02.exr").exists());
+
+        click(&ctx, &mut app, "[Resume Remaining]");
+        assert!(
+            app.render_dialog.is_some(),
+            "Resume must configure the dialog"
+        );
+        click(&ctx, &mut app, "[Render]");
+        wait(&mut app, |app| {
+            app.render_dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.is_rendering())
+        });
+        let finished = draw(&ctx, &mut app, vec![]);
+        assert!(
+            finished
+                .shapes
+                .iter()
+                .any(|shape| text_center(&shape.shape, "Completed").is_some())
+        );
+        assert!(
+            app.last_render_status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("Rendered 2 frame(s)"))
+        );
+        assert_eq!(std::fs::read(&first_path).expect("existing frame"), first);
+        for frame in 1..=3 {
+            let path = output.join(format!("shot.{frame:02}.exr"));
+            assert!(
+                tanova_io::load_exr(&path.to_string_lossy(), None).is_ok(),
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(&output)
+                .expect("output directory")
+                .count(),
+            3
+        );
+        assert!(!app.is_dirty);
+        click(&ctx, &mut app, "[Close]");
+        assert!(app.render_dialog.is_none());
+        let prior_epoch = app.last_frame.as_ref().expect("Viewer frame").epoch;
+        draw(&ctx, &mut app, vec![key(egui::Key::Z, ctrl())]);
+        app.dispatch(vec![KernelMessage::RequestRender]);
+        wait(&mut app, |app| {
+            app.last_frame
+                .as_ref()
+                .is_some_and(|f| f.epoch != prior_epoch)
+                && interactive_state(app)
+        });
+        assert!(!app.is_dirty);
+        assert!(app.graph.node(write).is_some());
+        app.shutdown();
     }
 }
