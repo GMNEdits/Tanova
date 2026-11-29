@@ -70,14 +70,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Non-undoable source-plate Viewer eyedropper:** `[Pick Screen]` switches the Viewer to the ChromaKey's upstream `"in"` plate via `KernelMessage::SetViewerNode` (zero `UndoStack` entries, no dirty flag), live `3×3` scene-linear averaging at `1:1`/`1:2`/`1:4` Proxy with `frame_proxy_scale`-aware sampling, an sRGB preview swatch pill near the cursor, single-step `SetKnob` undo on click, and clean `Esc`/selection-change restoration of the prior Viewer target.
 - **Fixed `PropertiesPanel` `KnobValue::Color` swatch cross-knob bleed** and **RGB reset-to-zero on `A = 0.0` knobs** (e.g., `Grade` `offset`/`lift`/`blackpoint`) using per-node/knob widget IDs and 3-channel RGB color editing that preserves alpha and HDR values.
 
-
-- `dag.rs` `stamp_project_format_defaults`/`stamp_format_extent` now stamps `format_width`/`format_height` onto newly spawned `"Roto"` nodes at `(1920, 1080)` defaults.
-- `GraphMirror` `AddNode` optimistic path stamps Roto format defaults from the project format.
-- **Live-GUI panic fix:** eliminated all `.unwrap()`/`.expect()` calls in `tanova-ui/src/overlay.rs` `show_roto` — clicking empty space on a fresh `Roto` (`roto_data == ""`) no longer panics; a shape is created safely, vertex 0 is selected, and `NewPointTangent(0)` is latched.
-- **Live-GUI drag hardening:** stale drag indices are reset when the selected node changes or `idx >= points.len()`; dragged logical coordinates are clamped to `[-fw..=2*fw, -fh..=2*fh]`; clicking outside `viewport_rect` (toolbar, timeline) never creates a Roto point.
-- **PropertiesPanel fix:** `Roto` `opacity` renders as a `140px` `0.0..=1.0` slider; `feather` renders as a `0.0..=64.0` DragValue; the Shape Controls bar (`[Close/Open Shape]`, `[+Key/Del Shape Key]`, `[Clear Shape]`) is visible below the knob grid.
-- **Canvas hint fix:** bottom-left shortcut pill now includes `O` (`Keys: R W C G B T M O . Z | ...`).
-
 **Milestone 31 — Write Render Progress Dialog, Interruptible Export & Atomic EXR Resume.**
 
 ### Added

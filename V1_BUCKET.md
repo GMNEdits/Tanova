@@ -138,13 +138,13 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[ \] \*\*GPU-Ready Buffer Discipline:\*\* Keep tiled raster/buffer abstractions clean and decoupled from CPU-only assumptions so optional GPU acceleration can be added later without rewriting all 29+ nodes.
 
-\- \[ \] \*\*Node Error Badges \& Missing-Media UX:\*\* Clear red error highlight + hover reason on broken nodes (missing file, bad LUT, degenerate warp, plugin error) instead of silent black frames.
+\- \[x\] \*\*Node Error Badges \& Missing-Media UX (Milestone 28):\*\* Clear red error highlight + hover reason on broken nodes (missing file, bad LUT, degenerate warp, plugin error) instead of silent black frames.
 
 \- \[ \] \*\*Project-Relative Media Paths:\*\* Support paths relative to the \`.tnv\` file alongside absolute paths so moving a project folder doesn't break \`Read\` nodes.
 
 \### Bucket B — Shared Viewer Tools, Masking \& Keying
 
-\- \[ \] \*\*Shared Viewer Tool / Overlay Layer:\*\* Refactor \`CornerPin2D\` handles out of \`viewer.rs\` into a reusable gizmo/overlay architecture (enabling \`Roto\` plus optional \`Transform\` TRS/pivot, \`Crop\` box, and \`Ramp\` endpoints).
+\- \[x\] \*\*Shared Viewer Tool / Overlay Layer (Milestone 28, commit 0d60c2e):\*\* Refactor \`CornerPin2D\` handles out of \`viewer.rs\` into a reusable gizmo/overlay architecture (enabling \`Roto\` plus optional \`Transform\` TRS/pivot, \`Crop\` box, and \`Ramp\` endpoints).
 
 \- \[x\] \*\*Alpha \& Premultiplication Audit (Milestone 28):\*\* Verify \`Merge\`, \`Grade\`, \`Blur\`, \`Defocus\`, \`Premult\`, and \`Unpremult\` against standard linear compositing rules before shipping \`Roto\` / \`ChromaKey\` (eliminate dark fringes and white edge halos).
 
