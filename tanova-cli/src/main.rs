@@ -6,16 +6,18 @@
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use tanova_io::{resolve_sequence_path, write_exr_to_path};
 use tanova_kernel::{
-    Dag, DagNode, Edge, EvalContext, KnobValue, MemoryGovernor, NodeError, NodeId, PortId,
+    Dag, DagNode, Edge, EvalContext, KnobValue, MemoryGovernor, NodeError, NodeId, Packet, PortId,
     ProxyScale, RenderEpoch, Time, View, find_cartridge,
 };
 use tanova_parse::{ParsedScript, load_nk_into_dag};
 use tanova_render::{
-    DisplayTransform, Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, ViewerChannel,
+    Channel, ChannelPlane, DisplayTransform, Format, Raster2D, RotoDocument, RotoKeyframe,
+    RotoPoint, RotoShape, TILE_SIZE, TileBuffer, ViewerChannel,
 };
 
 type CliError = Box<dyn Error + Send + Sync>;
@@ -433,7 +435,7 @@ fn bench_op(
 
 type BenchRow = (&'static str, (u64, usize));
 
-fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 6], CliError> {
+fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 7], CliError> {
     let grade = bench_op("Grade", 1920, 1080, scale, |dag, op| {
         dag.set_knob(op, "multiply", KnobValue::Color([1.2; 4]))
     })?;
@@ -504,6 +506,7 @@ fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 6], CliError> {
         dag.set_knob(op, "feather", KnobValue::Float(8.0))?;
         dag.set_knob(op, "output", KnobValue::Text("rgba".into()))
     })?;
+    let chroma_key = bench_chroma_key(scale)?;
     Ok([
         ("Grade", grade),
         ("Blur (size=12)", blur),
@@ -511,14 +514,95 @@ fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 6], CliError> {
         ("CornerPin2D", corner_pin),
         ("Glow (size=12)", glow),
         ("Roto (feather=8)", roto),
+        ("ChromaKey (dilate=-1, softness=2)", chroma_key),
     ])
+}
+
+/// Measures the keyer on a warm, scene-linear plate with a one-pixel
+/// antialiased foreground edge at the delivered resolution.
+fn bench_chroma_key(scale: f32) -> Result<(u64, usize), CliError> {
+    let governor = MemoryGovernor::new(2 * 1024 * 1024 * 1024);
+    let width = ProxyScale::scale_dim(1920, scale);
+    let height = ProxyScale::scale_dim(1080, scale);
+    let mut plate = Raster2D::for_format(Format::new("green screen", width, height, 1.0));
+    let screen = [0.05_f32, 0.70, 0.15];
+    let foreground = [0.8_f32, 0.55, 0.3];
+    let radius = 350.0 * scale;
+    let side = TILE_SIZE as i32;
+    let mut planes: [ChannelPlane; 4] = std::array::from_fn(|_| ChannelPlane::new());
+
+    for tile in plate.bbox.tile_coords() {
+        let (ox, oy) = tile.origin_world();
+        let coverage: Vec<_> = (0..side)
+            .flat_map(|y| {
+                (0..side).map(move |x| {
+                    let dx = (ox + x) as f32 + 0.5 - width as f32 * 0.5;
+                    let dy = (oy + y) as f32 + 0.5 - height as f32 * 0.5;
+                    (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0)
+                })
+            })
+            .collect();
+        let first = coverage[0];
+        let uniform = coverage.iter().all(|&alpha| alpha == first);
+        for (i, plane) in planes[..3].iter_mut().enumerate() {
+            let mix = |alpha| screen[i] + (foreground[i] - screen[i]) * alpha;
+            let buffer = if uniform {
+                TileBuffer::new_uniform(mix(first))
+            } else {
+                TileBuffer::from_vec(coverage.iter().copied().map(mix).collect(), Some(&governor))?
+            };
+            plane.insert(tile, Arc::new(buffer));
+        }
+        planes[3].insert(tile, Arc::new(TileBuffer::new_uniform(1.0)));
+    }
+    for (channel, plane) in [
+        Channel::RgbaRed,
+        Channel::RgbaGreen,
+        Channel::RgbaBlue,
+        Channel::RgbaAlpha,
+    ]
+    .into_iter()
+    .zip(planes)
+    {
+        plate.insert_channel(channel, plane);
+    }
+
+    let cartridge = find_cartridge("ChromaKey").ok_or("ChromaKey cartridge not registered")?;
+    let node = (cartridge.factory)();
+    let mut knobs = (cartridge.default_knobs)();
+    knobs.insert("dilate", KnobValue::Float(-1.0));
+    knobs.insert("softness", KnobValue::Float(2.0));
+    knobs.insert("despill", KnobValue::Float(1.0));
+    let mut ctx = EvalContext::new();
+    ctx.insert(knobs);
+    ctx.insert(ProxyScale(scale));
+    ctx.insert(governor.clone());
+    let mut input = Packet::new();
+    input.insert(plate);
+
+    let inputs = [input];
+    let start = Instant::now();
+    let output = node.evaluate(&ctx, &inputs)?;
+    let elapsed_us = start.elapsed().as_micros() as u64;
+    let raster = output
+        .get::<Raster2D>()
+        .ok_or("ChromaKey benchmark returned no raster")?;
+    if (raster.format.width, raster.format.height) != (width, height)
+        || raster.sample_rgba(0, 0)[3] != 0.0
+        || raster.sample_rgba(width as i32 / 2, height as i32 / 2)[3] != 1.0
+    {
+        return Err("ChromaKey benchmark produced an invalid foreground or background".into());
+    }
+    Ok((elapsed_us, governor.allocated_bytes()))
 }
 
 /// Runs full and half-resolution CPU pulls with identical logical knobs.
 fn run_bench_1080p() -> Result<(), CliError> {
     let workers = tanova_render::pool::worker_thread_count();
     println!("tanova-cli --bench-1080p ({workers} workers, 2.0 GiB governor cap)");
-    println!("Op rows time one pull with a warm CheckerBoard2 source, excluding display.");
+    println!(
+        "Op rows time warm inputs, excluding display. ChromaKey uses an antialiased green-screen plate."
+    );
     println!();
 
     println!("1920x1080 @ 1:1");
@@ -554,4 +638,42 @@ fn print_bench_row((name, (us, bytes)): BenchRow) -> Result<(), CliError> {
         return Err("bench-1080p: an op exceeded the 2.0 GiB governor cap".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tanova_kernel::{KnobTable, NodeTrait};
+
+    #[test]
+    fn chroma_key_tnv_round_trips_cartridge_and_live_graph_values() {
+        tanova_nodes::ensure_linked();
+        let values = [
+            ("screen_color", KnobValue::Color([0.125, 1.25, 0.25, 0.75])),
+            ("view", KnobValue::Text("despilled".into())),
+            ("mask_mode", KnobValue::Text("cut_inside".into())),
+            ("dilate", KnobValue::Float(-1.5)),
+            ("softness", KnobValue::Float(2.25)),
+        ];
+        let mut knobs = KnobTable::with_capacity(values.len());
+        let mut graph = Dag::new();
+        let node = NodeId(1);
+        graph.add_node(node, "ChromaKey").expect("add ChromaKey");
+        for (name, value) in &values {
+            knobs.insert(*name, value.clone());
+            graph
+                .set_knob(node, *name, value.clone())
+                .expect("set knob");
+        }
+        let cartridge = tanova_nodes::ChromaKeyNode::from_knobs(knobs);
+        for script in [cartridge.serialize_to_tcl(), graph.export_to_tcl()] {
+            let mut restored = Dag::new();
+            load_nk_into_dag(&script, &mut restored).expect("parse exported .tnv");
+            let node = restored.nodes().next().expect("restored ChromaKey");
+            assert_eq!(node.kind, "ChromaKey");
+            for (name, value) in &values {
+                assert_eq!(node.knobs.get(name), Some(value), "{name}");
+            }
+        }
+    }
 }

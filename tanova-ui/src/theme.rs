@@ -24,6 +24,7 @@ pub enum NodeCategory {
     Filter,    // Blur
     Transform, // Transform
     Viewer,    // Viewer
+    Keyer,     // ChromaKey (Nuke-style keyer teal header)
     Other,     // Unknown / passthrough classes
 }
 
@@ -39,6 +40,7 @@ pub fn node_category(kind: &str) -> NodeCategory {
             NodeCategory::Transform
         }
         "Viewer" => NodeCategory::Viewer,
+        "ChromaKey" => NodeCategory::Keyer,
         _ => NodeCategory::Other,
     }
 }
@@ -69,6 +71,7 @@ pub struct ThemePalette {
     pub color_filter: Color32,
     pub color_transform: Color32,
     pub color_viewer: Color32,
+    pub color_keyer: Color32,
     pub color_other: Color32,
     /// When `true`, the node card body is filled with the category color
     /// (Classic full-body cards). When `false`, a dark body with a top header
@@ -89,6 +92,7 @@ impl ThemePalette {
             NodeCategory::Filter => self.color_filter,
             NodeCategory::Transform => self.color_transform,
             NodeCategory::Viewer => self.color_viewer,
+            NodeCategory::Keyer => self.color_keyer,
             NodeCategory::Other => self.color_other,
         }
     }
@@ -119,6 +123,7 @@ pub fn palette(theme: StudioTheme) -> ThemePalette {
             color_filter: Color32::from_rgb(181, 102, 51),
             color_transform: Color32::from_rgb(122, 80, 123),
             color_viewer: Color32::from_rgb(158, 142, 36),
+            color_keyer: Color32::from_rgb(0, 180, 220),
             color_other: Color32::from_rgb(85, 90, 100),
             full_body_category_fill: true,
             viewer_badge_accent: Color32::from_rgb(229, 169, 59),
@@ -145,6 +150,7 @@ pub fn palette(theme: StudioTheme) -> ThemePalette {
             color_filter: Color32::from_rgb(173, 89, 42),
             color_transform: Color32::from_rgb(112, 69, 115),
             color_viewer: Color32::from_rgb(125, 150, 40),
+            color_keyer: Color32::from_rgb(0, 170, 210),
             color_other: Color32::from_rgb(79, 84, 94),
             full_body_category_fill: false,
             viewer_badge_accent: Color32::from_rgb(140, 194, 59),
@@ -171,6 +177,7 @@ pub fn palette(theme: StudioTheme) -> ThemePalette {
             color_filter: Color32::from_rgb(181, 105, 50),
             color_transform: Color32::from_rgb(139, 63, 184),
             color_viewer: Color32::from_rgb(56, 189, 248),
+            color_keyer: Color32::from_rgb(0, 200, 240),
             color_other: Color32::from_rgb(74, 78, 105),
             full_body_category_fill: false,
             viewer_badge_accent: Color32::from_rgb(56, 189, 248),
@@ -239,6 +246,7 @@ mod tests {
         assert_eq!(node_category("Transform"), NodeCategory::Transform);
         assert_eq!(node_category("Roto"), NodeCategory::Transform);
         assert_eq!(node_category("Viewer"), NodeCategory::Viewer);
+        assert_eq!(node_category("ChromaKey"), NodeCategory::Keyer);
         assert_eq!(node_category("UnknownGizmo"), NodeCategory::Other);
 
         for theme in [
@@ -271,6 +279,16 @@ mod tests {
             assert_ne!(
                 filter, transform,
                 "{theme:?}: Filter and Transform must differ"
+            );
+
+            let keyer = pal.category_color(NodeCategory::Keyer);
+            assert_ne!(keyer, io, "{theme:?}: Keyer and Io must differ");
+            assert_ne!(keyer, color, "{theme:?}: Keyer and Color must differ");
+            assert_ne!(keyer, merge, "{theme:?}: Keyer and Merge must differ");
+            assert_ne!(keyer, filter, "{theme:?}: Keyer and Filter must differ");
+            assert_ne!(
+                keyer, transform,
+                "{theme:?}: Keyer and Transform must differ"
             );
         }
 

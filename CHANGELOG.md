@@ -58,6 +58,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PropertiesPanel fix:** `Roto` `opacity` renders as a `140px` `0.0..=1.0` slider; `feather` renders as a `0.0..=64.0` DragValue; the Shape Controls bar (`[Close/Open Shape]`, `[+Key/Del Shape Key]`, `[Clear Shape]`) is visible below the knob grid.
 - **Canvas hint fix:** bottom-left shortcut pill now includes `O` (`Keys: R W C G B T M O . Z | ...`).
 
+**Phase 10 — Linear ChromaKey Node & Source-Plate Eyedropper (Milestone 30).**
+
+### Added
+
+- **`tanova-render/src/chroma_key_raster.rs`:** linear color-difference `ChromaKey` engine with automatic Green/Blue/Red screen detection, halo-free screen-subtraction edge unmixing, fractional 2-pass separable morphological `dilate`/`erode`, seam-free 2-pass separable 3-sigma Gaussian `softness`, uniform-tile fast-skip and memory collapse (`1080p` ~30 ms `1:1` / ~14 ms `1:2` Proxy), and 5 diagnostic views (`final`, `status`, `alpha`, `despilled`, `source`). Post-softness `M` mask modes: `cut_inside` (default), `keep_inside`, `holdout` preserving source RGB.
+- **`ChromaKey` cartridge (`tanova-nodes/src/chroma_key.rs`):** teal `NodeCategory::Keyer` header across Classic/Slate/Midnight themes, right-side purple `M` mask pin on the canvas, `K` canvas shortcut (Nuke muscle memory), `screen_color`/`screen_gain`/`screen_balance`/`clip_black`/`clip_white`/`dilate`/`softness`/`despill`/`despill_bias`/`premultiply`/`view`/`mask_mode` knobs, and a `1080p` green-screen benchmark row in `tanova-cli --bench-1080p`.
+- **Properties Quick Controls:** `[Pick Screen]` toggle (cyan `[Picking... (Esc)]` highlight while active), `[Green]` preset (`[0.05, 0.70, 0.15, 1.0]`), `[Blue]` preset (`[0.05, 0.15, 0.70, 1.0]`), plus `ComboBox` dropdowns for `view` and `mask_mode`.
+- **Non-undoable source-plate Viewer eyedropper:** `[Pick Screen]` switches the Viewer to the ChromaKey's upstream `"in"` plate via `KernelMessage::SetViewerNode` (zero `UndoStack` entries, no dirty flag), live `3×3` scene-linear averaging at `1:1`/`1:2`/`1:4` Proxy with `frame_proxy_scale`-aware sampling, an sRGB preview swatch pill near the cursor, single-step `SetKnob` undo on click, and clean `Esc`/selection-change restoration of the prior Viewer target.
+- **Fixed `PropertiesPanel` `KnobValue::Color` swatch cross-knob bleed** and **RGB reset-to-zero on `A = 0.0` knobs** (e.g., `Grade` `offset`/`lift`/`blackpoint`) using per-node/knob widget IDs and 3-channel RGB color editing that preserves alpha and HDR values.
+
+
+- `dag.rs` `stamp_project_format_defaults`/`stamp_format_extent` now stamps `format_width`/`format_height` onto newly spawned `"Roto"` nodes at `(1920, 1080)` defaults.
+- `GraphMirror` `AddNode` optimistic path stamps Roto format defaults from the project format.
+- **Live-GUI panic fix:** eliminated all `.unwrap()`/`.expect()` calls in `tanova-ui/src/overlay.rs` `show_roto` — clicking empty space on a fresh `Roto` (`roto_data == ""`) no longer panics; a shape is created safely, vertex 0 is selected, and `NewPointTangent(0)` is latched.
+- **Live-GUI drag hardening:** stale drag indices are reset when the selected node changes or `idx >= points.len()`; dragged logical coordinates are clamped to `[-fw..=2*fw, -fh..=2*fh]`; clicking outside `viewport_rect` (toolbar, timeline) never creates a Roto point.
+- **PropertiesPanel fix:** `Roto` `opacity` renders as a `140px` `0.0..=1.0` slider; `feather` renders as a `0.0..=64.0` DragValue; the Shape Controls bar (`[Close/Open Shape]`, `[+Key/Del Shape Key]`, `[Clear Shape]`) is visible below the knob grid.
+- **Canvas hint fix:** bottom-left shortcut pill now includes `O` (`Keys: R W C G B T M O . Z | ...`).
+
 ## [0.6.5] - 2026-11-26
 
 

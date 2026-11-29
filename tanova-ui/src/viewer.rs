@@ -140,6 +140,18 @@ impl DisplayTransformLabel for DisplayTransform {
     }
 }
 
+pub(crate) fn logical_to_raster_pixel(
+    raster: &Raster2D,
+    logical_xy: [f32; 2],
+    frame_proxy_scale: f32,
+) -> [i32; 2] {
+    let [x, y] = logical_xy.map(|coord| (coord.floor() * frame_proxy_scale).floor() as i32);
+    [
+        x.min(raster.format.width.saturating_sub(1) as i32),
+        y.min(raster.format.height.saturating_sub(1) as i32),
+    ]
+}
+
 /// Queues `SetTime(frame)` unless the kernel already has that whole frame.
 ///
 /// Playback and scrubbing can call this many times per second with the same
@@ -249,7 +261,8 @@ impl ViewerPanel {
         self.frame_proxy_scale = 1.0;
         self.texture = None;
         self.uploaded_view = None;
-        self.overlay.reset();
+        self.last_viewport_rect = None;
+        self.overlay.reset_transient_drags();
         if had_content {
             self.dirty = true;
         }
@@ -331,8 +344,13 @@ impl ViewerPanel {
 
         let frame = self.last_packet.clone();
         let Some(raster) = frame.as_ref().and_then(|packet| packet.get::<Raster2D>()) else {
-            self.overlay.reset();
-            self.handle_navigation(ui, &response);
+            self.overlay.reset_transient_drags();
+            if self.overlay.chromakey_pick.is_some() {
+                self.overlay
+                    .show_chromakey_picker(ui, &painter, &response, graph, None);
+            } else {
+                self.handle_navigation(ui, &response);
+            }
             if self.active_error.is_some() {
                 // The render failed, so "Waiting for a frame" is misleading:
                 // point the artist at the banner instead.
@@ -421,16 +439,35 @@ impl ViewerPanel {
             format.height() as f32,
             self.current_frame,
         );
-        let OverlayResponse {
-            consumed_pointer,
-            commands,
-        } = self
-            .overlay
-            .show_and_handle(ui, &painter, &response, viewport, graph, selected);
-        if !consumed_pointer {
-            self.handle_navigation(ui, &response);
+        if let Some(pick) = &self.overlay.chromakey_pick {
+            let frame = (self.viewer_node == Some(pick.upstream_node_id)).then_some((
+                raster,
+                viewport,
+                self.frame_proxy_scale,
+            ));
+            messages.extend(
+                self.overlay
+                    .show_chromakey_picker(ui, &painter, &response, graph, frame)
+                    .into_iter()
+                    // A nested batch keeps this discrete gesture out of the
+                    // kernel's SetKnob and flat-batch drag coalescing rules.
+                    .map(|command| {
+                        use tanova_kernel::UndoableCommand::Batch;
+                        KernelMessage::Execute(Batch(vec![Batch(vec![command])]))
+                    }),
+            );
+        } else {
+            let OverlayResponse {
+                consumed_pointer,
+                commands,
+            } = self
+                .overlay
+                .show_and_handle(ui, &painter, &response, viewport, graph, selected);
+            if !consumed_pointer {
+                self.handle_navigation(ui, &response);
+            }
+            messages.extend(commands.into_iter().map(KernelMessage::Execute));
         }
-        messages.extend(commands.into_iter().map(KernelMessage::Execute));
 
         self.draw_error_banner(ui, &painter, rect);
         messages
@@ -902,10 +939,8 @@ impl ViewerPanel {
                 let [x, y] = self.screen_to_image(image_rect, format, pointer);
                 let x = (x.floor() as i32).clamp(0, format.width() - 1);
                 let y = (y.floor() as i32).clamp(0, format.height() - 1);
-                let px = ((x as f32 * self.frame_proxy_scale) as i32)
-                    .min(raster.format.width as i32 - 1);
-                let py = ((y as f32 * self.frame_proxy_scale) as i32)
-                    .min(raster.format.height as i32 - 1);
+                let [px, py] =
+                    logical_to_raster_pixel(raster, [x as f32, y as f32], self.frame_proxy_scale);
                 let [r, g, b, a] = raster.sample_rgba(px, py);
                 text = format!("XY: ({x}, {y}) | RGBA: ({r:.4}, {g:.4}, {b:.4}, {a:.4})");
             }

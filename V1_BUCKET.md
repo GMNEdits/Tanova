@@ -258,3 +258,13 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Docs:** `CHANGELOG.md` Milestone 29 entry; this `V1_BUCKET.md` section.
 
 - [x] **Milestone 29 final commit:** live GUI verification passed on `v0.7.0-testing`; all Roto fixes and interactive tool verified (left uncommitted by design per directive).
+
+### Milestone 30 — Linear ChromaKey Node & Source-Plate Eyedropper
+
+- [x] **`tanova-render/src/chroma_key_raster.rs`:** linear color-difference `ChromaKey` engine with automatic Green/Blue/Red screen detection, halo-free screen-subtraction edge unmixing, fractional 2-pass separable morphological `dilate`/`erode`, seam-free 2-pass separable 3-sigma Gaussian `softness`, uniform-tile fast-skip and memory collapse (`1080p` ~30 ms `1:1` / ~14 ms `1:2` Proxy), and 5 diagnostic views (`final`, `status`, `alpha`, `despilled`, `source`). Post-softness `M` mask modes: `cut_inside` (default), `keep_inside`, `holdout` preserving source RGB.
+- [x] **`ChromaKey` cartridge (`tanova-nodes/src/chroma_key.rs`):** teal `NodeCategory::Keyer` header across Classic/Slate/Midnight themes, right-side purple `M` mask pin on the canvas, `K` canvas shortcut (Nuke muscle memory), `screen_color`/`screen_gain`/`screen_balance`/`clip_black`/`clip_white`/`dilate`/`softness`/`despill`/`despill_bias`/`premultiply`/`view`/`mask_mode` knobs, and a `1080p` green-screen benchmark row in `tanova-cli --bench-1080p`.
+- [x] **Properties Quick Controls:** `[Pick Screen]` toggle (cyan `[Picking... (Esc)]` highlight while active), `[Green]` preset (`[0.05, 0.70, 0.15, 1.0]`), `[Blue]` preset (`[0.05, 0.15, 0.70, 1.0]`), plus `ComboBox` dropdowns for `view` and `mask_mode`.
+- [x] **Non-undoable source-plate Viewer eyedropper:** `[Pick Screen]` switches the Viewer to the ChromaKey's upstream `"in"` plate via `KernelMessage::SetViewerNode` (zero `UndoStack` entries, no dirty flag), live `3×3` scene-linear averaging at `1:1`/`1:2`/`1:4` Proxy with `frame_proxy_scale`-aware sampling, an sRGB preview swatch pill near the cursor, single-step `SetKnob` undo on click, and clean `Esc`/selection-change restoration of the prior Viewer target.
+- [x] **Fixed `PropertiesPanel` `KnobValue::Color` swatch cross-knob bleed** and **RGB reset-to-zero on `A = 0.0` knobs** (e.g., `Grade` `offset`/`lift`/`blackpoint`) using per-node/knob widget IDs and 3-channel RGB color editing that preserves alpha and HDR values.
+- [x] **Docs:** `CHANGELOG.md` Milestone 30 entry; this `V1_BUCKET.md` section.
+

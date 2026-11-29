@@ -6,7 +6,7 @@
 
 use egui::{Color32, ComboBox, DragValue, RichText, TextEdit, Ui};
 use tanova_kernel::{
-    AnimationCurve, InterpMode, KernelMessage, KnobValue, NodeId, UndoableCommand,
+    AnimationCurve, InterpMode, KernelMessage, KnobValue, NodeId, PortId, UndoableCommand,
 };
 
 use crate::canvas::{CanvasNode, GraphMirror, corner_pin_format_knobs, infer_upstream_format};
@@ -20,6 +20,20 @@ pub struct FileBrowseRequest {
     pub node_id: NodeId,
     pub node_kind: String,
     pub current_path: String,
+}
+
+/// Action requested by the ChromaKey `[Pick Screen]` toggle in the properties
+/// Quick Controls bar.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChromaKeyPickAction {
+    /// Enter eyedropper pick mode for this ChromaKey node.
+    Start {
+        chroma_node_id: NodeId,
+        upstream_node_id: NodeId,
+        initial_screen_color: [f32; 4],
+    },
+    /// Cancel an in-progress pick for this ChromaKey node.
+    Cancel { chroma_node_id: NodeId },
 }
 
 /// One knob edit session, latched in `egui` memory for as long as the artist is
@@ -42,6 +56,9 @@ fn active_knob_edit_id() -> egui::Id {
 }
 
 #[cfg(test)]
+type ColorSwatches = std::collections::HashMap<(NodeId, String), (egui::Id, egui::Rect)>;
+
+#[cfg(test)]
 thread_local! {
     // Widget rects captured by the last `PropertiesPanel::show` call. Tests
     // use these to aim pointer events at a named knob without hard-coding the
@@ -49,6 +66,8 @@ thread_local! {
     static KNOB_WIDGET_RECTS: std::cell::RefCell<
         std::collections::HashMap<(NodeId, String), egui::Rect>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
+
+    static COLOR_SWATCHES: std::cell::RefCell<ColorSwatches> = std::cell::RefCell::new(ColorSwatches::new());
 
     // Widget rects captured by the last `PropertiesPanel::show` call for the
     // `Roto` Shape Controls buttons, so tests can aim clicks at them.
@@ -114,6 +133,15 @@ pub struct PropertiesPanel {
     /// The app uses this to keep stale kernel echoes from overwriting the
     /// optimistic mirror value mid-drag.
     knob_drag_active: bool,
+
+    /// ChromaKey eyedropper pick request, emitted by `[Pick Screen]` in the
+    /// Quick Controls bar and consumed by `TanovaApp` to switch the viewer
+    /// to the upstream plate non-undoably.
+    pending_chromakey_pick: Option<ChromaKeyPickAction>,
+
+    /// The ChromaKey node currently being eyedropper-picked, used to show the
+    /// `[Picking... (Esc)]` highlighted state on the toggle button.
+    active_chromakey_pick: Option<NodeId>,
 }
 
 impl Default for PropertiesPanel {
@@ -131,6 +159,8 @@ impl PropertiesPanel {
             pending_write_render: None,
             pending_file_browse: None,
             knob_drag_active: false,
+            pending_chromakey_pick: None,
+            active_chromakey_pick: None,
         }
     }
     /// Consumes and returns the pending write-render node, if any.
@@ -149,6 +179,16 @@ impl PropertiesPanel {
     /// Consumes and returns the pending file-browse request, if any.
     pub fn take_pending_file_browse(&mut self) -> Option<FileBrowseRequest> {
         self.pending_file_browse.take()
+    }
+
+    /// Mirrors the Viewer-owned picker for the current frame.
+    pub fn set_active_chromakey_pick(&mut self, node: Option<NodeId>) {
+        self.active_chromakey_pick = node;
+    }
+
+    /// Consumes and returns the pending ChromaKey eyedropper pick action, if any.
+    pub fn take_pending_chromakey_pick(&mut self) -> Option<ChromaKeyPickAction> {
+        self.pending_chromakey_pick.take()
     }
 
     /// The value the panel currently shows for `knob_name` on `node`.
@@ -176,6 +216,8 @@ impl PropertiesPanel {
 
         #[cfg(test)]
         KNOB_WIDGET_RECTS.with(|rects| rects.borrow_mut().clear());
+        #[cfg(test)]
+        COLOR_SWATCHES.with(|swatches| swatches.borrow_mut().clear());
         #[cfg(test)]
         SHAPE_CONTROL_RECTS.with(|rects| rects.borrow_mut().clear());
 
@@ -261,6 +303,59 @@ impl PropertiesPanel {
             if ui.button("[Render Sequence to Disk]").clicked() {
                 self.pending_write_render = Some(node_id);
             }
+        }
+
+        if node.kind == "ChromaKey" {
+            let upstream = graph
+                .incoming_edge(node_id, PortId(0))
+                .map(|edge| edge.from_node);
+            let previous = node
+                .knobs
+                .get("screen_color")
+                .cloned()
+                .unwrap_or(KnobValue::Color([0.05, 0.70, 0.15, 1.0]));
+            let picking = self.active_chromakey_pick == Some(node_id);
+            ui.horizontal_wrapped(|ui| {
+                let label = if picking {
+                    "[Picking... (Esc)]"
+                } else {
+                    "[Pick Screen]"
+                };
+                let clicked = ui
+                    .add_enabled(picking || upstream.is_some(), egui::Button::new(label))
+                    .on_hover_text("Sample the connected source plate in the Viewer")
+                    .clicked();
+                if clicked {
+                    if picking {
+                        self.pending_chromakey_pick = Some(ChromaKeyPickAction::Cancel {
+                            chroma_node_id: node_id,
+                        });
+                    } else if let Some(upstream_node_id) = upstream {
+                        let initial_screen_color = match &previous {
+                            KnobValue::Color(color) => *color,
+                            _ => [0.05, 0.70, 0.15, 1.0],
+                        };
+                        self.pending_chromakey_pick = Some(ChromaKeyPickAction::Start {
+                            chroma_node_id: node_id,
+                            upstream_node_id,
+                            initial_screen_color,
+                        });
+                    }
+                }
+                for (label, color) in [
+                    ("[Green]", [0.05, 0.70, 0.15, 1.0]),
+                    ("[Blue]", [0.05, 0.15, 0.70, 1.0]),
+                ] {
+                    if ui.button(label).clicked() && previous != KnobValue::Color(color) {
+                        messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                            node: node_id,
+                            knob: "screen_color".into(),
+                            value: KnobValue::Color(color),
+                            previous: previous.clone(),
+                        }));
+                    }
+                }
+            });
         }
 
         // The banner stays pinned above this scroll area, so the node identity
@@ -459,38 +554,7 @@ impl PropertiesPanel {
                                 }
                                 KnobValue::Text(text) => {
                                     let mut edited = text.clone();
-                                    let presets = match name {
-                                        "operation" => Some(OPERATIONS),
-                                        "bbox" => Some(BBOX_MODES),
-                                        "channels" if node.kind == "Write" => Some(CHANNELS_MODES),
-                                        "channels" if node.kind == "Invert" => {
-                                            Some(INVERT_CHANNELS)
-                                        }
-                                        "alpha"
-                                            if node.kind == "Premult"
-                                                || node.kind == "Unpremult" =>
-                                        {
-                                            Some(ALPHA_MODES)
-                                        }
-                                        "mode" if node.kind == "Saturation" => {
-                                            Some(SATURATION_MODES)
-                                        }
-                                        "resize" if node.kind == "Reformat" => Some(REFORMAT_MODES),
-                                        "red" | "green" | "blue" | "alpha"
-                                            if node.kind == "Shuffle" =>
-                                        {
-                                            Some(SHUFFLE_SELECTORS)
-                                        }
-                                        "color" if node.kind == "BackdropNode" => {
-                                            Some(BACKDROP_COLORS)
-                                        }
-                                        "ramp_type" if node.kind == "Ramp" => Some(RAMP_MODES),
-                                        "output" if node.kind == "Roto" => Some(ROTO_OUTPUT_MODES),
-                                        "missing_frames" if node.kind == "Read" => {
-                                            Some(MISSING_FRAMES_MODES)
-                                        }
-                                        _ => None,
-                                    };
+                                    let presets = choice_options(&node.kind, name);
                                     if let Some(presets) = presets {
                                         let combo = ComboBox::from_id_salt((node_id.0, name))
                                             .selected_text(edited.clone())
@@ -566,21 +630,25 @@ impl PropertiesPanel {
                                 }
                                 KnobValue::Color(channels) => {
                                     let mut color = *channels;
-                                    let mut srgba = Color32::from_rgba_unmultiplied(
-                                        to_u8(color[0]),
-                                        to_u8(color[1]),
-                                        to_u8(color[2]),
-                                        to_u8(color[3]),
-                                    );
-                                    let swatch = ui.color_edit_button_srgba(&mut srgba);
+                                    // Egui's float RGB picker takes linear RGB and
+                                    // handles the sRGB display conversion internally.
+                                    let mut rgb = [color[0], color[1], color[2]]
+                                        .map(|value| value.clamp(0.0, 1.0));
+                                    let swatch = ui
+                                        .push_id((node_id, name), |ui| {
+                                            ui.color_edit_button_rgb(&mut rgb)
+                                        })
+                                        .inner;
+                                    #[cfg(test)]
+                                    COLOR_SWATCHES.with(|swatches| {
+                                        swatches.borrow_mut().insert(
+                                            (node_id, name.to_string()),
+                                            (swatch.id, swatch.rect),
+                                        );
+                                    });
                                     note(&swatch);
                                     if swatch.changed() {
-                                        color = [
-                                            srgba.r() as f32 / 255.0,
-                                            srgba.g() as f32 / 255.0,
-                                            srgba.b() as f32 / 255.0,
-                                            srgba.a() as f32 / 255.0,
-                                        ];
+                                        color[..3].copy_from_slice(&rgb);
                                         changed = true;
                                     }
                                     for (label, channel) in
@@ -588,6 +656,15 @@ impl PropertiesPanel {
                                     {
                                         ui.label(*label);
                                         let response = ui.add(DragValue::new(channel).speed(0.01));
+                                        #[cfg(test)]
+                                        if *label == "R" {
+                                            KNOB_WIDGET_RECTS.with(|rects| {
+                                                rects.borrow_mut().insert(
+                                                    (node_id, format!("{name}.R")),
+                                                    response.rect,
+                                                );
+                                            });
+                                        }
                                         note(&response);
                                         if response.changed() {
                                             changed = true;
@@ -901,14 +978,9 @@ pub fn effective_knob_value(
     let Some(curves) = node.curves.get(knob_name) else {
         return base_val.clone();
     };
-    if !curves.iter().any(|curve| !curve.is_empty()) {
+    let Some(primary) = curves.iter().find(|curve| !curve.is_empty()) else {
         return base_val.clone();
-    }
-
-    let primary = curves
-        .iter()
-        .find(|curve| !curve.is_empty())
-        .expect("at least one non-empty curve was checked above");
+    };
 
     match base_val {
         KnobValue::Float(_) => KnobValue::Float(primary.evaluate(frame)),
@@ -1003,8 +1075,24 @@ pub(crate) fn set_curve_values(
     curves
 }
 
-fn to_u8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "operation" => Some(OPERATIONS),
+        "bbox" => Some(BBOX_MODES),
+        "channels" if kind == "Write" => Some(CHANNELS_MODES),
+        "channels" if kind == "Invert" => Some(INVERT_CHANNELS),
+        "alpha" if kind == "Premult" || kind == "Unpremult" => Some(ALPHA_MODES),
+        "mode" if kind == "Saturation" => Some(SATURATION_MODES),
+        "resize" if kind == "Reformat" => Some(REFORMAT_MODES),
+        "red" | "green" | "blue" | "alpha" if kind == "Shuffle" => Some(SHUFFLE_SELECTORS),
+        "color" if kind == "BackdropNode" => Some(BACKDROP_COLORS),
+        "ramp_type" if kind == "Ramp" => Some(RAMP_MODES),
+        "output" if kind == "Roto" => Some(ROTO_OUTPUT_MODES),
+        "missing_frames" if kind == "Read" => Some(MISSING_FRAMES_MODES),
+        "view" if kind == "ChromaKey" => Some(&["final", "status", "alpha", "despilled", "source"]),
+        "mask_mode" if kind == "ChromaKey" => Some(&["cut_inside", "keep_inside", "holdout"]),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1015,6 +1103,18 @@ mod tests {
     use tanova_render::{RotoDocument, RotoKeyframe, RotoPoint, RotoShape};
 
     const NODE: NodeId = NodeId(2);
+
+    #[test]
+    fn chromakey_text_choices_use_dropdown_options() {
+        assert_eq!(
+            choice_options("ChromaKey", "view"),
+            Some(["final", "status", "alpha", "despilled", "source"].as_slice()),
+        );
+        assert_eq!(
+            choice_options("ChromaKey", "mask_mode"),
+            Some(["cut_inside", "keep_inside", "holdout"].as_slice()),
+        );
+    }
 
     fn screen() -> Rect {
         Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 1200.0))
@@ -1079,6 +1179,97 @@ mod tests {
                 .copied()
                 .unwrap_or_else(|| panic!("no widget rect captured for {name}"))
         })
+    }
+
+    #[test]
+    fn grade_color_swatches_keep_zero_alpha_rgb_and_isolate_offset_edits() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Grade").expect("Grade");
+        let colors = [
+            ("blackpoint", [0.1, 0.2, 0.3, 0.0]),
+            ("lift", [0.2, 0.3, 0.4, 0.0]),
+            ("offset", [0.65, 0.4, 0.3, 0.0]),
+        ];
+        for (name, color) in colors {
+            dag.set_knob(NODE, name, KnobValue::Color(color))
+                .expect("color knob");
+        }
+        let mut mirror = GraphMirror::from_dag(&dag, None, None);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            assert!(run_panel(&ctx, &mirror, vec![]).is_empty());
+        }
+        let [(blackpoint, _), (lift, _), (offset, offset_rect)] = COLOR_SWATCHES
+            .with(|swatches| colors.map(|(name, _)| swatches.borrow()[&(NODE, name.into())]));
+        assert_ne!(blackpoint, lift);
+        assert_ne!(blackpoint, offset);
+        assert_ne!(lift, offset);
+        let [r, g, b, a] = colors[2].1;
+        let display = [r, g, b].map(egui::ecolor::gamma_from_linear);
+        let round_trip = display.map(egui::ecolor::linear_from_gamma);
+        assert_eq!(a, 0.0);
+        for (original, result) in [r, g, b].into_iter().zip(round_trip) {
+            assert!((original - result).abs() < 1e-6 && result > 0.0);
+        }
+
+        let pos = offset_rect.center();
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [
+            vec![Event::PointerMoved(pos)],
+            vec![pointer(pos, true)],
+            vec![pointer(pos, false)],
+        ] {
+            assert!(
+                run_panel(&ctx, &mirror, events).is_empty(),
+                "opening offset must preserve RGB"
+            );
+        }
+        assert!(egui::Popup::is_any_open(&ctx));
+        // Close the popup before editing the RGB field.
+        let outside = Pos2::new(850.0, 1100.0);
+        for events in [
+            vec![Event::PointerMoved(outside)],
+            vec![pointer(outside, true)],
+            vec![pointer(outside, false)],
+        ] {
+            assert!(run_panel(&ctx, &mirror, events).is_empty());
+        }
+        let pos = knob_rect("offset.R").center();
+        run_panel(&ctx, &mirror, vec![Event::PointerMoved(pos)]);
+        run_panel(&ctx, &mirror, vec![pointer(pos, true)]);
+        let messages = run_panel(
+            &ctx,
+            &mirror,
+            vec![Event::PointerMoved(pos + Vec2::new(20.0, 0.0))],
+        );
+        assert!(
+            !messages.is_empty(),
+            "dragging offset R should edit the knob"
+        );
+        for message in messages {
+            let KernelMessage::Execute(ref command @ UndoableCommand::SetKnob { ref knob, .. }) =
+                message
+            else {
+                panic!("expected a knob edit");
+            };
+            assert_eq!(knob, "offset");
+            mirror.apply_command(command);
+        }
+        let knobs = &mirror.node(NODE).expect("Grade").knobs;
+        for (name, color) in &colors[..2] {
+            assert_eq!(knobs.get(name), Some(&KnobValue::Color(*color)));
+        }
+        let Some(KnobValue::Color(edited)) = knobs.get("offset") else {
+            panic!("offset color");
+        };
+        assert_ne!(edited[0], r);
+        assert_eq!(edited[3], 0.0);
     }
 
     fn shape_control_rect(name: &str) -> egui::Rect {

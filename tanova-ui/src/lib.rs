@@ -18,7 +18,8 @@ pub use canvas::{
     nuke_key_to_node_kind, nuke_workflow_binding_message, spawn_node_message, viewer_message,
 };
 pub use curve_editor::CurveEditorPanel;
-pub use properties::{FileBrowseRequest, PropertiesPanel};
+pub use overlay::ChromaKeyPickState;
+pub use properties::{ChromaKeyPickAction, FileBrowseRequest, PropertiesPanel};
 pub use theme::{
     NodeCategory, StudioTheme, ThemePalette, apply_theme_visuals, backdrop_tint_color,
     node_category, palette,

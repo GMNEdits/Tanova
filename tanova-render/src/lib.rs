@@ -7,6 +7,7 @@
 //! a premultiplied-alpha pipeline. The only conversion to Top-Left bytes lives
 //! in [`Raster2D::to_top_left_rgba8`].
 
+pub mod chroma_key_raster;
 pub mod coords;
 pub mod matrix;
 pub mod ops;
@@ -15,6 +16,7 @@ pub mod roto;
 pub mod shader;
 pub mod tile;
 
+pub use chroma_key_raster::{ChromaKeyParams, ChromaKeyView, ChromaMaskMode, rasterize_chroma_key};
 pub use coords::{
     BBox, EdgeMode, Format, RegionOfInterest, TILE_PIXELS, TILE_SIZE, TileCoord, TileRange,
     world_to_tile,

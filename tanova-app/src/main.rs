@@ -21,8 +21,9 @@ use tanova_kernel::{
 use tanova_parse::load_nk_into_dag;
 use tanova_render::{GpuComputeEngine, Raster2D, RotoDocument};
 use tanova_ui::{
-    CurveEditorPanel, GraphMirror, NodeCanvas, NodeCanvasState, PropertiesPanel, StudioTheme,
-    ViewerPanel, ViewerWorkflow, apply_theme_visuals, spawn_node_message,
+    ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, GraphMirror, NodeCanvas,
+    NodeCanvasState, PropertiesPanel, StudioTheme, ViewerPanel, ViewerWorkflow,
+    apply_theme_visuals, spawn_node_message,
 };
 
 /// Errors crossing the app boundary (eframe requires `Send + Sync`).
@@ -431,6 +432,7 @@ struct TanovaApp {
     pub paste_cascade: u32,
     /// The properties panel, holds `pending_write_render` across frames.
     pub properties: PropertiesPanel,
+
     /// Last render status message (pure ASCII).
     pub last_render_status: Option<String>,
     /// Last frame handed to the kernel as `SetTime`.
@@ -1214,6 +1216,38 @@ impl TanovaApp {
     ///
     /// Split out of the `eframe::App` impl so tests can drive the app with a
     /// plain `egui::Ui` instead of an `eframe::Frame`.
+    fn exit_chromakey_pick(&mut self) {
+        if let Some(state) = self.viewer.overlay.chromakey_pick.take() {
+            self.dispatch(vec![KernelMessage::SetViewerNode(
+                state.previous_viewer_target,
+            )]);
+        }
+        self.properties.set_active_chromakey_pick(None);
+    }
+
+    fn validate_chromakey_pick(&mut self) {
+        if self
+            .viewer
+            .overlay
+            .chromakey_pick
+            .as_ref()
+            .is_some_and(|state| {
+                self.canvas.primary_selected != Some(state.chroma_node_id)
+                    || !self
+                        .graph
+                        .node(state.chroma_node_id)
+                        .is_some_and(|node| node.kind == "ChromaKey")
+                    || !self
+                        .graph
+                        .incoming_edge(state.chroma_node_id, PortId(0))
+                        .is_some_and(|edge| edge.from_node == state.upstream_node_id)
+                    || self.graph.node(state.upstream_node_id).is_none()
+            })
+        {
+            self.exit_chromakey_pick();
+        }
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.pump();
 
@@ -1368,6 +1402,8 @@ impl TanovaApp {
             });
         });
 
+        self.validate_chromakey_pick();
+
         // Nuke layout: Viewer on top, Properties on the right, graph below.
         egui::Panel::top("tanova_viewer")
             .resizable(true)
@@ -1399,6 +1435,11 @@ impl TanovaApp {
                     &keyframes,
                 ));
                 self.dispatch(messages);
+
+                if self.viewer.overlay.take_chromakey_exit_request() {
+                    self.exit_chromakey_pick();
+                }
+                self.validate_chromakey_pick();
             });
 
         egui::Panel::right("tanova_properties")
@@ -1406,6 +1447,8 @@ impl TanovaApp {
             .default_size(300.0)
             .min_size(250.0)
             .show(ui, |ui| {
+                self.properties
+                    .set_active_chromakey_pick(self.viewer.overlay.active_chromakey_pick_node());
                 self.properties.theme = self.canvas.theme;
                 self.properties.current_frame = self.timeline.current;
                 let messages = self.properties.show(
@@ -1424,6 +1467,34 @@ impl TanovaApp {
 
                 if let Some(req) = self.properties.take_pending_file_browse() {
                     self.open_exr_browse_modal(req);
+                }
+
+                if let Some(action) = self.properties.take_pending_chromakey_pick() {
+                    match action {
+                        ChromaKeyPickAction::Start {
+                            chroma_node_id,
+                            upstream_node_id,
+                            initial_screen_color,
+                        } => {
+                            let previous_viewer_target = self.viewer.viewer_node();
+                            self.viewer.overlay.chromakey_pick = Some(ChromaKeyPickState {
+                                chroma_node_id,
+                                upstream_node_id,
+                                previous_viewer_target,
+                                initial_screen_color,
+                            });
+                            self.dispatch(vec![KernelMessage::SetViewerNode(Some(
+                                upstream_node_id,
+                            ))]);
+                        }
+                        ChromaKeyPickAction::Cancel { chroma_node_id } => {
+                            if self.viewer.overlay.active_chromakey_pick_node()
+                                == Some(chroma_node_id)
+                            {
+                                self.exit_chromakey_pick();
+                            }
+                        }
+                    }
                 }
             });
 
@@ -1469,25 +1540,21 @@ impl TanovaApp {
                     // (canvas.primary_selected). This keeps the Curve Editor
                     // in sync with the inspected node even when the artist
                     // switches tabs.
-                    if let Some(sel) = self.canvas.primary_selected {
-                        let has_curves = self.graph.node(sel).is_some_and(|n| !n.curves.is_empty());
-                        if has_curves {
-                            // Keep/auto-select a curve on the selected node.
-                            if self.curve_editor.selected_curve.is_none()
-                                || self.curve_editor.selected_curve.as_ref().unwrap().0 != sel
-                            {
-                                let curves = self.graph.node(sel).unwrap().curves.clone();
-                                if let Some((knob, curve_list)) = curves.iter().next() {
-                                    if let Some(curve) = curve_list.first() {
-                                        if !curve.keys.is_empty() {
-                                            self.curve_editor.selected_curve =
-                                                Some((sel, knob.clone(), 0));
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            self.curve_editor.selected_curve = None;
+                    if let Some(node) = self
+                        .canvas
+                        .primary_selected
+                        .and_then(|id| self.graph.node(id))
+                        .filter(|node| !node.curves.is_empty())
+                    {
+                        if self
+                            .curve_editor
+                            .selected_curve
+                            .as_ref()
+                            .is_none_or(|curve| curve.0 != node.id)
+                            && let Some((knob, curves)) = node.curves.iter().next()
+                            && curves.first().is_some_and(|curve| !curve.is_empty())
+                        {
+                            self.curve_editor.selected_curve = Some((node.id, knob.clone(), 0));
                         }
                     } else {
                         self.curve_editor.selected_curve = None;
@@ -1510,6 +1577,8 @@ impl TanovaApp {
                     }
                 }
             });
+
+        self.validate_chromakey_pick();
 
         // Crash-recovery modal: offered before any file or unsaved-changes
         // modal, so a restored session re-binds to its real project path.
@@ -1630,29 +1699,26 @@ impl TanovaApp {
             })
             .unwrap_or(1);
 
-        self.dispatch(vec![KernelMessage::Execute(
-            UndoableCommand::from_vec(vec![
-                UndoableCommand::SetKnob {
-                    node: node_id,
-                    knob: "file".to_string(),
-                    value: KnobValue::Text(path.to_string_lossy().into_owned()),
-                    previous: previous_file,
-                },
-                UndoableCommand::SetKnob {
-                    node: node_id,
-                    knob: "first".to_string(),
-                    value: KnobValue::Int(frame_num),
-                    previous: previous_first,
-                },
-                UndoableCommand::SetKnob {
-                    node: node_id,
-                    knob: "last".to_string(),
-                    value: KnobValue::Int(frame_num),
-                    previous: previous_last,
-                },
-            ])
-            .unwrap(),
-        )]);
+        self.dispatch(vec![KernelMessage::Execute(UndoableCommand::Batch(vec![
+            UndoableCommand::SetKnob {
+                node: node_id,
+                knob: "file".to_string(),
+                value: KnobValue::Text(path.to_string_lossy().into_owned()),
+                previous: previous_file,
+            },
+            UndoableCommand::SetKnob {
+                node: node_id,
+                knob: "first".to_string(),
+                value: KnobValue::Int(frame_num),
+                previous: previous_first,
+            },
+            UndoableCommand::SetKnob {
+                node: node_id,
+                knob: "last".to_string(),
+                value: KnobValue::Int(frame_num),
+                previous: previous_last,
+            },
+        ]))]);
     }
 
     /// Handles `ConfirmWriteExr`: applies `"file"` as a `SetKnob` command on
@@ -8717,5 +8783,316 @@ mod tests {
         }
 
         app.kernel.shutdown();
+    }
+
+    #[test]
+    fn app_chromakey_pick_screen_switches_upstream_samples_linear_at_1x_and_proxy_and_esc_clean() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let green = KnobValue::Color([0.05, 0.70, 0.15, 1.0]);
+        let blue = KnobValue::Color([0.05, 0.15, 0.70, 1.0]);
+        let (plate, chroma, viewer, roto) = (NodeId(100), NodeId(101), NodeId(102), NodeId(103));
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0));
+
+        fn draw(
+            ctx: &egui::Context,
+            app: &mut TanovaApp,
+            screen: Rect,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let mut output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            output.textures_delta.clear();
+            output
+        }
+        fn text_center(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| text_center(shape, label))
+                }
+                _ => None,
+            }
+        }
+        fn button(output: &egui::FullOutput, label: &str) -> Pos2 {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    text_center(&shape.shape, label).filter(|pos| shape.clip_rect.contains(*pos))
+                })
+                .unwrap_or_else(|| panic!("visible button {label}"))
+        }
+        fn click(
+            ctx: &egui::Context,
+            app: &mut TanovaApp,
+            screen: Rect,
+            pos: Pos2,
+        ) -> egui::FullOutput {
+            run_app_frame(ctx, app, screen, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let output = draw(
+                    ctx,
+                    app,
+                    screen,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+                if !pressed {
+                    return output;
+                }
+            }
+            unreachable!("pointer release")
+        }
+        fn wait(app: &mut TanovaApp, ready: impl Fn(&TanovaApp) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.pump();
+                if ready(app) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "kernel did not settle: {:?}",
+                    app.failure
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn color(app: &TanovaApp, chroma: NodeId) -> &KnobValue {
+            app.graph
+                .node(chroma)
+                .expect("ChromaKey")
+                .knobs
+                .get("screen_color")
+                .expect("screen color")
+        }
+        fn assert_green(value: &KnobValue) {
+            let KnobValue::Color(actual) = value else {
+                panic!("expected color");
+            };
+            for (actual, expected) in actual.iter().zip([0.05, 0.70, 0.15, 1.0]) {
+                assert!((actual - expected).abs() < 1e-3, "{value:?}");
+            }
+        }
+
+        for (workflow, target) in [
+            (ViewerWorkflow::Nuke, viewer),
+            (ViewerWorkflow::Fusion, chroma),
+        ] {
+            let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu.clone());
+            let ctx = egui::Context::default();
+            wait(&mut app, |app| app.viewer.raster().is_some());
+            app.set_workflow(workflow);
+            let mut setup = Vec::new();
+            for (id, kind, x) in [
+                (plate, "Constant", -200.0),
+                (chroma, "ChromaKey", 0.0),
+                (viewer, "Viewer", 200.0),
+                (roto, "Roto", 340.0),
+            ] {
+                setup.push(UndoableCommand::AddNode {
+                    id,
+                    kind: kind.into(),
+                    x,
+                    y: 0.0,
+                });
+            }
+            for (node, knob, value) in [
+                (plate, "color", green.clone()),
+                (chroma, "screen_color", blue.clone()),
+            ] {
+                setup.push(UndoableCommand::SetKnob {
+                    node,
+                    knob: knob.into(),
+                    value,
+                    previous: green.clone(),
+                });
+            }
+            for (from_node, to_node) in [(plate, chroma), (chroma, viewer)] {
+                setup.push(UndoableCommand::ConnectEdge {
+                    from_node,
+                    from_port: PortId(0),
+                    to_node,
+                    to_port: PortId(0),
+                });
+            }
+            app.dispatch(vec![
+                KernelMessage::Execute(UndoableCommand::Batch(setup)),
+                KernelMessage::SetViewerNode(Some(target)),
+                KernelMessage::MarkClean,
+            ]);
+            app.canvas.selected_nodes = [chroma].into_iter().collect();
+            app.canvas.primary_selected = Some(chroma);
+            wait(&mut app, |app| {
+                !app.is_dirty
+                    && app.viewer.viewer_node() == Some(target)
+                    && app.viewer.has_frame()
+                    && app.graph.node(chroma).is_some()
+            });
+            assert_eq!(color(&app, chroma), &blue);
+            for _ in 0..3 {
+                run_app_frame(&ctx, &mut app, screen, vec![]);
+            }
+
+            for scale in [1.0, 0.5] {
+                app.dispatch(vec![KernelMessage::SetProxyScale(scale)]);
+                wait(&mut app, |app| {
+                    app.viewer.has_frame() && app.viewer.frame_proxy_scale == scale
+                });
+                let start = button(&draw(&ctx, &mut app, screen, vec![]), "[Pick Screen]");
+                click(&ctx, &mut app, screen, start);
+                assert_eq!(
+                    app.viewer.overlay.active_chromakey_pick_node(),
+                    Some(chroma),
+                    "{workflow:?} scale {scale}, button {start:?}, selection {:?}, edge {:?}, target {:?}",
+                    app.canvas.primary_selected,
+                    app.graph.incoming_edge(chroma, PortId(0)),
+                    app.viewer.viewer_node(),
+                );
+                assert_eq!(app.viewer.viewer_node(), Some(plate));
+                assert!(
+                    app.viewer.raster().is_none(),
+                    "binding must discard the previous frame"
+                );
+                assert!(!app.is_dirty);
+
+                if scale == 1.0 {
+                    // Hold the real kernel notification for one UI frame to
+                    // exercise loading deterministically even on fast machines.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let upstream = loop {
+                        let frame = app
+                            .kernel
+                            .frames()
+                            .recv_deadline(deadline)
+                            .expect("source frame");
+                        if frame.node == Some(plate) && !frame.is_cleared() {
+                            break frame;
+                        }
+                    };
+                    let loading = draw(
+                        &ctx,
+                        &mut app,
+                        screen,
+                        vec![egui::Event::PointerMoved(Pos2::new(200.0, 180.0))],
+                    );
+                    button(&loading, "Loading source plate... (Esc to cancel)");
+                    assert!(app.viewer.raster().is_none());
+                    assert_eq!(
+                        app.viewer.overlay.active_chromakey_pick_node(),
+                        Some(chroma)
+                    );
+                    app.viewer.set_frame(&upstream);
+                    app.last_frame = Some(upstream);
+                }
+                wait(&mut app, |app| {
+                    app.viewer.viewer_node() == Some(plate)
+                        && app.viewer.has_frame()
+                        && app.viewer.frame_proxy_scale == scale
+                });
+                let raster = app.viewer.raster().expect("plate");
+                assert_eq!(raster.format.width, (256.0 * scale) as u32);
+                assert_green(&KnobValue::Color(raster.sample_rgba(16, 16)));
+
+                let active = draw(&ctx, &mut app, screen, vec![]);
+                button(&active, "[Picking... (Esc)]");
+                let image = app.viewer.last_viewport_rect.expect("displayed image");
+                click(
+                    &ctx,
+                    &mut app,
+                    screen,
+                    Pos2::new(image.left() - 20.0, image.center().y),
+                );
+                assert_eq!(
+                    app.viewer.overlay.active_chromakey_pick_node(),
+                    Some(chroma)
+                );
+                assert_eq!(color(&app, chroma), &blue);
+                assert!(!app.is_dirty);
+
+                let completed = click(&ctx, &mut app, screen, image.center());
+                button(&completed, "[Pick Screen]");
+                assert_eq!(app.viewer.overlay.active_chromakey_pick_node(), None);
+                assert_eq!(app.viewer.viewer_node(), Some(target));
+                assert_green(color(&app, chroma));
+                assert!(app.is_dirty);
+                wait(&mut app, |app| app.viewer.has_frame());
+                press_canvas_key(&mut app, &ctx, screen, egui::Key::Z, ctrl());
+                wait(&mut app, |app| !app.is_dirty && color(app, chroma) == &blue);
+                assert_eq!(
+                    app.graph
+                        .incoming_edge(viewer, PortId(0))
+                        .expect("Viewer wire")
+                        .from_node,
+                    chroma
+                );
+            }
+
+            let start = button(&draw(&ctx, &mut app, screen, vec![]), "[Pick Screen]");
+            click(&ctx, &mut app, screen, start);
+            press_canvas_key(&mut app, &ctx, screen, egui::Key::Escape, Modifiers::NONE);
+            assert_eq!(app.viewer.overlay.active_chromakey_pick_node(), None);
+            assert_eq!(app.viewer.viewer_node(), Some(target));
+            assert_eq!(color(&app, chroma), &blue);
+            assert!(!app.is_dirty);
+
+            let start = button(&draw(&ctx, &mut app, screen, vec![]), "[Pick Screen]");
+            click(&ctx, &mut app, screen, start);
+            let canvas = app.canvas.last_canvas_rect.expect("canvas");
+            let roto_node = app.graph.node(roto).expect("Roto");
+            let roto_center = app.canvas.world_to_screen(
+                canvas,
+                Pos2::new(roto_node.x, roto_node.y)
+                    + tanova_ui::canvas::node_world_size(roto_node) * 0.5,
+            );
+            click(&ctx, &mut app, screen, roto_center);
+            assert_eq!(app.canvas.primary_selected, Some(roto));
+            assert_eq!(app.viewer.overlay.active_chromakey_pick_node(), None);
+            assert_eq!(app.viewer.viewer_node(), Some(target));
+            assert_eq!(color(&app, chroma), &blue);
+            assert!(!app.is_dirty);
+            // A previously unbound Viewer must restore None. A preset made
+            // during the session is the pick's undo baseline.
+            let chroma_node = app.graph.node(chroma).expect("ChromaKey");
+            let chroma_center = app.canvas.world_to_screen(
+                canvas,
+                Pos2::new(chroma_node.x, chroma_node.y)
+                    + tanova_ui::canvas::node_world_size(chroma_node) * 0.5,
+            );
+            click(&ctx, &mut app, screen, chroma_center);
+            assert_eq!(app.canvas.primary_selected, Some(chroma));
+            app.dispatch(vec![KernelMessage::SetViewerNode(None)]);
+            let output = draw(&ctx, &mut app, screen, vec![]);
+            click(&ctx, &mut app, screen, button(&output, "[Pick Screen]"));
+            wait(&mut app, |app| app.viewer.has_frame());
+            let output = draw(&ctx, &mut app, screen, vec![]);
+            click(&ctx, &mut app, screen, button(&output, "[Green]"));
+            assert_eq!(color(&app, chroma), &green);
+            let image = app.viewer.last_viewport_rect.expect("source image");
+            click(&ctx, &mut app, screen, image.center());
+            assert_eq!(app.viewer.viewer_node(), None);
+            assert_eq!(app.viewer.overlay.active_chromakey_pick_node(), None);
+            press_canvas_key(&mut app, &ctx, screen, egui::Key::Z, ctrl());
+            // Both edits are green, so await the kernel's explicit Undo echo.
+            wait(&mut app, |app| !app.awaiting_kernel);
+            assert_eq!(color(&app, chroma), &green);
+            assert!(app.is_dirty, "the preset remains after undoing the pick");
+            press_canvas_key(&mut app, &ctx, screen, egui::Key::Z, ctrl());
+            wait(&mut app, |app| !app.is_dirty && color(app, chroma) == &blue);
+            app.kernel.shutdown();
+        }
     }
 }

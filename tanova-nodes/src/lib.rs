@@ -6,6 +6,7 @@
 pub mod backdrop;
 pub mod blur;
 pub mod checkerboard;
+pub mod chroma_key;
 pub mod clamp;
 pub mod color_correct;
 pub mod constant;
@@ -38,6 +39,7 @@ pub mod write;
 pub use backdrop::BackdropNode;
 pub use blur::BlurNode;
 pub use checkerboard::CheckerBoardNode;
+pub use chroma_key::ChromaKeyNode;
 pub use clamp::ClampNode;
 pub use color_correct::ColorCorrectNode;
 pub use constant::{ConstantNode, DEFAULT_COLOR};

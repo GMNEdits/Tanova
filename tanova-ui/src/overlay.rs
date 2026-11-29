@@ -6,12 +6,12 @@
 //! pixels, even when the Viewer is displaying a proxy frame.
 
 use egui::{
-    Align2, Color32, FontId, PointerButton, Pos2, Rect, Response, Shape, Stroke, StrokeKind, Ui,
-    Vec2,
+    Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Response, Shape, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 use tanova_kernel::{KnobValue, NodeId, UndoableCommand};
 use tanova_render::{
-    BBox, Mat3x3, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, flatten_roto_shape,
+    BBox, Mat3x3, Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, flatten_roto_shape,
 };
 
 use crate::canvas::{CanvasNode, GraphMirror};
@@ -210,6 +210,29 @@ pub struct OverlayState {
     pub roto_drag_value: Option<[f32; 2]>,
     /// Origin screen position for NewPointTangent drag (3px deadzone).
     pub roto_drag_origin: Option<Pos2>,
+
+    /// In-flight ChromaKey eyedropper pick state.
+    ///
+    /// Set when `[Pick Screen]` is active for a ChromaKey node; cleared when
+    /// the artist clicks a pixel, presses `Esc`, or selects a different node.
+    pub chromakey_pick: Option<ChromaKeyPickState>,
+    chromakey_exit_requested: bool,
+}
+
+/// Eyedropper pick state for a ChromaKey node's `screen_color` knob.
+///
+/// The viewer target is switched non-undoably to the upstream plate while
+/// picking; no [`UndoableCommand`] is pushed until the artist clicks a pixel.
+#[derive(Debug, Clone)]
+pub struct ChromaKeyPickState {
+    /// The ChromaKey node whose `screen_color` knob is being set.
+    pub chroma_node_id: NodeId,
+    /// The upstream node (port 0) whose plate is shown while picking.
+    pub upstream_node_id: NodeId,
+    /// Viewer target to restore when pick mode exits.
+    pub previous_viewer_target: Option<NodeId>,
+    /// `screen_color` value at pick start, used as `previous` in the `SetKnob`.
+    pub initial_screen_color: [f32; 4],
 }
 
 impl OverlayState {
@@ -219,6 +242,25 @@ impl OverlayState {
             || self.dragging_corner.is_some()
             || self.dragging_ramp.is_some()
             || self.roto_drag_target.is_some()
+            || self.chromakey_pick.is_some()
+    }
+
+    /// Returns the ChromaKey node currently being eyedropper-picked, if any.
+    ///
+    /// Used by `PropertiesPanel` to show the `[Picking... (Esc)]` highlight.
+    pub fn active_chromakey_pick_node(&self) -> Option<NodeId> {
+        self.chromakey_pick.as_ref().map(|s| s.chroma_node_id)
+    }
+
+    pub fn reset_transient_drags(&mut self) {
+        self.reset_jack();
+        self.reset_corner();
+        self.reset_ramp();
+        self.reset_roto();
+    }
+
+    pub fn take_chromakey_exit_request(&mut self) -> bool {
+        std::mem::take(&mut self.chromakey_exit_requested)
     }
 
     /// Drops every in-flight drag.
@@ -678,6 +720,92 @@ impl OverlayState {
         })
     }
 
+    /// Handles the picker before navigation, including while the plate loads.
+    pub(crate) fn show_chromakey_picker(
+        &mut self,
+        ui: &Ui,
+        painter: &egui::Painter,
+        response: &Response,
+        graph: &GraphMirror,
+        frame: Option<(&Raster2D, OverlayViewport, f32)>,
+    ) -> Vec<UndoableCommand> {
+        let Some(pick) = self.chromakey_pick.as_ref() else {
+            return Vec::new();
+        };
+        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.chromakey_exit_requested = true;
+            return Vec::new();
+        }
+        let rect = response.rect;
+        let pointer = ui
+            .input(|input| input.pointer.hover_pos())
+            .filter(|p| rect.contains(*p));
+        if pointer.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        let hint = if frame.is_some() {
+            "Click screen color (Esc to cancel)"
+        } else {
+            "Loading source plate... (Esc to cancel)"
+        };
+        let galley =
+            painter.layout_no_wrap(hint.into(), FontId::proportional(11.0), Color32::WHITE);
+        let pill = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.top() + 15.0),
+            galley.size() + Vec2::new(12.0, 6.0),
+        );
+        painter.rect_filled(pill, 4.0, Color32::from_black_alpha(180));
+        painter.galley(pill.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+
+        let Some((raster, viewport, scale)) = frame else {
+            return Vec::new();
+        };
+        let sample = |pos| {
+            viewport
+                .img_rect
+                .contains(pos)
+                .then(|| sample_linear_patch_3x3(raster, viewport.screen_to_image(pos), scale))
+                .flatten()
+        };
+        if let Some((pointer, avg)) = pointer.and_then(|pos| sample(pos).map(|avg| (pos, avg))) {
+            let swatch = Rect::from_min_size(pointer + Vec2::new(16.0, -40.0), Vec2::splat(24.0));
+            painter.rect_filled(swatch, 3.0, linear_swatch(avg));
+            painter.rect_stroke(
+                swatch,
+                3.0,
+                Stroke::new(1.0, Color32::WHITE),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                swatch.left_bottom() + Vec2::new(0.0, 3.0),
+                Align2::LEFT_TOP,
+                format!("Linear R {:.3} G {:.3} B {:.3}", avg[0], avg[1], avg[2]),
+                FontId::monospace(10.0),
+                Color32::WHITE,
+            );
+        }
+
+        let press = response
+            .clicked_by(PointerButton::Primary)
+            .then(|| response.interact_pointer_pos())
+            .flatten();
+        let Some(value) = press.filter(|pos| rect.contains(*pos)).and_then(sample) else {
+            return Vec::new();
+        };
+        let previous = graph
+            .node(pick.chroma_node_id)
+            .and_then(|node| node.knobs.get("screen_color"))
+            .cloned()
+            .unwrap_or(KnobValue::Color(pick.initial_screen_color));
+        self.chromakey_exit_requested = true;
+        vec![UndoableCommand::SetKnob {
+            node: pick.chroma_node_id,
+            knob: "screen_color".into(),
+            value: KnobValue::Color(value),
+            previous,
+        }]
+    }
+
     /// Handles input for, and paints, the selected `Roto` node's Bezier shape.
     ///
     /// Refactored into 4 focused functions:
@@ -800,6 +928,50 @@ impl OverlayState {
             previous,
         });
     }
+}
+
+fn linear_swatch([r, g, b, _]: [f32; 4]) -> Color32 {
+    let encode = |linear: f32| {
+        let linear = linear.clamp(0.0, 1.0);
+        let srgb = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round() as u8
+    };
+    Color32::from_rgb(encode(r), encode(g), encode(b))
+}
+
+/// Reads a scene-linear 3×3 patch centered inside the visible data window.
+pub fn sample_linear_patch_3x3(
+    raster: &Raster2D,
+    logical_xy: [f32; 2],
+    frame_proxy_scale: f32,
+) -> Option<[f32; 4]> {
+    let bbox = raster.bbox;
+    if bbox.is_empty() || !logical_xy.into_iter().all(f32::is_finite) {
+        return None;
+    }
+    let [x, y] = crate::viewer::logical_to_raster_pixel(raster, logical_xy, frame_proxy_scale);
+    if !bbox.contains(x, y) {
+        return None;
+    }
+
+    let mut sum = [0.0f64; 3];
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let sx = x.saturating_add(dx).clamp(bbox.min_x, bbox.max_x - 1);
+            let sy = y.saturating_add(dy).clamp(bbox.min_y, bbox.max_y - 1);
+            for (total, value) in sum.iter_mut().zip(raster.sample_rgba(sx, sy)) {
+                if value.is_finite() {
+                    *total += f64::from(value);
+                }
+            }
+        }
+    }
+    let [r, g, b] = sum.map(|value| (value / 9.0) as f32);
+    Some([r, g, b, 1.0])
 }
 
 /// Pure, read-only hit test for the Roto overlay. Zero mutation.
@@ -2414,5 +2586,126 @@ mod tests {
             "smooth in and out handles must not stack on same pixel, sep = {}",
             sep
         );
+    }
+
+    #[test]
+    fn sample_linear_patch_3x3_matches_1x_and_half_res_proxy() {
+        use tanova_render::{Channel, Format};
+
+        // Build a 4x4 raster with a linear ramp: R = x/3, G = y/3, B = 0.5, A = 1.
+        let format = Format::new("test", 4, 4, 1.0);
+        let mut raster = Raster2D::for_format(format.clone());
+        for y in 0..4 {
+            for x in 0..4 {
+                let _ = raster.set_pixel(Channel::RgbaRed, x, y, x as f32 / 3.0, None);
+                let _ = raster.set_pixel(Channel::RgbaGreen, x, y, y as f32 / 3.0, None);
+                let _ = raster.set_pixel(Channel::RgbaBlue, x, y, 0.5, None);
+                let _ = raster.set_pixel(Channel::RgbaAlpha, x, y, 1.0, None);
+            }
+        }
+
+        // At 1:1 proxy, center (1.5, 1.5) samples pixels (1,1),(2,1),(1,2),(2,2) etc.
+        // 3x3 around logical (1,1) at 1:1 => pixel (1,1): neighbors (0..2, 0..2)
+        let avg = sample_linear_patch_3x3(&raster, [1.0, 1.0], 1.0).expect("valid patch");
+        // Neighbors: x in {0,1,2}, y in {0,1,2}
+        // R values: 0, 0.333, 0.667 for each row; avg = (0+0.333+0.667)/3 = 0.333
+        // G values: same pattern transposed; avg = 0.333
+        // B = 0.5, A = 1.0
+        assert!((avg[0] - 0.3333).abs() < 1e-4, "R avg at 1x: {}", avg[0]);
+        assert!((avg[1] - 0.3333).abs() < 1e-4, "G avg at 1x: {}", avg[1]);
+        assert!((avg[2] - 0.5).abs() < 1e-4, "B avg at 1x: {}", avg[2]);
+        assert!((avg[3] - 1.0).abs() < 1e-4, "A avg at 1x: {}", avg[3]);
+
+        // At 1:2 proxy (scale 0.5), logical (1,1) maps to pixel (0,0).
+        // 3x3 around pixel (0,0) with border clamping: (0,0)x4, (1,0)x2, (0,1)x2, (1,1)x1.
+        // R avg = (4*0 + 2*0.333 + 2*0 + 1*0.333) / 9 = 1.0/9 = 0.1111.
+        let avg_half = sample_linear_patch_3x3(&raster, [1.0, 1.0], 0.5).expect("valid patch");
+        assert!(
+            (avg_half[0] - 0.1111).abs() < 1e-4,
+            "R avg at 0.5x: {}",
+            avg_half[0]
+        );
+        assert!(
+            (avg_half[1] - 0.1111).abs() < 1e-4,
+            "G avg at 0.5x: {}",
+            avg_half[1]
+        );
+
+        // Border clamp at (0, 0): same as above - (0,0)x4, (1,0)x2, (0,1)x2, (1,1)x1.
+        let avg_corner = sample_linear_patch_3x3(&raster, [0.0, 0.0], 1.0).expect("valid patch");
+        assert!(
+            (avg_corner[0] - 0.1111).abs() < 1e-4,
+            "R corner avg: {}",
+            avg_corner[0]
+        );
+
+        // Border clamp at (3, 3): cx=cy=3 clamps to max_x=max_y=3.
+        // 3x3 around (3,3): x in {2,3,3}, y in {2,3,3}.
+        // R: (2,2)=0.667, (2,3)x2=0.667, (3,*)x6=1.0 → sum=8.0, avg=0.8889.
+        let avg_max = sample_linear_patch_3x3(&raster, [3.0, 3.0], 1.0).expect("valid patch");
+        assert!(
+            (avg_max[0] - 0.8889).abs() < 1e-4,
+            "R max avg: {}",
+            avg_max[0]
+        );
+
+        // Non-finite sanitization: set a NaN pixel, ensure it's treated as 0.
+        let _ = raster.set_pixel(Channel::RgbaRed, 1, 1, f32::NAN, None);
+        let avg_nan = sample_linear_patch_3x3(&raster, [1.0, 1.0], 1.0).expect("valid patch");
+        assert!(
+            avg_nan[0].is_finite(),
+            "R must be finite after NaN sanitize"
+        );
+    }
+
+    #[test]
+    fn chromakey_patch_rejects_empty_and_offset_windows_and_encodes_srgb() {
+        use tanova_render::{EdgeMode, Format};
+        let format = Format::new("patch", 32, 24, 1.0);
+        let empty = Raster2D::new(
+            format.clone(),
+            BBox::new(0, 0, 0, 0),
+            EdgeMode::BlackOutside,
+        );
+        assert_eq!(sample_linear_patch_3x3(&empty, [0.0, 0.0], 1.0), None);
+        let cropped = Raster2D::new(format, BBox::new(4, 5, 12, 15), EdgeMode::ClampToEdge);
+        assert_eq!(sample_linear_patch_3x3(&cropped, [3.99, 8.0], 1.0), None);
+        assert_eq!(sample_linear_patch_3x3(&cropped, [8.1, 9.9], 0.5), None);
+        assert_eq!(
+            sample_linear_patch_3x3(&cropped, [8.1, 10.0], 0.5),
+            Some([0.0, 0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            linear_swatch([0.18, 0.18, 0.18, 1.0]),
+            Color32::from_gray(118)
+        );
+    }
+
+    #[test]
+    fn animated_ramp_handles_follow_the_current_frame() {
+        use tanova_kernel::{AnimationCurve, InterpMode};
+        let id = NodeId(1);
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id,
+            kind: "Ramp".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        for (name, begin) in [("p0", 0.0), ("p1", 10.0)] {
+            let mut curve = AnimationCurve::new();
+            curve.set_key(1.0, begin, InterpMode::Linear);
+            curve.set_key(11.0, begin + 100.0, InterpMode::Linear);
+            graph.apply_command(&UndoableCommand::SetKnobCurve {
+                node: id,
+                name: name.into(),
+                curves: vec![curve],
+                previous: Vec::new(),
+            });
+        }
+        let node = graph.node(id).expect("Ramp");
+        let overlay = OverlayState::default();
+        assert_eq!(overlay.ramp_points(node, 1.0).map(|p| p[0]), [0.0, 10.0]);
+        assert_eq!(overlay.ramp_points(node, 6.0).map(|p| p[0]), [50.0, 60.0]);
     }
 }

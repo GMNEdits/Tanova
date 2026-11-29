@@ -68,6 +68,7 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "CornerPin2D",
     "Defocus",
     "Glow",
+    "ChromaKey",
 ];
 
 const WIRE_ACTIVE: Color32 = Color32::from_rgb(245, 220, 120);
@@ -1410,7 +1411,12 @@ impl NodeCanvas {
                                         to_node: existing.to_node,
                                         to_port: existing.to_port,
                                     },
-                                    command.clone().unwrap(),
+                                    UndoableCommand::ConnectEdge {
+                                        from_node: *from_node,
+                                        from_port: *from_port,
+                                        to_node: *to_node,
+                                        to_port: *to_port,
+                                    },
                                 ]);
                             }
                         }
@@ -1851,6 +1857,7 @@ impl NodeCanvas {
                         Key::T,
                         Key::M,
                         Key::O,
+                        Key::K,
                         Key::Period,
                         Key::Z,
                     ]
@@ -2174,7 +2181,7 @@ impl NodeCanvas {
 
         // Bottom-left shortcut hint. A framed pill keeps it readable over node
         // cards instead of colliding with their labels.
-        let hint = "Keys: R W C G B T M O . Z | Tab: search | 1/2: view | D: bypass | F: frame | Shift+X: swap";
+        let hint = "Keys: R W C G B T M O K . Z | Tab: search | 1/2: view | D: bypass | F: frame | Shift+X: swap";
         let hint_color = Color32::from_gray(165);
         let galley =
             painter.layout_no_wrap(hint.to_string(), FontId::proportional(11.0), hint_color);
@@ -2716,6 +2723,7 @@ pub fn nuke_key_to_node_kind(key: Key) -> Option<&'static str> {
         Key::T => Some("Transform"),
         Key::M => Some("Merge2"),
         Key::O => Some("Roto"),
+        Key::K => Some("ChromaKey"),
         Key::Period => Some("Dot"),
         Key::Z => Some("BackdropNode"),
         _ => None,
@@ -3098,7 +3106,7 @@ fn input_port_count(kind: &str) -> usize {
     match kind {
         "Constant" | "Read" | "BackdropNode" | "CheckerBoard2" | "Ramp" => 0,
         "Merge2" => 3,
-        "Grade" | "Switch" | "Clamp" | "Saturation" | "Glow" | "Defocus" => 2,
+        "Grade" | "Switch" | "Clamp" | "Saturation" | "Glow" | "Defocus" | "ChromaKey" => 2,
         _ => 1,
     }
 }
@@ -6508,5 +6516,73 @@ mod tests {
         assert!(!graph.node_perf.contains_key(&NodeId(2)));
         assert!(graph.node_perf.contains_key(&NodeId(1)));
         assert!(graph.node_perf.contains_key(&NodeId(3)));
+    }
+
+    #[test]
+    fn canvas_chromakey_exposes_mask_pin_and_k_hotkey_spawns_chromakey() {
+        // K hotkey spawns ChromaKey.
+        assert_eq!(
+            nuke_key_to_node_kind(Key::K),
+            Some("ChromaKey"),
+            "Key::K must map to ChromaKey"
+        );
+        assert_eq!(
+            nuke_key_to_node_kind(Key::M),
+            Some("Merge2"),
+            "Key::M still maps to Merge2"
+        );
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let graph = GraphMirror::default();
+        let mut state = NodeCanvasState::default();
+        run_canvas_pass(&ctx, screen, Vec::new(), &mut state, &graph);
+        let pointer = state.last_canvas_rect.expect("canvas laid out").center();
+        let messages = run_canvas_pass(
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::Key {
+                    key: Key::K,
+                    physical_key: Some(Key::K),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut state,
+            &graph,
+        );
+        assert!(
+            messages.iter().any(|message| matches!(message,
+                KernelMessage::Execute(UndoableCommand::AddNode { kind, .. }) if kind == "ChromaKey"
+            )),
+            "{messages:?}"
+        );
+
+        // ChromaKey exposes 2 input ports: primary in (PortId 0) + mask M (PortId 1).
+        assert_eq!(input_port_count("ChromaKey"), 2);
+        assert_eq!(
+            input_port_side("ChromaKey", 2, 0),
+            PortSide::Top,
+            "ChromaKey port 0 on top"
+        );
+        assert_eq!(
+            input_port_side("ChromaKey", 2, 1),
+            PortSide::Right,
+            "ChromaKey port 1 (M mask) on right"
+        );
+        assert_eq!(
+            input_port_label("ChromaKey", 2, 1),
+            "M",
+            "ChromaKey mask port labeled M"
+        );
+
+        // Context menu includes ChromaKey.
+        assert!(
+            CONTEXT_MENU_KINDS.contains(&"ChromaKey"),
+            "ChromaKey in context menu"
+        );
     }
 }
