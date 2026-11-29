@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'v*-testing']
   pull_request:
-    branches: [main]
+    branches: [main, 'v*-testing']
 
 jobs:
   check-and-test:

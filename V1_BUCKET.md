@@ -146,13 +146,13 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[ \] \*\*Shared Viewer Tool / Overlay Layer:\*\* Refactor \`CornerPin2D\` handles out of \`viewer.rs\` into a reusable gizmo/overlay architecture (enabling \`Roto\` plus optional \`Transform\` TRS/pivot, \`Crop\` box, and \`Ramp\` endpoints).
 
-\- \[ \] \*\*Alpha \& Premultiplication Audit:\*\* Verify \`Merge\`, \`Grade\`, \`Blur\`, \`Defocus\`, \`Premult\`, and \`Unpremult\` against standard linear compositing rules before shipping \`Roto\` / \`ChromaKey\` (eliminate dark fringes and white edge halos).
+\- \[x\] \*\*Alpha \& Premultiplication Audit (Milestone 28):\*\* Verify \`Merge\`, \`Grade\`, \`Blur\`, \`Defocus\`, \`Premult\`, and \`Unpremult\` against standard linear compositing rules before shipping \`Roto\` / \`ChromaKey\` (eliminate dark fringes and white edge halos).
 
 \- \[ \] \*\*Extensible Node Data Model:\*\* Extend knob/parameter storage beyond fixed primitives to cleanly hold animated Bezier shapes (\`Roto\`) and dynamic runtime parameters (\`OpenFX\`).
 
-\- \[ \] \*\*Interactive \`Roto\` Node:\*\* Draw closed Bezier/polygon masks directly in the Viewer, drag points \& tangents, animate over time, feather/opacity/invert, and wire into any node's \`M\` mask port.
+\- \[x\] \*\*Interactive \`Roto\` Node (Milestone 29, commit `09a41b3`):\*\* Draw closed Bezier/polygon masks directly in the Viewer, drag points \& tangents, animate over time, feather/opacity/invert, and wire into any node's \`M\` mask port.
 
-\- \[ \] \*\*\`ChromaKey\` Node:\*\* Screen-color picker, screen balance, clip black/white matte cleanup, edge softness, and green/blue spill suppression.
+\- \[x\] \*\*\`ChromaKey\` Node (Milestone 30, commit `a46d77c`):\*\* Screen-color picker, screen balance, clip black/white matte cleanup, edge softness, and green/blue spill suppression.
 
 \- \[ \] \*\*Curve Editor Depth \*(Optional for V1)\*:\*\* Draggable Bezier tangent handles, multi-key box selection, and Dope Sheet multi-node re-timing.
 
@@ -218,7 +218,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \*Add bugs, user feedback, missing nodes, or improvements discovered during development here:\*
 
-\- \*(2026-11-22)\* Set up \`.github/workflows/\` CI (fmt, clippy, test, headless checks) + \`deny.toml\` (currently absent from repo).
+\- \*(2026-11-22)\* Set up \`.github/workflows/\` CI (fmt, clippy, test, headless checks) + \`deny.toml\` — now configured for testing branches.
 
 \- \*(2026-11-22; resolved in Milestone 27)\* Annotate stale \`v0.4.0\` Known Limitations in \`CHANGELOG.md\` and align \`README.md\` limitations.
 
