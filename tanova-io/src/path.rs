@@ -4,6 +4,8 @@
 //! rounds first, then expands the common VFX padding tokens so a missing token
 //! never turns into a panic or a malformed path.
 
+use std::path::{Component, Path, PathBuf};
+
 /// Rounds the frame and expands every printf-style frame token or hash run.
 /// Unsupported tokens and plain paths are preserved.
 pub fn resolve_sequence_path(path: &str, frame: f64) -> String {
@@ -39,6 +41,170 @@ pub fn resolve_sequence_path(path: &str, frame: f64) -> String {
     }
     resolved.push_str(rest);
     resolved
+}
+
+/// Lexically normalizes `.` and `..` components without touching the filesystem.
+/// Works on missing files, uncreated Write paths, and paths containing
+/// `%04d` / `####` tokens.
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component> = Vec::new();
+    let mut has_root = false;
+    let mut has_prefix = false;
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                stack.push(component);
+                if matches!(component, Component::RootDir) {
+                    has_root = true;
+                } else {
+                    has_prefix = true;
+                }
+            }
+            Component::CurDir => {
+                // Drop `.` components.
+            }
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if has_root || has_prefix {
+                    // Drop excess `..` above root/prefix.
+                } else {
+                    stack.push(component);
+                }
+            }
+            Component::Normal(_) => {
+                stack.push(component);
+            }
+        }
+    }
+
+    let mut result = PathBuf::new();
+    for c in &stack {
+        result.push(c.as_os_str());
+    }
+
+    if result.as_os_str().is_empty() {
+        if !path.as_os_str().is_empty() && !has_root && !has_prefix {
+            PathBuf::from(".")
+        } else {
+            PathBuf::new()
+        }
+    } else {
+        result
+    }
+}
+
+/// Resolves `raw` against an optional project directory.
+///
+/// Absolute paths are returned (lexically normalized). Relative paths are
+/// joined to `project_dir` when provided, otherwise normalized as-is.
+pub fn resolve_project_path(raw: &str, project_dir: Option<&Path>) -> PathBuf {
+    if raw.trim().is_empty() {
+        return PathBuf::new();
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return normalize_lexical_path(p);
+    }
+    if let Some(dir) = project_dir.filter(|d| !d.as_os_str().is_empty()) {
+        return normalize_lexical_path(&dir.join(p));
+    }
+    normalize_lexical_path(p)
+}
+
+/// Attempts to express `media_path` relative to `project_dir`.
+///
+/// Returns `None` if either path is not absolute, their prefix/root differ,
+/// or the required parent hops exceed `max_parent_hops`.
+pub fn try_make_project_relative(
+    media_path: &Path,
+    project_dir: &Path,
+    max_parent_hops: usize,
+) -> Option<PathBuf> {
+    let media = normalize_lexical_path(media_path);
+    let project = normalize_lexical_path(project_dir);
+
+    if !media.is_absolute() || !project.is_absolute() {
+        return None;
+    }
+
+    let media_comps: Vec<Component> = media.components().collect();
+    let project_comps: Vec<Component> = project.components().collect();
+
+    // Prefix/RootDir must match.
+    let media_root = media_comps
+        .first()
+        .filter(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+    let project_root = project_comps
+        .first()
+        .filter(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+    match (media_root, project_root) {
+        (Some(m), Some(p)) if m != p => return None,
+        (Some(_), None) | (None, Some(_)) => return None,
+        _ => {}
+    }
+
+    // Longest common component prefix.
+    let mut common = 0;
+    for (m, p) in media_comps.iter().zip(project_comps.iter()) {
+        if m == p {
+            common += 1;
+        } else {
+            break;
+        }
+    }
+
+    let parent_hops = project_comps.len().saturating_sub(common);
+    if parent_hops > max_parent_hops {
+        return None;
+    }
+
+    let mut result = PathBuf::new();
+    for _ in 0..parent_hops {
+        result.push("..");
+    }
+    for c in media_comps.iter().skip(common) {
+        result.push(c.as_os_str());
+    }
+
+    if result.as_os_str().is_empty() {
+        Some(PathBuf::from("."))
+    } else {
+        Some(result)
+    }
+}
+
+/// Formats a path as a portable UTF-8 string with forward-slash separators
+/// for relative paths, preserving exact text for absolute paths.
+pub fn format_portable_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut is_absolute = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(os_str) => {
+                parts.push(os_str.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => {
+                is_absolute = true;
+            }
+            Component::CurDir => {
+                parts.push(".".to_string());
+            }
+            Component::ParentDir => {
+                parts.push("..".to_string());
+            }
+            Component::Normal(os_str) => {
+                parts.push(os_str.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut result = String::new();
+    if is_absolute {
+        result.push('/');
+    }
+    result.push_str(&parts.join("/"));
+    result
 }
 
 #[cfg(test)]
@@ -103,5 +269,127 @@ mod tests {
             resolve_sequence_path("plate.%04d.exr", -1.0),
             "plate.-001.exr"
         );
+    }
+
+    #[test]
+    fn normalizes_dot_and_dotdot() {
+        assert_eq!(normalize_lexical_path(Path::new(".")), PathBuf::from("."));
+        assert_eq!(
+            normalize_lexical_path(Path::new("./foo")),
+            PathBuf::from("foo")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("foo/./bar")),
+            PathBuf::from("foo/bar")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("foo/../bar")),
+            PathBuf::from("bar")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/b/../../c")),
+            PathBuf::from("c")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/b/../../../c")),
+            PathBuf::from("../c")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/foo/../bar")),
+            PathBuf::from("/bar")
+        );
+        assert_eq!(normalize_lexical_path(Path::new("")), PathBuf::new());
+        assert_eq!(
+            normalize_lexical_path(Path::new("plate.%04d.exr")),
+            PathBuf::from("plate.%04d.exr")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("beauty.####.exr")),
+            PathBuf::from("beauty.####.exr")
+        );
+    }
+
+    #[test]
+    fn resolve_project_path_absolute_unchanged() {
+        let p = resolve_project_path("/abs/dir/file.exr", None);
+        assert_eq!(p, PathBuf::from("/abs/dir/file.exr"));
+    }
+
+    #[test]
+    fn resolve_project_path_relative_joined() {
+        let p = resolve_project_path("shots/shot.exr", Some(Path::new("/proj")));
+        assert_eq!(p, PathBuf::from("/proj/shots/shot.exr"));
+    }
+
+    #[test]
+    fn resolve_project_path_none_project_dir() {
+        let p = resolve_project_path("shots/shot.exr", None);
+        assert_eq!(p, PathBuf::from("shots/shot.exr"));
+    }
+
+    #[test]
+    fn resolve_project_path_empty_raw() {
+        let p = resolve_project_path("", Some(Path::new("/proj")));
+        assert_eq!(p, PathBuf::new());
+        let p = resolve_project_path("   ", Some(Path::new("/proj")));
+        assert_eq!(p, PathBuf::new());
+    }
+
+    #[test]
+    fn try_make_project_relative_same_dir() {
+        let rel = try_make_project_relative(Path::new("/proj/shot.exr"), Path::new("/proj"), 10);
+        assert_eq!(rel, Some(PathBuf::from("shot.exr")));
+    }
+
+    #[test]
+    fn try_make_project_relative_child_dir() {
+        let rel =
+            try_make_project_relative(Path::new("/proj/plates/shot.exr"), Path::new("/proj"), 10);
+        assert_eq!(rel, Some(PathBuf::from("plates/shot.exr")));
+    }
+
+    #[test]
+    fn try_make_project_relative_parent_hops() {
+        let rel = try_make_project_relative(
+            Path::new("/proj/plates/shot.%04d.exr"),
+            Path::new("/proj/renders"),
+            10,
+        );
+        assert_eq!(rel, Some(PathBuf::from("../plates/shot.%04d.exr")));
+    }
+
+    #[test]
+    fn try_make_project_relative_exceeds_max_hops() {
+        let rel = try_make_project_relative(Path::new("/a/b/c/d.exr"), Path::new("/x/y/z/w"), 2);
+        assert_eq!(rel, None);
+    }
+
+    #[test]
+    fn try_make_project_relative_relative_inputs() {
+        let rel = try_make_project_relative(Path::new("relative.exr"), Path::new("/proj"), 10);
+        assert_eq!(rel, None);
+        let rel = try_make_project_relative(Path::new("/abs.exr"), Path::new("relative/proj"), 10);
+        assert_eq!(rel, None);
+    }
+
+    #[test]
+    fn try_make_project_relative_diff_roots() {
+        let rel = try_make_project_relative(Path::new("/foo/exr"), Path::new("/bar/proj"), 10);
+        // Same root (/), common prefix is just RootDir, parent_hops = 2
+        assert_eq!(rel, Some(PathBuf::from("../../foo/exr")));
+    }
+
+    #[test]
+    fn format_portable_path_relative_forward_slash() {
+        let s = format_portable_path(Path::new("a/b/c.exr"));
+        assert_eq!(s, "a/b/c.exr");
+        let s = format_portable_path(Path::new("."));
+        assert_eq!(s, ".");
+    }
+
+    #[test]
+    fn format_portable_path_absolute_preserved() {
+        let s = format_portable_path(Path::new("/abs/dir/file.exr"));
+        assert_eq!(s, "/abs/dir/file.exr");
     }
 }
