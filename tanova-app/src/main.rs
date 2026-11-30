@@ -23,8 +23,9 @@ use tanova_render::{GpuComputeEngine, Raster2D, RotoDocument};
 use tanova_ui::{
     ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, GraphMirror, NodeCanvas,
     NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig, RenderDialogState,
-    StudioTheme, ViewerPanel, ViewerWorkflow, apply_theme_visuals, compute_smart_paste_offset,
-    is_backdrop_node, node_world_size, show_render_dialog, spawn_node_message,
+    StudioTheme, ViewerPanel, ViewerWorkflow, WriteNodeOption, apply_theme_visuals,
+    compute_smart_paste_offset, is_backdrop_node, node_world_size, show_render_dialog,
+    spawn_node_message,
 };
 
 /// Errors crossing the app boundary (eframe requires `Send + Sync`).
@@ -475,6 +476,7 @@ struct TanovaApp {
     /// The properties panel, holds `pending_write_render` across frames.
     pub properties: PropertiesPanel,
     pub render_dialog: Option<RenderDialogState>,
+    return_to_render_dialog: Option<RenderDialogState>,
 
     /// Last render status message (pure ASCII).
     pub last_render_status: Option<String>,
@@ -551,6 +553,7 @@ impl TanovaApp {
             os_clipboard: arboard::Clipboard::new().ok(),
             properties: PropertiesPanel::default(),
             render_dialog: None,
+            return_to_render_dialog: None,
             last_render_status: None,
             last_sent_time: None,
             in_flight_knob_edits: 0,
@@ -1256,6 +1259,7 @@ impl TanovaApp {
     /// Starts a fresh empty script: clears the kernel DAG, mirror, canvas, and
     /// viewer, and resets the dirty state.
     pub fn execute_new_script(&mut self) {
+        self.clear_render_dialog();
         let mut dag = Dag::new();
         dag.set_project_format(self.graph.project_format());
         let _ = self.kernel.send(KernelMessage::SetProjectDir(None));
@@ -1296,6 +1300,7 @@ impl TanovaApp {
             ViewerWorkflow::Fusion => None,
         };
 
+        self.clear_render_dialog();
         self.graph = GraphMirror::from_dag(&dag, viewer_target, self.graph.project_format());
         self.canvas.reset_for_script(&self.graph);
         self.viewer.clear_frame();
@@ -1450,53 +1455,138 @@ impl TanovaApp {
         }
     }
 
+    fn clear_render_dialog(&mut self) {
+        self.render_dialog = None;
+        if self.return_to_render_dialog.take().is_some() {
+            self.file_modal = None;
+        }
+    }
+
     fn open_write_render_dialog(&mut self, node_id: NodeId) {
-        if self.render_dialog.is_some() {
+        if self.render_dialog.is_some() || self.return_to_render_dialog.is_some() {
             return;
         }
-        let Some(node) = self.graph.node(node_id).filter(|node| node.kind == "Write") else {
+        let mut available_writes: Vec<_> = self
+            .graph
+            .nodes()
+            .iter()
+            .filter(|node| node.kind == "Write")
+            .map(|node| {
+                let text = |name, default: &str| match node.knobs.get(name) {
+                    Some(KnobValue::Text(value)) => value.clone(),
+                    _ => default.to_owned(),
+                };
+                let frame = |name, default| match node.knobs.get(name) {
+                    Some(KnobValue::Int(value)) => *value,
+                    _ => default,
+                };
+                WriteNodeOption {
+                    node_id: node.id,
+                    label: format!("Write #{}", node.id.0),
+                    output_path: text("file", tanova_nodes::write::DEFAULT_FILE),
+                    channels: text("channels", tanova_nodes::write::DEFAULT_CHANNELS),
+                    write_first: frame("first", tanova_nodes::write::DEFAULT_FIRST),
+                    write_last: frame("last", tanova_nodes::write::DEFAULT_LAST),
+                }
+            })
+            .collect();
+        available_writes.sort_by_key(|option| option.node_id);
+        let Some(option) = available_writes
+            .iter()
+            .find(|option| option.node_id == node_id)
+        else {
             return;
-        };
-        let text = |name, default: &str| match node.knobs.get(name) {
-            Some(KnobValue::Text(value)) => value.clone(),
-            _ => default.to_owned(),
-        };
-        let frame = |name| match node.knobs.get(name) {
-            Some(KnobValue::Int(value)) => *value,
-            _ => 1,
         };
         self.render_dialog = Some(RenderDialogState::open(RenderDialogConfig {
             node_id,
-            node_label: format!("{} #{}", node.kind, node.id.0),
-            output_path: text("file", tanova_nodes::write::DEFAULT_FILE),
-            channels: text("channels", tanova_nodes::write::DEFAULT_CHANNELS),
-            write_range: [frame("first"), frame("last")],
+            node_label: option.label.clone(),
+            output_path: option.output_path.clone(),
+            channels: option.channels.clone(),
+            write_range: [option.write_first, option.write_last],
             timeline_range: [self.timeline.start, self.timeline.end],
             current_frame: self.timeline.current.round() as i64,
+            available_writes,
         }));
     }
 
     fn draw_write_render_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.render_dialog else {
-            return;
-        };
-        match show_render_dialog(ctx, dialog, self.canvas.theme) {
-            Some(RenderDialogAction::StartRender(request)) => {
-                let message = KernelMessage::StartWriteRender {
+        if let Some(dialog) = &mut self.render_dialog
+            && let Some(action) = show_render_dialog(ctx, dialog, self.canvas.theme)
+        {
+            self.handle_render_dialog_action(ctx, action);
+        }
+    }
+
+    fn handle_render_dialog_action(&mut self, ctx: &egui::Context, action: RenderDialogAction) {
+        match action {
+            RenderDialogAction::StartRender(request) => {
+                let Some(node) = self
+                    .graph
+                    .node(request.node_id)
+                    .filter(|node| node.kind == "Write")
+                else {
+                    self.last_script_error = Some("Selected Write node is unavailable".into());
+                    return;
+                };
+                let changes = [
+                    (
+                        "file",
+                        request.output_path.as_str(),
+                        tanova_nodes::write::DEFAULT_FILE,
+                    ),
+                    (
+                        "channels",
+                        request.channels.as_str(),
+                        tanova_nodes::write::DEFAULT_CHANNELS,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(name, text, default)| {
+                    let previous = node
+                        .knobs
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| KnobValue::Text(default.into()));
+                    let value = KnobValue::Text(text.into());
+                    (value != previous).then(|| UndoableCommand::SetKnob {
+                        node: request.node_id,
+                        knob: name.into(),
+                        value,
+                        previous,
+                    })
+                })
+                .collect();
+                let mut messages = Vec::new();
+                if let Some(command) = UndoableCommand::from_vec(changes) {
+                    messages.push(KernelMessage::Execute(command));
+                }
+                messages.push(KernelMessage::StartWriteRender {
                     node: request.node_id,
                     first: request.first,
                     last: request.last,
                     step: request.step,
                     proxy_scale: request.proxy_scale,
                     skip_existing: request.skip_existing,
-                };
-                dialog.start(request);
-                ctx.request_repaint();
-                self.dispatch(vec![message]);
+                });
+                if let Some(dialog) = &mut self.render_dialog {
+                    dialog.start(request);
+                    ctx.request_repaint();
+                    self.dispatch(messages);
+                }
             }
-            Some(RenderDialogAction::CancelRender) => self.kernel.cancel_write_render(),
-            Some(RenderDialogAction::Close) => self.render_dialog = None,
-            None => {}
+            RenderDialogAction::BrowseOutput {
+                node_id,
+                current_path,
+            } => {
+                self.return_to_render_dialog = self.render_dialog.take();
+                self.open_exr_browse_modal(tanova_ui::FileBrowseRequest {
+                    node_id,
+                    node_kind: "Write".into(),
+                    current_path,
+                });
+            }
+            RenderDialogAction::CancelRender => self.kernel.cancel_write_render(),
+            RenderDialogAction::Close => self.render_dialog = None,
         }
     }
 
@@ -2023,6 +2113,7 @@ impl TanovaApp {
         if !is_supported_exr_file(&path) {
             path.set_extension("exr");
         }
+        let formatted = self.format_exr_knob_path(&path);
         let Some(node) = self.graph.node(node_id) else {
             return;
         };
@@ -2031,12 +2122,23 @@ impl TanovaApp {
             .get("file")
             .cloned()
             .unwrap_or(KnobValue::Text(String::new()));
-        self.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
-            node: node_id,
-            knob: "file".to_string(),
-            value: KnobValue::Text(self.format_exr_knob_path(&path)),
-            previous: previous_file,
-        })]);
+        let value = KnobValue::Text(formatted.clone());
+        if value != previous_file {
+            self.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: node_id,
+                knob: "file".into(),
+                value,
+                previous: previous_file,
+            })]);
+        }
+        if let Some(mut dialog) = self.return_to_render_dialog.take() {
+            if dialog.node_id() == node_id {
+                dialog.set_output_path(formatted);
+            } else {
+                dialog.guard_next_enter();
+            }
+            self.render_dialog = Some(dialog);
+        }
     }
 
     /// Detects a frame sequence in the directory containing `path`.
@@ -2531,8 +2633,11 @@ impl TanovaApp {
                 self.file_modal = Some(modal);
             }
             ModalOutcome::Cancel => {
-                // Leave self.file_modal = None.
                 self.last_script_error = None;
+                if let Some(mut dialog) = self.return_to_render_dialog.take() {
+                    dialog.guard_next_enter();
+                    self.render_dialog = Some(dialog);
+                }
             }
             ModalOutcome::ConfirmSave { path, follow_up } => {
                 // Save now; the follow_up runs only after `ScriptSaved`
@@ -3373,7 +3478,9 @@ impl TanovaApp {
                 }
             )
         };
-        let text_input = self.file_modal.is_some() || ctx.egui_wants_keyboard_input();
+        let text_input = self.file_modal.is_some()
+            || self.render_dialog.is_some()
+            || ctx.egui_wants_keyboard_input();
         let should_paste = events.iter().any(|event| {
             dedicated_paste(event)
                 || (text_input
@@ -10095,6 +10202,114 @@ mod tests {
             assert!(Instant::now() < deadline, "{:?}", app.last_script_error);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn render_dialog_browse_round_trip_and_knob_sync_before_export() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let ctx = egui::Context::default();
+        let root = std::env::temp_dir().join(format!(
+            "tanova-render-dialog-browse-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let script = root.join("show.tnv");
+        std::fs::write(
+            &script,
+            "Constant {\n format_width 8\n format_height 8\n}\nWrite {\n first 1\n last 1\n}\n",
+        )
+        .expect("script");
+        app.execute_open_path(script).expect("open project");
+        let write = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "Write")
+            .expect("Write")
+            .id;
+        app.open_write_render_dialog(write);
+        app.handle_render_dialog_action(
+            &ctx,
+            RenderDialogAction::BrowseOutput {
+                node_id: write,
+                current_path: "old.exr".into(),
+            },
+        );
+        assert!(app.render_dialog.is_none());
+        if let Some(FileModalState::BrowseWriteExr {
+            directory,
+            file_input,
+            ..
+        }) = &mut app.file_modal
+        {
+            *directory = root.clone();
+            *file_input = "new.exr".into();
+        } else {
+            panic!("Write browser");
+        }
+        let pos = file_browser_control_position(&ctx, &mut app, "Select");
+        file_browser_pass(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)])
+            .drop_without_applying_deltas();
+        for pressed in [true, false] {
+            file_browser_pass(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+            .drop_without_applying_deltas();
+        }
+        assert!(app.file_modal.is_none());
+        assert!(app.return_to_render_dialog.is_none());
+        let dialog = app.render_dialog.as_mut().expect("resumed dialog");
+        let mut action = None;
+        let render_key = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for pressed in [true, false, true] {
+            ctx.run_pass(
+                egui::RawInput {
+                    events: vec![render_key(pressed)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    action = show_render_dialog(ctx, dialog, app.canvas.theme).or(action.take());
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+        let Some(RenderDialogAction::StartRender(mut request)) = action else {
+            panic!("start restored dialog");
+        };
+        assert_eq!(request.output_path, "new.exr");
+        request.channels = "all".into();
+        app.handle_render_dialog_action(&ctx, RenderDialogAction::StartRender(request));
+        wait_for_project_event(&mut app, |app| {
+            app.last_render_status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("Rendered 1 frame(s)"))
+        });
+        let node = app.graph.node(write).expect("Write");
+        assert_eq!(
+            node.knobs.get("file"),
+            Some(&KnobValue::Text("new.exr".into()))
+        );
+        assert_eq!(
+            node.knobs.get("channels"),
+            Some(&KnobValue::Text("all".into()))
+        );
+        assert!(root.join("new.0001.exr").is_file());
+        std::fs::remove_dir_all(root).expect("remove fixture");
     }
 
     #[test]

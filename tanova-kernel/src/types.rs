@@ -170,6 +170,10 @@ pub struct RenderForExport;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectDir(pub std::path::PathBuf);
 
+/// Lets interactive Viewer evaluation cull output outside the display format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClipOutputToFormat;
+
 /// Top-down raster-space region of interest with exclusive maximum bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ViewportRoi {
@@ -555,6 +559,11 @@ impl EvalContext {
     /// The requested Viewer crop, if one was provided.
     pub fn viewport_roi(&self) -> Option<ViewportRoi> {
         self.get::<ViewportRoi>().copied()
+    }
+
+    /// Whether the Viewer permits culling tiles outside the output format.
+    pub fn clip_output_to_format(&self) -> bool {
+        self.get::<ClipOutputToFormat>().is_some()
     }
 
     /// Directory of the active project.

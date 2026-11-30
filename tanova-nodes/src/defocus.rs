@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{DefocusOp, Raster2D, defocus_raster};
+use tanova_render::{DefocusOp, Raster2D, defocus_raster_with_roi};
 
 use crate::util::{float_knob, format_float, raster_input};
 
@@ -56,6 +56,20 @@ impl DefocusNode {
 }
 
 impl NodeTrait for DefocusNode {
+    fn upstream_inputs(
+        &self,
+        ctx: &EvalContext,
+        connected_ports: &[tanova_kernel::PortId],
+    ) -> Vec<(tanova_kernel::PortId, EvalContext)> {
+        let knobs = ctx.knobs().unwrap_or(&self.knobs);
+        let radius = (float_knob(knobs, "defocus", 4.0).clamp(0.0, 24.0) * ctx.proxy_scale())
+            .clamp(0.0, 24.0);
+        let aspect = float_knob(knobs, "aspect", 1.0).clamp(0.25, 4.0);
+        let rx = ((radius * aspect).ceil() as i32).min(24);
+        let ry = radius.ceil() as i32;
+        crate::blur::spatial_input_contexts(ctx, connected_ports, Some((rx, ry)))
+    }
+
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let input = raster_input(inputs, 0).ok_or(NodeError::MissingInput("main"))?;
         let mask = inputs.get(1).and_then(|packet| packet.get::<Raster2D>());
@@ -79,7 +93,8 @@ impl NodeTrait for DefocusNode {
         };
 
         let governor = ctx.governor();
-        let output = defocus_raster(input, mask, &op, governor)?;
+        let roi = crate::blur::effective_roi(ctx, input.format.to_bbox());
+        let output = defocus_raster_with_roi(input, mask, &op, roi, governor)?;
 
         let mut packet = Packet::new();
         packet.insert(output);
@@ -139,6 +154,212 @@ mod tests {
             raster.insert_channel(channel, plane);
         }
         raster
+    }
+
+    fn spatial_dag(operators: &[&str]) -> (tanova_kernel::Dag, tanova_kernel::NodeId) {
+        use tanova_kernel::{Dag, NodeId, PortId};
+        crate::ensure_linked();
+        let mut dag = Dag::new();
+        let checker = NodeId(1);
+        dag.add_node(checker, "CheckerBoard2").expect("checker");
+        for knob in ["format_width", "format_height"] {
+            dag.set_knob(checker, knob, KnobValue::Int(256))
+                .expect("format");
+        }
+        let mut target = checker;
+        for (index, kind) in operators.iter().enumerate() {
+            let next = NodeId(index as u64 + 2);
+            dag.add_node(next, *kind).expect("spatial cartridge");
+            dag.connect(target, next, PortId(0)).expect("connection");
+            target = next;
+            match *kind {
+                "Blur" => dag
+                    .set_knob(next, "size", KnobValue::Float(6.0))
+                    .expect("blur"),
+                "Transform" => dag
+                    .set_knob(next, "translate", KnobValue::Color([64.0, 64.0, 0.0, 1.0]))
+                    .expect("translate"),
+                _ => {}
+            }
+        }
+        (dag, target)
+    }
+
+    fn assert_pixels_match(a: &Raster2D, b: &Raster2D, region: tanova_render::BBox) {
+        for y in region.min_y..region.max_y {
+            for x in region.min_x..region.max_x {
+                for (actual, expected) in a.sample_rgba(x, y).into_iter().zip(b.sample_rgba(x, y)) {
+                    assert!(
+                        (actual - expected).abs() <= 1e-6,
+                        "({x}, {y}): {actual} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn defocus_and_blur_with_clip_output_to_format_allocate_one_tile_on_256x256_and_preserve_chained_aprons()
+     {
+        use tanova_kernel::{ClipOutputToFormat, MemoryGovernor, RenderEpoch, ViewportRoi};
+        use tanova_render::{BBox, Channel, TileCoord};
+        let (mut dag, target) = spatial_dag(&["Defocus"]);
+        let epoch = RenderEpoch::new();
+        let governor = MemoryGovernor::new(2 * 1024 * 1024);
+        let mut clipped_ctx = EvalContext::new();
+        clipped_ctx.insert(ClipOutputToFormat);
+        let clipped = dag
+            .evaluate_pull(target, &clipped_ctx, &governor, &epoch, epoch.current())
+            .expect("clipped pull within 2 MiB");
+        let clipped = clipped.get::<Raster2D>().expect("clipped raster");
+        assert_eq!(clipped.channels[&Channel::RgbaRed].len(), 1);
+        assert!(
+            clipped.channels[&Channel::RgbaRed]
+                .get(&TileCoord::new(0, 0))
+                .is_some()
+        );
+        assert!(governor.allocated_bytes() <= 2 * 1024 * 1024);
+
+        let (mut dag, target) = spatial_dag(&["Defocus"]);
+        let full_governor = MemoryGovernor::new(64 * 1024 * 1024);
+        let full = dag
+            .evaluate_pull(
+                target,
+                &EvalContext::new(),
+                &full_governor,
+                &epoch,
+                epoch.current(),
+            )
+            .expect("full pull");
+        let full = full.get::<Raster2D>().expect("full raster");
+        assert_eq!(full.channels[&Channel::RgbaRed].len(), 9);
+        assert!(full_governor.allocated_bytes() > governor.allocated_bytes());
+        eprintln!(
+            "Defocus held bytes: full={}, clipped={}",
+            full_governor.allocated_bytes(),
+            governor.allocated_bytes()
+        );
+        assert_pixels_match(clipped, full, BBox::new(0, 0, 256, 256));
+
+        let (mut dag, target) = spatial_dag(&["Blur", "Defocus"]);
+        let mut roi = EvalContext::new();
+        roi.insert(ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 128,
+            max_y: 128,
+        });
+        let clipped = dag
+            .evaluate_pull(target, &roi, &full_governor, &epoch, epoch.current())
+            .expect("ROI chain");
+        let full = dag
+            .evaluate_pull(
+                target,
+                &EvalContext::new(),
+                &full_governor,
+                &epoch,
+                epoch.current(),
+            )
+            .expect("full chain");
+        let clipped = clipped.get::<Raster2D>().expect("clipped raster");
+        let full = full.get::<Raster2D>().expect("full raster");
+        assert_pixels_match(clipped, full, BBox::new(0, 128, 128, 256));
+        // Request the bottom strip separately. Tiles may contain pixels beyond
+        // their requested ROI, but only the requested pixels are guaranteed.
+        roi.insert(ViewportRoi {
+            min_x: 0,
+            min_y: 128,
+            max_x: 128,
+            max_y: 256,
+        });
+        let bottom = dag
+            .evaluate_pull(target, &roi, &full_governor, &epoch, epoch.current())
+            .expect("bottom ROI");
+        assert_pixels_match(
+            bottom.get::<Raster2D>().expect("bottom raster"),
+            full,
+            BBox::new(0, 0, 128, 128),
+        );
+    }
+
+    #[test]
+    fn transform_and_corner_pin_clear_upstream_roi_so_warps_stay_uncropped() {
+        use tanova_kernel::{ClipOutputToFormat, MemoryGovernor, RenderEpoch, ViewportRoi};
+        use tanova_render::BBox;
+        let epoch = RenderEpoch::new();
+        let governor = MemoryGovernor::new(64 * 1024 * 1024);
+        for warp in ["Transform", "CornerPin2D"] {
+            let (mut dag, target) = spatial_dag(&["Defocus", warp]);
+            if warp == "CornerPin2D" {
+                for (knob, x, y) in [
+                    ("to1", 64.0, 64.0),
+                    ("to2", 320.0, 64.0),
+                    ("to3", 320.0, 320.0),
+                    ("to4", 64.0, 320.0),
+                ] {
+                    dag.set_knob(target, knob, KnobValue::Color([x, y, 0.0, 0.0]))
+                        .expect("translate pin");
+                }
+            }
+            let mut roi = EvalContext::new();
+            roi.insert(ClipOutputToFormat);
+            roi.insert(ViewportRoi {
+                min_x: 0,
+                min_y: 0,
+                max_x: 128,
+                max_y: 128,
+            });
+            let visible = dag
+                .evaluate_pull(target, &roi, &governor, &epoch, epoch.current())
+                .expect("ROI warp");
+            let full = dag
+                .evaluate_pull(
+                    target,
+                    &EvalContext::new(),
+                    &governor,
+                    &epoch,
+                    epoch.current(),
+                )
+                .expect("full warp");
+            let visible = visible.get::<Raster2D>().expect("visible raster");
+            let full = full.get::<Raster2D>().expect("full raster");
+            assert_pixels_match(visible, full, BBox::new(0, 0, 128, 128));
+            assert_pixels_match(visible, full, BBox::new(0, 128, 128, 256));
+        }
+    }
+
+    #[test]
+    fn clip_output_to_format_does_not_poison_unclipped_dag_cache() {
+        use tanova_kernel::{ClipOutputToFormat, MemoryGovernor, RenderEpoch};
+        let (mut dag, target) = spatial_dag(&["Defocus"]);
+        let epoch = RenderEpoch::new();
+        let governor = MemoryGovernor::new(64 * 1024 * 1024);
+        let full = EvalContext::new();
+        let mut clip = full.clone();
+        clip.insert(ClipOutputToFormat);
+        assert_ne!(
+            dag.compute_op_hash(target, &clip).expect("clip hash"),
+            dag.compute_op_hash(target, &full).expect("full hash")
+        );
+        let clipped = dag
+            .evaluate_pull(target, &clip, &governor, &epoch, epoch.current())
+            .expect("clipped");
+        let full = dag
+            .evaluate_pull(target, &full, &governor, &epoch, epoch.current())
+            .expect("unclipped");
+        assert_eq!(
+            clipped
+                .get::<Raster2D>()
+                .expect("clipped")
+                .sample_rgba(-1, 64),
+            [0.0; 4]
+        );
+        assert!(
+            full.get::<Raster2D>()
+                .expect("unclipped")
+                .sample_rgba(-1, 64)[3]
+                > 0.0
+        );
     }
 
     #[test]

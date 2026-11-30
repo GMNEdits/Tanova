@@ -25,12 +25,25 @@ pub struct RenderDialogConfig {
     pub write_range: [i64; 2],
     pub timeline_range: [i64; 2],
     pub current_frame: i64,
+    pub available_writes: Vec<WriteNodeOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteNodeOption {
+    pub node_id: NodeId,
+    pub label: String,
+    pub output_path: String,
+    pub channels: String,
+    pub write_first: i64,
+    pub write_last: i64,
 }
 
 /// User-selected settings for one sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderRequest {
     pub node_id: NodeId,
+    pub output_path: String,
+    pub channels: String,
     pub first: i64,
     pub last: i64,
     pub step: i64,
@@ -48,6 +61,10 @@ impl RenderRequest {
 #[derive(Debug, PartialEq)]
 pub enum RenderDialogAction {
     StartRender(RenderRequest),
+    BrowseOutput {
+        node_id: NodeId,
+        current_path: String,
+    },
     CancelRender,
     Close,
 }
@@ -116,7 +133,38 @@ impl Progress {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderRangePreset {
+    Write,
+    Timeline,
+    Current,
+    Custom,
+}
+
+impl RenderRangePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Write => "Write",
+            Self::Timeline => "Timeline",
+            Self::Current => "Current",
+            Self::Custom => "Custom",
+        }
+    }
+
+    fn apply(self, config: &RenderDialogConfig, request: &mut RenderRequest) {
+        let [first, last] = match self {
+            Self::Write => config.write_range,
+            Self::Timeline => config.timeline_range,
+            Self::Current => [config.current_frame; 2],
+            Self::Custom => return,
+        };
+        request.first = first;
+        request.last = last.max(first);
+    }
+}
+
 pub struct RenderDialogState {
+    pub range_preset: RenderRangePreset,
     config: RenderDialogConfig,
     request: RenderRequest,
     phase: Phase,
@@ -125,12 +173,25 @@ pub struct RenderDialogState {
 }
 
 impl RenderDialogState {
-    pub fn open(config: RenderDialogConfig) -> Self {
+    pub fn open(mut config: RenderDialogConfig) -> Self {
+        if config.available_writes.is_empty() {
+            config.available_writes.push(WriteNodeOption {
+                node_id: config.node_id,
+                label: config.node_label.clone(),
+                output_path: config.output_path.clone(),
+                channels: config.channels.clone(),
+                write_first: config.write_range[0],
+                write_last: config.write_range[1],
+            });
+        }
+        config.available_writes.sort_by_key(|option| option.node_id);
         let [first, last] = config.write_range;
         let request = RenderRequest {
             node_id: config.node_id,
+            output_path: config.output_path.clone(),
+            channels: config.channels.clone(),
             first,
-            last,
+            last: last.max(first),
             step: 1,
             proxy_scale: 1.0,
             skip_existing: false,
@@ -138,6 +199,7 @@ impl RenderDialogState {
         Self {
             config,
             request,
+            range_preset: RenderRangePreset::Write,
             phase: Phase::Configure,
             just_opened: true,
             progress: Progress::new(0),
@@ -146,6 +208,47 @@ impl RenderDialogState {
 
     pub fn node_id(&self) -> NodeId {
         self.config.node_id
+    }
+
+    pub fn set_output_path(&mut self, path: String) {
+        self.config.output_path = path;
+        self.sync_write_option();
+        self.guard_next_enter();
+    }
+
+    pub fn guard_next_enter(&mut self) {
+        self.just_opened = true;
+    }
+
+    fn sync_write_option(&mut self) {
+        if let Some(option) = self
+            .config
+            .available_writes
+            .iter_mut()
+            .find(|option| option.node_id == self.config.node_id)
+        {
+            option.output_path.clone_from(&self.config.output_path);
+            option.channels.clone_from(&self.config.channels);
+        }
+    }
+
+    fn select_write(&mut self, node_id: NodeId) {
+        if let Some(option) = self
+            .config
+            .available_writes
+            .iter()
+            .find(|option| option.node_id == node_id)
+        {
+            self.config.node_id = node_id;
+            self.config.node_label.clone_from(&option.label);
+            self.config.output_path.clone_from(&option.output_path);
+            self.config.channels.clone_from(&option.channels);
+            self.config.write_range = [option.write_first, option.write_last];
+            self.request.node_id = node_id;
+            if self.range_preset == RenderRangePreset::Write {
+                self.range_preset.apply(&self.config, &mut self.request);
+            }
+        }
     }
 
     pub fn is_rendering(&self) -> bool {
@@ -262,38 +365,7 @@ fn key_pressed(ctx: &egui::Context, key: Key) -> bool {
     }))
 }
 
-const RANGE_PRESETS: [&str; 3] = ["Write", "Timeline", "Current"];
 const SCALE_PRESETS: [&str; 3] = ["Full (1:1)", "Proxy (1:2)", "Proxy (1:4)"];
-
-fn range_preset_index(request: &RenderRequest, config: &RenderDialogConfig) -> usize {
-    if request.first == config.write_range[0] && request.last == config.write_range[1] {
-        0
-    } else if request.first == config.timeline_range[0] && request.last == config.timeline_range[1]
-    {
-        1
-    } else if request.first == config.current_frame && request.last == config.current_frame {
-        2
-    } else {
-        0
-    }
-}
-
-fn apply_range_preset(index: usize, request: &mut RenderRequest, config: &RenderDialogConfig) {
-    match index {
-        0 => {
-            request.first = config.write_range[0];
-            request.last = config.write_range[1];
-        }
-        1 => {
-            request.first = config.timeline_range[0];
-            request.last = config.timeline_range[1];
-        }
-        _ => {
-            request.first = config.current_frame;
-            request.last = config.current_frame;
-        }
-    }
-}
 
 fn scale_preset_index(scale: f32) -> usize {
     if (scale - 1.0).abs() < f32::EPSILON {
@@ -361,14 +433,7 @@ pub fn show_render_dialog(
             };
             if action.is_none() {
                 action = match &mut state.phase {
-                    Phase::Configure => configure(
-                        ui,
-                        &state.config,
-                        &mut state.request,
-                        enter && !just_opened,
-                        escape,
-                        &style,
-                    ),
+                    Phase::Configure => configure(ui, state, enter && !just_opened, escape, &style),
                     Phase::Rendering { cancelling, .. } => {
                         rendering(ui, &state.progress, cancelling, escape, &style)
                     }
@@ -507,45 +572,116 @@ fn last_file(ui: &mut Ui, style: &ModalStyle, path: Option<&std::path::Path>) {
 
 fn configure(
     ui: &mut Ui,
-    config: &RenderDialogConfig,
-    request: &mut RenderRequest,
+    state: &mut RenderDialogState,
     enter: bool,
     escape: bool,
     style: &ModalStyle,
 ) -> Option<RenderDialogAction> {
-    let has_path = !config.output_path.trim().is_empty();
-
+    let output_id = egui::Id::unique("tanova_render_output");
+    let output_had_focus = ui.memory(|memory| memory.has_focus(output_id));
+    let mut browse = false;
     render_body(ui, |ui| {
-        for (label, value, path, chevron) in [
-            ("Node:", config.node_label.as_str(), false, true),
-            ("Output:", config.output_path.as_str(), true, false),
-            ("Channels:", config.channels.as_str(), false, false),
-        ] {
-            ui.horizontal(|ui| {
-                form_label(ui, style, label);
-                if path && !has_path {
-                    ui.label(
-                        RichText::new("Set an output path on the Write node.").color(style.danger),
-                    );
+        ui.horizontal(|ui| {
+            form_label(ui, style, "Node:");
+            let mut selected = state.node_id();
+            egui::ComboBox::from_id_salt("render_write_node")
+                .width(ui.available_width())
+                .selected_text(state.config.node_label.escape_default().to_string())
+                .show_ui(ui, |ui| {
+                    for option in &state.config.available_writes {
+                        ui.selectable_value(
+                            &mut selected,
+                            option.node_id,
+                            option.label.escape_default().to_string(),
+                        );
+                    }
+                });
+            if selected != state.node_id() {
+                state.sync_write_option();
+                state.select_write(selected);
+            }
+        });
+        ui.horizontal(|ui| {
+            form_label(ui, style, "Output:");
+            let width = (ui.available_width() - 26.0 - ui.spacing().item_spacing.x).max(1.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.config.output_path)
+                    .id(output_id)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(width),
+            );
+            let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
+            let response = ui.interact(
+                rect,
+                egui::Id::unique("tanova_render_browse_output"),
+                egui::Sense::click(),
+            );
+            ui.painter().rect_filled(
+                rect,
+                3.0,
+                if response.hovered() {
+                    style.control_hover
                 } else {
-                    readout(ui, style, value, path, chevron);
-                }
-            });
+                    style.control_bg
+                },
+            );
+            paint_icon_folder(
+                ui.painter(),
+                egui::Rect::from_center_size(rect.center(), vec2(14.0, 14.0)),
+                style.text_primary,
+            );
+            browse = response.on_hover_text("Browse output path...").clicked();
+        });
+        state
+            .config
+            .output_path
+            .retain(|ch| ch != '\r' && ch != '\n');
+        if state.config.output_path.trim().is_empty() {
+            ui.label(RichText::new("Enter an output path.").color(style.danger));
         }
+        ui.horizontal(|ui| {
+            form_label(ui, style, "Channels:");
+            egui::ComboBox::from_id_salt("render_channels")
+                .width(ui.available_width())
+                .selected_text(state.config.channels.escape_default().to_string())
+                .show_ui(ui, |ui| {
+                    for channels in ["rgba", "all"] {
+                        if ui
+                            .selectable_label(state.config.channels == channels, channels)
+                            .clicked()
+                        {
+                            state.config.channels = channels.into();
+                        }
+                    }
+                });
+        });
     });
+    let has_path = !state.config.output_path.trim().is_empty();
+    let config = &state.config;
+    let request = &mut state.request;
+    let range_preset = &mut state.range_preset;
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().rect_filled(line, 0.0, style.divider);
     render_body(ui, |ui| {
         ui.horizontal(|ui| {
             form_label(ui, style, "Range:");
-            let mut selected = range_preset_index(request, config);
-            let previous = selected;
             egui::ComboBox::from_id_salt("render_range")
                 .width(112.0)
-                .show_index(ui, &mut selected, RANGE_PRESETS.len(), |i| RANGE_PRESETS[i]);
-            if selected != previous {
-                apply_range_preset(selected, request, config);
-            }
+                .selected_text(range_preset.label())
+                .show_ui(ui, |ui| {
+                    for preset in [
+                        RenderRangePreset::Write,
+                        RenderRangePreset::Timeline,
+                        RenderRangePreset::Current,
+                    ] {
+                        if ui
+                            .selectable_value(range_preset, preset, preset.label())
+                            .clicked()
+                        {
+                            preset.apply(config, request);
+                        }
+                    }
+                });
         });
         ui.add_space(10.0);
 
@@ -553,10 +689,14 @@ fn configure(
         ui.horizontal(|ui| {
             form_label(ui, style, "First:");
             ui.style_mut().override_font_id = Some(egui::FontId::monospace(12.0));
-            ui.add(DragValue::new(&mut request.first));
+            if ui.add(DragValue::new(&mut request.first)).changed() {
+                *range_preset = RenderRangePreset::Custom;
+            }
             ui.add_space(6.0);
             ui.label(RichText::new("Last:").size(11.0).color(style.text_muted));
-            ui.add(DragValue::new(&mut request.last));
+            if ui.add(DragValue::new(&mut request.last)).changed() {
+                *range_preset = RenderRangePreset::Custom;
+            }
             ui.add_space(6.0);
             ui.label(RichText::new("Step:").size(11.0).color(style.text_muted));
             ui.add(DragValue::new(&mut request.step).range(1..=i64::MAX));
@@ -607,8 +747,18 @@ fn configure(
             cancel = styled_button(ui, style, ButtonTier::Secondary, "Cancel", true).clicked();
         },
     );
-    if (render || enter) && has_path {
+    if browse {
+        action = Some(RenderDialogAction::BrowseOutput {
+            node_id: config.node_id,
+            current_path: config.output_path.clone(),
+        });
+    } else if (render
+        || (enter && !output_had_focus && !ui.memory(|memory| memory.has_focus(output_id))))
+        && has_path
+    {
         let mut request = request.clone();
+        request.output_path.clone_from(&config.output_path);
+        request.channels.clone_from(&config.channels);
         request.last = request.last.max(request.first);
         request.step = request.step.max(1);
         action = Some(RenderDialogAction::StartRender(request));
@@ -706,6 +856,7 @@ mod tests {
             write_range: [3, 9],
             timeline_range: [1, 12],
             current_frame: 7,
+            available_writes: Vec::new(),
         })
     }
 
@@ -793,6 +944,90 @@ mod tests {
         assert_eq!(progress.ema_ms, Some(1500.0));
         assert_eq!(progress.eta_seconds(), Some(9.0));
         assert_eq!(progress.total_render_ms / progress.written as f64, 2000.0);
+    }
+
+    #[test]
+    fn switching_write_node_updates_output_channels_and_write_range() {
+        let ctx = egui::Context::default();
+        let mut state = open("four.exr");
+        state.config.available_writes.push(WriteNodeOption {
+            node_id: NodeId(8),
+            label: "Write #8".into(),
+            output_path: "eight.exr".into(),
+            channels: "all".into(),
+            write_first: 10,
+            write_last: 14,
+        });
+        click(&ctx, &mut state, "Write #3");
+        click(&ctx, &mut state, "Write #8");
+        assert_eq!(state.node_id(), NodeId(8));
+        assert_eq!(state.config.output_path, "eight.exr");
+        assert_eq!(state.config.channels, "all");
+        assert_eq!([state.request.first, state.request.last], [10, 14]);
+    }
+
+    #[test]
+    fn editing_output_and_channels_propagates_to_start_render_and_browse_action() {
+        let ctx = egui::Context::default();
+        let mut state = open("");
+        pass(&ctx, &mut state, vec![]);
+        assert_eq!(pass(&ctx, &mut state, vec![key(Key::Enter, true)]).0, None);
+        pass(&ctx, &mut state, vec![key(Key::Enter, false)]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("tanova_render_output")));
+        pass(&ctx, &mut state, vec![egui::Event::Paste("new.exr".into())]);
+        assert_eq!(pass(&ctx, &mut state, vec![key(Key::Enter, true)]).0, None);
+        pass(&ctx, &mut state, vec![key(Key::Enter, false)]);
+        click(&ctx, &mut state, "rgba");
+        click(&ctx, &mut state, "all");
+
+        let pos = ctx
+            .read_response(egui::Id::unique("tanova_render_browse_output"))
+            .expect("folder button")
+            .rect
+            .center();
+        pass(&ctx, &mut state, vec![egui::Event::PointerMoved(pos)]);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        pass(&ctx, &mut state, vec![pointer(true)]);
+        assert_eq!(
+            pass(&ctx, &mut state, vec![pointer(false)]).0,
+            Some(RenderDialogAction::BrowseOutput {
+                node_id: NodeId(3),
+                current_path: "new.exr".into(),
+            })
+        );
+        let Some(RenderDialogAction::StartRender(request)) =
+            pass(&ctx, &mut state, vec![key(Key::Enter, true)]).0
+        else {
+            panic!("Enter should render after leaving the output editor");
+        };
+        assert_eq!(request.output_path, "new.exr");
+        assert_eq!(request.channels, "all");
+    }
+
+    #[test]
+    fn selecting_current_range_preset_stays_current_even_when_write_is_also_frame_one() {
+        let ctx = egui::Context::default();
+        let mut config = open("one.exr").config;
+        config.write_range = [1, 1];
+        config.current_frame = 1;
+        let mut state = RenderDialogState::open(config);
+
+        click(&ctx, &mut state, "Write");
+        click(&ctx, &mut state, "Current");
+        let (_, shapes) = pass(&ctx, &mut state, vec![]);
+        assert_eq!(state.range_preset, RenderRangePreset::Current);
+        assert_eq!(state.range_preset.label(), "Current");
+        assert_eq!([state.request.first, state.request.last], [1, 1]);
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| find_label(&shape.shape, "Current").is_some())
+        );
     }
 
     #[test]

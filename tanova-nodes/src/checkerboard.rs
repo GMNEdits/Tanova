@@ -94,7 +94,8 @@ impl NodeTrait for CheckerBoardNode {
         } else {
             ((op.boxsize as f32 * scale).round() as i64).max(1)
         };
-        for tile in output.bbox.tile_coords() {
+        let roi = crate::blur::raster_roi(ctx, output.format.to_bbox());
+        for tile in tanova_render::tile_coords_for_roi(output.bbox, roi) {
             let mut samples: [Vec<f32>; 4] = std::array::from_fn(|c| {
                 if uniform[c].is_some() {
                     Vec::new()

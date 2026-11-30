@@ -9,9 +9,8 @@ use std::sync::Arc;
 
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, MemoryGovernor, NodeCartridgeDescriptor, NodeError,
-    NodeTrait, Packet, ProxyScale,
+    NodeTrait, Packet,
 };
-use tanova_render::coords::BBox;
 use tanova_render::{
     Channel, ChannelPlane, EvalContextGpu, Mat3x3, Raster2D, TILE_SIZE, TileBuffer, TileCoord,
     TransformChain, transform_gathered_tile,
@@ -74,6 +73,14 @@ impl TransformNode {
 }
 
 impl NodeTrait for TransformNode {
+    fn upstream_inputs(
+        &self,
+        ctx: &EvalContext,
+        connected_ports: &[tanova_kernel::PortId],
+    ) -> Vec<(tanova_kernel::PortId, EvalContext)> {
+        crate::blur::spatial_input_contexts(ctx, connected_ports, None)
+    }
+
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let input = raster_input(inputs, 0).ok_or(NodeError::MissingInput("main"))?;
         let knobs = ctx.knobs().unwrap_or(&self.knobs);
@@ -84,19 +91,8 @@ impl NodeTrait for TransformNode {
         let scale = float_knob(knobs, "scale", DEFAULT_SCALE);
         let proxy = ctx.proxy_scale();
 
-        // Output always covers the full project format canvas so every
-        // destination pixel (x, y) in 0..format_w, 0..format_h is sampled via
-        // inverse mapping. Out-of-bounds source pixels read as transparent
-        // black.
-        let output_bbox = match ctx.project_format() {
-            Some(fmt) => BBox::new(
-                0,
-                0,
-                ProxyScale::scale_dim(fmt.width, proxy) as i32,
-                ProxyScale::scale_dim(fmt.height, proxy) as i32,
-            ),
-            None => input.format.to_bbox(),
-        };
+        // The input format already includes the requested proxy scale.
+        let output_bbox = input.format.to_bbox();
 
         let matrix = transform_matrix(
             translate.map(|value| value * proxy),
@@ -626,6 +622,47 @@ mod tests {
         assert!(text.starts_with("Transform {"), "got {text}");
         for knob in ["translate", "rotate", "scale", "center"] {
             assert!(text.contains(knob), "missing {knob}: {text}");
+        }
+    }
+
+    #[test]
+    fn transform_on_1920x1080_input_under_256_project_format_never_crops_to_256() {
+        use crate::checkerboard::{CheckerBoardNode, default_knobs as checker_defaults};
+        use tanova_kernel::{ProjectFormat, ProxyScale};
+
+        let mut knobs = checker_defaults();
+        knobs.insert("format_width", KnobValue::Int(1920));
+        knobs.insert("format_height", KnobValue::Int(1080));
+        let checker = CheckerBoardNode::new();
+        let transform = TransformNode::new();
+
+        for (proxy, width, height, x, y) in [(1.0, 1920, 1080, 800, 600), (0.5, 960, 540, 400, 300)]
+        {
+            let mut source_context = EvalContext::new();
+            source_context.insert(ProjectFormat::new(256, 256));
+            source_context.insert(ProxyScale(proxy));
+            source_context.insert(knobs.clone());
+            let source = checker.evaluate(&source_context, &[]).expect("HD checker");
+            let mut rotate = context(DEFAULT_TRANSLATE, 25.0, 1.0, DEFAULT_CENTER);
+            rotate.insert(ProjectFormat::new(256, 256));
+            rotate.insert(ProxyScale(proxy));
+            let rotated = transform.evaluate(&rotate, &[source]).expect("rotation");
+            let mut inverse = context(DEFAULT_TRANSLATE, -25.0, 1.0, DEFAULT_CENTER);
+            inverse.insert(ProjectFormat::new(256, 256));
+            inverse.insert(ProxyScale(proxy));
+            let restored = transform
+                .evaluate(&inverse, std::slice::from_ref(&rotated))
+                .expect("chained rotation");
+
+            for packet in [rotated, restored] {
+                let raster = packet.get::<Raster2D>().expect("raster");
+                let bounds = BBox::new(0, 0, width, height);
+                assert_eq!(raster.format.to_bbox(), bounds);
+                assert_eq!(raster.bbox, bounds);
+                let pixel = raster.sample_rgba(x, y);
+                assert!(pixel[0] > 0.0 && pixel[3] > 0.99, "{pixel:?}");
+                assert!(packet.get::<TransformChain>().is_some());
+            }
         }
     }
 

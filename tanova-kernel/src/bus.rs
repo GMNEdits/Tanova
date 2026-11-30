@@ -20,8 +20,8 @@ use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
 use crate::registry::find_cartridge;
 use crate::types::{
-    AnimationCurve, EvalContext, NodeError, Packet, ProjectDir, ProxyScale, RenderForExport, Time,
-    ViewportRoi,
+    AnimationCurve, ClipOutputToFormat, EvalContext, NodeError, Packet, ProjectDir, ProxyScale,
+    RenderForExport, Time, ViewportRoi,
 };
 
 /// Identifies a node instance in the graph.
@@ -1452,6 +1452,7 @@ impl ActiveWriteJob {
         // base_ctx throughout, including edits made during an export.
         let mut context = base_ctx.clone();
         context.remove::<ViewportRoi>();
+        context.remove::<ClipOutputToFormat>();
         context.insert(ProxyScale(ProxyScale::sanitized(request.proxy_scale)));
         context.insert(RenderForExport);
         let _ = events.send(KernelEvent::WriteStarted {
@@ -2060,6 +2061,7 @@ fn apply_kernel_message(
             *render_dirty = true;
         }
         KernelMessage::SetViewerNode(node) => {
+            base_ctx.remove::<ViewportRoi>();
             *viewer_node = node;
             let _ = events.send(KernelEvent::ViewerChanged(node));
             *render_dirty = true;
@@ -2068,6 +2070,7 @@ fn apply_kernel_message(
             target_node,
             fallback_pos,
         } => {
+            *render_dirty |= base_ctx.remove::<ViewportRoi>().is_some();
             if let Some(viewer) = route_nuke_viewer(dag, undo, events, target_node, fallback_pos) {
                 *viewer_node = Some(viewer);
                 let _ = events.send(KernelEvent::ViewerChanged(Some(viewer)));
@@ -2091,6 +2094,7 @@ fn apply_kernel_message(
             *render_dirty = true;
         }
         KernelMessage::SetProxyScale(scale) => {
+            base_ctx.remove::<ViewportRoi>();
             base_ctx.insert(ProxyScale(ProxyScale::sanitized(scale)));
             let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
             *render_dirty = true;
@@ -2118,6 +2122,7 @@ fn apply_kernel_message(
             dag: new_dag,
             viewer_target,
         } => {
+            base_ctx.remove::<ViewportRoi>();
             *dag = *new_dag;
             dag.clear_cache();
             undo.clear_and_mark_clean();
@@ -2275,7 +2280,9 @@ fn render_viewer(
     }
 
     let current_epoch = epoch.bump();
-    match dag.evaluate_pull_with_origin(target, context, governor, epoch, current_epoch) {
+    let mut viewer_context = context.clone();
+    viewer_context.insert(ClipOutputToFormat);
+    match dag.evaluate_pull_with_origin(target, &viewer_context, governor, epoch, current_epoch) {
         Ok(packet) if !packet.is_empty() => {
             *displayed_target = Some(target);
             let _ = events.send(KernelEvent::PerfSnapshot(dag.take_perf_samples()));

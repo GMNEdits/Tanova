@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Milestone 33 — Bounded Playback RAM Cache, Top-Down ROI Culling & Border-Tile Optimization.**
+
+### Added
+
+- **Bounded Viewer Playback RAM Cache & Green Timeline Bar (`tanova-kernel`, `tanova-ui`, `tanova-app`):**
+  - `PlaybackRamCache` owned by `kernel_loop` (`max_frames = 128`, O(1) lookup keyed by `(viewer_node, frame_i64, graph_generation)`, LRU eviction enforcing 70% `MemoryGovernor` headroom, fractional `SetTime` bypass, and skipping the 2-16 ms post-render yield on RAM hits).
+  - Automatic cache invalidation on graph mutations, `Undo`/`Redo`, `SetProxyScale`, `SetProjectDir`, `SetViewportRoi`, `PurgeCache`, `NewScript`, `ReplaceDag`, and `ActiveWriteJob::start`.
+  - `KernelEvent::PlaybackCacheUpdated(Vec<i64>)` and a `2.5 px` emerald-green cached-frame bar painted along the top edge of the Viewer timeline rail merging contiguous cached frame spans.
+
+- **Top-Down `ViewportRoi` & `ClipOutputToFormat` ROI Culling (`tanova-kernel`, `tanova-render`, `tanova-nodes`, `tanova-ui`):**
+  - Kernel-agnostic `ViewportRoi` and `ClipOutputToFormat` context markers in `tanova-kernel/src/types.rs` with `OpHash` differentiation only when present (byte-identical hashes when unset).
+  - Tile-quantized (`256 px` outward) zoomed Viewer ROI dispatch (`KernelMessage::SetViewportRoi`) with automatic stale-ROI clearing on proxy/viewer/script switches and strict full-frame uncropped export locking inside `ActiveWriteJob`.
+  - `RegionOfInterest` helpers (`new`, `pad`, `intersect`) and `tile_coords_for_roi` in `tanova-render/src/coords.rs`.
+  - End-to-end ROI clipping and radius-padded `upstream_inputs` aprons across `Blur`, `Defocus`, `Glow`, and `CheckerBoard2`, while `Transform`, `CornerPin2D`, `Reformat`, and `Mirror` strip upstream ROI/clip markers so spatial warps stay uncropped.
+
+- **Uniform Tile Collapse & Border-Tile Spill Elimination (`tanova-render`, `tanova-nodes`, `tanova-cli`):**
+  - `TileBuffer::from_vec_or_uniform` and `TileBuffer::collapse_if_uniform` collapsing all-constant dense tiles back to 4-byte `Uniform` storage and immediately releasing their `MemoryPermit`.
+  - `defocus_raster_with_roi` and `ClipOutputToFormat` cutting `256x256` `Defocus(4.0)` Viewer allocations from 9 tiles (`9.75 MiB`) down to 1 tile (`1.00-1.75 MiB`, an 89.7% reduction), plus matching regression tests and `--bench-1080p` rows.
+
+- **Interactive `Render Sequence` Dialog Controls (`tanova-ui`, `tanova-app`):**
+  - Directly editable `Node:` (`WriteNodeOption` switcher), `Output:` (`TextEdit` with plain `Ctrl+V` paste, safe `Enter` focus release, and seamless `BrowseWriteExr` folder-picker round-trip), and `Channels:` (`rgba` / `all`) controls that dispatch `SetKnob` before export only when values actually changed.
+
+### Fixed
+
+- **`Transform` & `Merge2` High-Resolution Cropping (`tanova-nodes/src/{transform.rs,merge.rs}`):** Fixed `Transform` (including concatenated transform chains at `1:1` and `1:2` Proxy) and `Merge2` using `ctx.project_format()` (`256x256`) instead of upstream input formats, eliminating the bottom-left `256x256` crop on `1920x1080` plates.
+- **`Render Sequence` `Range: Current` Reset (`tanova-ui/src/render_dialog.rs`):** Added explicit `RenderRangePreset` (`Write`, `Timeline`, `Current`, `Custom`) tracking so selecting `Current` remains on `Current` even when `Write`'s default range is also `1..=1`, switching to `Custom` only on manual `First`/`Last` edits.
+- **`Defocus` Empty-Active Border Allocation (`tanova-render/src/ops.rs`):** Fixed `compute_defocus_tile` allocating a 1 MiB dense zero vector when `active.is_empty()`, returning `DefocusTileResult::Uniform([0.0; 4])` instead.
+
+### Known issues and limitations
+
+- Clicking `Fit` after modifying `Blur`/`Defocus` while tightly zoomed into a `1920x1080` frame at `1:1` incurs a brief CPU recompute (~0.5-0.8 s) to evaluate the previously skipped off-screen tiles (`1:2` Proxy via `Ctrl+P` cuts this by ~5x).
+- Viewer playback currently advances by 1 frame per UI draw tick rather than a wall-clock target-FPS pacing accumulator (e.g., 24/30 fps).
+- `PlaybackRamCache` enforces a 128-frame cap plus 70% `MemoryGovernor` headroom eviction rather than exact per-entry byte-budget accounting (tracked under upcoming byte-aware cache hardening).
+- Running `cargo test --workspace` with default parallel threads can occasionally trigger a `tanova-render` test-process segfault on Linux; `RUST_TEST_THREADS=1 cargo test --workspace` passes all 481 tests deterministically.
+- ROI tile culling is currently implemented on `Blur`, `Defocus`, `Glow`, and `CheckerBoard2`; other generators/filters still evaluate full format tiles.
+
 **Modal UI Polish & Studio Typography.**
 
 ### Added

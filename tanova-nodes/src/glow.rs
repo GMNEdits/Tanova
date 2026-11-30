@@ -230,6 +230,16 @@ fn output_with_aovs(input: &Raster2D, bbox: BBox) -> Raster2D {
 }
 
 impl NodeTrait for GlowNode {
+    fn upstream_inputs(
+        &self,
+        ctx: &EvalContext,
+        connected_ports: &[tanova_kernel::PortId],
+    ) -> Vec<(tanova_kernel::PortId, EvalContext)> {
+        let op = GlowOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs));
+        let radius = (op.size.clamp(0.0, 250.0) * ctx.proxy_scale()).ceil() as i32;
+        crate::blur::spatial_input_contexts(ctx, connected_ports, Some((radius, radius)))
+    }
+
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let input = raster_input(inputs, 0).ok_or(NodeError::MissingInput("main"))?;
         let op = GlowOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs));
@@ -264,7 +274,8 @@ impl NodeTrait for GlowNode {
         let bbox = input.bbox.pad(radius as i32);
         let mut output = output_with_aovs(input, bbox);
 
-        for tile in bbox.tile_coords() {
+        let roi = crate::blur::effective_roi(ctx, input.format.to_bbox());
+        for tile in tanova_render::tile_coords_for_roi(bbox, roi) {
             let glow = BloomTile::new(&highlights, tile, radius, sigma, ctx)?;
             let region = tile.to_bbox().intersection(&bbox);
             let overlap = region.intersection(&input.bbox);

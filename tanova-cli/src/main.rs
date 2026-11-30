@@ -382,6 +382,17 @@ fn bench_op(
     scale: f32,
     set_knobs: impl FnOnce(&mut Dag, NodeId) -> Result<(), NodeError>,
 ) -> Result<(u64, usize), CliError> {
+    bench_op_with_clip(op_kind, width, height, scale, false, set_knobs)
+}
+
+fn bench_op_with_clip(
+    op_kind: &str,
+    width: u32,
+    height: u32,
+    scale: f32,
+    clip: bool,
+    set_knobs: impl FnOnce(&mut Dag, NodeId) -> Result<(), NodeError>,
+) -> Result<(u64, usize), CliError> {
     let mut dag = Dag::new();
     let mut ctx = EvalContext::new();
     ctx.insert(ProxyScale(scale));
@@ -422,6 +433,9 @@ fn bench_op(
 
     // Warm the source so the timed pull is the op, not checker generation.
     let _ = dag.evaluate_pull(checker, &ctx, &governor, &epoch, epoch.current())?;
+    if clip {
+        ctx.insert(tanova_kernel::ClipOutputToFormat);
+    }
     let start = Instant::now();
     let packet = dag.evaluate_pull(viewer, &ctx, &governor, &epoch, epoch.current())?;
     let elapsed_us = start.elapsed().as_micros() as u64;
@@ -623,12 +637,17 @@ fn run_bench_1080p() -> Result<(), CliError> {
         print_bench_row(row)?;
     }
 
-    let defocus_256 = bench_op("Defocus", 256, 256, 1.0, |dag, op| {
-        dag.set_knob(op, "defocus", KnobValue::Float(4.0))?;
-        dag.set_knob(op, "aspect", KnobValue::Float(1.0))?;
-        dag.set_knob(op, "mix", KnobValue::Float(1.0))
-    })?;
-    print_bench_row(("Defocus 256 (4.0)", defocus_256))?;
+    for (label, clip) in [
+        ("Defocus 256 (4.0)", false),
+        ("Defocus 256 Viewer clip", true),
+    ] {
+        let measurement = bench_op_with_clip("Defocus", 256, 256, 1.0, clip, |dag, op| {
+            dag.set_knob(op, "defocus", KnobValue::Float(4.0))?;
+            dag.set_knob(op, "aspect", KnobValue::Float(1.0))?;
+            dag.set_knob(op, "mix", KnobValue::Float(1.0))
+        })?;
+        print_bench_row((label, measurement))?;
+    }
 
     println!("\n1920x1080 @ 1:2 Proxy (960x540)");
     println!("{:<24} {:>8} {:>10}", "OP", "ms", "held MiB");

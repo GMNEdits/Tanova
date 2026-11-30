@@ -12,7 +12,7 @@ use tanova_kernel::{
     NodeTrait, Packet,
 };
 use tanova_render::{
-    Channel, ChannelPlane, EvalContextGpu, Raster2D, TILE_SIZE, TileBuffer, TileCoord,
+    BBox, Channel, ChannelPlane, EvalContextGpu, Raster2D, TILE_SIZE, TileBuffer, TileCoord,
     blur_padded_tile, extract_padded_tile, is_rgba_channel,
 };
 
@@ -65,7 +65,57 @@ impl BlurNode {
     }
 }
 
+/// Converts top-down Viewer coordinates to the raster engine's bottom-up space.
+pub(crate) fn raster_roi(ctx: &EvalContext, format: BBox) -> Option<BBox> {
+    ctx.viewport_roi().map(|roi| {
+        BBox::new(
+            roi.min_x,
+            format.max_y.saturating_sub(roi.max_y),
+            roi.max_x,
+            format.max_y.saturating_sub(roi.min_y),
+        )
+    })
+}
+
+pub(crate) fn effective_roi(ctx: &EvalContext, format: BBox) -> Option<BBox> {
+    raster_roi(ctx, format).or_else(|| ctx.clip_output_to_format().then_some(format))
+}
+
+pub(crate) fn spatial_input_contexts(
+    ctx: &EvalContext,
+    ports: &[tanova_kernel::PortId],
+    apron: Option<(i32, i32)>,
+) -> Vec<(tanova_kernel::PortId, EvalContext)> {
+    let mut upstream = ctx.clone();
+    upstream.remove::<tanova_kernel::ClipOutputToFormat>();
+    match (ctx.viewport_roi(), apron) {
+        (Some(roi), Some((x, y))) => {
+            upstream.insert(tanova_kernel::ViewportRoi {
+                min_x: roi.min_x.saturating_sub(x),
+                min_y: roi.min_y.saturating_sub(y),
+                max_x: roi.max_x.saturating_add(x),
+                max_y: roi.max_y.saturating_add(y),
+            });
+        }
+        _ => {
+            upstream.remove::<tanova_kernel::ViewportRoi>();
+        }
+    }
+    ports.iter().map(|&port| (port, upstream.clone())).collect()
+}
+
 impl NodeTrait for BlurNode {
+    fn upstream_inputs(
+        &self,
+        ctx: &EvalContext,
+        connected_ports: &[tanova_kernel::PortId],
+    ) -> Vec<(tanova_kernel::PortId, EvalContext)> {
+        let knobs = ctx.knobs().unwrap_or(&self.knobs);
+        let radius = (float_knob(knobs, "size", DEFAULT_SIZE).clamp(0.0, 250.0) * ctx.proxy_scale())
+            .ceil() as i32;
+        spatial_input_contexts(ctx, connected_ports, Some((radius, radius)))
+    }
+
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let input = raster_input(inputs, 0).ok_or(NodeError::MissingInput("main"))?;
         let knobs = ctx.knobs().unwrap_or(&self.knobs);
@@ -110,7 +160,8 @@ impl NodeTrait for BlurNode {
         let mut blue = ChannelPlane::new();
         let mut alpha = ChannelPlane::new();
 
-        for tile in output_bbox.tile_coords() {
+        let roi = effective_roi(ctx, input.format.to_bbox());
+        for tile in tanova_render::tile_coords_for_roi(output_bbox, roi) {
             let red_values = padded_channel(input, &Channel::RgbaRed, tile, radius, padded_pixels);
             let green_values =
                 padded_channel(input, &Channel::RgbaGreen, tile, radius, padded_pixels);
@@ -235,7 +286,10 @@ fn insert_dense(
             .step_by(4)
             .copied()
             .collect();
-        plane.insert(tile, Arc::new(TileBuffer::from_vec(values, governor)?));
+        plane.insert(
+            tile,
+            Arc::new(TileBuffer::from_vec_or_uniform(values, governor)?),
+        );
     }
     Ok(())
 }

@@ -9,7 +9,6 @@ use std::sync::Arc;
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::coords::BBox;
 use tanova_render::{EvalContextGpu, MergeOp, MergeRequest, merge_raster};
 
 use crate::util::{float_knob, format_float, raster_input, text_knob};
@@ -72,21 +71,8 @@ impl NodeTrait for Merge2Node {
 
         let operation = MergeOp::from_name(&text_knob(knobs, "operation", DEFAULT_OPERATION))
             .unwrap_or(MergeOp::Over);
-        // Output always covers the full project format canvas so A and B are
-        // composited at the same resolution. Out-of-bounds source pixels read
-        // as transparent black.
-        let output_bbox = match ctx.project_format() {
-            Some(fmt) => {
-                let scale = ctx.proxy_scale();
-                BBox::new(
-                    0,
-                    0,
-                    tanova_kernel::ProxyScale::scale_dim(fmt.width, scale) as i32,
-                    tanova_kernel::ProxyScale::scale_dim(fmt.height, scale) as i32,
-                )
-            }
-            None => background.bbox.union(&foreground.bbox),
-        };
+        // B defines the compositing canvas at the input's delivered resolution.
+        let output_bbox = background.format.to_bbox();
         let mix = float_knob(knobs, "mix", DEFAULT_MIX);
 
         let raster = merge_raster(
@@ -188,6 +174,31 @@ mod tests {
         assert_eq!(raster.sample(&Channel::RgbaRed, 0, 0), 0.5);
         assert_eq!(raster.sample(&Channel::RgbaAlpha, 0, 0), 1.0);
         assert_eq!(raster.sample(&Channel::DepthZ, 0, 0), 12.0);
+    }
+
+    #[test]
+    fn merge_preserves_background_format_under_smaller_project_format() {
+        let mut background = Raster2D::for_format(Format::new("wide", 512, 256, 1.0));
+        background
+            .set_pixel(Channel::RgbaRed, 400, 100, 0.75, None)
+            .expect("red");
+        background
+            .set_pixel(Channel::RgbaAlpha, 400, 100, 1.0, None)
+            .expect("alpha");
+        let mut b = Packet::new();
+        b.insert(background);
+        let mut a = Packet::new();
+        a.insert(Raster2D::for_format(Format::new("small", 256, 256, 1.0)));
+        let mut context = EvalContext::new();
+        context.insert(tanova_kernel::ProjectFormat::new(256, 256));
+
+        let result = Merge2Node::new()
+            .evaluate(&context, &[b, a])
+            .expect("merge");
+        let raster = result.get::<Raster2D>().expect("raster");
+        assert_eq!(raster.format.to_bbox(), BBox::new(0, 0, 512, 256));
+        assert_eq!(raster.bbox, raster.format.to_bbox());
+        assert_eq!(raster.sample_rgba(400, 100), [0.75, 0.0, 0.0, 1.0]);
     }
 
     #[test]

@@ -64,6 +64,14 @@ impl CornerPinNode {
 }
 
 impl NodeTrait for CornerPinNode {
+    fn upstream_inputs(
+        &self,
+        ctx: &EvalContext,
+        connected_ports: &[tanova_kernel::PortId],
+    ) -> Vec<(tanova_kernel::PortId, EvalContext)> {
+        crate::blur::spatial_input_contexts(ctx, connected_ports, None)
+    }
+
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let input = raster_input(inputs, 0).ok_or(NodeError::MissingInput("main"))?;
         let knobs = ctx.knobs().unwrap_or(&self.knobs);

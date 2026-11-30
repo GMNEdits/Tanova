@@ -1405,6 +1405,7 @@ impl Dag {
             ctx.project_dir()
                 .map(|path| path.as_os_str().to_os_string()),
             ctx.viewport_roi(),
+            ctx.clip_output_to_format(),
         );
         if let Some(hash) = memo.get(&memo_key) {
             return Ok(*hash);
@@ -1514,6 +1515,7 @@ type HashKey = (
     u32,
     Option<std::ffi::OsString>,
     Option<crate::ViewportRoi>,
+    bool,
 );
 
 fn is_format_extent_knob(name: &str) -> bool {
@@ -1622,6 +1624,10 @@ fn feed_eval_context(hasher: &mut blake3::Hasher, ctx: &EvalContext) {
         }
     }
 
+    if ctx.clip_output_to_format() {
+        hasher.update(b"clip-output-to-format");
+    }
+
     if let Some(roi) = ctx.viewport_roi() {
         hasher.update(b"viewport-roi");
         for bound in [roi.min_x, roi.min_y, roi.max_x, roi.max_y] {
@@ -1644,6 +1650,26 @@ mod tests {
     use super::*;
     use crate::UndoStack;
     use crate::types::Time;
+
+    #[test]
+    fn clip_marker_changes_hash_only_while_present() {
+        let mut dag = Dag::new();
+        let id = NodeId(1);
+        dag.insert_node(DagNode::new(id, "ClipHashProbe"))
+            .expect("probe");
+        let mut ctx = EvalContext::new();
+        let original = dag.compute_op_hash(id, &ctx).expect("original hash");
+        ctx.insert(crate::ClipOutputToFormat);
+        assert_ne!(
+            dag.compute_op_hash(id, &ctx).expect("clipped hash"),
+            original
+        );
+        ctx.remove::<crate::ClipOutputToFormat>();
+        assert_eq!(
+            dag.compute_op_hash(id, &ctx).expect("restored hash"),
+            original
+        );
+    }
 
     struct CountingNode {
         counter: Arc<AtomicUsize>,

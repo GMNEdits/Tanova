@@ -72,6 +72,14 @@ impl MirrorOp {
 }
 
 impl NodeTrait for MirrorNode {
+    fn upstream_inputs(
+        &self,
+        ctx: &EvalContext,
+        connected_ports: &[tanova_kernel::PortId],
+    ) -> Vec<(tanova_kernel::PortId, EvalContext)> {
+        crate::blur::spatial_input_contexts(ctx, connected_ports, None)
+    }
+
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let input = raster_input(inputs, 0).ok_or(NodeError::MissingInput("main"))?;
         let op = MirrorOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs));
@@ -128,10 +136,13 @@ impl NodeTrait for MirrorNode {
             }
 
             for ((channel, value), samples) in RGBA.into_iter().zip(uniform).zip(dense) {
-                let buffer = match samples {
-                    Some(samples) => TileBuffer::from_vec(samples, ctx.governor())?,
-                    None => TileBuffer::new_uniform(value.expect("uniform source plane")),
-                };
+                let buffer =
+                    match samples {
+                        Some(samples) => TileBuffer::from_vec(samples, ctx.governor())?,
+                        None => TileBuffer::new_uniform(value.ok_or_else(|| {
+                            NodeError::Other("missing uniform source plane".into())
+                        })?),
+                    };
                 output
                     .channels
                     .entry(channel)

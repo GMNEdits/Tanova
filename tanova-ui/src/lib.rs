@@ -34,7 +34,8 @@ pub use modal_style::{
 pub use overlay::ChromaKeyPickState;
 pub use properties::{ChromaKeyPickAction, FileBrowseRequest, PropertiesPanel};
 pub use render_dialog::{
-    RenderDialogAction, RenderDialogConfig, RenderDialogState, RenderRequest, show_render_dialog,
+    RenderDialogAction, RenderDialogConfig, RenderDialogState, RenderRangePreset, RenderRequest,
+    WriteNodeOption, show_render_dialog,
 };
 pub use theme::{
     NodeCategory, StudioTheme, ThemePalette, apply_theme_visuals, backdrop_tint_color,

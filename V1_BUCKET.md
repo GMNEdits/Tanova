@@ -132,9 +132,9 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[ \] \*\*Upstream (Mid-Graph) Node Cache Tuning:\*\* Strengthen existing Blake3 \`OpHash\` mid-graph caching (currently entry-count bounded at \`64\`) with byte-aware eviction and verify unchanged upstream nodes (\`Roto\`, \`Defocus\`, \`Read\`) are reused reliably when tweaking downstream nodes (and without nuking reusable static upstream nodes needlessly during \`Write\`).
 
-\- \[ \] \*\*Bounded Viewer Playback RAM Cache:\*\* Cache rendered timeline frames under \`MemoryGovernor\` with a green cached-frame bar on the timeline for smooth real-time playback.
+\- \[x\] \*\*Bounded Viewer Playback RAM Cache:\*\* Cache rendered timeline frames under \`MemoryGovernor\` with a green cached-frame bar on the timeline for smooth real-time playback.
 
-\- \[ \] \*\*Region of Interest (ROI) Optimization:\*\* Avoid evaluating off-screen or cropped upstream pixels when zoomed in or cropped.
+\- \[x\] \*\*Region of Interest (ROI) Optimization:\*\* Avoid evaluating off-screen or cropped upstream pixels when zoomed in or cropped.
 
 \- \[ \] \*\*GPU-Ready Buffer Discipline:\*\* Keep tiled raster/buffer abstractions clean and decoupled from CPU-only assumptions so optional GPU acceleration can be added later without rewriting all 29+ nodes.
 
