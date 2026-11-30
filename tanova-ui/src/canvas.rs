@@ -15,7 +15,10 @@ use tanova_kernel::{
     ProjectFormat, UndoableCommand, find_cartridge,
 };
 
-use crate::theme::{StudioTheme, ThemePalette, backdrop_tint_color, node_category, palette};
+use crate::modal_style::ModalStyle;
+use crate::theme::{
+    NodeCategory, StudioTheme, ThemePalette, backdrop_tint_color, node_category, palette,
+};
 use crate::workflow::ViewerWorkflow;
 
 const NODE_W: f32 = 168.0;
@@ -549,6 +552,7 @@ enum NodeMenuAction {
 /// State of the floating Nuke-style `Tab` quick-search popup.
 #[derive(Debug, Clone)]
 pub struct TabSearchState {
+    pub category_filter: Option<NodeCategory>,
     /// Screen position where the popup is anchored.
     pub screen_pos: Pos2,
     /// Canvas position where a spawned node lands.
@@ -1171,6 +1175,7 @@ impl NodeCanvas {
                     raw_anchor.y.clamp(rect.top(), rect.bottom()),
                 );
                 state.tab_search = Some(TabSearchState {
+                    category_filter: None,
                     screen_pos: anchor,
                     world_pos: state.screen_to_world(rect, raw_anchor),
                     query: String::new(),
@@ -2268,6 +2273,20 @@ pub fn nuke_workflow_binding_message(
     KernelMessage::SetViewerNode(viewer)
 }
 
+/// Short category label for a tab-search result row, right-aligned in quiet text.
+fn category_label(category: NodeCategory) -> &'static str {
+    match category {
+        NodeCategory::Io => "IO",
+        NodeCategory::Color => "Color",
+        NodeCategory::Merge => "Merge",
+        NodeCategory::Filter => "Filter",
+        NodeCategory::Transform => "Transform",
+        NodeCategory::Viewer => "Viewer",
+        NodeCategory::Keyer => "Keyer",
+        NodeCategory::Other => "Util",
+    }
+}
+
 /// Draws the `Tab` quick-search popup and returns a spawn command if chosen.
 fn draw_tab_search(
     ui: &mut Ui,
@@ -2288,48 +2307,124 @@ fn draw_tab_search(
     search.query.retain(|c| c != '\t' && c != '\n' && c != '\r');
 
     let mut spawn: Option<&'static str> = None;
+    let modal_style = ModalStyle::for_theme(state.theme);
+    let row_palette = palette(state.theme);
 
+    use crate::modal_style::{
+        ModalTone, RowMark, draw_list_row, draw_modal_header, modal_window_frame, paint_icon_search,
+    };
+    let mut header_close = false;
     let area = egui::Area::new(egui::Id::unique("tanova_tab_search"))
         .order(egui::Order::Foreground)
         .fixed_pos(search.screen_pos)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(200.0);
-                let text = ui.add(
-                    egui::TextEdit::singleline(&mut search.query)
-                        .hint_text("Search nodes…")
-                        .desired_width(190.0),
-                );
-                // Enter spawns the first match; otherwise keep the keyboard
-                // inside the popup even after a Tab press or a canvas click.
-                if ui.input(|input| input.key_pressed(Key::Enter)) {
-                    spawn = matching_kinds(workflow, &search.query).first().copied();
-                } else if !text.has_focus() {
-                    text.request_focus();
-                }
-                ui.separator();
-                let matches = matching_kinds(workflow, &search.query);
-                if matches.is_empty() {
-                    ui.weak("No matching node");
-                } else {
-                    // The spawn list is long enough to overflow a short
-                    // window; cap it so the popup keeps a stable, on-screen
-                    // size instead of being pushed around by the constraint.
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
-                        .show(ui, |ui| {
-                            for kind in matches {
-                                if ui.button(kind).clicked() {
-                                    spawn = Some(kind);
-                                }
+            modal_window_frame(&modal_style).show(ui, |ui| {
+                ui.set_width(350.0);
+                header_close =
+                    draw_modal_header(ui, &modal_style, ModalTone::Accent, "Add Node", None, true);
+                egui::Frame::new()
+                    .fill(modal_style.recessed_bg)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            paint_icon_search(ui.painter(), rect, modal_style.text_muted);
+                            let text = ui.add(
+                                egui::TextEdit::singleline(&mut search.query)
+                                    .hint_text("Search nodes...")
+                                    .desired_width(ui.available_width() - 8.0)
+                                    .frame(egui::Frame::new())
+                                    .font(FontId::proportional(13.0)),
+                            );
+                            if !text.has_focus() && !header_close {
+                                text.request_focus();
                             }
                         });
-                }
+                    });
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(88.0, 240.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(88.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (label, category) in [
+                                ("All", None),
+                                ("I/O", Some(NodeCategory::Io)),
+                                ("Color", Some(NodeCategory::Color)),
+                                ("Filter", Some(NodeCategory::Filter)),
+                                ("Transform", Some(NodeCategory::Transform)),
+                                ("Keyer", Some(NodeCategory::Keyer)),
+                                ("Utility", Some(NodeCategory::Other)),
+                            ] {
+                                if draw_list_row(
+                                    ui,
+                                    &modal_style,
+                                    24.0,
+                                    RowMark::None,
+                                    label,
+                                    "",
+                                    search.category_filter == category,
+                                )
+                                .clicked()
+                                {
+                                    search.category_filter = category;
+                                }
+                            }
+                        },
+                    );
+                    let (line, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, 240.0), egui::Sense::hover());
+                    ui.painter().rect_filled(line, 0.0, modal_style.divider);
+                    let width = ui.available_width();
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .min_scrolled_height(240.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let matches = matching_kinds(workflow, &search.query);
+                                let mut results = matches
+                                    .into_iter()
+                                    .filter(|kind| {
+                                        search
+                                            .category_filter
+                                            .is_none_or(|cat| cat == node_category(kind))
+                                    })
+                                    .peekable();
+                                if ui.input(|input| input.key_pressed(Key::Enter)) {
+                                    spawn = results.peek().copied();
+                                }
+                                if results.peek().is_none() {
+                                    ui.weak("No matching node");
+                                }
+                                for (idx, kind) in results.enumerate() {
+                                    let category = node_category(kind);
+                                    if draw_list_row(
+                                        ui,
+                                        &modal_style,
+                                        24.0,
+                                        RowMark::Node(kind, row_palette.category_color(category)),
+                                        kind,
+                                        category_label(category),
+                                        idx == 0,
+                                    )
+                                    .clicked()
+                                    {
+                                        spawn = Some(kind);
+                                    }
+                                }
+                            });
+                    });
+                });
             });
         });
 
     // Clicking outside dismisses the popup, but never the click that opened it.
-    let mut close = false;
+    let mut close = header_close;
     if !just_opened && ui.input(|input| input.pointer.any_pressed()) {
         if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
             if !area.response.rect.contains(pointer) {
@@ -4725,6 +4820,7 @@ mod tests {
         assert!(!state.is_search_open());
 
         state.tab_search = Some(TabSearchState {
+            category_filter: None,
             screen_pos: Pos2::ZERO,
             world_pos: Pos2::ZERO,
             query: String::new(),

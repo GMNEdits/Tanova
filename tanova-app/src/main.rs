@@ -1524,6 +1524,7 @@ impl TanovaApp {
         // Apply studio theme visuals to the egui context (cache-safe: only
         // updates when panel_fill actually changes).
         apply_theme_visuals(ui.ctx(), self.canvas.theme);
+        tanova_ui::install_studio_fonts(ui.ctx());
 
         let render_modal_open = self.render_dialog.is_some();
         if render_modal_open {
@@ -2372,25 +2373,37 @@ impl TanovaApp {
         let is_exr_write = matches!(modal, FileModalState::BrowseWriteExr { .. });
         let is_save_as = matches!(modal, FileModalState::SaveAs { .. });
         let title = if is_exr_read {
-            "Open EXR"
+            "Select Read EXR"
         } else if is_exr_write {
-            "Save EXR As"
+            "Select Write EXR"
         } else if is_save_as {
-            "Save As"
+            "Save Project"
         } else {
-            "Open Script"
+            "Open Project"
         };
 
-        let mut window_open = true;
+        use tanova_ui::modal_style::*;
+        let style = ModalStyle::for_theme(self.canvas.theme);
+        draw_modal_scrim(ctx, egui::Id::unique("file_browser_scrim"), &style);
         let mut outcome = ModalOutcome::KeepOpen;
 
         egui::Window::new(title)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
-            .open(&mut window_open)
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .frame(modal_window_frame(&style))
             .show(ctx, |ui| {
+                ui.set_width(640.0);
+                let subtitle = if is_exr_read || is_exr_write {
+                    "OpenEXR (.exr)"
+                } else {
+                    "Tanova (.tnv) / Nuke (.nk)"
+                };
+                if draw_modal_header(ui, &style, ModalTone::Accent, title, Some(subtitle), true) {
+                    outcome = ModalOutcome::Cancel;
+                }
                 let (directory, file_input, just_opened, new_folder_name) = match &mut modal {
                     FileModalState::Open {
                         directory,
@@ -2418,80 +2431,97 @@ impl TanovaApp {
                         ..
                     } => (directory, file_input, just_opened, Some(new_folder_name)),
                 };
-                let file_enter = self.draw_file_browser_rows(
-                    ui,
-                    directory,
-                    file_input,
-                    just_opened,
-                    &mut outcome,
-                    is_save_as,
-                    is_exr_read || is_exr_write,
-                    new_folder_name,
-                );
+                let file_enter = egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(20, 12))
+                    .show(ui, |ui| {
+                        self.draw_file_browser_rows(
+                            ui,
+                            directory,
+                            file_input,
+                            just_opened,
+                            &mut outcome,
+                            is_save_as,
+                            is_exr_read || is_exr_write,
+                            new_folder_name,
+                        )
+                    })
+                    .inner;
                 let path = directory.join(file_input.trim());
 
                 if let FileModalState::BrowseReadExr {
                     detect_sequence, ..
                 } = &mut modal
                 {
-                    ui.separator();
-                    ui.checkbox(detect_sequence, "Detect frame sequence (%04d)");
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(20, 4))
+                        .show(ui, |ui| {
+                            ui.checkbox(detect_sequence, "Detect sequence");
+                        });
                 }
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let confirm = ui.button(if is_save_as || is_exr_write {
-                        "Save"
-                    } else {
-                        "Open"
-                    });
-                    if matches!(outcome, ModalOutcome::KeepOpen)
-                        && (confirm.clicked() || file_enter)
-                    {
-                        outcome = match &modal {
-                            FileModalState::Open { .. } => ModalOutcome::ConfirmOpen { path },
-                            FileModalState::SaveAs { follow_up, .. } => ModalOutcome::ConfirmSave {
-                                path,
-                                follow_up: follow_up.clone(),
-                            },
-                            FileModalState::BrowseReadExr {
-                                node_id,
-                                detect_sequence,
-                                ..
-                            } => ModalOutcome::ConfirmReadExr {
-                                node_id: *node_id,
-                                path,
-                                detect_sequence: *detect_sequence,
-                            },
-                            FileModalState::BrowseWriteExr { node_id, .. } => {
-                                ModalOutcome::ConfirmWriteExr {
+                let error = self.last_script_error.as_deref();
+                draw_modal_footer(
+                    ui,
+                    &style,
+                    |ui| {
+                        if let Some(err) = error {
+                            ui.label(
+                                egui::RichText::new(truncate_error_ascii(err, 44))
+                                    .color(style.danger),
+                            )
+                            .on_hover_text(printable_ascii(err));
+                        } else {
+                            draw_keycap_hint(ui, &style, "Esc");
+                        }
+                    },
+                    |ui| {
+                        let label = if is_save_as {
+                            "Save"
+                        } else if is_exr_read || is_exr_write {
+                            "Select"
+                        } else {
+                            "Open"
+                        };
+                        let confirm =
+                            styled_button(ui, &style, ButtonTier::Primary, label, true).clicked();
+                        let cancel =
+                            styled_button(ui, &style, ButtonTier::Secondary, "Cancel", true)
+                                .clicked();
+                        if matches!(outcome, ModalOutcome::KeepOpen) && (confirm || file_enter) {
+                            outcome = match &modal {
+                                FileModalState::Open { .. } => ModalOutcome::ConfirmOpen { path },
+                                FileModalState::SaveAs { follow_up, .. } => {
+                                    ModalOutcome::ConfirmSave {
+                                        path,
+                                        follow_up: follow_up.clone(),
+                                    }
+                                }
+                                FileModalState::BrowseReadExr {
+                                    node_id,
+                                    detect_sequence,
+                                    ..
+                                } => ModalOutcome::ConfirmReadExr {
                                     node_id: *node_id,
                                     path,
+                                    detect_sequence: *detect_sequence,
+                                },
+                                FileModalState::BrowseWriteExr { node_id, .. } => {
+                                    ModalOutcome::ConfirmWriteExr {
+                                        node_id: *node_id,
+                                        path,
+                                    }
                                 }
-                            }
-                        };
-                    }
-                    if ui.button("Cancel").clicked() {
-                        outcome = ModalOutcome::Cancel;
-                    }
-                });
-
-                if let Some(err) = &self.last_script_error {
-                    ui.separator();
-                    ui.colored_label(
-                        egui::Color32::from_rgb(235, 90, 90),
-                        format!("Error: {}", printable_ascii(err)),
-                    );
-                }
+                            };
+                        }
+                        if cancel {
+                            outcome = ModalOutcome::Cancel;
+                        }
+                    },
+                );
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     outcome = ModalOutcome::Cancel;
                 }
             });
-
-        // If the window X was clicked and no confirm/cancel happened, cancel.
-        if !window_open && matches!(outcome, ModalOutcome::KeepOpen) {
-            outcome = ModalOutcome::Cancel;
-        }
 
         match outcome {
             ModalOutcome::KeepOpen => {
@@ -2539,6 +2569,8 @@ impl TanovaApp {
         is_exr: bool,
         new_folder_name: Option<&mut String>,
     ) -> bool {
+        use tanova_ui::modal_style::*;
+        let style = ModalStyle::for_theme(self.canvas.theme);
         let ctx = ui.ctx().clone();
         let path_id = ui.make_persistent_id("browser_path");
         let folder_id = ui.make_persistent_id("browser_folder");
@@ -2547,13 +2579,27 @@ impl TanovaApp {
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
 
         ui.horizontal(|ui| {
-            ui.label("Path:");
+            if styled_button(
+                ui,
+                &style,
+                ButtonTier::Secondary,
+                "..",
+                directory.parent().is_some(),
+            )
+            .on_hover_text("Up")
+            .clicked()
+                && let Some(parent) = directory.parent()
+            {
+                self.navigate_file_browser(directory, parent.to_path_buf());
+            }
+            ui.label("Location:");
             let dir_edit = ui.add(
                 egui::TextEdit::singleline(&mut self.file_browser_dir_input)
                     .id(path_id)
-                    .desired_width(290.0),
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width((ui.available_width() - 56.0).max(60.0)),
             );
-            let go_clicked = ui.button("Go").clicked();
+            let go_clicked = styled_button(ui, &style, ButtonTier::Secondary, "Go", true).clicked();
             if go_clicked || (focused == Some(path_id) && dir_edit.lost_focus() && enter) {
                 let typed = self.file_browser_dir_input.replace(['\n', '\r'], "");
                 let typed = typed.trim();
@@ -2578,48 +2624,6 @@ impl TanovaApp {
                 }
             }
         });
-        ui.horizontal(|ui| {
-            let home = std::env::home_dir().filter(|home| home.is_dir());
-            let project = self.active_project_dir();
-            #[cfg(unix)]
-            let tmp = Some(PathBuf::from("/tmp")).filter(|path| path.is_dir());
-            for (label, target) in [
-                ("[Home]", home),
-                #[cfg(unix)]
-                ("[/tmp]", tmp),
-                ("[Project]", project),
-            ] {
-                if ui
-                    .add_enabled(target.is_some(), egui::Button::new(label))
-                    .clicked()
-                    && let Some(target) = target
-                {
-                    self.navigate_file_browser(directory, target);
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(if is_exr {
-                "OpenEXR files (.exr)"
-            } else {
-                "Script files (.tnv, .nk)"
-            });
-            ui.checkbox(&mut self.file_browser_show_all, "Show all files");
-            if is_exr {
-                ui.add_enabled(
-                    self.script_path.is_some(),
-                    egui::Checkbox::new(
-                        &mut self.file_browser_store_relative,
-                        "Store relative to project",
-                    ),
-                )
-                .on_disabled_hover_text(
-                    "Save the project (.tnv) first to store relative media paths",
-                );
-            }
-        });
-        ui.separator();
-
         // Read directory entries, skipping hidden dot-entries.
         let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&mut *directory)
             .ok()
@@ -2634,91 +2638,212 @@ impl TanovaApp {
                 .is_some_and(|n| !n.starts_with('.'))
         });
 
-        // Parent Directory button.
-        if directory.parent().is_some_and(|parent| parent != directory) {
-            if ui.button("[..] Parent Directory").clicked() {
-                if let Some(parent) = directory.parent() {
-                    self.navigate_file_browser(directory, parent.to_path_buf());
-                }
-                *outcome = ModalOutcome::KeepOpen;
-            }
-            ui.separator();
-        }
-
-        egui::ScrollArea::vertical()
-            .max_height(300.0)
+        entries.sort_by_key(|path| {
+            (
+                !path.is_dir(),
+                path.file_name().unwrap_or_default().to_os_string(),
+            )
+        });
+        egui::Frame::new()
+            .fill(style.recessed_bg)
+            .stroke(egui::Stroke::new(1.0, style.border))
+            .corner_radius(3.0)
             .show(ui, |ui| {
-                let mut sorted: Vec<_> = entries;
-                sorted.sort_by_key(|p| p.file_name().unwrap_or_default().to_os_string());
-                for path in sorted {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-
-                    if path.is_dir() {
-                        if ui
-                            .button(format!("[DIR] {}", printable_ascii(&name)))
-                            .clicked()
-                        {
-                            self.navigate_file_browser(directory, path);
-                            *outcome = ModalOutcome::KeepOpen;
-                        }
-                    } else {
-                        let is_script = is_supported_script_file(&path);
-                        let is_openexr = is_supported_exr_file(&path);
-                        let visible = if self.file_browser_show_all {
-                            path.is_file()
-                        } else if is_exr {
-                            is_openexr
-                        } else {
-                            is_script
-                        };
-                        if !visible {
-                            continue;
-                        }
-                        let prefix = if is_openexr {
-                            "[EXR]"
-                        } else if is_script {
-                            if path
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("tnv"))
-                            {
-                                "[TNV]"
-                            } else {
-                                "[NK]"
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(136.0, 250.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(136.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            Self::paint_browser_columns(ui, &style, "Places", "", "", 22.0, true);
+                            let places = [
+                                ("Home", std::env::home_dir().filter(|path| path.is_dir())),
+                                ("Project", self.active_project_dir()),
+                                #[cfg(unix)]
+                                (
+                                    "Temp",
+                                    Some(PathBuf::from("/tmp")).filter(|path| path.is_dir()),
+                                ),
+                            ];
+                            for (name, target) in places {
+                                let icon = if name == "Home" {
+                                    paint_icon_home
+                                } else {
+                                    paint_icon_folder
+                                };
+                                if let Some(target) = target
+                                    && draw_list_row(
+                                        ui,
+                                        &style,
+                                        23.0,
+                                        RowMark::Icon(icon, style.text_muted),
+                                        name,
+                                        "",
+                                        target == *directory,
+                                    )
+                                    .clicked()
+                                {
+                                    self.navigate_file_browser(directory, target);
+                                }
                             }
-                        } else {
-                            "[FILE]"
-                        };
-                        let resp = ui.button(format!("{prefix} {}", name.escape_default()));
-                        if resp.clicked() {
-                            *file_input = name;
-                            self.last_script_error = None;
-                            *outcome = ModalOutcome::KeepOpen;
-                        }
-                        if !is_exr && !is_save_as && is_script && resp.double_clicked() {
-                            *outcome = ModalOutcome::ConfirmOpen { path };
-                        }
-                    }
-                }
+                            if !is_save_as && !is_exr && !self.recent_projects.is_empty() {
+                                Self::paint_browser_columns(
+                                    ui, &style, "Recent", "", "", 22.0, true,
+                                );
+                                for path in self.recent_projects.entries().iter().take(4) {
+                                    let name = printable_ascii(
+                                        &path
+                                            .file_name()
+                                            .unwrap_or(path.as_os_str())
+                                            .to_string_lossy(),
+                                    );
+                                    if draw_list_row(
+                                        ui,
+                                        &style,
+                                        23.0,
+                                        RowMark::Icon(paint_icon_clock, style.text_muted),
+                                        &name,
+                                        "",
+                                        false,
+                                    )
+                                    .on_hover_text(printable_ascii(&path.to_string_lossy()))
+                                    .clicked()
+                                    {
+                                        *outcome = ModalOutcome::ConfirmOpen { path: path.clone() };
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    let (line, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, 250.0), egui::Sense::hover());
+                    ui.painter().rect_filled(line, 0.0, style.divider);
+                    let width = ui.available_width();
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        Self::paint_browser_columns(ui, &style, "Name", "Type", "Size", 22.0, true);
+                        egui::ScrollArea::vertical()
+                            .max_height(228.0)
+                            .min_scrolled_height(228.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for path in entries {
+                                    let Some(name) =
+                                        path.file_name().and_then(|name| name.to_str())
+                                    else {
+                                        continue;
+                                    };
+                                    let folder = path.is_dir();
+                                    let script = is_supported_script_file(&path);
+                                    let exr = is_supported_exr_file(&path);
+                                    if !folder
+                                        && !(if self.file_browser_show_all {
+                                            path.is_file()
+                                        } else if is_exr {
+                                            exr
+                                        } else {
+                                            script
+                                        })
+                                    {
+                                        continue;
+                                    }
+                                    let kind = if folder {
+                                        "Folder"
+                                    } else if exr {
+                                        "OpenEXR"
+                                    } else if script {
+                                        if path
+                                            .extension()
+                                            .is_some_and(|ext| ext.eq_ignore_ascii_case("tnv"))
+                                        {
+                                            "Tanova Project"
+                                        } else {
+                                            "Nuke Script"
+                                        }
+                                    } else {
+                                        "File"
+                                    };
+                                    let size = if folder {
+                                        String::new()
+                                    } else {
+                                        path.metadata().ok().map_or_else(String::new, |meta| {
+                                            Self::browser_file_size(meta.len())
+                                        })
+                                    };
+                                    let name_ascii = printable_ascii(name);
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 23.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if ui.is_rect_visible(rect) {
+                                        let p = ui.painter().with_clip_rect(rect);
+                                        if *file_input == name && !folder {
+                                            p.rect_filled(rect, 0.0, style.selection_fill);
+                                        } else if response.hovered() {
+                                            p.rect_filled(rect, 0.0, style.control_hover);
+                                        }
+                                        let icon = egui::Rect::from_center_size(
+                                            egui::pos2(rect.left() + 13.0, rect.center().y),
+                                            egui::vec2(12.0, 12.0),
+                                        );
+                                        if folder {
+                                            paint_icon_folder(&p, icon, style.warning);
+                                        } else {
+                                            paint_icon_file(&p, icon, style.text_secondary);
+                                        }
+                                        Self::paint_browser_cells(
+                                            &p,
+                                            &style,
+                                            rect,
+                                            [&name_ascii, kind, &size],
+                                            27.0,
+                                        );
+                                    }
+                                    let response = response
+                                        .on_hover_text(printable_ascii(&path.to_string_lossy()));
+                                    if response.clicked() {
+                                        if folder {
+                                            self.navigate_file_browser(directory, path);
+                                            continue;
+                                        }
+                                        *file_input = name.to_owned();
+                                        self.last_script_error = None;
+                                        if !is_exr
+                                            && !is_save_as
+                                            && script
+                                            && response.double_clicked()
+                                        {
+                                            *outcome = ModalOutcome::ConfirmOpen { path };
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                })
             });
-
         ui.separator();
         let new_folder_name = new_folder_name.unwrap_or(&mut self.file_browser_new_folder);
-        let created = ui
-            .horizontal(|ui| {
-                ui.label("New Folder:");
+        let created = if is_save_as || is_exr {
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(84.0, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new("New Folder:").color(style.text_muted));
+                    },
+                );
                 let folder_edit = ui.add(
                     egui::TextEdit::singleline(new_folder_name)
                         .id(folder_id)
-                        .desired_width(180.0),
+                        .desired_width(300.0),
                 );
-                let create_clicked = ui
-                    .button("+ Create Folder")
-                    .on_hover_text("Create a new folder in this directory")
-                    .clicked();
+                let create_clicked =
+                    styled_button(ui, &style, ButtonTier::Secondary, "+ Create", true)
+                        .on_hover_text("Create a new folder in this directory")
+                        .clicked();
                 let folder_enter = focused == Some(folder_id) && folder_edit.lost_focus() && enter;
                 new_folder_name.retain(|ch| ch != '\r' && ch != '\n');
                 let name = new_folder_name.trim();
@@ -2732,7 +2857,10 @@ impl TanovaApp {
                 }
                 Some(result)
             })
-            .inner;
+            .inner
+        } else {
+            None
+        };
         match created {
             Some(Ok(sub)) => {
                 self.navigate_file_browser(directory, tanova_io::normalize_lexical_path(&sub))
@@ -2744,11 +2872,18 @@ impl TanovaApp {
         ui.separator();
         let file_enter = ui
             .horizontal(|ui| {
-                ui.label("File:");
+                ui.allocate_ui_with_layout(
+                    egui::vec2(84.0, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new("Filename:").color(style.text_muted));
+                    },
+                );
                 let text_edit = ui.add(
                     egui::TextEdit::singleline(file_input)
                         .id(file_id)
-                        .desired_width(200.0),
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(300.0),
                 );
                 // The filename is the default input on the first frame.
                 let file_enter = enter
@@ -2768,19 +2903,118 @@ impl TanovaApp {
                     }
                     *just_opened = false;
                 }
-                if ui
-                    .button("[Paste]")
+                if styled_button(ui, &style, ButtonTier::Secondary, "Paste", true)
                     .on_hover_text("Paste filename from clipboard")
                     .clicked()
                     && let Some(pasted) = self.read_clipboard_text()
                 {
                     *file_input = pasted.trim().to_string();
                 }
+                ui.checkbox(&mut self.file_browser_show_all, "Show all files");
                 file_enter
             })
             .inner;
         file_input.retain(|ch| ch != '\n' && ch != '\r');
+        ui.horizontal(|ui| {
+            if is_exr {
+                ui.add_enabled(
+                    self.script_path.is_some(),
+                    egui::Checkbox::new(
+                        &mut self.file_browser_store_relative,
+                        "Store relative to project",
+                    ),
+                )
+                .on_disabled_hover_text(
+                    "Save the project (.tnv) first to store relative media paths",
+                );
+            }
+        });
+        ui.separator();
+
         file_enter && !file_input.trim().is_empty()
+    }
+
+    fn browser_file_size(bytes: u64) -> String {
+        if bytes < 1024 {
+            format!("{bytes} B")
+        } else if bytes < 1024 * 1024 {
+            format!("{:.0} KB", bytes as f64 / 1024.0)
+        } else if bytes < 1024 * 1024 * 1024 {
+            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        } else {
+            format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_browser_columns(
+        ui: &mut egui::Ui,
+        style: &tanova_ui::ModalStyle,
+        name: &str,
+        kind: &str,
+        size: &str,
+        height: f32,
+        header: bool,
+    ) {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
+        if header {
+            ui.painter().rect_filled(rect, 0.0, style.header_bg);
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom() - 0.5,
+                egui::Stroke::new(1.0, style.divider),
+            );
+        }
+        Self::paint_browser_cells(ui.painter(), style, rect, [name, kind, size], 8.0);
+    }
+
+    fn paint_browser_cells(
+        p: &egui::Painter,
+        style: &tanova_ui::ModalStyle,
+        rect: egui::Rect,
+        cells: [&str; 3],
+        inset: f32,
+    ) {
+        let [name, kind, size] = cells;
+        let y = rect.center().y;
+        let type_x = rect.right() - 169.0;
+        let end = if kind.is_empty() {
+            rect.right()
+        } else {
+            type_x
+        };
+        if end > rect.left() + inset {
+            p.with_clip_rect(egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2(end - 2.0, rect.bottom()),
+            ))
+            .text(
+                egui::pos2(rect.left() + inset, y),
+                egui::Align2::LEFT_CENTER,
+                name,
+                egui::FontId::proportional(12.0),
+                style.text_primary,
+            );
+        }
+        if !kind.is_empty() {
+            p.text(
+                egui::pos2(type_x + 6.0, y),
+                egui::Align2::LEFT_CENTER,
+                kind,
+                egui::FontId::proportional(11.5),
+                style.text_secondary,
+            );
+            p.text(
+                egui::pos2(rect.right() - 8.0, y),
+                egui::Align2::RIGHT_CENTER,
+                size,
+                egui::FontId::monospace(11.0),
+                style.text_secondary,
+            );
+        }
     }
 
     /// Renders the unsaved-changes confirmation modal.
@@ -2790,29 +3024,58 @@ impl TanovaApp {
         let mut do_save = false;
         let mut do_discard = false;
 
+        use tanova_ui::modal_style::*;
+        let style = ModalStyle::for_theme(self.canvas.theme);
+        draw_modal_scrim(ctx, egui::Id::unique("Unsaved Changes scrim"), &style);
         egui::Window::new("Unsaved Changes")
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .collapsible(false)
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .frame(modal_window_frame(&style))
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(format!("Save changes to {script_name} before continuing?"));
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
-                        do_save = true;
-                        close = true;
-                    }
-                    if ui.button("Discard Changes").clicked() {
-                        do_discard = true;
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.pending_unsaved = None;
-                        close = true;
-                    }
-                });
+                ui.set_width(430.0);
+                let header_closed =
+                    draw_modal_header(ui, &style, ModalTone::Accent, "Save Changes", None, true);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(20, 18))
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            let (icon, _) = ui
+                                .allocate_exact_size(egui::vec2(20.0, 22.0), egui::Sense::hover());
+                            paint_icon_file(ui.painter(), icon, style.text_secondary);
+                            ui.vertical(|ui| {
+                                ui.label(tanova_ui::semibold_text(
+                                    format!("Save changes to {}?", printable_ascii(&script_name)),
+                                    14.0,
+                                    style.text_primary,
+                                ));
+                            });
+                        });
+                    });
+                draw_modal_footer(
+                    ui,
+                    &style,
+                    |ui| {
+                        do_discard = styled_button(
+                            ui,
+                            &style,
+                            ButtonTier::Destructive,
+                            "Discard changes",
+                            true,
+                        )
+                        .clicked();
+                    },
+                    |ui| {
+                        do_save =
+                            styled_button(ui, &style, ButtonTier::Primary, "Save", true).clicked();
+                        close |= styled_button(ui, &style, ButtonTier::Secondary, "Cancel", true)
+                            .clicked();
+                    },
+                );
+                close |= header_closed || ctx.input(|input| input.key_pressed(egui::Key::Escape));
             });
-
+        close |= do_discard || do_save;
         if close {
             self.pending_unsaved = None;
         }
@@ -2986,23 +3249,70 @@ impl TanovaApp {
         let snapshot = self.pending_recovery.clone().unwrap_or_default();
         let mut restore = false;
         let mut discard = false;
+        let mut dismiss = false;
+        use tanova_ui::modal_style::*;
+        let style = ModalStyle::for_theme(self.canvas.theme);
+        draw_modal_scrim(ctx, egui::Id::unique("Crash Recovery scrim"), &style);
         egui::Window::new("Crash Recovery")
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .collapsible(false)
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .frame(modal_window_frame(&style))
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("A saved recovery snapshot was found. Restore it?");
-                ui.label(snapshot.display().to_string());
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Restore").clicked() {
-                        restore = true;
-                    }
-                    if ui.button("Discard").clicked() {
-                        discard = true;
-                    }
-                });
+                ui.set_width(430.0);
+                let header_closed =
+                    draw_modal_header(ui, &style, ModalTone::Accent, "Crash Recovery", None, true);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(20, 18))
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            let (icon, _) = ui
+                                .allocate_exact_size(egui::vec2(20.0, 22.0), egui::Sense::hover());
+                            paint_icon_file(ui.painter(), icon, style.text_secondary);
+                            ui.vertical(|ui| {
+                                ui.label(tanova_ui::semibold_text(
+                                    "Recovery snapshot available",
+                                    14.0,
+                                    style.text_primary,
+                                ));
+                                ui.add(
+                                    egui::Label::new(tanova_ui::mono_text(
+                                        printable_ascii(&snapshot.display().to_string()),
+                                        12.0,
+                                        style.text_secondary,
+                                    ))
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                draw_modal_footer(
+                    ui,
+                    &style,
+                    |ui| {
+                        discard = styled_button(
+                            ui,
+                            &style,
+                            ButtonTier::Destructive,
+                            "Discard recovery",
+                            true,
+                        )
+                        .clicked();
+                    },
+                    |ui| {
+                        restore =
+                            styled_button(ui, &style, ButtonTier::Primary, "Restore session", true)
+                                .clicked();
+                        dismiss |= styled_button(ui, &style, ButtonTier::Secondary, "Cancel", true)
+                            .clicked();
+                    },
+                );
+                dismiss |= header_closed;
             });
+        if dismiss {
+            self.pending_recovery = None;
+        }
         if restore {
             self.restore_recovery_snapshot();
             self.pending_recovery = None;
@@ -8195,6 +8505,7 @@ mod tests {
         // search there (set directly since egui may consume Tab for focus
         // cycling in the full app layout).
         app.canvas.tab_search = Some(tanova_ui::canvas::TabSearchState {
+            category_filter: None,
             screen_pos: Pos2::new(650.0, 450.0),
             world_pos: Pos2::new(650.0, 450.0),
             query: String::new(),
@@ -8318,6 +8629,7 @@ mod tests {
 
         // Frame 1: open Tab search at (600, 400).
         app.canvas.tab_search = Some(tanova_ui::canvas::TabSearchState {
+            category_filter: None,
             screen_pos: Pos2::new(600.0, 400.0),
             world_pos: Pos2::new(600.0, 400.0),
             query: String::new(),
@@ -8343,7 +8655,7 @@ mod tests {
         // Frame 3: click the "BackdropNode" popup button. Position estimated
         // as screen_pos + (~20, ~50) for the egui popup/TextEdit/button
         // geometry (TextEdit + separator + one button row).
-        let click_pos = Pos2::new(620.0, 404.0);
+        let click_pos = Pos2::new(735.0, 475.0);
         run_app_frame(
             &ctx,
             &mut app,
@@ -9689,7 +10001,7 @@ mod tests {
             "background keys must not dismiss dialog"
         );
 
-        click(&ctx, &mut app, "[Render]");
+        click(&ctx, &mut app, "Render");
         blocked
             .recv_timeout(Duration::from_secs(10))
             .expect("second frame evaluating");
@@ -9717,12 +10029,12 @@ mod tests {
         assert!(!app.is_dirty);
         assert!(!output.join("shot.02.exr").exists());
 
-        click(&ctx, &mut app, "[Resume Remaining]");
+        click(&ctx, &mut app, "Resume remaining");
         assert!(
             app.render_dialog.is_some(),
             "Resume must configure the dialog"
         );
-        click(&ctx, &mut app, "[Render]");
+        click(&ctx, &mut app, "Render");
         wait(&mut app, |app| {
             app.render_dialog
                 .as_ref()
@@ -9733,7 +10045,7 @@ mod tests {
             finished
                 .shapes
                 .iter()
-                .any(|shape| text_center(&shape.shape, "Completed").is_some())
+                .any(|shape| text_center(&shape.shape, "Render Complete").is_some())
         );
         assert!(
             app.last_render_status
@@ -9755,7 +10067,7 @@ mod tests {
             3
         );
         assert!(!app.is_dirty);
-        click(&ctx, &mut app, "[Close]");
+        click(&ctx, &mut app, "Close");
         assert!(app.render_dialog.is_none());
         let prior_epoch = app.last_frame.as_ref().expect("Viewer frame").epoch;
         draw(&ctx, &mut app, vec![key(egui::Key::Z, ctrl())]);
@@ -10132,7 +10444,7 @@ mod tests {
         );
 
         app.request_save_as(&ctx, None);
-        let path_label = file_browser_control_position(&ctx, &mut app, "Path:");
+        let path_label = file_browser_control_position(&ctx, &mut app, "Location:");
         click(&ctx, &mut app, path_label + egui::vec2(90.0, 0.0));
         app.file_browser_dir_input = dir.join("New Project.tnv").to_string_lossy().into_owned();
         enter(&ctx, &mut app);
@@ -10151,7 +10463,7 @@ mod tests {
             .drop_without_applying_deltas();
         file_browser_pass(&ctx, &mut app, vec![]).drop_without_applying_deltas();
         assert_eq!(app.file_browser_new_folder, "new-project");
-        let create = file_browser_control_position(&ctx, &mut app, "+ Create Folder");
+        let create = file_browser_control_position(&ctx, &mut app, "+ Create");
         click(&ctx, &mut app, create);
         let created = dir.join("new-project");
         assert!(created.is_dir());
@@ -10239,10 +10551,10 @@ mod tests {
                 .iter()
                 .find_map(|shape| label_position(&shape.shape, name))
         };
-        assert!(label(&initial, "[TNV] scene.tnv").is_some());
-        assert!(label(&initial, "[NK] old.nk").is_some());
-        assert!(label(&initial, "[EXR] plate.exr").is_none());
-        assert!(label(&initial, "[FILE] notes.txt").is_none());
+        assert!(label(&initial, "scene.tnv").is_some());
+        assert!(label(&initial, "old.nk").is_some());
+        assert!(label(&initial, "plate.exr").is_none());
+        assert!(label(&initial, "notes.txt").is_none());
         let pos = label(&initial, "Show all files").expect("checkbox");
         pass(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
@@ -10254,9 +10566,10 @@ mod tests {
             }]);
         }
         let all = pass(vec![]);
-        assert!(label(&all, "[EXR] plate.exr").is_some());
-        assert!(label(&all, "[FILE] notes.txt").is_some());
-        assert!(label(&all, "[FILE] .hidden.txt").is_none());
+        assert!(label(&all, "plate.exr").is_some());
+        assert!(label(&all, "notes.txt").is_some());
+        assert!(label(&all, "File").is_some());
+        assert!(label(&all, ".hidden.txt").is_none());
         assert!(
             "[FILE] notes.txt"
                 .bytes()

@@ -6,6 +6,8 @@
 
 pub mod canvas;
 pub mod curve_editor;
+pub mod fonts;
+pub mod modal_style;
 pub mod overlay;
 pub mod properties;
 pub mod render_dialog;
@@ -20,6 +22,15 @@ pub use canvas::{
     viewer_message,
 };
 pub use curve_editor::CurveEditorPanel;
+pub use fonts::{
+    SEMIBOLD_FAMILY, install_studio_fonts, mono_text, semibold_text, studio_font_definitions,
+};
+pub use modal_style::{
+    ButtonTier, ModalStyle, ModalTone, RowMark, draw_keycap_hint, draw_list_row, draw_modal_footer,
+    draw_modal_header, draw_modal_scrim, draw_segmented_control, draw_tag_pill,
+    draw_thin_progress_bar, modal_window_frame, paint_icon_clock, paint_icon_file,
+    paint_icon_folder, paint_icon_home, paint_icon_node_glyph, paint_icon_search, styled_button,
+};
 pub use overlay::ChromaKeyPickState;
 pub use properties::{ChromaKeyPickAction, FileBrowseRequest, PropertiesPanel};
 pub use render_dialog::{

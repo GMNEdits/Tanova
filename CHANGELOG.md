@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Modal UI Polish & Studio Typography.**
+
+### Added
+
+- **Studio Typography (`tanova-ui/src/fonts.rs`, `tanova-ui/assets/fonts/`):** Embedded static `OFL-1.1` **IBM Plex Sans** (Regular, SemiBold) and **IBM Plex Mono** (Regular) fonts, installed once per `egui::Context` via a sentinel flag so there are zero per-frame font-atlas rebuilds.
+- **Theme-Matched Pro-Tool Modal System (`tanova-ui/src/modal_style.rs`):** Unified modal shell adapting dynamically to `Classic`, `Slate`, and `Midnight` themes, with theme-accent primary CTAs, translucent selection highlights, pure `egui::Painter` vector icons (zero Unicode `▯` tofu boxes), and full-width headers/dividers/footers.
+- **Redesigned All Five Popup Surfaces (`render_dialog.rs`, `canvas.rs`, `tanova-app/src/main.rs`):**
+  - Two-pane `Add Node` (`Tab`) browser with left category rail (`All`, `I/O`, `Color`, `Filter`, `Transform`, `Keyer`, `Utility`), recessed search bar, and custom-painted rows with vector glyphs.
+  - Aligned `Render Sequence` (`480 px`) and `Render Cancelled`/`Complete` (`450 px`) dialogs with `Range`/`Scale` dropdowns and clean single-line telemetry.
+  - Two-pane `640 px` File Browser (`Open Project`, `Save Project`, `Select Read/Write EXR`) with `Location:` bar, `Places`/`Recent` sidebar, and 3-column `Name | Type | Size` table.
+  - Compact `430 px` `Save Changes` and `Crash Recovery` alerts with painted document icon, left-aligned destructive actions, and right-aligned primary confirmations.
+
+### Changed
+
+- **Modal shell:** Replaced stock `egui::Modal`/`egui::Window` chrome with the restrained achromatic pro-tool system; removed all literal `[Square Brackets]` from visual button labels; `draw_tab_search` keeps `Area::fixed_pos` geometry so the existing Tab-click test passes untouched.
+
 **Milestone 32 — Studio File & Workspace UX.**
 
 ### Added
