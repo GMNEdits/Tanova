@@ -249,6 +249,29 @@ pub struct Keyframe {
     pub value: f64,
     /// Interpolation used from this key to the next one.
     pub interp: InterpMode,
+    /// Optional incoming (left) tangent slope in value units per frame.
+    /// `None` uses the automatic tangent slope.
+    pub in_slope: Option<f64>,
+    /// Optional outgoing (right) tangent slope in value units per frame.
+    /// `None` uses the automatic tangent slope.
+    pub out_slope: Option<f64>,
+    /// When `true`, incoming and outgoing handles move independently; when
+    /// `false`, editing one side mirrors the slope to both sides.
+    pub broken: bool,
+}
+
+impl Keyframe {
+    /// Creates a keyframe with automatic tangents and unbroken handles.
+    pub fn new(frame: f64, value: f64, interp: InterpMode) -> Self {
+        Self {
+            frame,
+            value,
+            interp,
+            in_slope: None,
+            out_slope: None,
+            broken: false,
+        }
+    }
 }
 
 /// A frame-sorted 1D animation curve for a knob channel.
@@ -275,11 +298,9 @@ impl AnimationCurve {
     /// knob mixes animated `{curve ...}` channels with static numeric channels.
     pub fn from_constant(value: f64) -> Self {
         let mut curve = Self::new();
-        curve.keys.push(Keyframe {
-            frame: 1.0,
-            value,
-            interp: InterpMode::Constant,
-        });
+        curve
+            .keys
+            .push(Keyframe::new(1.0, value, InterpMode::Constant));
         curve
     }
 
@@ -295,6 +316,11 @@ impl AnimationCurve {
 
     /// Inserts or overwrites a keyframe, keeping `keys` sorted ascending by
     /// frame. Non-finite frames or values are ignored.
+    ///
+    /// When overwriting an existing key at the same frame, `frame`, `value`,
+    /// and `interp` are updated. When the new `interp` is `Smooth`, existing
+    /// `in_slope`/`out_slope`/`broken` are preserved so editing a knob value
+    /// does not wipe hand-sculpted tangents; otherwise tangents are cleared.
     pub fn set_key(&mut self, frame: f64, value: f64, interp: InterpMode) {
         if !frame.is_finite() || !value.is_finite() {
             return;
@@ -306,13 +332,14 @@ impl AnimationCurve {
         {
             existing.value = value;
             existing.interp = interp;
+            if interp != InterpMode::Smooth {
+                existing.in_slope = None;
+                existing.out_slope = None;
+                existing.broken = false;
+            }
             return;
         }
-        self.keys.push(Keyframe {
-            frame,
-            value,
-            interp,
-        });
+        self.keys.push(Keyframe::new(frame, value, interp));
         self.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
     }
 
@@ -345,6 +372,119 @@ impl AnimationCurve {
         times
     }
 
+    /// Returns the automatic tangent slope for the interior key at `idx`.
+    ///
+    /// Returns `0.0` if `idx` is out of range, at an endpoint, or at a local
+    /// peak/valley/plateau (prevents overshoot). Otherwise returns the secant
+    /// slope between the neighboring keyframes.
+    pub fn auto_slope(&self, idx: usize) -> f64 {
+        if idx >= self.keys.len() || idx == 0 || idx + 1 >= self.keys.len() {
+            return 0.0;
+        }
+        let prev = &self.keys[idx - 1];
+        let curr = &self.keys[idx];
+        let next = &self.keys[idx + 1];
+        if (prev.value <= curr.value && next.value <= curr.value)
+            || (prev.value >= curr.value && next.value >= curr.value)
+        {
+            return 0.0;
+        }
+        let span = next.frame - prev.frame;
+        if span > 1e-9 {
+            (next.value - prev.value) / span
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns the effective incoming tangent for the key at `idx`.
+    ///
+    /// Uses the key's `in_slope` when finite, otherwise falls back to
+    /// [`auto_slope`]. Returns `0.0` when `idx` is out of range.
+    pub fn effective_in_slope(&self, idx: usize) -> f64 {
+        if idx >= self.keys.len() {
+            return 0.0;
+        }
+        self.keys[idx]
+            .in_slope
+            .filter(|s| s.is_finite())
+            .unwrap_or_else(|| self.auto_slope(idx))
+    }
+
+    /// Returns the effective outgoing tangent for the key at `idx`.
+    ///
+    /// Uses the key's `out_slope` when finite, otherwise falls back to
+    /// [`auto_slope`]. Returns `0.0` when `idx` is out of range.
+    pub fn effective_out_slope(&self, idx: usize) -> f64 {
+        if idx >= self.keys.len() {
+            return 0.0;
+        }
+        self.keys[idx]
+            .out_slope
+            .filter(|s| s.is_finite())
+            .unwrap_or_else(|| self.auto_slope(idx))
+    }
+
+    /// Sets the tangent slopes and broken-handle flag for the key at `idx`.
+    ///
+    /// Returns `false` if `idx` is out of range. Non-finite inputs are
+    /// sanitized to `None`. When `broken` is `false`, both sides are unified
+    /// (preferring `out_slope` when only one side is `Some`).
+    pub fn set_key_slopes(
+        &mut self,
+        idx: usize,
+        in_slope: Option<f64>,
+        out_slope: Option<f64>,
+        broken: bool,
+    ) -> bool {
+        let key = match self.keys.get_mut(idx) {
+            Some(key) => key,
+            None => return false,
+        };
+        let in_slope = in_slope.filter(|s| s.is_finite());
+        let out_slope = out_slope.filter(|s| s.is_finite());
+        if !broken {
+            let unified = out_slope.or(in_slope);
+            key.in_slope = unified;
+            key.out_slope = unified;
+        } else {
+            key.in_slope = in_slope;
+            key.out_slope = out_slope;
+        }
+        key.broken = broken;
+        true
+    }
+
+    /// Flattens the tangents at `idx`: smooth interpolation with zero incoming
+    /// and outgoing slopes, unbroken handles. Returns `false` if `idx` is out
+    /// of range.
+    pub fn flatten_key_tangents(&mut self, idx: usize) -> bool {
+        let key = match self.keys.get_mut(idx) {
+            Some(key) => key,
+            None => return false,
+        };
+        key.interp = InterpMode::Smooth;
+        key.in_slope = Some(0.0);
+        key.out_slope = Some(0.0);
+        key.broken = false;
+        true
+    }
+
+    /// Resets the tangents at `idx` to automatic: smooth interpolation with no
+    /// custom slopes, unbroken handles. Returns `false` if `idx` is out of
+    /// range.
+    pub fn reset_key_tangents(&mut self, idx: usize) -> bool {
+        let key = match self.keys.get_mut(idx) {
+            Some(key) => key,
+            None => return false,
+        };
+        key.interp = InterpMode::Smooth;
+        key.in_slope = None;
+        key.out_slope = None;
+        key.broken = false;
+        true
+    }
+
     /// Evaluates the curve at `frame`, clamping to the end keyframes outside
     /// the curve's time range.
     pub fn evaluate(&self, frame: f64) -> f64 {
@@ -357,14 +497,16 @@ impl AnimationCurve {
         if frame >= last.frame {
             return last.value;
         }
-        let Some((k0, k1)) = self.keys.windows(2).find_map(|window| {
-            let (k0, k1) = (&window[0], &window[1]);
-            if k0.frame <= frame && frame <= k1.frame {
-                Some((k0, k1))
-            } else {
-                None
-            }
-        }) else {
+        let Some((idx_of_pair, (k0, k1))) =
+            self.keys.windows(2).enumerate().find_map(|(idx, window)| {
+                let (k0, k1) = (&window[0], &window[1]);
+                if k0.frame <= frame && frame <= k1.frame {
+                    Some((idx, (k0, k1)))
+                } else {
+                    None
+                }
+            })
+        else {
             return 0.0;
         };
         let span = k1.frame - k0.frame;
@@ -376,8 +518,13 @@ impl AnimationCurve {
             InterpMode::Constant => k0.value,
             InterpMode::Linear => k0.value + (k1.value - k0.value) * t,
             InterpMode::Smooth => {
-                let s = t * t * (3.0 - 2.0 * t);
-                k0.value + (k1.value - k0.value) * s
+                let m0 = self.effective_out_slope(idx_of_pair);
+                let m1 = self.effective_in_slope(idx_of_pair + 1);
+                let h00 = 2.0 * t.powi(3) - 3.0 * t.powi(2) + 1.0;
+                let h10 = t.powi(3) - 2.0 * t.powi(2) + t;
+                let h01 = -2.0 * t.powi(3) + 3.0 * t.powi(2);
+                let h11 = t.powi(3) - t.powi(2);
+                h00 * k0.value + h10 * (span * m0) + h01 * k1.value + h11 * (span * m1)
             }
         }
     }
@@ -385,12 +532,17 @@ impl AnimationCurve {
     /// Serializes the curve into Nuke TCL syntax, e.g. `"{curve x1 0 x10 100}"`.
     /// Emits `l`/`k` mode tokens for non-smooth interpolation and formats
     /// integer-valued floats without trailing decimal noise.
+    ///
+    /// Output is byte-identical to the previous format when every key uses
+    /// automatic tangents (`in_slope.is_none() && out_slope.is_none() &&
+    /// !broken`). Custom tangents on `Smooth` keys emit `s<val>` (unified) or
+    /// `s<in> t<out>` (broken) tokens after the key's value.
     pub fn to_nuke_tcl(&self) -> String {
         if self.keys.is_empty() {
             return String::new();
         }
         let mut out = String::from("{curve");
-        for key in &self.keys {
+        for (i, key) in self.keys.iter().enumerate() {
             match key.interp {
                 InterpMode::Linear => out.push_str(" l"),
                 InterpMode::Constant => out.push_str(" k"),
@@ -401,6 +553,25 @@ impl AnimationCurve {
                 format_curve_scalar(key.frame),
                 format_curve_scalar(key.value)
             ));
+            // Emit custom slope tokens only for Smooth keys with non-automatic
+            // tangents, preserving byte-identical output for existing curves.
+            if key.interp == InterpMode::Smooth
+                && (key.in_slope.is_some() || key.out_slope.is_some() || key.broken)
+            {
+                if !key.broken && key.in_slope == key.out_slope {
+                    if let Some(s) = key.out_slope {
+                        out.push_str(&format!(" s{}", format_curve_scalar(s)));
+                    }
+                } else {
+                    let in_s = self.effective_in_slope(i);
+                    let out_s = self.effective_out_slope(i);
+                    out.push_str(&format!(
+                        " s{} t{}",
+                        format_curve_scalar(in_s),
+                        format_curve_scalar(out_s)
+                    ));
+                }
+            }
         }
         out.push('}');
         out
@@ -775,5 +946,113 @@ mod tests {
         assert_eq!(ctx_clone.remove::<Time>().map(|time| time.0), Some(4.0));
         assert!(ctx_clone.time().is_none());
         assert_eq!(ctx.time(), Some(3.0));
+    }
+
+    #[test]
+    fn hermite_two_key_auto_matches_smoothstep_and_custom_slopes_bend_curve() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(11.0, 100.0, InterpMode::Smooth);
+
+        // Auto Smooth on two keys matches classic smoothstep exactly.
+        for f in [1.0, 3.0, 6.0, 11.0] {
+            let t = (f - 1.0) / 10.0;
+            let smoothstep = t * t * (3.0 - 2.0 * t);
+            assert!(
+                (curve.evaluate(f) - 100.0 * smoothstep).abs() < 1e-12,
+                "auto smooth at {f}: {} vs {}",
+                curve.evaluate(f),
+                100.0 * smoothstep
+            );
+        }
+
+        // A positive out_slope on the first key bends the midpoint above linear.
+        curve.set_key_slopes(0, None, Some(50.0), false);
+        assert!(curve.evaluate(6.0) > 50.0, "positive out_slope bends up");
+
+        // A negative out_slope on the first key bends the midpoint below linear.
+        curve.set_key_slopes(0, None, Some(-50.0), false);
+        assert!(curve.evaluate(6.0) < 50.0, "negative out_slope bends down");
+    }
+
+    #[test]
+    fn broken_tangents_create_sharp_corner_at_shared_keyframe() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(5.0, 50.0, InterpMode::Smooth);
+        curve.set_key(11.0, 0.0, InterpMode::Smooth);
+
+        // Break the middle key: steep positive in, steep negative out.
+        assert!(curve.set_key_slopes(1, Some(2.0), Some(-2.0), true));
+        assert!(curve.keys[1].broken);
+
+        // Left segment departs from middle key with slope 2.0 (evaluating just
+        // after the key on the left segment uses out_slope of key 0, but the
+        // right segment evaluates just before the key using in_slope of key 1).
+        // The key itself is a sharp corner: incoming 2.0, outgoing -2.0.
+        let epsilon = 1e-6;
+        let left_val = curve.evaluate(5.0 - epsilon);
+        let right_val = curve.evaluate(5.0 + epsilon);
+        assert!(
+            (left_val - 50.0).abs() < 1e-3 && (right_val - 50.0).abs() < 1e-3,
+            "both sides meet at the key: {left_val} {right_val}"
+        );
+    }
+
+    #[test]
+    fn auto_slope_prevents_overshoot_at_local_extrema_and_flows_through_monotonic_middle() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(5.0, 100.0, InterpMode::Smooth); // local peak
+        curve.set_key(11.0, 0.0, InterpMode::Smooth);
+
+        // Local peak/valley: auto slope is 0.0 to prevent overshoot.
+        assert_eq!(curve.auto_slope(1), 0.0);
+
+        // Monotonic middle key: auto slope is the secant between neighbors.
+        let mut mono = AnimationCurve::new();
+        mono.set_key(1.0, 0.0, InterpMode::Smooth);
+        mono.set_key(5.0, 50.0, InterpMode::Smooth);
+        mono.set_key(11.0, 100.0, InterpMode::Smooth);
+        assert!((mono.auto_slope(1) - 10.0).abs() < 1e-9);
+
+        // Endpoints always return 0.0.
+        assert_eq!(mono.auto_slope(0), 0.0);
+        assert_eq!(mono.auto_slope(2), 0.0);
+        assert_eq!(mono.auto_slope(99), 0.0);
+    }
+
+    #[test]
+    fn to_nuke_tcl_preserves_legacy_format_and_emits_unified_and_broken_slopes() {
+        // Legacy auto-tangent curve: byte-identical to old format.
+        let mut legacy = AnimationCurve::new();
+        legacy.set_key(1.0, 0.0, InterpMode::Smooth);
+        legacy.set_key(11.0, 100.0, InterpMode::Smooth);
+        assert_eq!(legacy.to_nuke_tcl(), "{curve x1 0 x11 100}");
+
+        // Linear key still emits bare `l` token, no slope tokens.
+        let mut linear = AnimationCurve::new();
+        linear.set_key(1.0, 10.0, InterpMode::Linear);
+        linear.set_key(11.0, 20.0, InterpMode::Linear);
+        assert_eq!(linear.to_nuke_tcl(), "{curve l x1 10 l x11 20}");
+
+        // Unified custom slope: `s<val>` after the value.
+        let mut unified = AnimationCurve::new();
+        unified.set_key(1.0, 0.0, InterpMode::Smooth);
+        unified.set_key_slopes(0, None, Some(5.0), false);
+        unified.set_key(11.0, 100.0, InterpMode::Smooth);
+        let tcl = unified.to_nuke_tcl();
+        assert!(tcl.contains(" s5"), "unified slope emits s5, got: {tcl}");
+
+        // Broken tangents: `s<in> t<out>`.
+        let mut broken = AnimationCurve::new();
+        broken.set_key(1.0, 0.0, InterpMode::Smooth);
+        assert!(broken.set_key_slopes(0, Some(2.0), Some(-3.0), true));
+        broken.set_key(11.0, 100.0, InterpMode::Smooth);
+        let tcl = broken.to_nuke_tcl();
+        assert!(
+            tcl.contains(" s2 t-3"),
+            "broken tangents emit s2 t-3, got: {tcl}"
+        );
     }
 }

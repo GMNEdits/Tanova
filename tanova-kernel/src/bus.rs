@@ -3424,11 +3424,7 @@ mod tests {
                     node: NodeId(2),
                     name: "mix".to_string(),
                     curves: vec![AnimationCurve {
-                        keys: vec![Keyframe {
-                            frame: 1.0,
-                            value: key,
-                            interp: InterpMode::Smooth,
-                        }],
+                        keys: vec![Keyframe::new(1.0, key, InterpMode::Smooth)],
                     }],
                     previous: Vec::new(),
                 },

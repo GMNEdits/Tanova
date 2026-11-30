@@ -49,16 +49,37 @@ pub fn parse_nuke_curve(raw: &str) -> Option<AnimationCurve> {
                         next_frame = frame;
                     }
                 }
-                if token.len() > 1
-                    && matches!(bytes[0], b's' | b't')
-                    && token[1..].parse::<f64>().is_ok()
-                {
-                    // Nuke custom slope tangent token (e.g. `s0`, `t1.5`).
-                    continue;
+                // Nuke custom slope tangent tokens: `s<val>` sets both incoming
+                // and outgoing slopes (unified), `t<val>` sets only the outgoing
+                // slope and marks the handles as broken.
+                if token.len() > 1 && matches!(bytes[0], b's' | b'S' | b't' | b'T') {
+                    if let Ok(slope) = token[1..].parse::<f64>() {
+                        if slope.is_finite() {
+                            if let Some(last) = curve.keys.last_mut() {
+                                match bytes[0] {
+                                    b's' | b'S' => {
+                                        last.in_slope = Some(slope);
+                                        last.out_slope = Some(slope);
+                                        last.broken = false;
+                                    }
+                                    b't' | b'T' => {
+                                        last.out_slope = Some(slope);
+                                        last.broken = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
                 if let Ok(value) = token.parse::<f64>() {
                     curve.set_key(next_frame, value, current_interp);
                     next_frame += 1.0;
+                    // An interpolation flag applies to the keyframe it precedes;
+                    // after consuming the key's value, reset to Smooth so the
+                    // next key defaults to Nuke's smooth interpolation.
+                    current_interp = InterpMode::Smooth;
                 }
             }
         }
@@ -139,5 +160,40 @@ mod tests {
         assert_eq!(parse_nuke_curve("{0.2 0.4 0.6 1}"), None);
         assert_eq!(parse_nuke_curve("{curve}"), None);
         assert_eq!(parse_nuke_curve("not a curve at all"), None);
+    }
+
+    #[test]
+    fn round_trip_unified_flat_and_broken_tangents_through_nuke_tcl() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Linear);
+        curve.set_key(5.0, 50.0, InterpMode::Smooth); // auto smooth, no slope tokens
+        curve.set_key_slopes(1, Some(0.0), Some(0.0), false); // flat s0
+        curve.set_key(11.0, 100.0, InterpMode::Smooth);
+        assert!(curve.set_key_slopes(2, None, Some(1.5), false)); // unified custom s1.5
+        curve.set_key(21.0, 0.0, InterpMode::Smooth);
+        assert!(curve.set_key_slopes(3, Some(2.0), Some(-1.5), true)); // broken s2 t-1.5
+
+        let tcl = curve.to_nuke_tcl();
+        let round_tripped = parse_nuke_curve(&tcl).expect("round trip parses");
+
+        assert_eq!(round_tripped.len(), curve.len());
+        for (i, (a, b)) in curve.keys.iter().zip(round_tripped.keys.iter()).enumerate() {
+            assert_eq!(a.frame, b.frame, "key {i} frame mismatch");
+            assert_eq!(a.value, b.value, "key {i} value mismatch");
+            assert_eq!(a.interp, b.interp, "key {i} interp mismatch");
+            assert_eq!(a.in_slope, b.in_slope, "key {i} in_slope mismatch");
+            assert_eq!(a.out_slope, b.out_slope, "key {i} out_slope mismatch");
+            assert_eq!(a.broken, b.broken, "key {i} broken mismatch");
+        }
+
+        // Sampled values match within 1e-6 across the full frame range.
+        for f in [1.0, 5.0, 11.0, 21.0, 3.0, 7.0, 16.0] {
+            assert!(
+                (curve.evaluate(f) - round_tripped.evaluate(f)).abs() < 1e-6,
+                "evaluate mismatch at {f}: {} vs {}",
+                curve.evaluate(f),
+                round_tripped.evaluate(f)
+            );
+        }
     }
 }

@@ -576,11 +576,11 @@ impl CurveEditorPanel {
                                                         );
                                                     if !collides {
                                                         new_curves[channel_index].keys.push(
-                                                            Keyframe {
-                                                                frame: new_frame,
-                                                                value: new_val,
-                                                                interp: InterpMode::Smooth,
-                                                            },
+                                                            Keyframe::new(
+                                                                new_frame,
+                                                                new_val,
+                                                                InterpMode::Smooth,
+                                                            ),
                                                         );
                                                         new_curves[channel_index].keys.sort_by(
                                                             |a, b| {
@@ -843,16 +843,8 @@ mod tests {
             name: "mix".to_string(),
             curves: vec![AnimationCurve {
                 keys: vec![
-                    Keyframe {
-                        frame: 1.0,
-                        value: 0.0,
-                        interp: InterpMode::Smooth,
-                    },
-                    Keyframe {
-                        frame: 10.0,
-                        value: 1.0,
-                        interp: InterpMode::Smooth,
-                    },
+                    Keyframe::new(1.0, 0.0, InterpMode::Smooth),
+                    Keyframe::new(10.0, 1.0, InterpMode::Smooth),
                 ],
             }],
             previous: Vec::new(),
@@ -901,11 +893,7 @@ mod tests {
             node: NodeId(1),
             name: "mix".to_string(),
             curves: vec![AnimationCurve {
-                keys: vec![Keyframe {
-                    frame: 5.0,
-                    value: 0.5,
-                    interp: InterpMode::Smooth,
-                }],
+                keys: vec![Keyframe::new(5.0, 0.5, InterpMode::Smooth)],
             }],
             previous: Vec::new(),
         });

@@ -9181,16 +9181,8 @@ mod tests {
             name: "mix".to_string(),
             curves: vec![tanova_kernel::AnimationCurve {
                 keys: vec![
-                    tanova_kernel::Keyframe {
-                        frame: 1.0,
-                        value: 0.0,
-                        interp: tanova_kernel::InterpMode::Smooth,
-                    },
-                    tanova_kernel::Keyframe {
-                        frame: 20.0,
-                        value: 1.0,
-                        interp: tanova_kernel::InterpMode::Smooth,
-                    },
+                    tanova_kernel::Keyframe::new(1.0, 0.0, tanova_kernel::InterpMode::Smooth),
+                    tanova_kernel::Keyframe::new(20.0, 1.0, tanova_kernel::InterpMode::Smooth),
                 ],
             }],
             previous: Vec::new(),
