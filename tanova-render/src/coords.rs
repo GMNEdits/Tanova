@@ -322,6 +322,35 @@ impl Format {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionOfInterest(pub BBox);
 
+impl RegionOfInterest {
+    /// Builds a region of interest from a [`BBox`].
+    pub const fn new(bbox: BBox) -> Self {
+        Self(bbox)
+    }
+
+    /// Pads the region by `radius` pixels on every side.
+    pub fn pad(self, radius: i32) -> Self {
+        Self(self.0.pad(radius))
+    }
+
+    /// Returns the intersection of this region with `other`.
+    pub fn intersect(self, other: BBox) -> BBox {
+        self.0.intersection(&other)
+    }
+}
+
+/// Computes the tile range for an output bounding box, clipped to an optional
+/// region of interest. When `roi` is `None`, every tile overlapping
+/// `output_bbox` is returned; when `roi` is `Some(r)`, only tiles inside
+/// `output_bbox.intersection(&r)` are returned, skipping tiles that will never
+/// be displayed.
+pub fn tile_coords_for_roi(output_bbox: BBox, roi: Option<BBox>) -> Vec<TileCoord> {
+    match roi {
+        None => output_bbox.tile_coords(),
+        Some(r) => output_bbox.intersection(&r).tile_coords(),
+    }
+}
+
 /// How sampling behaves outside a bounding box.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum EdgeMode {
@@ -500,5 +529,28 @@ mod tests {
             assert!(tx >= rotated.min_x as f32 && tx <= rotated.max_x as f32);
             assert!(ty >= rotated.min_y as f32 && ty <= rotated.max_y as f32);
         }
+    }
+
+    #[test]
+    fn tile_coords_for_roi_clips_border_tiles_outside_format() {
+        let output_bbox = BBox::new(-4, -4, 260, 260);
+        let format = BBox::new(0, 0, 256, 256);
+
+        // No ROI: every tile overlapping the padded output is returned (9 tiles).
+        let no_roi = tile_coords_for_roi(output_bbox, None);
+        assert_eq!(no_roi.len(), 9);
+        assert!(no_roi.contains(&TileCoord::new(-1, -1)));
+        assert!(no_roi.contains(&TileCoord::new(0, 0)));
+        assert!(no_roi.contains(&TileCoord::new(1, 1)));
+
+        // With ROI = the format, only the interior tile (0, 0) remains.
+        let clipped = tile_coords_for_roi(output_bbox, Some(format));
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped, vec![TileCoord::new(0, 0)]);
+
+        // RegionOfInterest convenience helpers.
+        let roi = RegionOfInterest::new(format);
+        assert_eq!(roi.pad(4).0, BBox::new(-4, -4, 260, 260));
+        assert_eq!(roi.intersect(output_bbox), format);
     }
 }
