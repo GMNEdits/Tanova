@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use tanova_kernel::{MemoryGovernor, NodeError, ProxyScale};
 
-use crate::coords::{BBox, EdgeMode, TILE_PIXELS, TILE_SIZE, TileCoord, world_to_tile};
+use crate::coords::{
+    BBox, EdgeMode, TILE_PIXELS, TILE_SIZE, TileCoord, tile_coords_for_roi, world_to_tile,
+};
 use crate::matrix::Mat3x3;
 use crate::pool::{parallel_map_ordered, worker_thread_count};
 use crate::shader::{BlurParams, GpuComputeEngine, GradeParams, MergeParams, TransformParams};
@@ -1501,7 +1503,10 @@ fn insert_dense(
             .step_by(4)
             .copied()
             .collect();
-        plane.insert(tile, Arc::new(TileBuffer::from_vec(values, governor)?));
+        plane.insert(
+            tile,
+            Arc::new(TileBuffer::from_vec_or_uniform(values, governor)?),
+        );
     }
     Ok(())
 }
@@ -1582,10 +1587,22 @@ fn region_mask_uniform(mask: Option<&Raster2D>, region: BBox) -> Option<f32> {
 /// and blends the result back with the source by `mix` times the mask value.
 /// `input.format` is preserved on the output and non-RGBA AOV planes are
 /// carried over zero-copy via `Arc`.
+/// Thin wrapper around [`defocus_raster_with_roi`] with no ROI clipping, kept
+/// for backwards compatibility with all existing callers and tests.
 pub fn defocus_raster(
     input: &Raster2D,
     mask: Option<&Raster2D>,
     op: &DefocusOp,
+    governor: Option<&MemoryGovernor>,
+) -> Result<Raster2D, NodeError> {
+    defocus_raster_with_roi(input, mask, op, None, governor)
+}
+
+pub fn defocus_raster_with_roi(
+    input: &Raster2D,
+    mask: Option<&Raster2D>,
+    op: &DefocusOp,
+    roi: Option<BBox>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<Raster2D, NodeError> {
     // Guard against non-finite knob values before clamping.
@@ -1802,10 +1819,7 @@ pub fn defocus_raster(
             // this skips the other 99% of their 256x256 work.
             let active = tile_bbox.intersection(&output_bbox);
             if active.is_empty() {
-                return Ok((
-                    tile,
-                    DefocusTileResult::Dense(vec![0.0f32; TILE_PIXELS * 4]),
-                ));
+                return Ok((tile, DefocusTileResult::Uniform([0.0, 0.0, 0.0, 0.0])));
             }
             let lx_start = (active.min_x - tile_bbox.min_x) as usize;
             let lx_end = (active.max_x - tile_bbox.min_x) as usize;
@@ -1942,7 +1956,7 @@ pub fn defocus_raster(
             Ok((tile, DefocusTileResult::Dense(out)))
         };
 
-    let tiles: Vec<TileCoord> = output_bbox.tile_coords();
+    let tiles: Vec<TileCoord> = tile_coords_for_roi(output_bbox, roi);
     let use_parallel_tiles = tiles.len() >= 2 && worker_thread_count() > 1;
 
     // Parallelize across tiles when there are enough tiles and worker
@@ -2802,5 +2816,72 @@ mod tests {
                 "merge mask mismatch at ({tx}, {ty})"
             );
         }
+    }
+
+    #[test]
+    fn defocus_raster_with_roi_matches_interior_pixels_and_cuts_border_tile_memory() {
+        use super::*;
+        use crate::{Format, TILE_BYTES};
+
+        let width = 256;
+        let height = 256;
+        let format = Format::new("test", width as u32, height as u32, 1.0);
+
+        // Non-uniform input: a ramp so every pixel differs.
+        let mut input = Raster2D::for_format(format.clone());
+        for y in 0..height {
+            for x in 0..width {
+                let v = ((x as f32) / width as f32 * 2.0 - 1.0).clamp(0.0, 1.0);
+                input.set_pixel(Channel::RgbaRed, x, y, v, None).unwrap();
+                input
+                    .set_pixel(Channel::RgbaGreen, x, y, v * 0.5, None)
+                    .unwrap();
+                input
+                    .set_pixel(Channel::RgbaBlue, x, y, 1.0 - v, None)
+                    .unwrap();
+                input
+                    .set_pixel(Channel::RgbaAlpha, x, y, 1.0, None)
+                    .unwrap();
+            }
+        }
+
+        let op = DefocusOp {
+            radius: 4.0,
+            aspect: 1.0,
+            mix: 1.0,
+        };
+
+        // Full defocus (no ROI): pads to -4..260 and touches 9 tiles.
+        let governor_full = MemoryGovernor::new(2 * 1024 * 1024 * 1024);
+        let full = defocus_raster(&input, None, &op, Some(&governor_full)).unwrap();
+
+        // ROI-clipped defocus: only the format tile (0, 0) is touched.
+        let governor_roi = MemoryGovernor::new(2 * 1024 * 1024 * 1024);
+        let roi = Some(BBox::new(0, 0, 256, 256));
+        let clipped = defocus_raster_with_roi(&input, None, &op, roi, Some(&governor_roi)).unwrap();
+
+        // Interior pixels match between the two outputs.
+        for y in 0..height {
+            for x in 0..width {
+                let a = full.sample_rgba(x, y);
+                let b = clipped.sample_rgba(x, y);
+                for c in 0..4 {
+                    assert!(
+                        (a[c] - b[c]).abs() < 1e-6,
+                        "defocus ROI mismatch at ({x}, {y}) ch {c}: {} vs {}",
+                        a[c],
+                        b[c]
+                    );
+                }
+            }
+        }
+
+        // The ROI run touches only 1 tile (<= 4 channels * TILE_BYTES), down from 9.
+        assert!(
+            governor_roi.allocated_bytes() <= 4 * TILE_BYTES,
+            "defocus with ROI allocated {} bytes, expected <= {}",
+            governor_roi.allocated_bytes(),
+            4 * TILE_BYTES
+        );
     }
 }

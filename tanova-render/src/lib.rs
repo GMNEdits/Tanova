@@ -19,13 +19,14 @@ pub mod tile;
 pub use chroma_key_raster::{ChromaKeyParams, ChromaKeyView, ChromaMaskMode, rasterize_chroma_key};
 pub use coords::{
     BBox, EdgeMode, Format, RegionOfInterest, TILE_PIXELS, TILE_SIZE, TileCoord, TileRange,
-    world_to_tile,
+    tile_coords_for_roi, world_to_tile,
 };
 pub use matrix::{Mat3x3, TransformChain};
 pub use ops::{
     DefocusOp, GradeOp, MergeOp, MergeRequest, blur_padded_rgba, blur_padded_tile, defocus_raster,
-    downsample_raster, grade_raster, is_rgba_channel, mask_value, merge_pixel, merge_raster,
-    perspective_warp_raster, rgba_at, transform_gathered_rgba, transform_gathered_tile,
+    defocus_raster_with_roi, downsample_raster, grade_raster, is_rgba_channel, mask_value,
+    merge_pixel, merge_raster, perspective_warp_raster, rgba_at, transform_gathered_rgba,
+    transform_gathered_tile,
 };
 pub use roto::{
     RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape, flatten_roto_shape,

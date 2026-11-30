@@ -87,6 +87,26 @@ impl TileBuffer {
         })
     }
 
+    /// Wraps `data` as a dense tile, but collapses to [`TileStorage::Uniform`]
+    /// when every pixel shares the same bit pattern — reserving zero
+    /// [`MemoryPermit`] and retaining no dense `Vec<f32>` in that case.
+    pub fn from_vec_or_uniform(
+        data: Vec<f32>,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Self, NodeError> {
+        if data.len() != TILE_PIXELS {
+            return Err(NodeError::Other(format!(
+                "tile buffer needs {TILE_PIXELS} pixels, got {}",
+                data.len()
+            )));
+        }
+        let first = data[0];
+        if data.iter().all(|&v| v.to_bits() == first.to_bits()) {
+            return Ok(Self::new_uniform(first));
+        }
+        Self::from_vec(data, governor)
+    }
+
     /// Returns the constant value if the tile is collapsed.
     pub fn is_uniform(&self) -> Option<f32> {
         match &self.storage {
@@ -181,6 +201,25 @@ impl TileBuffer {
             TileStorage::Dense { data, .. } => Some(data),
             TileStorage::Uniform(_) => None,
         }
+    }
+
+    /// Collapses a dense tile to [`TileStorage::Uniform`] when every pixel
+    /// shares the same bit pattern, dropping its [`MemoryPermit`] and dense
+    /// `Vec<f32>`. Returns `true` when a collapse happened; `false` when the
+    /// tile is already uniform or not uniformly valued.
+    pub fn collapse_if_uniform(&mut self) -> bool {
+        let value = match &self.storage {
+            TileStorage::Uniform(_) => return false,
+            TileStorage::Dense { data, .. } => {
+                let first = data[0];
+                if !data.iter().all(|&v| v.to_bits() == first.to_bits()) {
+                    return false;
+                }
+                first
+            }
+        };
+        self.storage = TileStorage::Uniform(value);
+        true
     }
 }
 
@@ -1314,5 +1353,41 @@ mod tests {
             let naive = naive_extract_padded_tile(&plane, tile_at(3, 2), 4, empty, edge_mode);
             assert_eq!(fast, naive, "empty bbox mismatch under {edge_mode:?}");
         }
+    }
+
+    #[test]
+    fn from_vec_or_uniform_collapses_constant_buffer_with_zero_governor_bytes() {
+        let governor = MemoryGovernor::new(1 << 20);
+        let data = vec![0.5f32; TILE_PIXELS];
+
+        let buffer = TileBuffer::from_vec_or_uniform(data, Some(&governor)).unwrap();
+        assert_eq!(buffer.is_uniform(), Some(0.5));
+        assert!(!buffer.is_dense());
+        assert_eq!(governor.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn collapse_if_uniform_releases_memory_permit() {
+        let governor = MemoryGovernor::new(1 << 20);
+
+        // A dense tile where every pixel is identical collapses to Uniform,
+        // releasing the MemoryPermit.
+        let mut buffer = TileBuffer::new_dense(0.75, Some(&governor)).unwrap();
+        assert_eq!(governor.allocated_bytes(), TILE_BYTES);
+        assert!(buffer.collapse_if_uniform());
+        assert_eq!(buffer.is_uniform(), Some(0.75));
+        assert!(!buffer.is_dense());
+        assert_eq!(governor.allocated_bytes(), 0);
+
+        // A non-uniform dense tile does not collapse.
+        let mut buffer2 = TileBuffer::new_dense(0.0, Some(&governor)).unwrap();
+        buffer2.set(10, 10, 0.25, Some(&governor)).unwrap();
+        assert_eq!(buffer2.is_uniform(), None);
+        assert!(!buffer2.collapse_if_uniform());
+        assert!(buffer2.is_dense());
+        assert_eq!(governor.allocated_bytes(), TILE_BYTES);
+
+        drop(buffer2);
+        assert_eq!(governor.allocated_bytes(), 0);
     }
 }
