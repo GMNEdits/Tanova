@@ -28,7 +28,7 @@ pub use knobs::{KnobTable, KnobValue};
 pub use registry::{NodeCartridgeDescriptor, find_cartridge, registered_cartridge_kinds};
 pub use types::{
     AnimationCurve, EvalContext, InterpMode, Keyframe, NodeError, NodeTrait, Packet, ProjectDir,
-    ProjectFormat, ProxyScale, RenderForExport, Time, TypeMap, View,
+    ProjectFormat, ProxyScale, RenderForExport, Time, TypeMap, View, ViewportRoi,
 };
 
 #[cfg(test)]
@@ -61,7 +61,8 @@ mod tests {
                 | KernelEvent::ScriptError { .. }
                 | KernelEvent::MemoryStats { .. }
                 | KernelEvent::PerfSnapshot(_)
-                | KernelEvent::NodeErrors(_) => continue,
+                | KernelEvent::NodeErrors(_)
+                | KernelEvent::PlaybackCacheUpdated(_) => continue,
                 _ => return event,
             }
         }

@@ -332,6 +332,7 @@ impl GraphMirror {
             | KernelEvent::WriteFailed { .. }
             | KernelEvent::WriteFrameRendered { .. }
             | KernelEvent::WriteCompleted { .. }
+            | KernelEvent::PlaybackCacheUpdated(_)
             | KernelEvent::MemoryStats { .. } => {}
             KernelEvent::PerfSnapshot(samples) => {
                 // Merge, never wipe: a cached upstream node returns early and

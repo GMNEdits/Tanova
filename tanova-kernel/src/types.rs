@@ -170,6 +170,15 @@ pub struct RenderForExport;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectDir(pub std::path::PathBuf);
 
+/// Top-down raster-space region of interest with exclusive maximum bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewportRoi {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+}
+
 /// The active project format, carried top-down so every source cartridge
 /// (e.g. `Constant`) produces rasters at the project resolution instead of
 /// its own default format.
@@ -543,7 +552,12 @@ impl EvalContext {
         self.get::<MemoryGovernor>()
     }
 
-    /// The active project's directory, if one was provided.
+    /// The requested Viewer crop, if one was provided.
+    pub fn viewport_roi(&self) -> Option<ViewportRoi> {
+        self.get::<ViewportRoi>().copied()
+    }
+
+    /// Directory of the active project.
     pub fn project_dir(&self) -> Option<&std::path::Path> {
         self.get::<ProjectDir>().map(|dir| dir.0.as_path())
     }

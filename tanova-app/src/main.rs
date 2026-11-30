@@ -816,6 +816,9 @@ impl TanovaApp {
                     self.last_render_status = Some(format!("Rendered {frames_written} frame(s)"));
                 }
             }
+            KernelEvent::PlaybackCacheUpdated(frames) => {
+                self.viewer.set_cached_frames(frames.clone())
+            }
             KernelEvent::MemoryStats {
                 allocated_bytes,
                 max_bytes,

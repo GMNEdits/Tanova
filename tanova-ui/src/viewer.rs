@@ -12,7 +12,9 @@ use egui::{
 };
 #[allow(unused_imports)]
 use tanova_kernel::KnobValue;
-use tanova_kernel::{FrameNotification, KernelMessage, NodeErrorInfo, NodeId, Packet, ProxyScale};
+use tanova_kernel::{
+    FrameNotification, KernelMessage, NodeErrorInfo, NodeId, Packet, ProxyScale, ViewportRoi,
+};
 use tanova_render::{BBox, DisplayTransform, Raster2D, ViewerChannel};
 
 use crate::canvas::{CanvasNode, GraphMirror};
@@ -87,6 +89,9 @@ pub struct ViewerPanel {
     /// the pointer hovers inside the viewer viewport, `Backspace`/`Delete`
     /// removes a Roto vertex instead of deleting the node.
     pub last_viewport_rect: Option<Rect>,
+    pub cached_frames: Vec<i64>,
+    last_sent_roi: Option<ViewportRoi>,
+    reset_roi_pending: bool,
     /// Shared 2D overlay drag state (Transform, CornerPin2D, Ramp).
     pub overlay: OverlayState,
     #[cfg(test)]
@@ -113,6 +118,9 @@ impl Default for ViewerPanel {
             uploaded_view: None,
             last_sent_frame: None,
             last_viewport_rect: None,
+            cached_frames: Vec::new(),
+            last_sent_roi: None,
+            reset_roi_pending: false,
             overlay: OverlayState::default(),
             #[cfg(test)]
             image_rect_for_test: None,
@@ -150,6 +158,20 @@ pub(crate) fn logical_to_raster_pixel(
         x.min(raster.format.width.saturating_sub(1) as i32),
         y.min(raster.format.height.saturating_sub(1) as i32),
     ]
+}
+
+fn cached_frame_spans(frames: &[i64], start: i64, end: i64) -> Vec<(i64, i64)> {
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    for &frame in frames.iter().filter(|frame| (start..=end).contains(frame)) {
+        if let Some((_, last)) = spans.last_mut()
+            && frame <= last.saturating_add(1)
+        {
+            *last = (*last).max(frame);
+        } else {
+            spans.push((frame, frame));
+        }
+    }
+    spans
 }
 
 /// Queues `SetTime(frame)` unless the kernel already has that whole frame.
@@ -262,10 +284,63 @@ impl ViewerPanel {
         self.texture = None;
         self.uploaded_view = None;
         self.last_viewport_rect = None;
+        self.cached_frames.clear();
+        self.reset_roi_pending |= self.last_sent_roi.take().is_some();
         self.overlay.reset_transient_drags();
         if had_content {
             self.dirty = true;
         }
+    }
+
+    pub fn set_cached_frames(&mut self, mut frames: Vec<i64>) {
+        frames.sort_unstable();
+        frames.dedup();
+        self.cached_frames = frames;
+    }
+
+    fn update_viewport_roi(
+        &mut self,
+        desired: Option<ViewportRoi>,
+        messages: &mut Vec<KernelMessage>,
+    ) {
+        if self.reset_roi_pending || desired != self.last_sent_roi {
+            self.reset_roi_pending = false;
+            self.last_sent_roi = desired;
+            messages.push(KernelMessage::SetViewportRoi(desired));
+        }
+    }
+
+    fn visible_roi(&self, viewport: Rect, image: Rect, raster: &Raster2D) -> Option<ViewportRoi> {
+        if self.zoom <= 1.05 || viewport.contains_rect(image) {
+            return None;
+        }
+        let visible = viewport.intersect(image);
+        if !visible.is_positive() {
+            return None;
+        }
+        let format = self.logical_format(raster);
+        let [left, top] = self.screen_to_image(image, format, visible.left_top());
+        let [right, bottom] = self.screen_to_image(image, format, visible.right_bottom());
+        let scale = self.frame_proxy_scale;
+        let width = raster.format.width.min(i32::MAX as u32) as i32;
+        let height = raster.format.height.min(i32::MAX as u32) as i32;
+        let lower =
+            |value: f32, limit: i32| (value.floor() as i32).clamp(0, limit).div_euclid(256) * 256;
+        let upper = |value: f32, limit: i32| {
+            let pixel = i64::from((value.ceil() as i32).clamp(0, limit));
+            ((pixel + 255).div_euclid(256) * 256).min(i64::from(limit)) as i32
+        };
+        // screen_to_image is bottom-up; viewport requests are top-down.
+        let roi = ViewportRoi {
+            min_x: lower(left * scale, width),
+            min_y: lower((format.max_y as f32 - top) * scale, height),
+            max_x: upper(right * scale, width),
+            max_y: upper((format.max_y as f32 - bottom) * scale, height),
+        };
+        (roi.min_x < roi.max_x
+            && roi.min_y < roi.max_y
+            && (roi.min_x != 0 || roi.min_y != 0 || roi.max_x != width || roi.max_y != height))
+            .then_some(roi)
     }
 
     /// `true` when a displayable image is loaded.
@@ -387,6 +462,7 @@ impl ViewerPanel {
 
         let format = self.logical_format(raster);
         let image_rect = self.image_rect(rect, raster);
+        let desired_roi = self.visible_roi(rect, image_rect, raster);
         self.last_viewport_rect = Some(image_rect);
         #[cfg(test)]
         {
@@ -469,6 +545,7 @@ impl ViewerPanel {
             messages.extend(commands.into_iter().map(KernelMessage::Execute));
         }
 
+        self.update_viewport_roi(desired_roi, &mut messages);
         self.draw_error_banner(ui, &painter, rect);
         messages
     }
@@ -563,6 +640,19 @@ impl ViewerPanel {
                     Stroke::new(1.0, TRACK_BORDER),
                     StrokeKind::Inside,
                 );
+
+                for (first, last) in cached_frame_spans(&self.cached_frames, start, end) {
+                    let left = frame_to_x(first as f64 - 0.5);
+                    let right = frame_to_x(last as f64 + 0.5).max(left + 1.0);
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(left, track_rect.top() + 1.0),
+                            Pos2::new(right, track_rect.top() + 3.5),
+                        ),
+                        0.0,
+                        Color32::from_rgb(72, 196, 120),
+                    );
+                }
 
                 // 2. Ruler ticks every 5 frames, labels every 20. Minor ticks
                 // hug the bottom half so the gold keys and playhead read first.
@@ -1285,6 +1375,44 @@ mod tests {
         packet.insert(Raster2D::for_format(Format::new("test", 256, 256, 1.0)));
         viewer.last_packet = Some(Arc::new(packet));
         (viewer, graph)
+    }
+
+    #[test]
+    fn cached_frame_spans_merge_contiguous_frames_and_clip_to_range() {
+        let frames = [1, 2, 3, 7, 8];
+        assert_eq!(cached_frame_spans(&frames, 1, 8), [(1, 3), (7, 8)]);
+        assert_eq!(cached_frame_spans(&frames, 2, 7), [(2, 3), (7, 7)]);
+    }
+
+    #[test]
+    fn viewer_sends_tile_aligned_roi_only_until_fit() {
+        let context = egui::Context::default();
+        let (mut viewer, graph) = corner_pin_test_scene();
+        let mut packet = Packet::new();
+        packet.insert(Raster2D::for_format(Format::new("ROI", 1024, 1024, 1.0)));
+        viewer.set_frame(&FrameNotification::frame(NodeId(1), 1, Arc::new(packet)));
+        viewer.zoom = 4.0;
+        let messages = run_corner_viewer(&context, &mut viewer, &graph, vec![]);
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            KernelMessage::SetViewportRoi(Some(ViewportRoi {
+                min_x: 256,
+                min_y: 256,
+                max_x: 768,
+                max_y: 768
+            }))
+        )));
+        assert!(
+            !run_corner_viewer(&context, &mut viewer, &graph, vec![])
+                .iter()
+                .any(|message| matches!(message, KernelMessage::SetViewportRoi(_)))
+        );
+        viewer.zoom = 1.0;
+        assert!(
+            run_corner_viewer(&context, &mut viewer, &graph, vec![])
+                .iter()
+                .any(|message| matches!(message, KernelMessage::SetViewportRoi(None)))
+        );
     }
 
     fn run_corner_viewer(

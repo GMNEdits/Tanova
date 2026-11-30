@@ -4,6 +4,7 @@
 //! one channel and receives [`KernelEvent`]s over another, so the microkernel
 //! can live on its own thread while the UI stays stateless.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +21,7 @@ use crate::knobs::{KnobTable, KnobValue};
 use crate::registry::find_cartridge;
 use crate::types::{
     AnimationCurve, EvalContext, NodeError, Packet, ProjectDir, ProxyScale, RenderForExport, Time,
+    ViewportRoi,
 };
 
 /// Identifies a node instance in the graph.
@@ -451,6 +453,7 @@ pub enum KernelMessage {
     SetBaseContext(EvalContext),
     /// Changes the project directory used to resolve relative media paths.
     SetProjectDir(Option<PathBuf>),
+    SetViewportRoi(Option<ViewportRoi>),
     /// Choose which node the viewer displays; `None` clears the viewer.
     SetViewerNode(Option<NodeId>),
     /// Atomically route a Nuke-style physical `Viewer` node at `target_node`.
@@ -480,7 +483,9 @@ pub enum KernelMessage {
         viewer_target: Option<NodeId>,
     },
     /// Persist the current DAG to a `.nk` file.
-    SaveScript { path: std::path::PathBuf },
+    SaveScript {
+        path: std::path::PathBuf,
+    },
     /// Write a crash-recovery snapshot atomically.
     ///
     /// Never touches the undo stack, the dirty flag, or the viewer: an
@@ -495,7 +500,9 @@ pub enum KernelMessage {
     },
     /// Render a `Write` node's frame sequence to disk via the registered
     /// `FrameExporter`. Does not mark the project dirty.
-    ExecuteWriteNode { node: NodeId },
+    ExecuteWriteNode {
+        node: NodeId,
+    },
     /// Start an interruptible sequence with explicit options.
     StartWriteRender {
         node: NodeId,
@@ -520,6 +527,7 @@ pub enum KernelMessage {
 /// Notifications sent from the kernel thread back to the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KernelEvent {
+    PlaybackCacheUpdated(Vec<i64>),
     /// A command was applied and recorded in the undo stack.
     Applied(UndoableCommand),
     /// A command was undone (the inverse is now in effect).
@@ -1253,6 +1261,10 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
                 *last_frame = *frame;
                 true
             }
+            (KernelMessage::SetViewportRoi(roi), Some(KernelMessage::SetViewportRoi(last))) => {
+                *last = *roi;
+                true
+            }
             // Only the latest proxy scale matters; collapse consecutive
             // `SetProxyScale`s so a burst of proxy toggles evaluates once.
             (
@@ -1436,8 +1448,10 @@ impl ActiveWriteJob {
             None
         };
 
-        // Isolate export time/proxy and the export marker from live Viewer edits.
+        // Export owns a context snapshot. The live Viewer ROI remains on
+        // base_ctx throughout, including edits made during an export.
         let mut context = base_ctx.clone();
+        context.remove::<ViewportRoi>();
         context.insert(ProxyScale(ProxyScale::sanitized(request.proxy_scale)));
         context.insert(RenderForExport);
         let _ = events.send(KernelEvent::WriteStarted {
@@ -1603,6 +1617,104 @@ impl ActiveWriteJob {
     }
 }
 
+type PlaybackKey = (NodeId, i64, u64);
+
+struct PlaybackRamCache {
+    packets: HashMap<PlaybackKey, (Arc<Packet>, u64)>,
+    clock: u64,
+    max_frames: usize,
+    graph_generation: u64,
+}
+
+impl PlaybackRamCache {
+    fn new() -> Self {
+        Self {
+            packets: HashMap::new(),
+            clock: 0,
+            max_frames: 128,
+            graph_generation: 0,
+        }
+    }
+
+    fn invalidate(&mut self, events: &Sender<KernelEvent>) {
+        self.graph_generation = self.graph_generation.saturating_add(1);
+        self.packets.clear();
+        self.clock = 0;
+        self.publish(events);
+    }
+
+    fn key(&self, target: Option<NodeId>, context: &EvalContext) -> Option<PlaybackKey> {
+        let time = context.time()?;
+        let rounded = time.round();
+        if (time - rounded).abs() <= 1e-6 && rounded.abs() <= (1_u64 << 53) as f64 {
+            Some((target?, rounded as i64, self.graph_generation))
+        } else {
+            None
+        }
+    }
+
+    fn get(&mut self, key: PlaybackKey) -> Option<Arc<Packet>> {
+        let (packet, recency) = self.packets.get_mut(&key)?;
+        self.clock += 1;
+        *recency = self.clock;
+        Some(Arc::clone(packet))
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(key) = self
+            .packets
+            .iter()
+            .min_by_key(|(_, (_, recency))| *recency)
+            .map(|(key, _)| *key)
+        else {
+            return false;
+        };
+        self.packets.remove(&key);
+        true
+    }
+
+    fn insert(&mut self, key: PlaybackKey, packet: Arc<Packet>) {
+        if self.packets.len() >= self.max_frames {
+            self.evict_oldest();
+        }
+        self.clock += 1;
+        self.packets.insert(key, (packet, self.clock));
+    }
+
+    fn make_headroom(&mut self, governor: &MemoryGovernor) -> bool {
+        let cap = governor.max_bytes();
+        let limit = (cap / 10) * 7 + ((cap % 10) * 7) / 10;
+        while cap != usize::MAX && governor.allocated_bytes() > limit {
+            if !self.evict_oldest() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn publish(&self, events: &Sender<KernelEvent>) {
+        let mut frames: Vec<_> = self.packets.keys().map(|key| key.1).collect();
+        frames.sort_unstable();
+        let _ = events.send(KernelEvent::PlaybackCacheUpdated(frames));
+    }
+}
+
+fn invalidates_playback(message: &KernelMessage) -> bool {
+    match message {
+        KernelMessage::Execute(command) => !command.is_layout_only(),
+        KernelMessage::Undo
+        | KernelMessage::Redo
+        | KernelMessage::RouteNukeViewer { .. }
+        | KernelMessage::NewScript
+        | KernelMessage::ReplaceDag { .. }
+        | KernelMessage::SetBaseContext(_)
+        | KernelMessage::SetProxyScale(_)
+        | KernelMessage::TriggerRender
+        | KernelMessage::PurgeCache => true,
+        _ => false,
+    }
+}
+
 fn kernel_loop(
     messages: Receiver<KernelMessage>,
     events: Sender<KernelEvent>,
@@ -1619,6 +1731,7 @@ fn kernel_loop(
     let mut render_dirty = false;
     let mut active_write: Option<ActiveWriteJob> = None;
     let mut viewer_preempted = false;
+    let mut playback = PlaybackRamCache::new();
 
     loop {
         // Idle kernels sleep. Export ticks and Viewer retries first poll all
@@ -1634,6 +1747,16 @@ fn kernel_loop(
         let mut shutdown = false;
         while !pending.is_empty() {
             for message in coalesce_batch(std::mem::take(&mut pending)) {
+                let old_target = viewer_node;
+                let old_roi = base_ctx.viewport_roi();
+                let check_dir = matches!(
+                    &message,
+                    KernelMessage::SetProjectDir(_) | KernelMessage::SaveScript { .. }
+                );
+                let old_dir =
+                    check_dir.then(|| base_ctx.project_dir().map(std::path::Path::to_path_buf));
+                let was_writing = active_write.is_some();
+                let invalidate = invalidates_playback(&message);
                 apply_kernel_message(
                     &mut dag,
                     &mut undo,
@@ -1650,6 +1773,19 @@ fn kernel_loop(
                     write_cancel,
                     message,
                 );
+                if old_target != viewer_node {
+                    base_ctx.remove::<ViewportRoi>();
+                }
+                if invalidate
+                    || old_target != viewer_node
+                    || old_roi != base_ctx.viewport_roi()
+                    || old_dir
+                        .as_ref()
+                        .is_some_and(|dir| dir.as_deref() != base_ctx.project_dir())
+                    || (!was_writing && active_write.is_some())
+                {
+                    playback.invalidate(&events);
+                }
                 if shutdown {
                     break;
                 }
@@ -1683,6 +1819,24 @@ fn kernel_loop(
         // A private epoch on retry avoids starving the Viewer under rapid edits.
         let retry_epoch = viewer_preempted.then(RenderEpoch::new);
         let viewer_epoch = retry_epoch.as_ref().unwrap_or(&epoch);
+        let key = playback.key(viewer_node, &base_ctx);
+        if let Some(key) = key
+            && let Some(packet) = playback.get(key)
+        {
+            dag.note_viewer_time(&base_ctx);
+            let mut frame = FrameNotification::frame(key.0, viewer_epoch.bump(), packet);
+            frame.proxy_scale = base_ctx.proxy_scale();
+            displayed_target = Some(key.0);
+            viewer_preempted = false;
+            let _ = events.send(KernelEvent::NodeErrors(Vec::new()));
+            let _ = frames.send(frame);
+            continue;
+        }
+        let previous_len = playback.packets.len();
+        playback.make_headroom(&governor);
+        if playback.packets.len() != previous_len {
+            playback.publish(&events);
+        }
         match render_viewer(
             &mut dag,
             &mut viewer_node,
@@ -1693,6 +1847,14 @@ fn kernel_loop(
             &events,
         ) {
             RenderOutcome::Frame(notification) => {
+                if let Some(key) = key
+                    && !notification.is_cleared()
+                {
+                    if playback.make_headroom(&governor) {
+                        playback.insert(key, Arc::clone(&notification.packet));
+                    }
+                    playback.publish(&events);
+                }
                 let _ = frames.send(notification);
             }
             RenderOutcome::Unchanged => {}
@@ -1878,6 +2040,17 @@ fn apply_kernel_message(
         KernelMessage::BumpEpoch => {
             let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
         }
+        KernelMessage::SetViewportRoi(roi) => {
+            if base_ctx.viewport_roi() != roi {
+                if let Some(roi) = roi {
+                    base_ctx.insert(roi);
+                } else {
+                    base_ctx.remove::<ViewportRoi>();
+                }
+                let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
+                *render_dirty = true;
+            }
+        }
         KernelMessage::SetProjectDir(dir) => {
             set_project_dir(dir, base_ctx, dag, epoch, events, render_dirty);
         }
@@ -1928,6 +2101,7 @@ fn apply_kernel_message(
         }
         KernelMessage::NewScript => {
             base_ctx.remove::<ProjectDir>();
+            base_ctx.remove::<ViewportRoi>();
             *dag = Dag::new();
             undo.clear_and_mark_clean();
             *viewer_node = None;
@@ -2446,7 +2620,8 @@ mod tests {
                 | KernelEvent::ScriptError { .. }
                 | KernelEvent::MemoryStats { .. }
                 | KernelEvent::PerfSnapshot(_)
-                | KernelEvent::NodeErrors(_) => continue,
+                | KernelEvent::NodeErrors(_)
+                | KernelEvent::PlaybackCacheUpdated(_) => continue,
                 _ => return event,
             }
         }
@@ -3893,7 +4068,8 @@ mod tests {
             match event {
                 KernelEvent::MemoryStats { .. }
                 | KernelEvent::PerfSnapshot(_)
-                | KernelEvent::NodeErrors(_) => {}
+                | KernelEvent::NodeErrors(_)
+                | KernelEvent::PlaybackCacheUpdated(_) => {}
                 KernelEvent::DirtyStateChanged { .. }
                 | KernelEvent::Applied(_)
                 | KernelEvent::Undone(_) => panic!("export changed undo or dirty state: {event:?}"),
@@ -4000,6 +4176,7 @@ mod tests {
             KernelEvent::MemoryStats { .. }
                 | KernelEvent::PerfSnapshot(_)
                 | KernelEvent::NodeErrors(_)
+                | KernelEvent::PlaybackCacheUpdated(_)
         )));
         assert_eq!(exports.try_iter().collect::<Vec<_>>(), [1]);
         assert!(evaluations.is_empty());
@@ -4168,6 +4345,136 @@ mod tests {
             kernel.frames().recv_timeout(Duration::from_millis(100)),
             Err(crossbeam_channel::RecvTimeoutError::Timeout)
         ));
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn playback_reuses_viewer_packets_and_invalidates_on_edit_and_purge() {
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let node = NodeId(1);
+        let mut dag = Dag::new();
+        dag.add_node_with_implementation(node, "KnobEcho", knob_echo_factory())
+            .expect("probe");
+        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(node),
+            })
+            .expect("graph");
+        let receive = || {
+            kernel
+                .frames()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame")
+                .packet
+        };
+        let first = receive();
+        for frame in [2.0, 3.0] {
+            kernel.send(KernelMessage::SetTime(frame)).expect("time");
+            receive();
+        }
+        assert!(kernel.events().try_iter().any(
+            |event| matches!(event, KernelEvent::PlaybackCacheUpdated(frames) if frames == [1,2,3])
+        ));
+        kernel.send(KernelMessage::SetTime(1.0)).expect("revisit");
+        assert!(Arc::ptr_eq(&first, &receive()));
+        assert!(
+            !kernel
+                .events()
+                .try_iter()
+                .any(|event| matches!(event, KernelEvent::PerfSnapshot(_)))
+        );
+
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node,
+                knob: "value".into(),
+                value: KnobValue::Float(7.0),
+                previous: KnobValue::Float(0.0),
+            }))
+            .expect("edit");
+        assert_eq!(receive().get::<u32>(), Some(&7));
+        assert!(kernel.events().try_iter().any(
+            |event| matches!(event, KernelEvent::PlaybackCacheUpdated(frames) if frames.is_empty())
+        ));
+        kernel.events().try_iter().for_each(drop);
+        kernel.send(KernelMessage::PurgeCache).expect("purge");
+        loop {
+            let event = kernel
+                .events()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("purge event");
+            if let KernelEvent::PlaybackCacheUpdated(frames) = event {
+                assert!(frames.is_empty());
+                break;
+            }
+        }
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn write_snapshot_excludes_roi_and_leaves_viewer_roi_intact() {
+        struct RoiProbe;
+        impl crate::NodeTrait for RoiProbe {
+            fn evaluate(&self, ctx: &EvalContext, _: &[Packet]) -> Result<Packet, NodeError> {
+                let mut packet = Packet::new();
+                packet.insert(ctx.viewport_roi());
+                Ok(packet)
+            }
+
+            fn serialize_to_tcl(&self) -> String {
+                "Write {}".into()
+            }
+        }
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let mut dag = Dag::new();
+        dag.add_node_with_implementation(WRITE_PROBE, "Write", Arc::new(RoiProbe))
+            .expect("probe");
+        let roi = ViewportRoi {
+            min_x: 256,
+            min_y: 256,
+            max_x: 512,
+            max_y: 512,
+        };
+        let mut context = EvalContext::new();
+        context.insert(ContextFrameExporter(Arc::new(|packet, _, ctx, _| {
+            if ctx.viewport_roi().is_some() || packet.get::<Option<ViewportRoi>>() != Some(&None) {
+                return Err(NodeError::Other("export received Viewer ROI".into()));
+            }
+            Ok("frame.exr".into())
+        })));
+        kernel
+            .send(KernelMessage::SetBaseContext(context))
+            .expect("context");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(WRITE_PROBE),
+            })
+            .expect("graph");
+        let receive = || {
+            kernel
+                .frames()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame")
+                .packet
+        };
+        receive();
+        kernel
+            .send(KernelMessage::SetViewportRoi(Some(roi)))
+            .expect("ROI");
+        assert_eq!(receive().get::<Option<ViewportRoi>>(), Some(&Some(roi)));
+        kernel
+            .send(KernelMessage::ExecuteWriteNode { node: WRITE_PROBE })
+            .expect("export");
+        assert_eq!(receive().get::<Option<ViewportRoi>>(), Some(&Some(roi)));
+        assert!(
+            kernel
+                .events()
+                .try_iter()
+                .any(|event| matches!(event, KernelEvent::WriteCompleted { .. }))
+        );
         kernel.shutdown();
     }
 

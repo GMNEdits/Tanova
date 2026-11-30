@@ -1150,6 +1150,12 @@ impl Dag {
         )
     }
 
+    pub(crate) fn note_viewer_time(&mut self, ctx: &EvalContext) {
+        if let Some(time) = ctx.time() {
+            self.current_frame = time;
+        }
+    }
+
     fn pull(
         &mut self,
         id: NodeId,
@@ -1167,9 +1173,7 @@ impl Dag {
         }
         // Remember the frame being evaluated so curve edits can keep the
         // static fallback knob synced without an extra parameter.
-        if let Some(time) = ctx.time() {
-            self.current_frame = time;
-        }
+        self.note_viewer_time(ctx);
         if !visiting.insert(id) {
             return Err((
                 id,
@@ -1400,6 +1404,7 @@ impl Dag {
             scale.to_bits(),
             ctx.project_dir()
                 .map(|path| path.as_os_str().to_os_string()),
+            ctx.viewport_roi(),
         );
         if let Some(hash) = memo.get(&memo_key) {
             return Ok(*hash);
@@ -1508,6 +1513,7 @@ type HashKey = (
     Option<String>,
     u32,
     Option<std::ffi::OsString>,
+    Option<crate::ViewportRoi>,
 );
 
 fn is_format_extent_knob(name: &str) -> bool {
@@ -1613,6 +1619,13 @@ fn feed_eval_context(hasher: &mut blake3::Hasher, ctx: &EvalContext) {
         }
         None => {
             hasher.update(&[0]);
+        }
+    }
+
+    if let Some(roi) = ctx.viewport_roi() {
+        hasher.update(b"viewport-roi");
+        for bound in [roi.min_x, roi.min_y, roi.max_x, roi.max_y] {
+            hasher.update(&bound.to_le_bytes());
         }
     }
 
