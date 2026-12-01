@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Milestone 34 — Curve Editor Depth & Properties Workflow Polish.**
+
+### Added
+
+- **Cubic Hermite Tangents & Lossless `.tnv`/`.nk` Slope Round-Trip (`tanova-kernel`, `tanova-parse`):**
+  - Extended `Keyframe` with `in_slope: Option<f64>`, `out_slope: Option<f64>`, `broken: bool`, and `Keyframe::new`.
+  - Added `auto_slope` (overshoot-free local extrema clamping with smooth interior flow), `effective_in_slope`, `effective_out_slope`, `set_key_slopes`, `flatten_key_tangents`, and `reset_key_tangents` on `AnimationCurve`, preserving existing tangents on `Smooth` value updates.
+  - Upgraded `AnimationCurve::evaluate` to exact cubic Hermite interpolation (matching 2-key smoothstep for auto tangents) and updated `to_nuke_tcl` / `parse_nuke_curve` to serialize and parse unified (`s<val>`) and broken (`s<in> t<out>`) slope tokens losslessly while remaining byte-identical for legacy auto-tangent curves.
+
+- **Curve Editor Depth UI (`tanova-ui/src/curve_editor.rs`, `tanova-kernel/src/bus.rs`, `tanova-app/src/main.rs`):**
+  - Draggable aspect-safe Bezier tangent handles on selected keys with distinct visual cues for unified smooth vs. broken (`Alt`-drag or `B`) handles, plus screen-space angle capping during interactive drags while preserving full precision on stored/parsed slopes.
+  - Multi-key marquee box selection (`Shift` to extend), explicit key insertion (double-click, `Ctrl+Click`, or `+ Key`), snapshot-driven batch key dragging preserving tangent state, and batch presets (`Fit (F)`, `Auto (Z)`, `Flat (H)`, `Linear (L)`, `Const (K)`, `Break / Unify (B)`, `Delete`/`Backspace`) cleanly scoped away from Viewer/Roto and modal inputs.
+  - Coalesced non-undoable `KernelMessage::PreviewKnobCurve` for real-time Viewer updates during key/tangent drags, committing exactly one atomic `SetKnobCurve` Undo entry on pointer release regardless of drag duration.
+
+- **Per-Knob & Universal Node `Reset` Controls (`tanova-ui/src/{properties.rs,modal_style.rs}`, `tanova-app/src/main.rs`):**
+  - Added lazily cached `default_knobs_cache` on `TanovaApp`, epsilon-safe default comparison, pure-vector `paint_icon_reset`, inline per-knob Reset icons, and a universal `Reset` button beside `[Bypass (D)]` in the Properties header.
+  - Both reset actions clear modified editable values and associated animation curves in a single atomic Undo command while preserving hidden/structural node state.
+
+### Fixed
+
+- **Properties Panel Minimum-Width Snap-Back (`tanova-app/src/main.rs`, `tanova-ui/src/properties.rs`):** Enabled shrinking the right Properties panel cleanly down to `220 px` even when wide RGBA nodes (e.g., `Grade`) are selected by keeping the header compact and scrolling wide knob rows horizontally.
+- **Curve Editor Toolbar Overlap & Clipped Axis Labels (`tanova-ui/src/curve_editor.rs`):** Moved keyframe telemetry onto a dedicated non-selectable status strip so readout text never collides with toolbar buttons or hijacks the cursor, reserved clean axis label gutters, clipped curve/handle painting to the inner plot rect, and aligned zoom/coordinate minimum spans (`1.0` frame / `0.01` value) to eliminate pointer drift at tight zoom.
+
+### Known issues and limitations
+
+- Curve Editor currently edits one channel at a time from the left channel list rather than overlaying multiple curves simultaneously in the same plot.
+- Tangent handle weight (horizontal Bezier handle length) is currently slope-driven (Hermite) rather than weighted cubic Bezier control points.
+- Running `cargo test --workspace` with default parallel threads can still occasionally hit a `tanova-render` test-process segfault on Linux; `RUST_TEST_THREADS=1 cargo test --workspace` passes all 495 tests deterministically.
+
 **Milestone 33 — Bounded Playback RAM Cache, Top-Down ROI Culling & Border-Tile Optimization.**
 
 ### Added

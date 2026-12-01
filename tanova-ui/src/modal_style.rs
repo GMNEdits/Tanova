@@ -373,6 +373,23 @@ pub fn draw_list_row(
     response
 }
 
+/// Paints a counter-clockwise reset arrow without a font glyph.
+pub fn paint_icon_reset(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let center = rect.center();
+    let radius = rect.width().min(rect.height()) * 0.38;
+    let point = |angle: f32| center + egui::vec2(angle.cos(), angle.sin()) * radius;
+    let start = -2.6;
+    let end = 2.55;
+    let stroke = Stroke::new(1.0, color);
+    let arc = (0..=12)
+        .map(|step| point(start + (end - start) * step as f32 / 12.0))
+        .collect();
+    painter.add(egui::Shape::line(arc, stroke));
+    let tip = point(start);
+    painter.line_segment([tip, tip + egui::vec2(0.0, -3.0)], stroke);
+    painter.line_segment([tip, tip + egui::vec2(3.0, 0.0)], stroke);
+}
+
 pub fn paint_icon_folder(p: &egui::Painter, r: egui::Rect, color: Color32) {
     let stroke = Stroke::new(1.0, color);
     let c = r.center();

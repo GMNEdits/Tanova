@@ -6,12 +6,93 @@
 
 use egui::{Color32, ComboBox, DragValue, RichText, TextEdit, Ui};
 use tanova_kernel::{
-    AnimationCurve, InterpMode, KernelMessage, KnobValue, NodeId, PortId, UndoableCommand,
+    AnimationCurve, InterpMode, KernelMessage, KnobTable, KnobValue, NodeId, PortId,
+    UndoableCommand,
 };
 
 use crate::canvas::{CanvasNode, GraphMirror, corner_pin_format_knobs, infer_upstream_format};
 use crate::theme::{StudioTheme, node_category, palette};
 use tanova_render::RotoDocument;
+
+pub fn knob_matches_default(current: &KnobValue, default: &KnobValue) -> bool {
+    match (current, default) {
+        (KnobValue::Float(a), KnobValue::Float(b)) => (a - b).abs() <= 1e-6,
+        (KnobValue::Color(a), KnobValue::Color(b)) => {
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-5)
+        }
+        _ => current == default,
+    }
+}
+
+fn resettable_knob(kind: &str, name: &str) -> bool {
+    !matches!(
+        (kind, name),
+        ("Roto", "roto_data") | ("BackdropNode", "label" | "bdwidth" | "bdheight")
+    )
+}
+
+fn reset_changes(
+    node: &CanvasNode,
+    defaults: &KnobTable,
+    name: &str,
+    commands: &mut Vec<UndoableCommand>,
+) {
+    if !resettable_knob(&node.kind, name) {
+        return;
+    }
+    let Some((value, default)) = node.knobs.get(name).zip(defaults.get(name)) else {
+        return;
+    };
+    if !knob_matches_default(value, default) {
+        commands.push(UndoableCommand::SetKnob {
+            node: node.id,
+            knob: name.into(),
+            value: default.clone(),
+            previous: value.clone(),
+        });
+    }
+    if let Some(previous) = node.curves.get(name) {
+        commands.push(UndoableCommand::SetKnobCurve {
+            node: node.id,
+            name: name.into(),
+            curves: Vec::new(),
+            previous: previous.clone(),
+        });
+    }
+}
+
+/// Builds one isolated undo operation for a Properties reset.
+pub fn reset_properties_command(
+    node: &CanvasNode,
+    defaults: &KnobTable,
+    knob: Option<&str>,
+) -> Option<UndoableCommand> {
+    let mut changes = Vec::new();
+    if let Some(name) = knob {
+        reset_changes(node, defaults, name, &mut changes);
+    } else {
+        for (name, _) in node.knobs.iter() {
+            reset_changes(node, defaults, name, &mut changes);
+        }
+    }
+    // Use an isolated batch even for a one-knob reset so it cannot merge
+    // into a preceding slider or curve gesture.
+    UndoableCommand::from_vec(changes).map(|command| UndoableCommand::Batch(vec![command]))
+}
+
+fn knob_can_reset(
+    node: &CanvasNode,
+    name: &str,
+    value: &KnobValue,
+    defaults: Option<&KnobTable>,
+) -> bool {
+    resettable_knob(&node.kind, name)
+        && defaults
+            .and_then(|defaults| defaults.get(name))
+            .is_some_and(|default| {
+                !knob_matches_default(value, default) || node.curves.contains_key(name)
+            })
+}
 
 /// A request from the properties panel to open the EXR file browse modal
 /// for a `Read` or `Write` node's `file` knob.
@@ -218,6 +299,16 @@ impl PropertiesPanel {
         selected: Option<NodeId>,
         _viewer: Option<NodeId>,
     ) -> Vec<KernelMessage> {
+        self.show_with_defaults(ui, graph, selected, None)
+    }
+
+    pub fn show_with_defaults(
+        &mut self,
+        ui: &mut Ui,
+        graph: &GraphMirror,
+        selected: Option<NodeId>,
+        defaults: Option<&KnobTable>,
+    ) -> Vec<KernelMessage> {
         let mut messages = Vec::new();
 
         #[cfg(test)]
@@ -261,11 +352,6 @@ impl PropertiesPanel {
             .inner_margin(egui::Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{}  #{}", node.kind, node_id.0))
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if node.kind != "Viewer"
                             && node.kind != "BackdropNode"
@@ -287,10 +373,34 @@ impl PropertiesPanel {
                         } else {
                             ui.colored_label(pal.viewer_badge_accent, "VIEWER");
                         }
+                        let reset_enabled = node
+                            .knobs
+                            .iter()
+                            .any(|(name, value)| knob_can_reset(node, name, value, defaults));
+                        if ui
+                            .add_enabled(reset_enabled, egui::Button::new("Reset"))
+                            .on_hover_text(
+                                "Reset editable properties and curves on this node to defaults",
+                            )
+                            .clicked()
+                            && let Some(command) = defaults
+                                .and_then(|defaults| reset_properties_command(node, defaults, None))
+                        {
+                            messages.push(KernelMessage::Execute(command));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("{}  #{}", node.kind, node_id.0))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .truncate(),
+                            );
+                        });
                     });
                 });
             });
-        ui.add_space(6.0);
 
         // A session belongs to the node that was being edited. Switching
         // selection ends it, so a later edit never inherits a stale origin.
@@ -374,7 +484,7 @@ impl PropertiesPanel {
 
         // The banner stays pinned above this scroll area, so the node identity
         // and bypass control are always reachable while the grid scrolls.
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .auto_shrink([false, false])
             // Slider drags must never be mistaken for a scroll gesture: a
             // horizontal knob drag inside the bin would stall the moment the
@@ -470,6 +580,43 @@ impl PropertiesPanel {
 
                             // Column 1: knob name label plus the `[Key]` toggle.
                             ui.horizontal(|ui| {
+                                if defaults.and_then(|defaults| defaults.get(name)).is_some()
+                                    && resettable_knob(&node.kind, name)
+                                {
+                                    let enabled = knob_can_reset(node, name, value, defaults);
+                                    let (rect, response) = ui
+                                        .add_enabled_ui(enabled, |ui| {
+                                            ui.allocate_exact_size(
+                                                egui::vec2(18.0, 18.0),
+                                                egui::Sense::click(),
+                                            )
+                                        })
+                                        .inner;
+                                    if response.hovered() {
+                                        ui.painter().rect_filled(rect, 3.0, pal.widget_bg);
+                                    }
+                                    crate::modal_style::paint_icon_reset(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            rect.center(),
+                                            egui::vec2(11.0, 11.0),
+                                        ),
+                                        if enabled {
+                                            label_color
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        },
+                                    );
+                                    if response
+                                        .on_hover_text(format!("Reset {name} to default"))
+                                        .clicked()
+                                        && let Some(command) = defaults.and_then(|defaults| {
+                                            reset_properties_command(node, defaults, Some(name))
+                                        })
+                                    {
+                                        messages.push(KernelMessage::Execute(command));
+                                    }
+                                }
                                 ui.label(RichText::new(name).color(label_color));
                                 if animatable {
                                     let (key_text, key_color) = if has_key_here {

@@ -4,9 +4,11 @@
 //! `UndoableCommand::SetKnobCurve` so the kernel owns all curve state. Lives
 //! in a bottom-left tab next to the Node Graph.
 
+use std::collections::BTreeSet;
+
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use tanova_kernel::{AnimationCurve, InterpMode, KernelMessage, Keyframe, NodeId, UndoableCommand};
+use tanova_kernel::{AnimationCurve, InterpMode, KernelMessage, NodeId, UndoableCommand};
 
 use crate::canvas::GraphMirror;
 
@@ -19,10 +21,8 @@ const DEFAULT_VAL_MAX: f64 = 1.5;
 
 /// Minimum span allowed for either axis so a single key or a flat curve never
 /// divides by zero when mapping world -> screen.
-const MIN_FRAME_SPAN: f64 = 10.0;
-const MIN_VAL_SPAN: f64 = 0.2;
-const MIN_ZOOM_FRAME_SPAN: f64 = 1.0;
-const MIN_ZOOM_VAL_SPAN: f64 = 0.1;
+const MIN_FRAME_SPAN: f64 = 1.0;
+const MIN_VAL_SPAN: f64 = 0.01;
 
 /// Channel colors used in the curve list and on the plot.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +66,53 @@ struct CurveEntry {
     channel: ChannelColor,
 }
 
+#[derive(Clone, Copy)]
+enum TangentSide {
+    In,
+    Out,
+}
+
+struct ActiveTangentDrag {
+    key_index: usize,
+    key_screen_pos: Pos2,
+    side: TangentSide,
+    force_broken: bool,
+}
+
+struct ActiveKeyDrag {
+    start_pointer: Pos2,
+    start_selected_keys: Vec<usize>,
+}
+
+enum DragKind {
+    Tangent(ActiveTangentDrag),
+    Keys(ActiveKeyDrag),
+}
+
+struct CurveDrag {
+    target: (NodeId, String, usize),
+    start_curves: Vec<AnimationCurve>,
+    latest: Vec<AnimationCurve>,
+    kind: DragKind,
+}
+
+struct Marquee {
+    start: Pos2,
+    current: Pos2,
+    original_selection: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum CurveAction {
+    Fit,
+    Insert,
+    Auto,
+    Flat,
+    Interp(InterpMode),
+    Break,
+    Delete,
+}
+
 /// State for the interactive curve editor panel.
 pub struct CurveEditorPanel {
     /// Visible frame range.
@@ -76,22 +123,23 @@ pub struct CurveEditorPanel {
     pub view_val_max: f64,
     /// Currently selected curve: `(node_id, knob_name, channel_index)`.
     pub selected_curve: Option<(NodeId, String, usize)>,
-    /// Index into the selected curve's `keys` (sorted ascending by frame).
-    pub selected_key_index: Option<usize>,
-    /// True while a keyframe marker is being dragged.
-    pub dragging_key: bool,
+    /// Indices into the selected channel's frame-sorted keys.
+    pub selected_keys: BTreeSet<usize>,
+    drag: Option<CurveDrag>,
+    marquee: Option<Marquee>,
+    selection_target: Option<(NodeId, String, usize)>,
     /// Current playhead frame, synced from the timeline each frame.
     pub current_frame: f64,
 }
 
 /// Fixed width of the left curve-list sidebar.
-const SIDEBAR_WIDTH: f32 = 140.0;
+const SIDEBAR_WIDTH: f32 = 130.0;
 
 /// Inner plot margins so numeric labels never clip at plot edges.
-const PLOT_MARGIN_LEFT: f32 = 42.0;
-const PLOT_MARGIN_TOP: f32 = 16.0;
+const PLOT_MARGIN_LEFT: f32 = 44.0;
+const PLOT_MARGIN_TOP: f32 = 10.0;
 const PLOT_MARGIN_RIGHT: f32 = 12.0;
-const PLOT_MARGIN_BOTTOM: f32 = 10.0;
+const PLOT_MARGIN_BOTTOM: f32 = 20.0;
 
 /// Nice grid step candidates (frames) for adaptive spacing.
 const FRAME_STEPS: &[f64] = &[1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
@@ -109,8 +157,10 @@ impl Default for CurveEditorPanel {
             view_val_min: DEFAULT_VAL_MIN,
             view_val_max: DEFAULT_VAL_MAX,
             selected_curve: None,
-            selected_key_index: None,
-            dragging_key: false,
+            selected_keys: BTreeSet::new(),
+            drag: None,
+            marquee: None,
+            selection_target: None,
             current_frame: 1.0,
         }
     }
@@ -179,13 +229,14 @@ fn nice_step(data_span: f64, screen_span: f32, candidates: &[f64]) -> f64 {
         .iter()
         .copied()
         .find(|&s| s >= ideal)
-        .unwrap_or(*candidates.last().unwrap())
+        .or_else(|| candidates.last().copied())
+        .unwrap_or(1.0)
 }
 
 impl CurveEditorPanel {
     /// Returns `true` while a keyframe marker is being dragged.
     pub fn is_dragging_key(&self) -> bool {
-        self.dragging_key
+        self.drag.is_some()
     }
 
     /// Fits the visible frame/value spans around every key of the selected
@@ -203,15 +254,31 @@ impl CurveEditorPanel {
         let mut min_v = f64::INFINITY;
         let mut max_v = f64::NEG_INFINITY;
 
-        for curves in node.curves.values() {
-            for curve in curves {
-                for key in &curve.keys {
-                    min_f = min_f.min(key.frame);
-                    max_f = max_f.max(key.frame);
-                    min_v = min_v.min(key.value);
-                    max_v = max_v.max(key.value);
-                }
-            }
+        let selected_channel = self
+            .selected_curve
+            .as_ref()
+            .and_then(|(_, name, channel)| node.curves.get(name)?.get(*channel));
+        let keys: Vec<_> = if self.selected_keys.len() >= 2 {
+            selected_channel
+                .into_iter()
+                .flat_map(|curve| {
+                    self.selected_keys
+                        .iter()
+                        .filter_map(|&index| curve.keys.get(index))
+                })
+                .collect()
+        } else {
+            node.curves
+                .values()
+                .flatten()
+                .flat_map(|curve| &curve.keys)
+                .collect()
+        };
+        for key in keys {
+            min_f = min_f.min(key.frame);
+            max_f = max_f.max(key.frame);
+            min_v = min_v.min(key.value);
+            max_v = max_v.max(key.value);
         }
 
         if min_f.is_infinite() {
@@ -277,7 +344,12 @@ impl CurveEditorPanel {
     /// resolves the effective selected curve from `self.selected_curve` first,
     /// then falls back to scanning all nodes for animated curves (Nuke-style).
     /// This mirrors `PropertiesPanel`, which reads `canvas.primary_selected`.
-    pub fn show(&mut self, ui: &mut Ui, graph: &GraphMirror) -> Vec<KernelMessage> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        graph: &GraphMirror,
+        shortcuts_enabled: bool,
+    ) -> Vec<KernelMessage> {
         let mut messages: Vec<KernelMessage> = Vec::new();
 
         // Sample pointer input before any widget runs.
@@ -308,526 +380,809 @@ impl CurveEditorPanel {
         }
         let fallback_mode = self.selected_curve.is_none() && !all_curves.is_empty();
 
-        // Top pure-ASCII toolbar.
-        ui.horizontal(|ui| {
-            if ui.button("[Fit]").clicked() {
-                self.fit_view(graph);
+        if self.selection_target != self.selected_curve {
+            if let Some(message) = self.cancel_gesture() {
+                messages.push(message);
             }
-            ui.separator();
-            if ui.button("[Smooth]").clicked() {
-                self.set_interp(graph, InterpMode::Smooth, &mut messages);
-            }
-            if ui.button("[Linear]").clicked() {
-                self.set_interp(graph, InterpMode::Linear, &mut messages);
-            }
-            if ui.button("[Constant]").clicked() {
-                self.set_interp(graph, InterpMode::Constant, &mut messages);
-            }
-            ui.separator();
-            if ui.button("[Del Key]").clicked() {
-                self.del_key(graph, &mut messages);
+            self.selected_keys.clear();
+            self.selection_target.clone_from(&self.selected_curve);
+        }
+        let controls = [
+            ("Fit (F)", egui::Key::F, CurveAction::Fit),
+            ("+ Key", egui::Key::Plus, CurveAction::Insert),
+            ("Auto (Z)", egui::Key::Z, CurveAction::Auto),
+            ("Flat (H)", egui::Key::H, CurveAction::Flat),
+            (
+                "Linear (L)",
+                egui::Key::L,
+                CurveAction::Interp(InterpMode::Linear),
+            ),
+            (
+                "Const (K)",
+                egui::Key::K,
+                CurveAction::Interp(InterpMode::Constant),
+            ),
+            ("Break / Unify (B)", egui::Key::B, CurveAction::Break),
+            ("Delete", egui::Key::Delete, CurveAction::Delete),
+        ];
+        let mut action = None;
+        let available_to_edit = self.drag.is_none() && self.marquee.is_none();
+        ui.horizontal_wrapped(|ui| {
+            for (label, key, edit) in controls {
+                if ui
+                    .add_enabled(available_to_edit, egui::Button::new(label))
+                    .clicked()
+                    || (available_to_edit
+                        && shortcuts_enabled
+                        && ui.input_mut(|input| {
+                            input.modifiers.is_none()
+                                && (input.consume_key(egui::Modifiers::NONE, key)
+                                    || (key == egui::Key::Delete
+                                        && input.consume_key(
+                                            egui::Modifiers::NONE,
+                                            egui::Key::Backspace,
+                                        )))
+                        }))
+                {
+                    action = Some(edit);
+                }
             }
         });
+        if let Some((_, _, channel, curves)) = self.curve_snapshot(graph)
+            && let Some(curve) = curves.get(channel)
+        {
+            let readout = if self.selected_keys.len() > 1 {
+                format!("{} keys selected", self.selected_keys.len())
+            } else if let Some(index) = self.primary_selected_key()
+                && let Some(key) = curve.keys.get(index)
+            {
+                format!(
+                    "F:{:.0}  V:{:.3}  In:{:.3}  Out:{:.3}{}",
+                    key.frame,
+                    key.value,
+                    curve.effective_in_slope(index),
+                    curve.effective_out_slope(index),
+                    if key.broken { " [Broken]" } else { "" }
+                )
+            } else {
+                String::new()
+            };
+            ui.add(
+                egui::Label::new(egui::RichText::new(readout).monospace().weak())
+                    .selectable(false)
+                    .truncate(),
+            );
+        }
+        if let Some(action) = action {
+            if matches!(action, CurveAction::Fit) {
+                self.fit_view(graph);
+            } else if let Some(message) = self.edit_keys(graph, action, None) {
+                messages.push(message);
+            }
+        }
 
         let available = ui.available_rect_before_wrap();
         if available.width() < 30.0 || available.height() < 30.0 {
             return messages;
         }
 
-        // --- Sidebar + Plot split (Bug 2 fix): compact fixed-width sidebar ---
-        ui.columns(2, |uis| {
-            let (sidebar_column, plot_column) = uis.split_at_mut(1);
-            let sidebar_ui = &mut sidebar_column[0];
-            let plot_ui = &mut plot_column[0];
+        let sidebar_width = SIDEBAR_WIDTH.min(available.width() * 0.28);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(sidebar_width, available.height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |sidebar_ui| {
+                    sidebar_ui.set_width(sidebar_width);
+                    sidebar_ui.label("Curves");
+                    sidebar_ui.separator();
 
-            // Constrain sidebar to fixed width.
-            sidebar_ui.set_width(SIDEBAR_WIDTH);
-
-            sidebar_ui.label("Curves");
-            sidebar_ui.separator();
-
-            let entries: Vec<CurveEntry> = if fallback_mode {
-                // Nuke-style: list every animated curve across all nodes.
-                all_curves.clone()
-            } else {
-                // Single-node mode: only curves for the selected node.
-                let selected_node = self.selected_curve.as_ref().map(|(n, _, _)| *n);
-                selected_node
-                    .map(|id| animated_curves_for_node(graph, id))
-                    .unwrap_or_default()
-            };
-
-            let selected_knob = self.selected_curve.as_ref().map(|(_, k, _)| k.clone());
-            let selected_channel = self.selected_curve.as_ref().map(|(_, _, c)| *c);
-            let selected_node = self.selected_curve.as_ref().map(|(n, _, _)| *n);
-
-            for entry in &entries {
-                let is_selected = selected_knob.as_deref() == Some(entry.knob.as_str())
-                    && Some(entry.channel_index) == selected_channel
-                    && (!fallback_mode || entry.node_id == selected_node.unwrap_or(NodeId(0)));
-                let label = if entry.knob.eq_ignore_ascii_case("mix") && entry.channel_index == 0 {
-                    if fallback_mode {
-                        format!("{} #{} (scalar)", entry.knob, entry.node_id.0)
+                    let entries: Vec<CurveEntry> = if fallback_mode {
+                        // Nuke-style: list every animated curve across all nodes.
+                        all_curves.clone()
                     } else {
-                        format!("{} (scalar)", entry.knob)
+                        // Single-node mode: only curves for the selected node.
+                        let selected_node = self.selected_curve.as_ref().map(|(n, _, _)| *n);
+                        selected_node
+                            .map(|id| animated_curves_for_node(graph, id))
+                            .unwrap_or_default()
+                    };
+
+                    let selected_knob = self.selected_curve.as_ref().map(|(_, k, _)| k.clone());
+                    let selected_channel = self.selected_curve.as_ref().map(|(_, _, c)| *c);
+                    let selected_node = self.selected_curve.as_ref().map(|(n, _, _)| *n);
+
+                    for entry in &entries {
+                        let is_selected = selected_knob.as_deref() == Some(entry.knob.as_str())
+                            && Some(entry.channel_index) == selected_channel
+                            && (!fallback_mode
+                                || entry.node_id == selected_node.unwrap_or(NodeId(0)));
+                        let label =
+                            if entry.knob.eq_ignore_ascii_case("mix") && entry.channel_index == 0 {
+                                if fallback_mode {
+                                    format!("{} #{} (scalar)", entry.knob, entry.node_id.0)
+                                } else {
+                                    format!("{} (scalar)", entry.knob)
+                                }
+                            } else if fallback_mode {
+                                format!(
+                                    "{} #{} ch{}",
+                                    entry.knob, entry.node_id.0, entry.channel_index
+                                )
+                            } else {
+                                format!("{} ch{}", entry.knob, entry.channel_index)
+                            };
+                        if sidebar_ui
+                            .add(
+                                egui::Button::selectable(is_selected, &label)
+                                    .wrap_mode(egui::TextWrapMode::Truncate),
+                            )
+                            .on_hover_text(label)
+                            .clicked()
+                        {
+                            self.selected_curve =
+                                Some((entry.node_id, entry.knob.clone(), entry.channel_index));
+                            if let Some(message) = self.cancel_gesture() {
+                                messages.push(message);
+                            }
+                            self.selected_keys.clear();
+                            self.selection_target.clone_from(&self.selected_curve);
+                        }
                     }
-                } else if fallback_mode {
-                    format!(
-                        "{} #{} ch{}",
-                        entry.knob, entry.node_id.0, entry.channel_index
-                    )
-                } else {
-                    format!("{} ch{}", entry.knob, entry.channel_index)
-                };
-                if sidebar_ui.selectable_label(is_selected, label).clicked() {
-                    self.selected_curve =
-                        Some((entry.node_id, entry.knob.clone(), entry.channel_index));
-                    self.selected_key_index = None;
+                    if entries.is_empty() {
+                        sidebar_ui
+                            .label("Select a node with animated knobs ([+K]) to edit curves.");
+                    }
+                },
+            );
+            ui.vertical(|plot_ui| {
+                let available = plot_ui.available_size();
+                if available.x < 24.0 || available.y < 24.0 {
+                    return;
                 }
-            }
-            if entries.is_empty() {
-                sidebar_ui.label("Select a node with animated knobs ([+K]) to edit curves.");
-            }
+                let (rect, _) = plot_ui.allocate_exact_size(available, Sense::hover());
+                let painter = plot_ui.painter_at(rect);
+                let plot_rect = inner_plot_rect(rect);
 
-            // --- Plot ---
-            let rect = plot_ui.available_rect_before_wrap();
-            if rect.width() < 30.0 || rect.height() < 30.0 {
-                return;
-            }
-            let painter = plot_ui.painter_at(rect);
-
-            // Inner plot margins so labels never clip at plot edges.
-            let plot_rect = Rect::from_min_max(
-                Pos2::new(rect.min.x + PLOT_MARGIN_LEFT, rect.min.y + PLOT_MARGIN_TOP),
-                Pos2::new(
-                    rect.max.x - PLOT_MARGIN_RIGHT,
-                    rect.max.y - PLOT_MARGIN_BOTTOM,
-                ),
-            );
-
-            // Recessed dark background.
-            painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 20, 26));
-            painter.rect_stroke(
-                rect,
-                4.0,
-                Stroke::new(1.0, Color32::from_rgb(60, 65, 75)),
-                StrokeKind::Inside,
-            );
-
-            // --- Adaptive grid spacing (Bug 2 fix) ---
-            let frame_step = nice_step(
-                self.view_frame_max - self.view_frame_min,
-                plot_rect.width(),
-                FRAME_STEPS,
-            );
-            let val_step = nice_step(
-                self.view_val_max - self.view_val_min,
-                plot_rect.height(),
-                VAL_STEPS,
-            );
-
-            // Vertical frame gridlines + labels (above the top margin).
-            let mut frame = (self.view_frame_min / frame_step).ceil() * frame_step;
-            while frame <= self.view_frame_max {
-                let x = self.frame_to_x(&plot_rect, frame);
-                painter.line_segment(
-                    [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
-                    Stroke::new(1.0, Color32::from_rgb(40, 43, 50)),
+                // Recessed dark background.
+                painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 20, 26));
+                painter.rect_stroke(
+                    rect,
+                    4.0,
+                    Stroke::new(1.0, Color32::from_rgb(60, 65, 75)),
+                    StrokeKind::Inside,
                 );
-                if frame >= 0.0 {
+
+                // --- Adaptive grid spacing (Bug 2 fix) ---
+                let frame_step = nice_step(
+                    self.view_frame_max - self.view_frame_min,
+                    plot_rect.width(),
+                    FRAME_STEPS,
+                );
+                let val_step = nice_step(
+                    self.view_val_max - self.view_val_min,
+                    plot_rect.height(),
+                    VAL_STEPS,
+                );
+
+                // Vertical frame gridlines + labels (above the top margin).
+                let mut frame = (self.view_frame_min / frame_step).ceil() * frame_step;
+                while frame <= self.view_frame_max {
+                    let x = self.frame_to_x(&plot_rect, frame);
+                    painter.line_segment(
+                        [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
+                        Stroke::new(1.0, Color32::from_rgb(40, 43, 50)),
+                    );
+                    if frame >= 0.0 {
+                        painter.text(
+                            Pos2::new(x, plot_rect.max.y + 2.0),
+                            Align2::CENTER_TOP,
+                            format!("{frame:.0}"),
+                            FontId::proportional(10.0),
+                            Color32::from_gray(150),
+                        );
+                    }
+                    frame += frame_step;
+                }
+
+                // Horizontal value gridlines + labels (left of the left margin).
+                let mut val = (self.view_val_min / val_step).ceil() * val_step;
+                while val <= self.view_val_max {
+                    let y = self.val_to_y(&plot_rect, val);
+                    painter.line_segment(
+                        [Pos2::new(plot_rect.min.x, y), Pos2::new(plot_rect.max.x, y)],
+                        Stroke::new(1.0, Color32::from_rgb(40, 43, 50)),
+                    );
                     painter.text(
-                        Pos2::new(x - 6.0, plot_rect.max.y + 2.0),
-                        Align2::CENTER_TOP,
-                        format!("{frame:.0}"),
+                        Pos2::new(plot_rect.min.x - 4.0, y),
+                        Align2::RIGHT_CENTER,
+                        format!("{val:.2}"),
                         FontId::proportional(10.0),
                         Color32::from_gray(150),
                     );
+                    val += val_step;
                 }
-                frame += frame_step;
-            }
 
-            // Horizontal value gridlines + labels (left of the left margin).
-            let mut val = (self.view_val_min / val_step).ceil() * val_step;
-            while val <= self.view_val_max {
-                let y = self.val_to_y(&plot_rect, val);
-                painter.line_segment(
-                    [Pos2::new(plot_rect.min.x, y), Pos2::new(plot_rect.max.x, y)],
-                    Stroke::new(1.0, Color32::from_rgb(40, 43, 50)),
-                );
-                painter.text(
-                    Pos2::new(plot_rect.min.x - 36.0, y - 7.0),
-                    Align2::RIGHT_TOP,
-                    format!("{val:.2}"),
-                    FontId::proportional(10.0),
-                    Color32::from_gray(150),
-                );
-                val += val_step;
-            }
+                // Playhead line.
+                if self.current_frame >= self.view_frame_min
+                    && self.current_frame <= self.view_frame_max
+                {
+                    let x = self.frame_to_x(&plot_rect, self.current_frame);
+                    painter.line_segment(
+                        [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
+                        Stroke::new(2.0, Color32::from_rgb(255, 140, 0)),
+                    );
+                }
 
-            // Playhead line.
-            if self.current_frame >= self.view_frame_min
-                && self.current_frame <= self.view_frame_max
-            {
-                let x = self.frame_to_x(&plot_rect, self.current_frame);
-                painter.line_segment(
-                    [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
-                    Stroke::new(2.0, Color32::from_rgb(255, 140, 0)),
-                );
-            }
-
-            // Draw curves + keys for the selected curve.
-            let selected = self.selected_curve.clone();
-            if let Some((node_id, knob, channel_index)) = selected {
-                if let Some(node) = graph.node(node_id) {
-                    let curves_opt = node.curves.get(&knob);
-                    if let Some(curves) = curves_opt {
-                        if channel_index < curves.len() {
-                            let curve = &curves[channel_index];
-                            let color = ChannelColor::of(&knob, channel_index).color();
-
-                            // Polyline trace across visible frames.
-                            let span =
-                                (self.view_frame_max - self.view_frame_min).max(MIN_FRAME_SPAN);
-                            let steps = 128;
-                            let mut points: Vec<Pos2> = Vec::new();
-                            for i in 0..=steps {
-                                let t = i as f64 / steps as f64;
-                                let f = self.view_frame_min + t * span;
-                                let v = curve.evaluate(f);
-                                points.push(Pos2::new(
-                                    self.frame_to_x(&plot_rect, f),
-                                    self.val_to_y(&plot_rect, v),
-                                ));
-                            }
-                            if points.len() >= 2 {
-                                for i in 0..points.len() - 1 {
-                                    painter.line_segment(
-                                        [points[i], points[i + 1]],
-                                        Stroke::new(2.0, color),
-                                    );
-                                }
-                            }
-
-                            // Keyframe markers.
-                            let key_radius = 6.0;
-                            let mut hovered_key: Option<usize> = None;
-
-                            for (idx, key) in curve.keys.iter().enumerate() {
-                                let is_selected = Some(idx) == self.selected_key_index;
-                                let x = self.frame_to_x(&plot_rect, key.frame);
-                                let y = self.val_to_y(&plot_rect, key.value);
-                                let center = Pos2::new(x, y);
-
-                                let key_rect =
-                                    Rect::from_center_size(center, Vec2::splat(key_radius * 2.0));
-                                let hovered =
-                                    pointer_pos.map(|p| key_rect.contains(p)).unwrap_or(false);
-                                if hovered {
-                                    hovered_key = Some(idx);
-                                }
-
-                                let fill = if is_selected {
-                                    Color32::from_rgb(255, 255, 255)
-                                } else {
-                                    color
-                                };
-                                painter.circle_filled(center, key_radius, fill);
-                                painter.circle_stroke(
-                                    center,
-                                    key_radius,
-                                    Stroke::new(1.5, Color32::from_rgb(255, 255, 255)),
-                                );
-                            }
-
-                            // Interaction: click / drag keys.
-                            let response = plot_ui.interact(
-                                plot_rect,
-                                plot_ui.next_auto_id(),
-                                Sense::click_and_drag(),
-                            );
-                            if response.clicked() {
-                                if let Some(pointer) = pointer_pos {
-                                    if let Some(idx) = hovered_key {
-                                        self.selected_key_index = Some(idx);
-                                        self.dragging_key = false;
-                                    } else {
-                                        // Click empty space: create a key at the cursor.
-                                        let new_frame =
-                                            self.x_to_frame(&plot_rect, pointer.x).round();
-                                        let new_val = self.y_to_val(&plot_rect, pointer.y);
-                                        if let Some(node) = graph.node(node_id) {
-                                            if let Some(curves) = node.curves.get(&knob) {
-                                                if channel_index < curves.len() {
-                                                    let mut new_curves = node
-                                                        .curves
-                                                        .get(&knob)
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    if new_curves.len() <= channel_index {
-                                                        new_curves.resize(
-                                                            channel_index + 1,
-                                                            AnimationCurve::new(),
-                                                        );
-                                                    }
-                                                    // Deduplicate: don't collide within 1e-4 of an existing key.
-                                                    let collides =
-                                                        new_curves[channel_index].keys.iter().any(
-                                                            |k| (k.frame - new_frame).abs() < 1e-4,
-                                                        );
-                                                    if !collides {
-                                                        new_curves[channel_index].keys.push(
-                                                            Keyframe::new(
-                                                                new_frame,
-                                                                new_val,
-                                                                InterpMode::Smooth,
-                                                            ),
-                                                        );
-                                                        new_curves[channel_index].keys.sort_by(
-                                                            |a, b| {
-                                                                a.frame
-                                                                    .partial_cmp(&b.frame)
-                                                                    .unwrap()
-                                                            },
-                                                        );
-                                                        let previous = node
-                                                            .curves
-                                                            .get(&knob)
-                                                            .cloned()
-                                                            .unwrap_or_default();
-                                                        messages.push(KernelMessage::Execute(
-                                                            UndoableCommand::SetKnobCurve {
-                                                                node: node_id,
-                                                                name: knob.clone(),
-                                                                curves: new_curves.clone(),
-                                                                previous,
-                                                            },
-                                                        ));
-                                                        self.selected_key_index = new_curves
-                                                            [channel_index]
-                                                            .keys
-                                                            .iter()
-                                                            .position(|k| {
-                                                                (k.frame - new_frame).abs() < 1e-4
-                                                            });
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Drag selected key in place — NO ghost keys.
-                            if response.dragged() {
-                                if let Some(idx) = self.selected_key_index {
-                                    if let Some(pointer) = response.interact_pointer_pos() {
-                                        self.dragging_key = true;
-                                        if let Some(node) = graph.node(node_id) {
-                                            if let Some(curves) = node.curves.get(&knob) {
-                                                if channel_index < curves.len()
-                                                    && idx < curves[channel_index].keys.len()
-                                                {
-                                                    let new_frame = self
-                                                        .x_to_frame(&plot_rect, pointer.x)
-                                                        .round();
-                                                    let new_val =
-                                                        self.y_to_val(&plot_rect, pointer.y);
-
-                                                    let mut new_curves = node
-                                                        .curves
-                                                        .get(&knob)
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    if new_curves.len() <= channel_index {
-                                                        new_curves.resize(
-                                                            channel_index + 1,
-                                                            AnimationCurve::new(),
-                                                        );
-                                                    }
-                                                    let key =
-                                                        &mut new_curves[channel_index].keys[idx];
-                                                    key.frame = new_frame;
-                                                    key.value = new_val;
-                                                    new_curves[channel_index].keys.sort_by(
-                                                        |a, b| {
-                                                            a.frame.partial_cmp(&b.frame).unwrap()
-                                                        },
-                                                    );
-
-                                                    // Track the moved key's new sorted position.
-                                                    let new_position = new_curves[channel_index]
-                                                        .keys
-                                                        .iter()
-                                                        .position(|k| {
-                                                            (k.frame - new_frame).abs() < 1e-4
-                                                                && (k.value - new_val).abs() < 1e-4
-                                                        })
-                                                        .unwrap_or(idx);
-                                                    self.selected_key_index = Some(new_position);
-
-                                                    let previous = node
-                                                        .curves
-                                                        .get(&knob)
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    messages.push(KernelMessage::Execute(
-                                                        UndoableCommand::SetKnobCurve {
-                                                            node: node_id,
-                                                            name: knob.clone(),
-                                                            curves: new_curves.clone(),
-                                                            previous,
-                                                        },
-                                                    ));
-                                                    plot_ui.ctx().request_repaint();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                // Draw curves + keys for the selected curve.
+                if let Some((node, name, channel, curves)) = self.curve_snapshot(graph)
+                    && let Some(curve) = curves.get(channel)
+                {
+                    self.selected_keys.retain(|index| *index < curve.keys.len());
+                    let painter = painter.with_clip_rect(plot_rect);
+                    let mut frames: Vec<_> = (0..=256)
+                        .map(|i| {
+                            self.view_frame_min
+                                + (self.view_frame_max - self.view_frame_min) * f64::from(i) / 256.0
+                        })
+                        .collect();
+                    frames.extend(curve.keys.iter().map(|key| key.frame).filter(|frame| {
+                        (self.view_frame_min..=self.view_frame_max).contains(frame)
+                    }));
+                    frames.sort_by(f64::total_cmp);
+                    let color = ChannelColor::of(&name, channel).color();
+                    let mut samples = Vec::with_capacity(frames.len());
+                    for frame in frames {
+                        // A constant segment reaches the next key with a vertical step.
+                        if let Some(index) = curve.keys.iter().position(|key| key.frame == frame)
+                            && index > 0
+                            && curve.keys[index - 1].interp == InterpMode::Constant
+                        {
+                            samples.push(self.plot_point(
+                                &plot_rect,
+                                frame,
+                                curve.keys[index - 1].value,
+                            ));
+                        }
+                        samples.push(self.plot_point(&plot_rect, frame, curve.evaluate(frame)));
+                    }
+                    painter.add(egui::Shape::line(samples, Stroke::new(2.0, color)));
+                    let positions: Vec<_> = curve
+                        .keys
+                        .iter()
+                        .map(|key| self.plot_point(&plot_rect, key.frame, key.value))
+                        .collect();
+                    let handles = self.paint_handles(&painter, &plot_rect, curve, &positions);
+                    for (index, &center) in positions.iter().enumerate() {
+                        painter.circle_filled(
+                            center,
+                            6.0,
+                            if self.selected_keys.contains(&index) {
+                                Color32::WHITE
                             } else {
-                                self.dragging_key = false;
-                            }
-
-                            // Middle-mouse pan.
-                            if response.hovered()
-                                && plot_ui
-                                    .input(|i| i.pointer.button_down(egui::PointerButton::Middle))
-                            {
-                                let delta = plot_ui.input(|i| i.pointer.delta());
-                                let span =
-                                    (self.view_frame_max - self.view_frame_min).max(MIN_FRAME_SPAN);
-                                let val_span =
-                                    (self.view_val_max - self.view_val_min).max(MIN_VAL_SPAN);
-                                let pan_f = delta.x as f64 / plot_rect.width() as f64 * span;
-                                let pan_v =
-                                    -(delta.y as f64) / plot_rect.height() as f64 * val_span;
-                                self.view_frame_min = (self.view_frame_min - pan_f).max(0.0);
-                                self.view_frame_max = (self.view_frame_max - pan_f)
-                                    .max(self.view_frame_min + MIN_FRAME_SPAN);
-                                self.view_val_min -= pan_v;
-                                self.view_val_max -= pan_v;
-                                if self.view_val_max - self.view_val_min < MIN_VAL_SPAN {
-                                    let mid = (self.view_val_min + self.view_val_max) / 2.0;
-                                    self.view_val_min = mid - MIN_VAL_SPAN / 2.0;
-                                    self.view_val_max = mid + MIN_VAL_SPAN / 2.0;
+                                color
+                            },
+                        );
+                        painter.circle_stroke(center, 6.0, Stroke::new(1.0, Color32::WHITE));
+                    }
+                    let response = plot_ui.interact(
+                        plot_rect,
+                        plot_ui.next_auto_id(),
+                        Sense::click_and_drag(),
+                    );
+                    let (pressed, down, released, modifiers) = plot_ui.input(|input| {
+                        (
+                            input.pointer.button_pressed(egui::PointerButton::Primary),
+                            input.pointer.primary_down(),
+                            input.pointer.button_released(egui::PointerButton::Primary),
+                            input.modifiers,
+                        )
+                    });
+                    let pointer = plot_ui
+                        .input(|input| input.pointer.interact_pos())
+                        .or(pointer_pos);
+                    if pressed
+                        && response.contains_pointer()
+                        && let Some(pointer) = pointer
+                    {
+                        let hit = |pos: Pos2| {
+                            (pos - pointer).length_sq() <= 81.0 && plot_rect.contains(pos)
+                        };
+                        let kind = if let Some(&(key_index, side, _)) = handles
+                            .iter()
+                            .filter(|(_, _, pos)| hit(*pos))
+                            .min_by(|(_, _, a), (_, _, b)| {
+                                a.distance_sq(pointer).total_cmp(&b.distance_sq(pointer))
+                            }) {
+                            Some(DragKind::Tangent(ActiveTangentDrag {
+                                key_index,
+                                key_screen_pos: positions[key_index],
+                                side,
+                                force_broken: modifiers.alt,
+                            }))
+                        } else if let Some((index, _)) = positions
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, pos)| hit(**pos))
+                            .min_by(|(_, a), (_, b)| {
+                                a.distance_sq(pointer).total_cmp(&b.distance_sq(pointer))
+                            })
+                        {
+                            if modifiers.shift {
+                                if !self.selected_keys.remove(&index) {
+                                    self.selected_keys.insert(index);
                                 }
+                            } else if !self.selected_keys.contains(&index) {
+                                self.selected_keys = BTreeSet::from([index]);
                             }
-
-                            // Wheel zoom around cursor.
-                            if response.hovered() {
-                                let scroll = plot_ui.input(|i| i.smooth_scroll_delta.y);
-                                if scroll.abs() > 0.0 {
-                                    if let Some(pointer) = pointer_pos {
-                                        let old_frame = self.x_to_frame(&plot_rect, pointer.x);
-                                        let old_val = self.y_to_val(&plot_rect, pointer.y);
-                                        let factor = (-scroll * 0.001).exp() as f64;
-                                        let frame_span = (self.view_frame_max
-                                            - self.view_frame_min)
-                                            .max(MIN_FRAME_SPAN);
-                                        let val_span = (self.view_val_max - self.view_val_min)
-                                            .max(MIN_VAL_SPAN);
-                                        let new_frame_span =
-                                            (frame_span * factor).max(MIN_ZOOM_FRAME_SPAN);
-                                        let new_val_span =
-                                            (val_span * factor).max(MIN_ZOOM_VAL_SPAN);
-                                        self.view_frame_min = (old_frame
-                                            - (old_frame - self.view_frame_min)
-                                                * (new_frame_span / frame_span))
-                                            .max(0.0);
-                                        self.view_frame_max = self.view_frame_min + new_frame_span;
-                                        self.view_val_min = old_val
-                                            - (old_val - self.view_val_min)
-                                                * (new_val_span / val_span);
-                                        self.view_val_max = self.view_val_min + new_val_span;
-                                    }
-                                }
-                            }
+                            self.selected_keys.contains(&index).then(|| {
+                                DragKind::Keys(ActiveKeyDrag {
+                                    start_pointer: pointer,
+                                    start_selected_keys: self
+                                        .selected_keys
+                                        .iter()
+                                        .copied()
+                                        .collect(),
+                                })
+                            })
+                        } else {
+                            let original_selection = if modifiers.shift {
+                                self.selected_keys.clone()
+                            } else {
+                                BTreeSet::new()
+                            };
+                            self.marquee = Some(Marquee {
+                                start: pointer,
+                                current: pointer,
+                                original_selection,
+                            });
+                            None
+                        };
+                        if let Some(kind) = kind {
+                            self.drag = Some(CurveDrag {
+                                target: (node, name.clone(), channel),
+                                start_curves: curves.to_vec(),
+                                latest: curves.to_vec(),
+                                kind,
+                            });
                         }
                     }
+                    if let Some(mut drag) = self.drag.take() {
+                        if let Some(pointer) = pointer
+                            && (response.dragged() || response.drag_stopped())
+                        {
+                            let (frames_per_px, values_per_px) = (
+                                (self.view_frame_max - self.view_frame_min)
+                                    / f64::from(plot_rect.width()),
+                                (self.view_val_max - self.view_val_min)
+                                    / f64::from(plot_rect.height()),
+                            );
+                            if let Some(message) = drag.update(
+                                pointer,
+                                frames_per_px,
+                                values_per_px,
+                                modifiers.alt,
+                                &mut self.selected_keys,
+                            ) {
+                                messages.push(message);
+                            }
+                        }
+                        if released {
+                            messages.extend(drag.commit());
+                        } else if down {
+                            self.drag = Some(drag);
+                        } else if drag.latest != drag.start_curves {
+                            messages.push(drag.restore());
+                        }
+                    }
+                    if let Some(mut marquee) = self.marquee.take() {
+                        if let Some(pointer) = pointer {
+                            marquee.current = pointer;
+                        }
+                        let moved = marquee.start.distance_sq(marquee.current) > 9.0;
+                        if moved {
+                            let bounds = Rect::from_two_pos(marquee.start, marquee.current);
+                            self.selected_keys =
+                                keys_in_box(&positions, bounds, &marquee.original_selection);
+                            let accent = plot_ui.visuals().selection.stroke.color;
+                            let fill = Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                35,
+                            );
+                            painter.rect(
+                                bounds,
+                                0.0,
+                                fill,
+                                Stroke::new(1.0, accent),
+                                StrokeKind::Inside,
+                            );
+                        } else if released {
+                            if (response.double_clicked()
+                                || (response.clicked() && (modifiers.ctrl || modifiers.command)))
+                                && let Some(pointer) = pointer
+                            {
+                                let point = (
+                                    self.x_to_frame(&plot_rect, pointer.x),
+                                    self.y_to_val(&plot_rect, pointer.y),
+                                );
+                                if let Some(message) =
+                                    self.edit_keys(graph, CurveAction::Insert, Some(point))
+                                {
+                                    messages.push(message);
+                                }
+                            } else {
+                                self.selected_keys = marquee.original_selection.clone();
+                            }
+                        }
+                        if down && !released {
+                            self.marquee = Some(marquee);
+                        }
+                    }
+                    if self.drag.is_none() && self.marquee.is_none() && response.hovered() {
+                        self.navigate_plot(plot_ui, &plot_rect, pointer_pos);
+                    }
                 }
-            }
+            });
         });
 
         messages
     }
 
-    fn set_interp(
-        &mut self,
-        graph: &GraphMirror,
-        interp: InterpMode,
-        messages: &mut Vec<KernelMessage>,
-    ) {
-        if let Some((node_id, knob, channel_index)) = &self.selected_curve {
-            let channel_index = *channel_index;
-            if let Some(idx) = self.selected_key_index {
-                if let Some(node) = graph.node(*node_id) {
-                    if let Some(curves) = node.curves.get(knob) {
-                        if channel_index < curves.len() {
-                            if let Some(key) = curves[channel_index].keys.get(idx) {
-                                let _ = key;
-                                let mut new_curves =
-                                    node.curves.get(knob).cloned().unwrap_or_default();
-                                if new_curves.len() <= channel_index {
-                                    new_curves.resize(channel_index + 1, AnimationCurve::new());
-                                }
-                                new_curves[channel_index].keys[idx].interp = interp;
-                                new_curves[channel_index]
-                                    .keys
-                                    .sort_by(|a, b| a.frame.partial_cmp(&b.frame).unwrap());
-                                let previous = node.curves.get(knob).cloned().unwrap_or_default();
-                                messages.push(KernelMessage::Execute(
-                                    UndoableCommand::SetKnobCurve {
-                                        node: *node_id,
-                                        name: knob.clone(),
-                                        curves: new_curves,
-                                        previous,
-                                    },
-                                ));
-                            }
-                        }
-                    }
+    pub fn primary_selected_key(&self) -> Option<usize> {
+        self.selected_keys.first().copied()
+    }
+
+    pub fn cancel_gesture(&mut self) -> Option<KernelMessage> {
+        self.marquee = None;
+        self.drag
+            .take()
+            .filter(|drag| drag.latest != drag.start_curves)
+            .map(CurveDrag::restore)
+    }
+
+    fn curve_snapshot<'a>(
+        &self,
+        graph: &'a GraphMirror,
+    ) -> Option<(NodeId, String, usize, &'a [AnimationCurve])> {
+        let (node, name, channel) = self.selected_curve.as_ref()?;
+        Some((
+            *node,
+            name.clone(),
+            *channel,
+            graph.node(*node)?.curves.get(name)?.as_slice(),
+        ))
+    }
+
+    fn plot_point(&self, rect: &Rect, frame: f64, value: f64) -> Pos2 {
+        let x = (frame - self.view_frame_min)
+            / (self.view_frame_max - self.view_frame_min).max(MIN_FRAME_SPAN);
+        let y =
+            (value - self.view_val_min) / (self.view_val_max - self.view_val_min).max(MIN_VAL_SPAN);
+        Pos2::new(
+            rect.left() + x as f32 * rect.width(),
+            rect.bottom() - y as f32 * rect.height(),
+        )
+    }
+
+    fn paint_handles(
+        &self,
+        painter: &egui::Painter,
+        rect: &Rect,
+        curve: &AnimationCurve,
+        positions: &[Pos2],
+    ) -> Vec<(usize, TangentSide, Pos2)> {
+        let mut handles = Vec::new();
+        let px_per_frame = f64::from(rect.width())
+            / (self.view_frame_max - self.view_frame_min).max(MIN_FRAME_SPAN);
+        let px_per_val =
+            f64::from(rect.height()) / (self.view_val_max - self.view_val_min).max(MIN_VAL_SPAN);
+        for &idx in &self.selected_keys {
+            let Some(key) = curve.keys.get(idx) else {
+                continue;
+            };
+            let left = idx.checked_sub(1).and_then(|left| curve.keys.get(left));
+            let right = curve.keys.get(idx + 1);
+            let center = positions[idx];
+            for (side, neighbor, sign, slope, enabled) in [
+                (
+                    TangentSide::In,
+                    left,
+                    -1.0,
+                    curve.effective_in_slope(idx),
+                    key.interp == InterpMode::Smooth
+                        || left.is_some_and(|key| key.interp == InterpMode::Smooth),
+                ),
+                (
+                    TangentSide::Out,
+                    right,
+                    1.0,
+                    curve.effective_out_slope(idx),
+                    key.interp == InterpMode::Smooth,
+                ),
+            ] {
+                if !enabled {
+                    continue;
                 }
+                let cap = neighbor.map_or(5.0, |neighbor| 0.4 * (neighbor.frame - key.frame).abs());
+                let y = -slope * px_per_val;
+                let distance = (44.0 / px_per_frame.hypot(y)).min(cap);
+                let grip = center
+                    + Vec2::new(
+                        (sign * distance * px_per_frame) as f32,
+                        (sign * distance * y) as f32,
+                    );
+                let tint = if key.broken {
+                    Color32::from_rgb(229, 174, 94)
+                } else {
+                    Color32::from_rgb(163, 217, 224)
+                };
+                painter.line_segment([center, grip], Stroke::new(1.5, tint));
+                if key.broken {
+                    painter.circle_stroke(grip, 4.5, Stroke::new(1.5, tint));
+                } else {
+                    painter.circle_filled(grip, 4.5, tint);
+                }
+                handles.push((idx, side, grip));
             }
+        }
+        handles
+    }
+
+    fn navigate_plot(&mut self, ui: &Ui, rect: &Rect, pointer: Option<Pos2>) {
+        let (middle, delta, scroll) = ui.input(|input| {
+            (
+                input.pointer.button_down(egui::PointerButton::Middle),
+                input.pointer.delta(),
+                input.smooth_scroll_delta.y,
+            )
+        });
+        let frames = (self.view_frame_max - self.view_frame_min).max(MIN_FRAME_SPAN);
+        let values = (self.view_val_max - self.view_val_min).max(MIN_VAL_SPAN);
+        if middle {
+            let dx = f64::from(delta.x / rect.width()) * frames;
+            let dy = f64::from(delta.y / rect.height()) * values;
+            self.view_frame_min -= dx;
+            self.view_frame_max -= dx;
+            self.view_val_min += dy;
+            self.view_val_max += dy;
+        } else if scroll != 0.0
+            && let Some(pointer) = pointer
+        {
+            let frame = self.x_to_frame(rect, pointer.x);
+            let value = self.y_to_val(rect, pointer.y);
+            let factor = f64::from((-scroll * 0.001).exp());
+            let frames_next = (frames * factor).max(MIN_FRAME_SPAN);
+            let values_next = (values * factor).max(MIN_VAL_SPAN);
+            self.view_frame_min = frame - (frame - self.view_frame_min) * (frames_next / frames);
+            self.view_frame_max = self.view_frame_min + frames_next;
+            self.view_val_min = value - (value - self.view_val_min) * (values_next / values);
+            self.view_val_max = self.view_val_min + values_next;
         }
     }
 
-    fn del_key(&mut self, graph: &GraphMirror, messages: &mut Vec<KernelMessage>) {
-        if let Some((node_id, knob, channel_index)) = &self.selected_curve {
-            let channel_index = *channel_index;
-            if let Some(idx) = self.selected_key_index {
-                if let Some(node) = graph.node(*node_id) {
-                    if let Some(curves) = node.curves.get(knob) {
-                        if channel_index < curves.len()
-                            && curves[channel_index].keys.get(idx).is_some()
-                        {
-                            let mut new_curves = node.curves.get(knob).cloned().unwrap_or_default();
-                            if new_curves.len() <= channel_index {
-                                new_curves.resize(channel_index + 1, AnimationCurve::new());
-                            }
-                            new_curves[channel_index].keys.remove(idx);
-                            new_curves[channel_index]
-                                .keys
-                                .sort_by(|a, b| a.frame.partial_cmp(&b.frame).unwrap());
-                            let previous = node.curves.get(knob).cloned().unwrap_or_default();
-                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnobCurve {
-                                node: *node_id,
-                                name: knob.clone(),
-                                curves: new_curves,
-                                previous,
-                            }));
-                            self.selected_key_index = None;
+    fn edit_keys(
+        &mut self,
+        graph: &GraphMirror,
+        action: CurveAction,
+        point: Option<(f64, f64)>,
+    ) -> Option<KernelMessage> {
+        let (node, name, channel, previous) = self.curve_snapshot(graph)?;
+        let mut curves = previous.to_vec();
+        let curve = curves.get_mut(channel)?;
+        match action {
+            CurveAction::Insert => {
+                let (frame, value) = point
+                    .unwrap_or_else(|| (self.current_frame, curve.evaluate(self.current_frame)));
+                let frame = frame.round();
+                if let Some(index) = curve
+                    .keys
+                    .iter()
+                    .position(|key| (key.frame - frame).abs() < 1e-4)
+                {
+                    self.selected_keys = BTreeSet::from([index]);
+                    return None;
+                }
+                curve.set_key(frame, value, InterpMode::Smooth);
+                self.selected_keys = curve
+                    .keys
+                    .iter()
+                    .position(|key| key.frame == frame)
+                    .into_iter()
+                    .collect();
+            }
+            CurveAction::Delete => {
+                // Keep one key so the active curve stays editable.
+                for &index in self.selected_keys.iter().rev() {
+                    if curve.keys.len() > 1 && index < curve.keys.len() {
+                        curve.keys.remove(index);
+                    }
+                }
+                self.selected_keys.clear();
+            }
+            CurveAction::Fit => return None,
+            _ => {
+                for &index in &self.selected_keys {
+                    let Some(key) = curve.keys.get(index) else {
+                        continue;
+                    };
+                    match action {
+                        CurveAction::Auto => {
+                            curve.reset_key_tangents(index);
                         }
+                        CurveAction::Flat => {
+                            curve.flatten_key_tangents(index);
+                        }
+                        CurveAction::Interp(interp) => {
+                            let key = &mut curve.keys[index];
+                            key.interp = interp;
+                            key.in_slope = None;
+                            key.out_slope = None;
+                            key.broken = false;
+                        }
+                        CurveAction::Break if key.interp == InterpMode::Smooth => {
+                            let incoming = curve.effective_in_slope(index);
+                            let outgoing = curve.effective_out_slope(index);
+                            let broken = !key.broken;
+                            curve.set_key_slopes(index, Some(incoming), Some(outgoing), broken);
+                        }
+                        _ => {}
                     }
                 }
             }
         }
+        (curves != previous).then(|| {
+            KernelMessage::Execute(UndoableCommand::SetKnobCurve {
+                node,
+                name,
+                curves,
+                previous: previous.to_vec(),
+            })
+        })
+    }
+}
+
+fn keys_in_box(positions: &[Pos2], bounds: Rect, base: &BTreeSet<usize>) -> BTreeSet<usize> {
+    base.iter()
+        .copied()
+        .chain(
+            positions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &position)| bounds.contains(position).then_some(index)),
+        )
+        .collect()
+}
+
+fn inner_plot_rect(outer: Rect) -> Rect {
+    let scale_x = ((outer.width() - 24.0) / (PLOT_MARGIN_LEFT + PLOT_MARGIN_RIGHT)).clamp(0.0, 1.0);
+    let scale_y =
+        ((outer.height() - 24.0) / (PLOT_MARGIN_TOP + PLOT_MARGIN_BOTTOM)).clamp(0.0, 1.0);
+    Rect::from_min_max(
+        outer.min + Vec2::new(PLOT_MARGIN_LEFT * scale_x, PLOT_MARGIN_TOP * scale_y),
+        outer.max - Vec2::new(PLOT_MARGIN_RIGHT * scale_x, PLOT_MARGIN_BOTTOM * scale_y),
+    )
+}
+
+fn screen_tangent_slope(
+    delta: Vec2,
+    side: TangentSide,
+    frames_per_px: f64,
+    values_per_px: f64,
+) -> f64 {
+    let dx = match side {
+        TangentSide::In => delta.x.min(-6.0),
+        TangentSide::Out => delta.x.max(6.0),
+    };
+    -f64::from((delta.y / dx).clamp(-8.0, 8.0)) * values_per_px / frames_per_px
+}
+
+impl CurveDrag {
+    fn update(
+        &mut self,
+        pointer: Pos2,
+        frames_per_px: f64,
+        values_per_px: f64,
+        alt: bool,
+        selection: &mut BTreeSet<usize>,
+    ) -> Option<KernelMessage> {
+        let mut curves = self.start_curves.clone();
+        let curve = curves.get_mut(self.target.2)?;
+        match &mut self.kind {
+            DragKind::Keys(drag) => {
+                let delta = pointer - drag.start_pointer;
+                let frames = (f64::from(delta.x) * frames_per_px).round();
+                let values = -f64::from(delta.y) * values_per_px;
+                let mut moved: Vec<_> = drag
+                    .start_selected_keys
+                    .iter()
+                    .filter_map(|&idx| {
+                        curve.keys.get(idx).cloned().map(|mut key| {
+                            key.frame += frames;
+                            key.value += values;
+                            key
+                        })
+                    })
+                    .collect();
+                let mut tagged: Vec<_> = curve
+                    .keys
+                    .drain(..)
+                    .enumerate()
+                    .filter_map(|(idx, key)| {
+                        (!drag.start_selected_keys.contains(&idx)
+                            && !moved
+                                .iter()
+                                .any(|other| (other.frame - key.frame).abs() < 1e-4))
+                        .then_some((key, false))
+                    })
+                    .collect();
+                tagged.extend(moved.drain(..).map(|key| (key, true)));
+                tagged.sort_by(|(a, _), (b, _)| a.frame.total_cmp(&b.frame));
+                selection.clear();
+                for (index, (key, moved)) in tagged.into_iter().enumerate() {
+                    curve.keys.push(key);
+                    if moved {
+                        selection.insert(index);
+                    }
+                }
+            }
+            DragKind::Tangent(drag) => {
+                let key = curve.keys.get(drag.key_index)?;
+                drag.force_broken |= alt;
+                let broken = key.broken || drag.force_broken;
+                let slope = screen_tangent_slope(
+                    pointer - drag.key_screen_pos,
+                    drag.side,
+                    frames_per_px,
+                    values_per_px,
+                );
+                let (incoming, outgoing) = match (broken, drag.side) {
+                    (true, TangentSide::In) => (slope, curve.effective_out_slope(drag.key_index)),
+                    (true, TangentSide::Out) => (curve.effective_in_slope(drag.key_index), slope),
+                    (false, _) => (slope, slope),
+                };
+                curve.set_key_slopes(drag.key_index, Some(incoming), Some(outgoing), broken);
+            }
+        }
+        if curves == self.latest {
+            return None;
+        }
+        self.latest = curves.clone();
+        Some(KernelMessage::PreviewKnobCurve {
+            node: self.target.0,
+            name: self.target.1.clone(),
+            curves,
+        })
+    }
+
+    fn restore(self) -> KernelMessage {
+        KernelMessage::PreviewKnobCurve {
+            node: self.target.0,
+            name: self.target.1,
+            curves: self.start_curves,
+        }
+    }
+
+    fn commit(self) -> Option<KernelMessage> {
+        (self.latest != self.start_curves).then(|| {
+            // An isolated batch keeps the release from merging with an
+            // adjacent curve edit in the undo stack's time window.
+            KernelMessage::Execute(UndoableCommand::Batch(vec![
+                UndoableCommand::SetKnobCurve {
+                    node: self.target.0,
+                    name: self.target.1,
+                    curves: self.latest,
+                    previous: self.start_curves,
+                },
+            ]))
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tanova_kernel::UndoableCommand;
+    use tanova_kernel::Keyframe;
 
     fn make_graph_with_curves() -> GraphMirror {
         let mut graph = GraphMirror::default();
@@ -853,6 +1208,231 @@ mod tests {
     }
 
     #[test]
+    fn vertical_handle_drag_respects_screen_angle_cap() {
+        let delta = Vec2::new(0.0, 500.0);
+        assert!((screen_tangent_slope(delta, TangentSide::Out, 0.1, 0.02) + 1.6).abs() < 1e-9);
+        assert!((screen_tangent_slope(delta, TangentSide::In, 0.1, 0.02) - 1.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tight_plot_gutters_never_invert_the_axes() {
+        for size in [
+            Vec2::splat(0.0),
+            Vec2::splat(24.0),
+            Vec2::new(32.0, 26.0),
+            Vec2::new(320.0, 160.0),
+        ] {
+            let outer = Rect::from_min_size(Pos2::ZERO, size);
+            let inner = inner_plot_rect(outer);
+            assert!(outer.contains_rect(inner));
+            assert!(inner.width() >= size.x.min(24.0) - 1e-5);
+            assert!(inner.height() >= size.y.min(24.0) - 1e-5);
+        }
+    }
+
+    #[test]
+    fn marquee_selection_selects_multiple_keys_and_batch_interp_applies_to_all() {
+        let mut graph = make_graph_with_curves();
+        let mut panel = CurveEditorPanel {
+            selected_curve: Some((NodeId(1), "mix".into(), 0)),
+            ..Default::default()
+        };
+        panel.selected_keys = keys_in_box(
+            &[Pos2::new(10.0, 10.0), Pos2::new(20.0, 20.0)],
+            Rect::from_two_pos(Pos2::ZERO, Pos2::new(30.0, 30.0)),
+            &BTreeSet::new(),
+        );
+        assert_eq!(panel.selected_keys, BTreeSet::from([0, 1]));
+        for action in [
+            CurveAction::Interp(InterpMode::Linear),
+            CurveAction::Flat,
+            CurveAction::Auto,
+            CurveAction::Break,
+        ] {
+            let Some(KernelMessage::Execute(command @ UndoableCommand::SetKnobCurve { .. })) =
+                panel.edit_keys(&graph, action, None)
+            else {
+                panic!("batch curve edit")
+            };
+            graph.apply_command(&command);
+            let curve = &graph.node(NodeId(1)).expect("node").curves["mix"][0];
+            assert!(curve.keys.iter().all(|key| match action {
+                CurveAction::Interp(mode) => key.interp == mode && key.in_slope.is_none(),
+                CurveAction::Flat => key.in_slope == Some(0.0) && key.out_slope == Some(0.0),
+                CurveAction::Auto => key.in_slope.is_none() && key.out_slope.is_none(),
+                CurveAction::Break => key.broken,
+                _ => false,
+            }));
+        }
+    }
+
+    fn drag_fixture(kind: DragKind) -> CurveDrag {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(5.0, 1.0, InterpMode::Smooth);
+        curve.set_key_slopes(0, Some(2.0), Some(3.0), true);
+        let start_curves = vec![curve];
+        CurveDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            latest: start_curves.clone(),
+            start_curves,
+            kind,
+        }
+    }
+
+    #[test]
+    fn batch_key_drag_translates_all_selected_keys_preserving_slopes_with_single_undo_commit() {
+        let mut drag = drag_fixture(DragKind::Keys(ActiveKeyDrag {
+            start_pointer: Pos2::ZERO,
+            start_selected_keys: vec![0, 1],
+        }));
+        let original = drag.start_curves.clone();
+        let mut selected = BTreeSet::from([0, 1]);
+        let Some(KernelMessage::PreviewKnobCurve { curves, .. }) =
+            drag.update(Pos2::new(3.0, -2.0), 1.0, 0.1, false, &mut selected)
+        else {
+            panic!("preview")
+        };
+        assert_eq!(
+            curves[0]
+                .keys
+                .iter()
+                .map(|key| key.frame)
+                .collect::<Vec<_>>(),
+            [4.0, 8.0]
+        );
+        assert_eq!(curves[0].keys[0].value, 0.2);
+        assert_eq!(curves[0].keys[0].in_slope, Some(2.0));
+        assert_eq!(curves[0].keys[0].out_slope, Some(3.0));
+        assert!(curves[0].keys[0].broken);
+        let Some(KernelMessage::Execute(UndoableCommand::Batch(commands))) = drag.commit() else {
+            panic!("release commit")
+        };
+        assert!(
+            matches!(commands.as_slice(),[UndoableCommand::SetKnobCurve{previous,..}] if *previous==original)
+        );
+    }
+
+    #[test]
+    fn egui_key_drag_sends_preview_then_one_release_commit() {
+        let graph = make_graph_with_curves();
+        let mut panel = CurveEditorPanel {
+            selected_curve: Some((NodeId(1), "mix".into(), 0)),
+            view_frame_min: -10.0,
+            ..Default::default()
+        };
+        let context = egui::Context::default();
+        fn pass(
+            ctx: &egui::Context,
+            panel: &mut CurveEditorPanel,
+            graph: &GraphMirror,
+            events: Vec<egui::Event>,
+        ) -> (Vec<KernelMessage>, Vec<Pos2>) {
+            fn keys(shape: &egui::Shape, points: &mut Vec<Pos2>) {
+                match shape {
+                    egui::Shape::Circle(circle)
+                        if circle.radius == 6.0 && circle.fill != Color32::TRANSPARENT =>
+                    {
+                        points.push(circle.center)
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            keys(shape, points);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut messages = Vec::new();
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| messages = panel.show(ui, graph, true)),
+            );
+            let mut points = Vec::new();
+            for shape in &output.shapes {
+                keys(&shape.shape, &mut points);
+            }
+            output.drop_without_applying_deltas();
+            (messages, points)
+        }
+        pass(&context, &mut panel, &graph, vec![]);
+        let (_, points) = pass(&context, &mut panel, &graph, vec![]);
+        assert_eq!(points.len(), 2);
+        let start = points[0];
+        let end = start + Vec2::new(35.0, -15.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (messages, _) = pass(
+            &context,
+            &mut panel,
+            &graph,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        assert!(messages.is_empty());
+        let (messages, _) = pass(
+            &context,
+            &mut panel,
+            &graph,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [KernelMessage::PreviewKnobCurve { .. }]
+        ));
+        let (messages, _) = pass(&context, &mut panel, &graph, vec![button(end, false)]);
+        assert!(
+            matches!(messages.as_slice(),[KernelMessage::Execute(UndoableCommand::Batch(commands))] if commands.len()==1)
+        );
+        assert!(!panel.is_dragging_key());
+    }
+
+    #[test]
+    fn tangent_handle_drag_mirrors_unified_slope_and_isolates_broken_slope() {
+        for (broken, force) in [(false, false), (true, false), (false, true)] {
+            let mut drag = drag_fixture(DragKind::Tangent(ActiveTangentDrag {
+                key_index: 0,
+                key_screen_pos: Pos2::ZERO,
+                side: TangentSide::Out,
+                force_broken: force,
+            }));
+            drag.start_curves[0].set_key_slopes(0, Some(2.0), Some(2.0), broken);
+            let Some(KernelMessage::PreviewKnobCurve { curves, .. }) =
+                drag.update(Pos2::new(8.0, -32.0), 1.0, 1.0, false, &mut BTreeSet::new())
+            else {
+                panic!("preview")
+            };
+            assert_eq!(
+                curves[0].keys[0].in_slope,
+                Some(if broken || force { 2.0 } else { 4.0 })
+            );
+            assert_eq!(curves[0].keys[0].out_slope, Some(4.0));
+            assert_eq!(curves[0].keys[0].broken, broken || force);
+        }
+    }
+
+    #[test]
+    fn wheel_zoom_and_coordinate_mapping_stay_exact_at_tight_zoom() {
+        let panel = CurveEditorPanel {
+            view_frame_min: 10.0,
+            view_frame_max: 12.0,
+            view_val_min: 0.5,
+            view_val_max: 0.55,
+            ..Default::default()
+        };
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(512.0, 256.0));
+        assert!((panel.x_to_frame(&rect, panel.frame_to_x(&rect, 10.375)) - 10.375).abs() < 1e-6);
+        assert!((panel.y_to_val(&rect, panel.val_to_y(&rect, 0.515)) - 0.515).abs() < 1e-6);
+    }
+
+    #[test]
     fn curve_editor_fit_interp_mode_and_key_drag_without_ghost_keys() {
         let graph = make_graph_with_curves();
         let mut panel = CurveEditorPanel {
@@ -866,8 +1446,8 @@ mod tests {
             panel.view_frame_min.is_finite()
                 && panel.view_frame_max.is_finite()
                 && panel.view_frame_max > panel.view_frame_min
-                && panel.view_frame_max - panel.view_frame_min >= 10.0,
-            "frame span must be finite and >= 10.0, got {}..{}",
+                && panel.view_frame_max - panel.view_frame_min >= MIN_FRAME_SPAN,
+            "frame span must be finite and >= MIN_FRAME_SPAN, got {}..{}",
             panel.view_frame_min,
             panel.view_frame_max
         );
@@ -875,8 +1455,8 @@ mod tests {
             panel.view_val_min.is_finite()
                 && panel.view_val_max.is_finite()
                 && panel.view_val_max > panel.view_val_min
-                && panel.view_val_max - panel.view_val_min >= 0.2,
-            "value span must be finite and >= 0.2, got {}..{}",
+                && panel.view_val_max - panel.view_val_min >= MIN_VAL_SPAN,
+            "value span must be finite and >= MIN_VAL_SPAN, got {}..{}",
             panel.view_val_min,
             panel.view_val_max
         );
@@ -903,22 +1483,24 @@ mod tests {
         };
         flat_panel.fit_view(&flat_graph);
         assert!(
-            flat_panel.view_frame_max - flat_panel.view_frame_min > 9.0,
+            flat_panel.view_frame_max - flat_panel.view_frame_min >= MIN_FRAME_SPAN,
             "single-key curve must still have a large frame span"
         );
         assert!(
-            flat_panel.view_val_max - flat_panel.view_val_min > 0.19,
+            flat_panel.view_val_max - flat_panel.view_val_min >= MIN_VAL_SPAN,
             "single-key curve must still have a large value span"
         );
 
         // --- Switching key 0 to Linear emits SetKnobCurve with keys[0].interp == Linear ---
         let mut panel = CurveEditorPanel {
             selected_curve: Some((NodeId(1), "mix".to_string(), 0)),
-            selected_key_index: Some(0),
+            selected_keys: BTreeSet::from([0]),
             ..Default::default()
         };
-        let mut messages: Vec<KernelMessage> = Vec::new();
-        panel.set_interp(&graph, InterpMode::Linear, &mut messages);
+        let messages: Vec<_> = panel
+            .edit_keys(&graph, CurveAction::Interp(InterpMode::Linear), None)
+            .into_iter()
+            .collect();
         assert_eq!(messages.len(), 1);
         match &messages[0] {
             KernelMessage::Execute(UndoableCommand::SetKnobCurve {

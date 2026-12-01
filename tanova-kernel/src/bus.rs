@@ -443,6 +443,12 @@ pub struct ExternalCachePurger(pub std::sync::Arc<dyn Fn() + Send + Sync>);
 pub enum KernelMessage {
     /// Apply a reversible command.
     Execute(UndoableCommand),
+    /// Update a live curve without recording undo or changing the saved state.
+    PreviewKnobCurve {
+        node: NodeId,
+        name: String,
+        curves: Vec<AnimationCurve>,
+    },
     /// Undo the most recent command.
     Undo,
     /// Redo the most recently undone command.
@@ -1254,6 +1260,17 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
     let mut coalesced: Vec<KernelMessage> = Vec::with_capacity(batch.len());
     for message in batch {
         let merged = match (&message, coalesced.last_mut()) {
+            (
+                KernelMessage::PreviewKnobCurve { node, name, curves },
+                Some(KernelMessage::PreviewKnobCurve {
+                    node: prior_node,
+                    name: prior_name,
+                    curves: prior_curves,
+                }),
+            ) if node == prior_node && name == prior_name => {
+                prior_curves.clone_from(curves);
+                true
+            }
             // Rapid scrubbing queues many frames while one render is in
             // flight. Only the newest requested frame matters, so collapse
             // consecutive `SetTime`s (non-`SetTime` messages keep their order).
@@ -1703,7 +1720,8 @@ impl PlaybackRamCache {
 fn invalidates_playback(message: &KernelMessage) -> bool {
     match message {
         KernelMessage::Execute(command) => !command.is_layout_only(),
-        KernelMessage::Undo
+        KernelMessage::PreviewKnobCurve { .. }
+        | KernelMessage::Undo
         | KernelMessage::Redo
         | KernelMessage::RouteNukeViewer { .. }
         | KernelMessage::NewScript
@@ -1929,6 +1947,7 @@ fn apply_kernel_message(
         KernelMessage::CancelWriteRender
             | KernelMessage::Shutdown
             | KernelMessage::Execute(_)
+            | KernelMessage::PreviewKnobCurve { .. }
             | KernelMessage::Undo
             | KernelMessage::Redo
             | KernelMessage::NewScript
@@ -1993,6 +2012,20 @@ fn apply_kernel_message(
     }
 
     match message {
+        KernelMessage::PreviewKnobCurve { node, name, curves } => {
+            if dag
+                .apply_command(UndoableCommand::SetKnobCurve {
+                    node,
+                    name,
+                    curves,
+                    previous: Vec::new(),
+                })
+                .is_ok()
+            {
+                let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
+                *render_dirty = true;
+            }
+        }
         KernelMessage::Execute(command) => {
             if apply_and_record(dag, undo, events, command) == Some(true) {
                 *render_dirty = true;
@@ -4348,6 +4381,67 @@ mod tests {
             kernel.frames().recv_timeout(Duration::from_millis(100)),
             Err(crossbeam_channel::RecvTimeoutError::Timeout)
         ));
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn preview_knob_curve_updates_dag_without_creating_undo_entry() {
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let node = NodeId(1);
+        let mut dag = Dag::new();
+        dag.add_node(node, "KnobEcho").expect("probe");
+        let curve = |value| {
+            let mut curve = AnimationCurve::new();
+            curve.set_key(1.0, value, crate::InterpMode::Linear);
+            vec![curve]
+        };
+        let original = curve(2.0);
+        dag.apply_command(UndoableCommand::SetKnobCurve {
+            node,
+            name: "value".into(),
+            curves: original.clone(),
+            previous: vec![],
+        })
+        .expect("initial curve");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(node),
+            })
+            .expect("graph");
+        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
+        let frame = || {
+            *kernel
+                .frames()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame")
+                .packet
+                .get::<u32>()
+                .expect("value")
+        };
+        assert_eq!(frame(), 2);
+        kernel
+            .send(KernelMessage::PreviewKnobCurve {
+                node,
+                name: "value".into(),
+                curves: curve(9.0),
+            })
+            .expect("preview");
+        assert_eq!(frame(), 9);
+        kernel.send(KernelMessage::Undo).expect("empty undo");
+        kernel.send(KernelMessage::RequestRender).expect("barrier");
+        assert_eq!(frame(), 9);
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnobCurve {
+                node,
+                name: "value".into(),
+                curves: curve(9.0),
+                previous: original,
+            }))
+            .expect("commit");
+        assert_eq!(frame(), 9);
+        kernel.send(KernelMessage::Undo).expect("undo gesture");
+        assert_eq!(frame(), 2);
         kernel.shutdown();
     }
 

@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tanova_io::DiskCache;
 use tanova_kernel::{
-    Dag, Edge, EvalContext, FrameNotification, KernelEvent, KernelHandle, KernelMessage, KnobValue,
-    MemoryGovernor, NodeId, Packet, PortId, ProjectFormat, UndoableCommand, find_cartridge,
-    recommended_gui_memory_cap_bytes,
+    Dag, Edge, EvalContext, FrameNotification, KernelEvent, KernelHandle, KernelMessage, KnobTable,
+    KnobValue, MemoryGovernor, NodeId, Packet, PortId, ProjectFormat, UndoableCommand,
+    find_cartridge, recommended_gui_memory_cap_bytes,
 };
 use tanova_parse::load_nk_into_dag;
 use tanova_render::{GpuComputeEngine, Raster2D, RotoDocument};
@@ -475,6 +475,7 @@ struct TanovaApp {
     pub os_clipboard: Option<arboard::Clipboard>,
     /// The properties panel, holds `pending_write_render` across frames.
     pub properties: PropertiesPanel,
+    default_knobs_cache: HashMap<String, KnobTable>,
     pub render_dialog: Option<RenderDialogState>,
     return_to_render_dialog: Option<RenderDialogState>,
 
@@ -552,6 +553,7 @@ impl TanovaApp {
             internal_clipboard: None,
             os_clipboard: arboard::Clipboard::new().ok(),
             properties: PropertiesPanel::default(),
+            default_knobs_cache: HashMap::new(),
             render_dialog: None,
             return_to_render_dialog: None,
             last_render_status: None,
@@ -946,7 +948,8 @@ impl TanovaApp {
     /// Ctrl/Command modifiers are handled, so copy/paste works on every
     /// backend.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input()
+        if self.curve_editor.is_dragging_key()
+            || ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
             || self.file_modal.is_some()
             || self.render_dialog.is_some()
@@ -1138,6 +1141,15 @@ impl TanovaApp {
     /// arrives, eliminating visual lag on undo/redo and drag release.
     fn dispatch(&mut self, messages: Vec<KernelMessage>) {
         for message in messages {
+            if let KernelMessage::PreviewKnobCurve { node, name, curves } = &message {
+                self.apply_optimistic_mirror_update(&UndoableCommand::SetKnobCurve {
+                    node: *node,
+                    name: name.clone(),
+                    curves: curves.clone(),
+                    previous: Vec::new(),
+                });
+                self.kernel.render_epoch().bump();
+            }
             if let KernelMessage::Execute(_) = &message {
                 self.is_dirty = true;
             }
@@ -1755,11 +1767,13 @@ impl TanovaApp {
         self.validate_chromakey_pick();
 
         // Nuke layout: Viewer on top, Properties on the right, graph below.
+        let mut viewer_hovered = false;
         egui::Panel::top("tanova_viewer")
             .resizable(true)
             .default_size(400.0)
             .min_size(200.0)
             .show(ui, |ui| {
+                viewer_hovered = ui.rect_contains_pointer(ui.max_rect());
                 let mut keyframes = self.graph.keyframe_times(self.canvas.primary_selected);
                 // Include Roto shape keyframes from every Roto node so shape
                 // keyframes appear as gold ticks on the timeline.
@@ -1795,7 +1809,7 @@ impl TanovaApp {
         egui::Panel::right("tanova_properties")
             .resizable(true)
             .default_size(300.0)
-            .min_size(250.0)
+            .min_size(220.0)
             .show(ui, |ui| {
                 self.properties
                     .set_active_chromakey_pick(self.viewer.overlay.active_chromakey_pick_node());
@@ -1806,12 +1820,23 @@ impl TanovaApp {
                 );
                 self.properties.theme = self.canvas.theme;
                 self.properties.current_frame = self.timeline.current;
-                let messages = self.properties.show(
-                    ui,
-                    &self.graph,
-                    self.canvas.primary_selected,
-                    self.viewer.viewer_node(),
-                );
+                let selected = self.canvas.primary_selected;
+                let defaults = selected
+                    .and_then(|id| self.graph.node(id))
+                    .and_then(|node| {
+                        let kind = node.kind.as_str();
+                        if !self.default_knobs_cache.contains_key(kind) {
+                            let defaults = find_cartridge(kind)
+                                .map_or_else(KnobTable::new, |descriptor| {
+                                    (descriptor.default_knobs)()
+                                });
+                            self.default_knobs_cache.insert(kind.to_owned(), defaults);
+                        }
+                        self.default_knobs_cache.get(kind)
+                    });
+                let messages =
+                    self.properties
+                        .show_with_defaults(ui, &self.graph, selected, defaults);
                 self.dispatch(messages);
 
                 if let Some(write_node_id) = self.properties.take_pending_write_render() {
@@ -1898,6 +1923,11 @@ impl TanovaApp {
                 });
                 ui.separator();
 
+                if (!self.curve_editor_view || modal_open || self.pending_recovery.is_some())
+                    && let Some(message) = self.curve_editor.cancel_gesture()
+                {
+                    self.dispatch(vec![message]);
+                }
                 if self.curve_editor_view {
                     self.curve_editor.current_frame = self.timeline.current;
                     // Sync the curve editor's selected curve from the same
@@ -1924,8 +1954,17 @@ impl TanovaApp {
                     } else {
                         self.curve_editor.selected_curve = None;
                     }
-                    let messages = self.curve_editor.show(ui, &self.graph);
-                    self.dispatch(messages);
+                    let blocked = modal_open || self.pending_recovery.is_some();
+                    let shortcuts_enabled =
+                        !blocked && !viewer_hovered && !ui.ctx().egui_wants_keyboard_input();
+                    let messages = ui
+                        .add_enabled_ui(!blocked, |ui| {
+                            self.curve_editor.show(ui, &self.graph, shortcuts_enabled)
+                        })
+                        .inner;
+                    if !blocked {
+                        self.dispatch(messages);
+                    }
                 } else {
                     let messages = NodeCanvas::show(
                         ui,
@@ -2301,7 +2340,8 @@ impl TanovaApp {
 
     /// Handles Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+Q shortcuts.
     fn handle_file_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.file_modal.is_some()
+        if self.curve_editor.is_dragging_key()
+            || self.file_modal.is_some()
             || self.pending_unsaved.is_some()
             || self.render_dialog.is_some()
         {
@@ -10194,6 +10234,91 @@ mod tests {
             assert!(Instant::now() < deadline, "{:?}", app.last_script_error);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn properties_resets_are_optimistic_and_undo_atomically() {
+        use tanova_kernel::{AnimationCurve, InterpMode};
+        use tanova_ui::properties::{knob_matches_default, reset_properties_command};
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+        let defaults = (find_cartridge("Grade")
+            .expect("Grade cartridge")
+            .default_knobs)();
+        let gain = KnobValue::Color([2.0, 2.0, 2.0, 1.0]);
+        let mix = KnobValue::Float(0.25);
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.25, InterpMode::Linear);
+        curve.set_key(10.0, 0.5, InterpMode::Linear);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::Batch(vec![
+            UndoableCommand::SetKnob {
+                node: GRADE,
+                knob: "gain".into(),
+                value: gain.clone(),
+                previous: defaults.get("gain").expect("gain default").clone(),
+            },
+            UndoableCommand::SetKnob {
+                node: GRADE,
+                knob: "mix".into(),
+                value: mix.clone(),
+                previous: defaults.get("mix").expect("mix default").clone(),
+            },
+            UndoableCommand::SetKnobCurve {
+                node: GRADE,
+                name: "mix".into(),
+                curves: vec![curve.clone()],
+                previous: vec![],
+            },
+        ]))]);
+        let assert_modified = |app: &TanovaApp| {
+            let node = app.graph.node(GRADE).expect("Grade");
+            assert_eq!(node.knobs.get("gain"), Some(&gain));
+            assert_eq!(node.knobs.get("mix"), Some(&mix));
+            assert_eq!(
+                node.curves.get("mix").map(Vec::as_slice),
+                Some(std::slice::from_ref(&curve))
+            );
+        };
+        assert_modified(&app);
+        for knob in [Some("mix"), None] {
+            let command =
+                reset_properties_command(app.graph.node(GRADE).expect("Grade"), &defaults, knob)
+                    .expect("reset");
+            app.dispatch(vec![KernelMessage::Execute(command)]);
+            let node = app.graph.node(GRADE).expect("Grade");
+            assert_eq!(node.knobs.get("mix"), defaults.get("mix"));
+            assert!(!node.curves.contains_key("mix"));
+            assert_eq!(
+                node.knobs.get("gain"),
+                if knob.is_some() {
+                    Some(&gain)
+                } else {
+                    defaults.get("gain")
+                }
+            );
+            app.dispatch(vec![KernelMessage::Undo]);
+            wait_for_project_event(&mut app, |app| {
+                app.graph
+                    .node(GRADE)
+                    .is_some_and(|node| node.curves.contains_key("mix"))
+            });
+            assert_modified(&app);
+        }
+        app.dispatch(vec![KernelMessage::Redo]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph
+                .node(GRADE)
+                .is_some_and(|node| node.curves.is_empty())
+        });
+        let node = app.graph.node(GRADE).expect("Grade");
+        assert_eq!(node.knobs.get("gain"), defaults.get("gain"));
+        assert_eq!(node.knobs.get("mix"), defaults.get("mix"));
+        assert!(knob_matches_default(
+            &KnobValue::Float(1.0 + 1e-9),
+            &KnobValue::Float(1.0)
+        ));
     }
 
     #[test]

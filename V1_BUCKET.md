@@ -154,7 +154,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*\`ChromaKey\` Node (Milestone 30, commit `a46d77c`):\*\* Screen-color picker, screen balance, clip black/white matte cleanup, edge softness, and green/blue spill suppression.
 
-\- \[ \] \*\*Curve Editor Depth \*(Optional for V1)\*:\*\* Draggable Bezier tangent handles, multi-key box selection, and Dope Sheet multi-node re-timing.
+\- \[x\] \*\*Curve Editor Depth \*(Optional for V1)\*:\*\* Draggable Bezier tangent handles, multi-key box selection, and Dope Sheet multi-node re-timing.
 
 \- \[ \] \*\*2D \`Tracker\` / Knob Linking \*(Optional / Stretch)\*:\*\* Basic 2D patch tracking or expression links driving \`Transform\` / \`CornerPin2D\`.
 
