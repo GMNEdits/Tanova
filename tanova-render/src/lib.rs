@@ -8,6 +8,7 @@
 //! in [`Raster2D::to_top_left_rgba8`].
 
 pub mod chroma_key_raster;
+pub mod color;
 pub mod coords;
 pub mod matrix;
 pub mod ops;
@@ -17,6 +18,7 @@ pub mod shader;
 pub mod tile;
 
 pub use chroma_key_raster::{ChromaKeyParams, ChromaKeyView, ChromaMaskMode, rasterize_chroma_key};
+pub use color::{ColorSpace, CubeLut, CubeLutKind, colorspace_raster, cube_lut_raster};
 pub use coords::{
     BBox, EdgeMode, Format, RegionOfInterest, TILE_PIXELS, TILE_SIZE, TileCoord, TileRange,
     tile_coords_for_roi, world_to_tile,
