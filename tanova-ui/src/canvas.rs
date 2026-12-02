@@ -46,6 +46,8 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "Constant",
     "CheckerBoard2",
     "Grade",
+    "Colorspace",
+    "CubeLUT",
     "ColorCorrect",
     "Clamp",
     "Saturation",
@@ -3211,7 +3213,8 @@ fn input_port_count(kind: &str) -> usize {
     match kind {
         "Constant" | "Read" | "BackdropNode" | "CheckerBoard2" | "Ramp" => 0,
         "Merge2" => 3,
-        "Grade" | "Switch" | "Clamp" | "Saturation" | "Glow" | "Defocus" | "ChromaKey" => 2,
+        "Grade" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp" | "Saturation" | "Glow"
+        | "Defocus" | "ChromaKey" => 2,
         _ => 1,
     }
 }

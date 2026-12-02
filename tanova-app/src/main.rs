@@ -170,6 +170,12 @@ pub enum FileModalState {
         /// and select-all the `File:` text input.
         just_opened: bool,
     },
+    BrowseCubeLut {
+        node_id: NodeId,
+        directory: PathBuf,
+        file_input: String,
+        just_opened: bool,
+    },
 }
 
 /// Outcome of one file-modal frame, resolved after `egui::Window` closes.
@@ -196,6 +202,10 @@ enum ModalOutcome {
     },
     /// Confirm writing an EXR file from a `Write` node.
     ConfirmWriteExr {
+        node_id: NodeId,
+        path: PathBuf,
+    },
+    ConfirmCubeLut {
         node_id: NodeId,
         path: PathBuf,
     },
@@ -2477,6 +2487,14 @@ impl TanovaApp {
                     just_opened: true,
                 });
             }
+            "CubeLUT" => {
+                self.file_modal = Some(FileModalState::BrowseCubeLut {
+                    node_id: req.node_id,
+                    directory,
+                    file_input,
+                    just_opened: true,
+                });
+            }
             _ => {}
         }
     }
@@ -2517,7 +2535,10 @@ impl TanovaApp {
         let is_exr_read = matches!(modal, FileModalState::BrowseReadExr { .. });
         let is_exr_write = matches!(modal, FileModalState::BrowseWriteExr { .. });
         let is_save_as = matches!(modal, FileModalState::SaveAs { .. });
-        let title = if is_exr_read {
+        let is_cube = matches!(modal, FileModalState::BrowseCubeLut { .. });
+        let title = if is_cube {
+            "Select Cube LUT (.cube)"
+        } else if is_exr_read {
             "Select Read EXR"
         } else if is_exr_write {
             "Select Write EXR"
@@ -2541,7 +2562,9 @@ impl TanovaApp {
             .frame(modal_window_frame(&style))
             .show(ctx, |ui| {
                 ui.set_width(640.0);
-                let subtitle = if is_exr_read || is_exr_write {
+                let subtitle = if is_cube {
+                    "Adobe Cube LUT"
+                } else if is_exr_read || is_exr_write {
                     "OpenEXR (.exr)"
                 } else {
                     "Tanova (.tnv) / Nuke (.nk)"
@@ -2556,6 +2579,12 @@ impl TanovaApp {
                         just_opened,
                     }
                     | FileModalState::SaveAs {
+                        directory,
+                        file_input,
+                        just_opened,
+                        ..
+                    }
+                    | FileModalState::BrowseCubeLut {
                         directory,
                         file_input,
                         just_opened,
@@ -2587,6 +2616,7 @@ impl TanovaApp {
                             &mut outcome,
                             is_save_as,
                             is_exr_read || is_exr_write,
+                            is_cube,
                             new_folder_name,
                         )
                     })
@@ -2622,7 +2652,7 @@ impl TanovaApp {
                     |ui| {
                         let label = if is_save_as {
                             "Save"
-                        } else if is_exr_read || is_exr_write {
+                        } else if is_cube || is_exr_read || is_exr_write {
                             "Select"
                         } else {
                             "Open"
@@ -2650,6 +2680,12 @@ impl TanovaApp {
                                     path,
                                     detect_sequence: *detect_sequence,
                                 },
+                                FileModalState::BrowseCubeLut { node_id, .. } => {
+                                    ModalOutcome::ConfirmCubeLut {
+                                        node_id: *node_id,
+                                        path,
+                                    }
+                                }
                                 FileModalState::BrowseWriteExr { node_id, .. } => {
                                     ModalOutcome::ConfirmWriteExr {
                                         node_id: *node_id,
@@ -2698,6 +2734,32 @@ impl TanovaApp {
             } => {
                 self.handle_confirm_read_exr(node_id, path, detect_sequence);
             }
+            ModalOutcome::ConfirmCubeLut { node_id, path } => {
+                if !path.is_file() || !is_cube_lut_file(&path) {
+                    self.last_script_error = Some("Select an existing .cube file.".into());
+                    self.file_modal = Some(modal);
+                } else if let Some(node) = self
+                    .graph
+                    .node(node_id)
+                    .filter(|node| node.kind == "CubeLUT")
+                {
+                    let previous = node
+                        .knobs
+                        .get("file")
+                        .cloned()
+                        .unwrap_or_else(|| KnobValue::Text(String::new()));
+                    let value = KnobValue::Text(self.format_exr_knob_path(&path));
+                    if previous != value {
+                        self.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                            node: node_id,
+                            knob: "file".into(),
+                            value,
+                            previous,
+                        })]);
+                    }
+                    self.last_script_error = None;
+                }
+            }
             ModalOutcome::ConfirmWriteExr { node_id, path } => {
                 self.handle_confirm_write_exr(node_id, path);
             }
@@ -2715,6 +2777,7 @@ impl TanovaApp {
         outcome: &mut ModalOutcome,
         is_save_as: bool,
         is_exr: bool,
+        is_cube: bool,
         new_folder_name: Option<&mut String>,
     ) -> bool {
         use tanova_ui::modal_style::*;
@@ -2836,7 +2899,11 @@ impl TanovaApp {
                                     self.navigate_file_browser(directory, target);
                                 }
                             }
-                            if !is_save_as && !is_exr && !self.recent_projects.is_empty() {
+                            if !is_save_as
+                                && !is_exr
+                                && !is_cube
+                                && !self.recent_projects.is_empty()
+                            {
                                 Self::paint_browser_columns(
                                     ui, &style, "Recent", "", "", 22.0, true,
                                 );
@@ -2887,9 +2954,12 @@ impl TanovaApp {
                                     let folder = path.is_dir();
                                     let script = is_supported_script_file(&path);
                                     let exr = is_supported_exr_file(&path);
+                                    let cube = is_cube_lut_file(&path);
                                     if !folder
                                         && !(if self.file_browser_show_all {
                                             path.is_file()
+                                        } else if is_cube {
+                                            cube
                                         } else if is_exr {
                                             exr
                                         } else {
@@ -2900,6 +2970,8 @@ impl TanovaApp {
                                     }
                                     let kind = if folder {
                                         "Folder"
+                                    } else if cube {
+                                        "Cube LUT"
                                     } else if exr {
                                         "OpenEXR"
                                     } else if script {
@@ -2959,7 +3031,8 @@ impl TanovaApp {
                                         }
                                         *file_input = name.to_owned();
                                         self.last_script_error = None;
-                                        if !is_exr
+                                        if !is_cube
+                                            && !is_exr
                                             && !is_save_as
                                             && script
                                             && response.double_clicked()
@@ -3064,7 +3137,7 @@ impl TanovaApp {
             .inner;
         file_input.retain(|ch| ch != '\n' && ch != '\r');
         ui.horizontal(|ui| {
-            if is_exr {
+            if is_exr || is_cube {
                 ui.add_enabled(
                     self.script_path.is_some(),
                     egui::Checkbox::new(
@@ -3770,6 +3843,11 @@ pub fn is_supported_script_file(path: &std::path::Path) -> bool {
         path.extension().and_then(|e| e.to_str()),
         Some(ext) if ext.eq_ignore_ascii_case("tnv") || ext.eq_ignore_ascii_case("nk")
     )
+}
+
+fn is_cube_lut_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cube"))
 }
 
 /// Returns `true` when `path` has a `.exr` extension (case-insensitive).
@@ -10615,6 +10693,105 @@ mod tests {
         assert!(
             matches!(input.events.as_slice(), [egui::Event::Paste(text)] if text == "fresh_text")
         );
+    }
+
+    #[test]
+    fn browse_cube_lut_modal_filters_validates_and_updates_cube_lut_file_knob() {
+        tanova_nodes::ensure_linked();
+        let (_guard, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let root = std::env::temp_dir().join(format!("tanova-cube-browser-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("fixture");
+        let script = root.join("grade.tnv");
+        std::fs::write(&script, "CubeLUT {\n file \"\"\n}\n").expect("script");
+        std::fs::write(root.join("look.CUBE"), "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").expect("LUT");
+        std::fs::write(root.join("bad.txt"), "not a LUT").expect("other file");
+        app.execute_open_path(script).expect("open project");
+        let lut = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "CubeLUT")
+            .expect("LUT node")
+            .id;
+        let ctx = egui::Context::default();
+        app.open_exr_browse_modal(tanova_ui::FileBrowseRequest {
+            node_id: lut,
+            node_kind: "CubeLUT".into(),
+            current_path: root.join("look.CUBE").to_string_lossy().into_owned(),
+        });
+        file_browser_control_position(&ctx, &mut app, "look.CUBE");
+        app.file_browser_show_all = true;
+        file_browser_control_position(&ctx, &mut app, "bad.txt");
+        for name in ["bad.txt", "look.CUBE"] {
+            let Some(FileModalState::BrowseCubeLut { file_input, .. }) = &mut app.file_modal else {
+                panic!("LUT modal")
+            };
+            *file_input = name.into();
+            let pos = file_browser_control_position(&ctx, &mut app, "Select");
+            file_browser_pass(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)])
+                .drop_without_applying_deltas();
+            for pressed in [true, false] {
+                file_browser_pass(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                )
+                .drop_without_applying_deltas();
+            }
+            if name == "bad.txt" {
+                assert_eq!(
+                    app.last_script_error.as_deref(),
+                    Some("Select an existing .cube file.")
+                );
+            }
+        }
+        assert!(app.file_modal.is_none());
+        assert_eq!(
+            app.graph.node(lut).and_then(|node| node.knobs.get("file")),
+            Some(&KnobValue::Text("look.CUBE".into()))
+        );
+        run_app_frame(
+            &ctx,
+            &mut app,
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0)),
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl(),
+            }],
+        );
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(lut).and_then(|node| node.knobs.get("file"))
+                == Some(&KnobValue::Text(String::new()))
+        });
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn colorspace_cartridge_tcl_round_trips_through_parser() {
+        use tanova_kernel::NodeTrait;
+        tanova_nodes::ensure_linked();
+        let mut knobs = tanova_nodes::colorspace::default_knobs();
+        knobs.insert("out_space", KnobValue::Text("LogC3".into()));
+        knobs.insert("mix", KnobValue::Float(0.5));
+        let script = tanova_nodes::ColorspaceNode::from_knobs(knobs.clone()).serialize_to_tcl();
+        let mut dag = Dag::new();
+        load_nk_into_dag(&script, &mut dag).expect("parse Colorspace");
+        let node = dag
+            .nodes()
+            .find(|node| node.kind == "Colorspace")
+            .expect("Colorspace");
+        for (name, value) in knobs.iter() {
+            assert_eq!(node.knobs.get(name), Some(value));
+        }
     }
 
     fn file_browser_pass(

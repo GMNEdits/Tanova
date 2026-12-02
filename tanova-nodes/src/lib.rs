@@ -9,9 +9,11 @@ pub mod checkerboard;
 pub mod chroma_key;
 pub mod clamp;
 pub mod color_correct;
+pub mod colorspace;
 pub mod constant;
 pub mod corner_pin;
 pub mod crop;
+pub mod cube_lut;
 pub mod defocus;
 pub mod dot;
 pub mod dummy;
@@ -77,3 +79,6 @@ pub use write::{
 /// Binaries and integration tests call this before using the registry so the
 /// linker cannot dead-strip the cartridge submissions.
 pub fn ensure_linked() {}
+
+pub use colorspace::ColorspaceNode;
+pub use cube_lut::CubeLutNode;

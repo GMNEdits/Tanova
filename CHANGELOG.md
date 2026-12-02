@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Milestone 35 — Pure-Rust Color Pipeline, `.cube` 1D/3D LUTs & `Read`/`Write` Colorspace Tags.**
+
+### Added
+
+- **Pure-Rust Color Pipeline & Adobe `.cube` 1D/3D LUT Engine (`tanova-render/src/color.rs`, `tanova-render/src/lib.rs`):**
+  - `ColorSpace` (`Linear`, `sRGB`, `Rec.709`, `Cineon`, `LogC3`, `ACEScg`) with sign-preserving extended transfer functions, Kodak Cineon / ARRI LogC3 log curves, and Bradford-adapted ACEScg AP1 ↔ Linear sRGB 3×3 matrices.
+  - Pure-Rust Adobe Cube 1.0 `.cube` parser (`CubeLut::parse`, `CubeLut::from_file`) supporting BOM/CRLF/comments, `TITLE`, custom `DOMAIN_MIN`/`DOMAIN_MAX`, 1D linear interpolation, and 3D red-fastest trilinear interpolation with strict validation.
+  - Tile-based `colorspace_raster` and `cube_lut_raster` operators preserving alpha and non-RGBA AOV channels, supporting `mix` + optional mask blending, zero-permit uniform tile fast paths, and `TileBuffer::from_vec_or_uniform` collapse.
+
+- **`Colorspace` & `CubeLUT` Node Cartridges (`tanova-nodes/src/{colorspace.rs,cube_lut.rs,lib.rs}`):**
+  - Registered `Colorspace` (`in_space`, `out_space`, `mix`, optional mask) and `CubeLUT` (`file`, `mix`, optional mask, bounded process-local `(path, mtime, len)` parsed LUT cache, clean passthrough when `file` is empty) with lossless `.tnv`/`.nk` TCL serialization.
+  - Exposed both nodes under the `Color` category in `+ Add Node` and `Tab` search (`tanova-ui/src/{canvas.rs,theme.rs}`).
+
+- **Optional `colorspace` Tags on `Read` & `Write` (`tanova-nodes/src/{read.rs,write.rs}`):**
+  - Added `colorspace` knob (defaulting to `Linear` with zero overhead and byte-identical legacy TCL serialization when `Linear`).
+  - `Read` linearizes tagged EXR frames after `DiskCache` fetch and before proxy downsampling so switching colorspace updates immediately without stale cache.
+  - `Write` remains a zero-copy passthrough in the interactive Viewer and encodes linear frames to the selected `colorspace` on disk export.
+
+- **Properties Colorspace Dropdowns & `.cube` File Browser (`tanova-ui/src/properties.rs`, `tanova-app/src/main.rs`):**
+  - Rendered `ColorSpace::ALL` dropdowns for `Colorspace`, `Read`, and `Write` in Properties with full per-knob and universal `Reset` support.
+  - Added `FileModalState::BrowseCubeLut` (`Select Cube LUT (.cube)`) with case-insensitive `.cube` filtering and validation, project-relative path formatting, and undoable `SetKnob` updates.
+
+### Known issues and limitations
+
+- Optional external OpenColorIO (`.ocio`) config loading is not yet implemented (tracked separately in `V1_BUCKET.md`).
+- `tanova-cli --out-exr` writes the evaluated target raster directly and does not apply a `Write` node's `colorspace` tag; use `Write` export or a `Colorspace` node for encoded CLI output.
+- Updating an external `.cube` file on disk is detected automatically on the next node evaluation; an already-cached Viewer frame may require a refresh or `Purge` to re-evaluate.
+- Running `cargo test --workspace` with default parallel threads can still occasionally hit a `tanova-render` test-process segfault on Linux; `RUST_TEST_THREADS=1 cargo test --workspace` passes all 505 tests deterministically.
+
 **Milestone 34 — Curve Editor Depth & Properties Workflow Polish.**
 
 ### Added

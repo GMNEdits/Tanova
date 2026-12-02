@@ -160,9 +160,9 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \### Bucket C — Lightweight Color Management \& Optional OCIO
 
-\- \[ \] \*\*Built-In Pure-Rust Color Pipeline:\*\* Fast built-in transforms (Linear, sRGB, Rec.709, common camera Log curves) + explicit color-space tags on \`Read\`, \`Viewer\`, and \`Write\`.
+\- \[x\] \*\*Built-In Pure-Rust Color Pipeline:\*\* Fast built-in transforms (Linear, sRGB, Rec.709, common camera Log curves) + explicit color-space tags on \`Read\`, \`Viewer\`, and \`Write\`.
 
-\- \[ \] \*\*Pure-Rust \`LUT\` Node (\`.cube\`):\*\* Full 1D (\`LUT\_1D\_SIZE\`) and 3D (\`LUT\_3D\_SIZE\`, e.g., 33³ / 65³) \`.cube\` parser \& tetrahedral/trilinear interpolator supporting \`DOMAIN\_MIN\`, \`DOMAIN\_MAX\`, and \`TITLE\`.
+\- \[x\] \*\*Pure-Rust \`LUT\` Node (\`.cube\`):\*\* Full 1D (\`LUT\_1D\_SIZE\`) and 3D (\`LUT\_3D\_SIZE\`, e.g., 33³ / 65³) \`.cube\` parser \& tetrahedral/trilinear interpolator supporting \`DOMAIN\_MIN\`, \`DOMAIN\_MAX\`, and \`TITLE\`.
 
 \- \[ \] \*\*Optional External OpenColorIO (\`.ocio\`):\*\* Opt-in external \`.ocio\` config loading (\`OCIOColorSpace\` / \`OCIODisplay\`) without bundling multi-GB studio LUTs or forcing heavy C++ builds on every contributor.
 

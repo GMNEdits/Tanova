@@ -716,16 +716,29 @@ impl PropertiesPanel {
                                 KnobValue::Text(text) => {
                                     let mut edited = text.clone();
                                     let presets = choice_options(&node.kind, name);
-                                    if let Some(presets) = presets {
+                                    let color_space = matches!(
+                                        (node.kind.as_str(), name),
+                                        ("Colorspace", "in_space" | "out_space")
+                                            | ("Read" | "Write", "colorspace")
+                                    );
+                                    if color_space || presets.is_some() {
                                         let combo = ComboBox::from_id_salt((node_id.0, name))
                                             .selected_text(edited.clone())
                                             .show_ui(ui, |ui| {
-                                                for preset in presets {
+                                                let choices = if color_space {
+                                                    tanova_render::ColorSpace::ALL
+                                                        .iter()
+                                                        .map(|space| space.as_str())
+                                                        .collect::<Vec<_>>()
+                                                } else {
+                                                    presets.unwrap_or_default().to_vec()
+                                                };
+                                                for preset in choices {
                                                     if ui
                                                         .selectable_value(
                                                             &mut edited,
-                                                            (*preset).to_string(),
-                                                            *preset,
+                                                            preset.to_string(),
+                                                            preset,
                                                         )
                                                         .changed()
                                                     {
@@ -742,7 +755,10 @@ impl PropertiesPanel {
                                         changed = edit.changed();
                                         // Browse... button for the `file` knob on Read/Write nodes.
                                         if name == "file"
-                                            && (node.kind == "Read" || node.kind == "Write")
+                                            && matches!(
+                                                node.kind.as_str(),
+                                                "Read" | "Write" | "CubeLUT"
+                                            )
                                             && ui.button("Browse...").clicked()
                                         {
                                             self.pending_file_browse = Some(FileBrowseRequest {

@@ -33,7 +33,8 @@ pub const MISSING_BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// Default knob values for a fresh [`ReadNode`].
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(4);
+    let mut knobs = KnobTable::with_capacity(5);
+    knobs.insert("colorspace", KnobValue::Text("Linear".into()));
     knobs.insert("file", KnobValue::Text(DEFAULT_FILE.to_string()));
     knobs.insert("first", KnobValue::Int(DEFAULT_FIRST));
     knobs.insert("last", KnobValue::Int(DEFAULT_LAST));
@@ -96,7 +97,22 @@ impl NodeTrait for ReadNode {
         let path = resolve_frame_path(&pattern.to_string_lossy(), time, first, last, &missing);
         let governor = ctx.governor().cloned();
         let scale = ctx.proxy_scale();
+        let space = crate::colorspace::parse_space(knobs, "colorspace")?;
         let read_frame = |raster: &Raster2D| {
+            let decoded;
+            let raster = if space == tanova_render::ColorSpace::Linear {
+                raster
+            } else {
+                decoded = tanova_render::colorspace_raster(
+                    raster,
+                    None,
+                    space,
+                    tanova_render::ColorSpace::Linear,
+                    1.0,
+                    ctx.governor(),
+                )?;
+                &decoded
+            };
             Ok(packet_from_raster(downsample_raster(
                 raster,
                 scale,
@@ -145,11 +161,12 @@ impl NodeTrait for ReadNode {
 
     fn serialize_to_tcl(&self) -> String {
         format!(
-            "Read {{\n file \"{}\"\n first {}\n last {}\n missing_frames \"{}\"\n}}",
+            "Read {{\n file \"{}\"\n first {}\n last {}\n missing_frames \"{}\"{}\n}}",
             text_knob(&self.knobs, "file", DEFAULT_FILE),
             int_knob(&self.knobs, "first", DEFAULT_FIRST),
             int_knob(&self.knobs, "last", DEFAULT_LAST),
-            text_knob(&self.knobs, "missing_frames", DEFAULT_MISSING_FRAMES)
+            text_knob(&self.knobs, "missing_frames", DEFAULT_MISSING_FRAMES),
+            crate::colorspace::serialize_media_space(&self.knobs),
         )
     }
 }

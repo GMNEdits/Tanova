@@ -44,15 +44,17 @@ fn single_tile_raster(color: [f32; 4]) -> Raster2D {
 fn registry_links_every_core_cartridge() {
     ensure_linked();
     let kinds = registered_cartridge_kinds();
-    assert_eq!(kinds.len(), 31);
+    assert_eq!(kinds.len(), 33);
     for expected in [
         "BackdropNode",
         "Blur",
         "CheckerBoard2",
         "ChromaKey",
         "Clamp",
+        "Colorspace",
         "CornerPin2D",
         "Crop",
+        "CubeLUT",
         "Constant",
         "Defocus",
         "Dot",

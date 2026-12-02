@@ -28,7 +28,8 @@ pub const DEFAULT_LAST: i64 = 1;
 
 /// Default knob values for a fresh [`WriteNode`].
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(4);
+    let mut knobs = KnobTable::with_capacity(5);
+    knobs.insert("colorspace", KnobValue::Text("Linear".into()));
     knobs.insert("file", KnobValue::Text(DEFAULT_FILE.to_string()));
     knobs.insert("channels", KnobValue::Text(DEFAULT_CHANNELS.to_string()));
     knobs.insert("first", KnobValue::Int(DEFAULT_FIRST));
@@ -78,11 +79,12 @@ impl NodeTrait for WriteNode {
 
     fn serialize_to_tcl(&self) -> String {
         format!(
-            "Write {{\n file \"{}\"\n channels \"{}\"\n first {}\n last {}\n}}",
+            "Write {{\n file \"{}\"\n channels \"{}\"\n first {}\n last {}{}\n}}",
             text_knob(&self.knobs, "file", DEFAULT_FILE),
             text_knob(&self.knobs, "channels", DEFAULT_CHANNELS),
             int_knob(&self.knobs, "first", DEFAULT_FIRST),
             int_knob(&self.knobs, "last", DEFAULT_LAST),
+            crate::colorspace::serialize_media_space(&self.knobs),
         )
     }
 }
@@ -130,6 +132,21 @@ fn export_packet_to_path(
         ));
     }
     let channels = text_knob(knobs, "channels", DEFAULT_CHANNELS);
+    let space = crate::colorspace::parse_space(knobs, "colorspace")?;
+    let encoded;
+    let raster = if space == tanova_render::ColorSpace::Linear {
+        raster
+    } else {
+        encoded = tanova_render::colorspace_raster(
+            raster,
+            None,
+            tanova_render::ColorSpace::Linear,
+            space,
+            1.0,
+            None,
+        )?;
+        &encoded
+    };
     write_exr_to_path(&resolved_path, raster, &channels)?;
     Ok(resolved_path)
 }
@@ -216,6 +233,63 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_and_read_colorspace_tags_round_trip_encoded_exr_back_to_linear() {
+        use tanova_render::{Channel, ColorSpace, Format};
+        let root = std::env::temp_dir().join(format!("tanova-logc-test-{}", std::process::id()));
+        let mut ctx = EvalContext::new();
+        ctx.insert(tanova_kernel::ProjectDir(root.clone()));
+        let values = [0.18, 0.33, 0.75, 1.0];
+        let mut raster = Raster2D::for_format(Format::new("test", 2, 2, 1.0));
+        for (channel, value) in [
+            Channel::RgbaRed,
+            Channel::RgbaGreen,
+            Channel::RgbaBlue,
+            Channel::RgbaAlpha,
+        ]
+        .into_iter()
+        .zip(values)
+        {
+            raster.set_pixel(channel, 0, 0, value, None).expect("pixel");
+        }
+        let mut packet = Packet::new();
+        packet.insert(raster);
+        let mut write = default_knobs();
+        write.insert("file", KnobValue::Text("test.exr".into()));
+        write.insert("colorspace", KnobValue::Text("LogC3".into()));
+        assert!(
+            WriteNode::from_knobs(write.clone())
+                .serialize_to_tcl()
+                .contains("colorspace \"LogC3\"")
+        );
+        let path =
+            export_packet_with_write_knobs_in_context(&packet, &write, &ctx, 1.0).expect("export");
+        let raw = tanova_io::load_exr(&path.to_string_lossy(), None)
+            .expect("load raw EXR")
+            .sample_rgba(0, 0);
+        assert!((raw[0] - 0.18).abs() > 0.01);
+        let expected = ColorSpace::LogC3.from_linear([0.18, 0.33, 0.75]);
+        for (actual, expected) in raw.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+        let mut read = crate::read::default_knobs();
+        read.insert("file", KnobValue::Text("test.0001.exr".into()));
+        read.insert("colorspace", KnobValue::Text("LogC3".into()));
+        let read = crate::ReadNode::from_knobs(read);
+        assert!(read.serialize_to_tcl().contains("colorspace \"LogC3\""));
+        let decoded = read.evaluate(&ctx, &[]).expect("decode EXR");
+        for (actual, expected) in decoded
+            .get::<Raster2D>()
+            .expect("raster")
+            .sample_rgba(0, 0)
+            .into_iter()
+            .zip(values)
+        {
+            assert!((actual - expected).abs() < 1e-4);
+        }
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
 
     #[test]
     fn resolved_output_path_matches_export_for_patterns_and_rounding() {
