@@ -9652,9 +9652,16 @@ mod tests {
         let t1 = t0 + Duration::from_secs(3) + Duration::from_millis(100);
         let snapshot = recovery_dir.join("autosave.tnv");
         app.maybe_trigger_autosave(&ctx, t1);
-        app.pump();
-        std::thread::sleep(Duration::from_millis(50));
-        app.pump();
+
+        // `maybe_trigger_autosave` only queues `KernelMessage::WriteAutoSave`;
+        // the kernel thread performs the actual disk write asynchronously.
+        // Poll with a generous CI-safe deadline instead of assuming a fixed
+        // sleep is enough on a contended runner (e.g. llvmpipe software Vulkan).
+        let snapshot_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < snapshot_deadline && !snapshot.exists() {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         assert!(
             snapshot.exists(),

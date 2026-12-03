@@ -20,6 +20,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+        env:
+          RUST_TEST_THREADS: "1"
       - run: cargo run -p tanova-cli -- --check-headless
       - run: cargo run -p tanova-app -- --check-headless
 
