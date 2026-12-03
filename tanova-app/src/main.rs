@@ -1419,14 +1419,20 @@ impl TanovaApp {
         }
     }
 
+    /// Formats the "Recent project not found" error for `path`, preserving the
+    /// path's literal separators (single backslashes on Windows) instead of
+    /// doubling them. Non-ASCII/control characters are sanitized at render
+    /// time by [`truncate_error_ascii`]/[`printable_ascii`], so the stored
+    /// message keeps the path verbatim.
+    fn format_recent_not_found(path: &Path) -> String {
+        format!("Recent project not found: {}", path.to_string_lossy())
+    }
+
     pub fn request_open_recent(&mut self, path: PathBuf) {
         if !path.is_file() {
             self.recent_projects.remove(&path);
             self.persist_recent_projects();
-            self.last_script_error = Some(format!(
-                "Recent project not found: {}",
-                path.to_string_lossy().escape_default()
-            ));
+            self.last_script_error = Some(Self::format_recent_not_found(&path));
         } else if self.is_dirty {
             self.pending_unsaved = Some(PendingUnsavedAction::OpenRecent(path));
         } else {
@@ -10749,6 +10755,19 @@ mod tests {
             &[saved]
         );
         std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
+    #[test]
+    fn recent_not_found_message_preserves_single_backslashes() {
+        // A Windows drive-root path must keep single backslashes; the formatter
+        // must not double them (no escape_default on the path). Runs unconditionally
+        // on Linux and Windows: on Linux the backslashes are ordinary filename
+        // bytes and pass through unchanged; on Windows they are the drive root.
+        let path = Path::new(r"C:\Users\name\opened.tnv");
+        assert_eq!(
+            TanovaApp::format_recent_not_found(path),
+            r"Recent project not found: C:\Users\name\opened.tnv"
+        );
     }
 
     #[test]
