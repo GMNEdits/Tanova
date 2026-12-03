@@ -130,7 +130,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*Smart Duplicate / Paste Placement:\*\* Place duplicated or pasted nodes near the cursor (or with a configurable offset) instead of the hardcoded \`(40, 40)\` cascade offset.
 
-\- \[ \] \*\*Upstream (Mid-Graph) Node Cache Tuning:\*\* Strengthen existing Blake3 \`OpHash\` mid-graph caching (currently entry-count bounded at \`64\`) with byte-aware eviction and verify unchanged upstream nodes (\`Roto\`, \`Defocus\`, \`Read\`) are reused reliably when tweaking downstream nodes (and without nuking reusable static upstream nodes needlessly during \`Write\`).
+\- \[x\] \*\*Upstream (Mid-Graph) Node Cache Tuning:\*\* Strengthen existing Blake3 \`OpHash\` mid-graph caching (currently entry-count bounded at \`64\`) with byte-aware eviction and verify unchanged upstream nodes (\`Roto\`, \`Defocus\`, \`Read\`) are reused reliably when tweaking downstream nodes (and without nuking reusable static upstream nodes needlessly during \`Write\`).
 
 \- \[x\] \*\*Bounded Viewer Playback RAM Cache:\*\* Cache rendered timeline frames under \`MemoryGovernor\` with a green cached-frame bar on the timeline for smooth real-time playback.
 
@@ -182,7 +182,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[ \] \*\*Undo/Redo \& Nuke Keyboard Shortcuts Audit:\*\* Confirm every user action (\`Roto\` points, gizmos, curve keys, knobs, node/wire changes) supports predictable \`Ctrl+Z\` / \`Ctrl+Shift+Z\`, and verify 92–93% Nuke shortcut consistency.
 
-\- \[ \] \*\*CLI / Headless Render Parity \& Packaging:\*\* Verify batch CLI rendering matches GUI output identically, set up GitHub Actions CI + \`deny.toml\`, and package lean, clean release binaries.
+\- \[ \] \*\*CLI / Headless Render Parity \& Packaging:\*\* Verify batch CLI rendering matches GUI output identically, set up GitHub Actions CI + \`deny.toml\`, and package lean, clean release binaries. (release binaries, Linux .tar.gz/.AppImage, Windows .exe/.zip & release.yml shipped in v0.7.5; deny.toml pending)
 
 \---
 

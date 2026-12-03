@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Tanova
+Comment=Node-Based Visual Effects Compositor
+Exec=tanova-app %F
+Icon=tanova
+Categories=Graphics;AudioVideo;Video;
+MimeType=application/x-tanova-script;
+Terminal=false
+StartupWMClass=tanova-app

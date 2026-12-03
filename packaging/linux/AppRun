@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+APPDIR=${APPDIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
+if [ "${1:-}" = --cli ]; then
+    shift
+    exec "$APPDIR/usr/bin/tanova-cli" "$@"
+fi
+if [ "${TANOVA_RUN_CLI:-}" = 1 ]; then
+    exec "$APPDIR/usr/bin/tanova-cli" "$@"
+fi
+exec "$APPDIR/usr/bin/tanova-app" "$@"

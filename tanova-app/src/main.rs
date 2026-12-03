@@ -280,16 +280,58 @@ pub async fn init_gpu() -> Result<GpuContext, AppError> {
     })
 }
 
-fn main() -> Result<(), AppError> {
-    tanova_nodes::ensure_linked();
+fn version_output(arg: &std::ffi::OsStr) -> Option<&'static str> {
+    matches!(arg.to_str(), Some("--version" | "-V")).then_some(concat!(
+        env!("CARGO_PKG_NAME"),
+        " ",
+        env!("CARGO_PKG_VERSION")
+    ))
+}
 
-    if std::env::args()
-        .skip(1)
-        .any(|arg| arg == "--check-headless")
-    {
+fn main() -> Result<(), AppError> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(version) = args.iter().find_map(|arg| version_output(arg)) {
+        println!("{version}");
+        return Ok(());
+    }
+
+    tanova_nodes::ensure_linked();
+    if args.iter().any(|arg| arg == "--check-headless") {
         run_headless_check()
     } else {
-        run_desktop()
+        run_desktop(
+            args.into_iter()
+                .find(|arg| !arg.to_string_lossy().starts_with('-'))
+                .map(PathBuf::from),
+        )
+    }
+}
+
+fn app_window_icon() -> egui::IconData {
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for y in 0_i32..64 {
+        for x in 0_i32..64 {
+            let dx = x - x.clamp(14, 49);
+            let dy = y - y.clamp(14, 49);
+            let on_node = [(17, 21), (46, 21), (32, 46)]
+                .iter()
+                .any(|&(nx, ny)| (x - nx).abs() <= 4 && (y - ny).abs() <= 4);
+            let on_wire = ((17..=46).contains(&x) && (19..=23).contains(&y))
+                || ((30..=34).contains(&x) && (21..=46).contains(&y));
+            let pixel = if dx * dx + dy * dy > 121 {
+                [0, 0, 0, 0]
+            } else if on_node || on_wire {
+                [244, 157, 68, 255]
+            } else {
+                [32, 40, 52, 255]
+            };
+            rgba.extend(pixel);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: 64,
+        height: 64,
     }
 }
 
@@ -297,6 +339,7 @@ fn desktop_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Tanova")
+            .with_icon(app_window_icon())
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([720.0, 480.0])
             .with_active(true),
@@ -309,11 +352,11 @@ fn desktop_options() -> eframe::NativeOptions {
 }
 
 /// Opens the interactive eframe window.
-fn run_desktop() -> Result<(), AppError> {
+fn run_desktop(project: Option<PathBuf>) -> Result<(), AppError> {
     eframe::run_native(
         "Tanova",
         desktop_options(),
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let gpu = gpu_from_render_state(cc)?;
             let kernel = KernelHandle::spawn_with_governor(MemoryGovernor::new(
                 recommended_gui_memory_cap_bytes(),
@@ -325,7 +368,13 @@ fn run_desktop() -> Result<(), AppError> {
             if let Some(path) = &app.recent_projects_path {
                 app.recent_projects = tanova_io::RecentProjects::load_from_file(path);
             }
-            app.check_for_recovery_snapshot();
+            if let Some(path) = project {
+                if let Err(error) = app.execute_open_path(path) {
+                    app.last_script_error = Some(error);
+                }
+            } else {
+                app.check_for_recovery_snapshot();
+            }
             Ok(Box::new(app))
         }),
     )
@@ -3860,6 +3909,27 @@ pub fn is_supported_exr_file(path: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn version_flags_report_package_version() {
+        let expected = concat!("tanova-app ", env!("CARGO_PKG_VERSION"));
+        for flag in ["--version", "-V"] {
+            assert_eq!(
+                super::version_output(std::ffi::OsStr::new(flag)),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn window_icon_has_rgba_pixels_and_transparent_corners() {
+        let icon = super::app_window_icon();
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert_eq!(icon.rgba[3], 0);
+        assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
+    }
+
     use super::*;
     use egui::{Modifiers, PointerButton, Pos2, Rect, Vec2};
     use tanova_render::{Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape};

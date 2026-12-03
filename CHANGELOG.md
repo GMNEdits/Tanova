@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-03
+
+**Milestone 36 — Byte-Aware Mid-Graph Cache & `v0.7.5` Cross-Platform Packaging.**
+
+### Added
+
+- **Byte-Aware GreedyDual-Size Mid-Graph `OpHash` Cache (`tanova-kernel`, `tanova-render`, `tanova-nodes`):**
+  - Added `TileBuffer::dense_bytes()` and pointer-deduplicated `Raster2D::estimated_bytes()` (counting shared `Arc<TileBuffer>` instances once and uniform tiles as 0 bytes).
+  - Added `Packet::estimated_bytes()`, `set_estimated_bytes()`, `with_estimated_bytes()`, and stamped raster estimates across all 26 raster-producing node cartridges via `util::raster_packet` / `util::stamp_raster_bytes`.
+  - Upgraded `Dag` mid-graph `OpHash` caching to byte-aware GreedyDual-Size priority (`cost_us / size_kib`) with a `512 MiB` default byte cap (`DEFAULT_MAX_CACHE_BYTES`), oversized-packet bypass (prevents a single giant frame from flushing hot upstream entries), immediate shrink eviction on `set_max_cache_bytes`, and a `CacheMut` drop guard that keeps `cached_bytes` synchronized.
+
+- **`v0.7.5` Release Packaging, App Identity & GitHub Actions Release Pipeline (`Cargo.toml`, `tanova-app`, `tanova-cli`, `assets/`, `packaging/`, `scripts/`, `.github/workflows/release.yml`):**
+  - Bumped workspace version to `0.7.5` and added `--version` / `-V` support to both `tanova-app` and `tanova-cli`.
+  - Added a pure-Rust `64x64` RGBA desktop window icon and `.tnv` startup file-argument loading to `tanova-app`, plus scalable/bitmap app icons (`tanova.svg`, `tanova-256.png`, `tanova.ico`).
+  - Added Linux packaging (`scripts/package-linux.sh`, `AppRun`, `.desktop`, `tanova-mime.xml`, `install.sh`, `uninstall.sh`) producing portable `.tar.gz` and `.AppImage` bundles with `SHA256SUMS`.
+  - Added Windows packaging (`scripts/package-windows.ps1`, `packaging/windows/tanova.iss`) producing an Inno Setup `.exe` installer (Start Menu/Desktop shortcuts, `.tnv` file association, uninstaller) and portable `.zip`.
+  - Added `.github/workflows/release.yml` to build and verify Linux (`.AppImage`, `.tar.gz`) and Windows (`-setup.exe`, `.zip`) artifacts with combined `SHA256SUMS.txt` on `v*` tags and manual `workflow_dispatch` dry-runs.
+
+### Known issues and limitations
+
+- Windows `.exe`/`.zip`, Linux `.AppImage`, and `.github/workflows/release.yml` are verified in GitHub Actions rather than locally on this Linux host (no local `appimagetool` or Inno Setup); local Linux `.tar.gz` install/uninstall and checksum verification passed.
+- Running `cargo test --workspace` with default parallel threads can still occasionally hit a `tanova-render` test-process segfault on Linux; `RUST_TEST_THREADS=1 cargo test --workspace` passes all 511 tests deterministically.
+
 **Milestone 35 — Pure-Rust Color Pipeline, `.cube` 1D/3D LUTs & `Read`/`Write` Colorspace Tags.**
 
 ### Added

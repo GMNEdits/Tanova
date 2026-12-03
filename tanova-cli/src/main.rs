@@ -69,7 +69,23 @@ Viewer {
 }
 "#;
 
+fn version_output(arg: &std::ffi::OsStr) -> Option<&'static str> {
+    matches!(arg.to_str(), Some("--version" | "-V")).then_some(concat!(
+        env!("CARGO_PKG_NAME"),
+        " ",
+        env!("CARGO_PKG_VERSION")
+    ))
+}
+
 fn main() {
+    if let Some(version) = std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(version_output)
+    {
+        println!("{version}");
+        return;
+    }
     tanova_nodes::ensure_linked();
     if let Err(error) = run() {
         eprintln!("tanova-cli: {error}");
@@ -181,7 +197,8 @@ fn print_usage() {
          \n\
          Usage:\n\
            tanova-cli --script <path.nk> [--frame <f64>] [--node <name|id>] [--out-ppm <path>] [--out-exr <path>]\n\
-           tanova-cli --check-headless\n",
+           tanova-cli --check-headless\n\
+           tanova-cli --version | -V\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -670,6 +687,18 @@ fn print_bench_row((name, (us, bytes)): BenchRow) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn version_flags_report_package_version() {
+        let expected = concat!("tanova-cli ", env!("CARGO_PKG_VERSION"));
+        for flag in ["--version", "-V"] {
+            assert_eq!(
+                super::version_output(std::ffi::OsStr::new(flag)),
+                Some(expected)
+            );
+        }
+    }
+
     use super::*;
     use tanova_kernel::{KnobTable, NodeTrait};
 
