@@ -147,11 +147,12 @@ impl Drop for MemoryPermit {
 /// laptop never swaps; defaults to `2.0 GiB` elsewhere.
 pub fn recommended_gui_memory_cap_bytes() -> usize {
     const DEFAULT_CAP: usize = 2 * 1024 * 1024 * 1024; // 2.0 GiB
-    const SMALL_RAM_CAP: usize = 1024 * 1024 * 1024; // 1.0 GiB
-    const SMALL_RAM_THRESHOLD_KB: u64 = 8 * 1024 * 1024 + 512 * 1024; // 8.5 GiB in kB
 
     #[cfg(target_os = "linux")]
     {
+        const SMALL_RAM_CAP: usize = 1024 * 1024 * 1024; // 1.0 GiB
+        const SMALL_RAM_THRESHOLD_KB: u64 = 8 * 1024 * 1024 + 512 * 1024; // 8.5 GiB in kB
+
         if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
             for line in contents.lines() {
                 if line.starts_with("MemTotal:") {

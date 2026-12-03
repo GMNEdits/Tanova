@@ -177,17 +177,22 @@ pub fn try_make_project_relative(
 
 /// Formats a path as a portable UTF-8 string with forward-slash separators
 /// for relative paths, preserving exact text for absolute paths.
+///
+/// Paths with a native root (Windows drive roots like `C:\...`, UNC shares
+/// like `\\server\share\...`, or rooted `\foo` paths) keep their exact native
+/// spelling. Rebuilding them from components would drop the separator after
+/// the drive prefix and silently turn `C:\Users` into `C:Users` on reload.
 pub fn format_portable_path(path: &Path) -> String {
+    let has_native_root = path
+        .components()
+        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir));
+    if has_native_root {
+        return path.to_string_lossy().into_owned();
+    }
+
     let mut parts: Vec<String> = Vec::new();
-    let mut is_absolute = false;
     for component in path.components() {
         match component {
-            Component::Prefix(os_str) => {
-                parts.push(os_str.as_os_str().to_string_lossy().into_owned());
-            }
-            Component::RootDir => {
-                is_absolute = true;
-            }
             Component::CurDir => {
                 parts.push(".".to_string());
             }
@@ -197,14 +202,11 @@ pub fn format_portable_path(path: &Path) -> String {
             Component::Normal(os_str) => {
                 parts.push(os_str.to_string_lossy().into_owned());
             }
+            // Prefix/RootDir are handled by the native-root branch above.
+            Component::Prefix(_) | Component::RootDir => {}
         }
     }
-    let mut result = String::new();
-    if is_absolute {
-        result.push('/');
-    }
-    result.push_str(&parts.join("/"));
-    result
+    parts.join("/")
 }
 
 #[cfg(test)]
@@ -391,5 +393,37 @@ mod tests {
     fn format_portable_path_absolute_preserved() {
         let s = format_portable_path(Path::new("/abs/dir/file.exr"));
         assert_eq!(s, "/abs/dir/file.exr");
+    }
+
+    #[test]
+    fn format_portable_path_preserves_windows_drive_and_unc_roots() {
+        // Runs on every platform: on Windows these are drive/UNC/rooted paths
+        // (the native-root branch); on Unix they are single relative
+        // components, which must also round-trip unchanged.
+        for raw in [
+            r"C:\Users\foo\project.tnv",
+            r"\\server\share\project.tnv",
+            r"C:/Users/foo/project.tnv",
+            r"\rooted\project.tnv",
+        ] {
+            assert_eq!(
+                format_portable_path(Path::new(raw)),
+                raw,
+                "path with a native root must be preserved verbatim: {raw}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let drive = Path::new(r"C:\Users\foo\project.tnv");
+            assert!(drive.is_absolute());
+            let saved = format_portable_path(drive);
+            assert!(!saved.starts_with('/'), "must not prepend a slash: {saved}");
+            assert_eq!(
+                normalize_lexical_path(Path::new(&saved)),
+                drive,
+                "drive-root separator must survive a save/load round trip"
+            );
+        }
     }
 }
