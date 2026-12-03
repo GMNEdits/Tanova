@@ -117,24 +117,18 @@ pub fn resolve_project_path(raw: &str, project_dir: Option<&Path>) -> PathBuf {
 ///
 /// Drive-letter prefixes are case-insensitive on Windows (`c:` and `C:` are the
 /// same drive); every other component comparison is case-sensitive and
-/// identical to `Component::PartialEq`.
+/// identical to `Component::PartialEq`. Compiles unconditionally so both Linux
+/// and Windows `rustc` type-check every arm (no `#[cfg]` blind spots).
 fn component_eq(a: &Component, b: &Component) -> bool {
     if a == b {
         return true;
     }
-    #[cfg(windows)]
-    {
-        match (a, b) {
-            (Component::Prefix(pa), Component::Prefix(pb)) => {
-                pa.to_string_lossy().to_lowercase() == pb.to_string_lossy().to_lowercase()
-            }
-            _ => false,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (a, b);
-        false
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => pa
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy()),
+        _ => false,
     }
 }
 
@@ -444,11 +438,14 @@ mod tests {
 
     #[test]
     fn try_make_project_relative_case_insensitive_drive() {
-        // Windows drive letters are case-insensitive; `c:` and `C:` are the same drive.
+        // Windows drive letters are case-insensitive; `c:` and `C:` are the same
+        // drive. Only the drive letter differs in case: directory components are
+        // compared case-sensitively by `component_eq`, so `show` must match
+        // `show` exactly.
         #[cfg(windows)]
         {
             let rel = try_make_project_relative(
-                Path::new(r"C:\Show\plates\shot.exr"),
+                Path::new(r"C:\show\plates\shot.exr"),
                 Path::new(r"c:\show"),
                 10,
             );
