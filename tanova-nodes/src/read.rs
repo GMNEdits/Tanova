@@ -406,7 +406,16 @@ mod tests {
             Ok(solid_raster([0.25, 0.5, 0.75, 1.0]))
         });
 
-        let path = "/virtual/ready.exr".to_string();
+        // On Windows, `/virtual/...` is not absolute (no drive prefix), so
+        // `resolve_project_path` keeps it relative and `normalize_lexical_path`
+        // turns it into `\virtual\...`, which no longer matches the cache key.
+        // Use a drive-rooted path on Windows so the key matches what
+        // `ReadNode::evaluate` looks up.
+        let path = if cfg!(windows) {
+            r"C:\virtual\ready.exr".to_string()
+        } else {
+            "/virtual/ready.exr".to_string()
+        };
         let _ = cache.get_or_load(path.clone(), None);
         assert!(wait_until(|| matches!(
             cache.status(&path),
@@ -432,7 +441,14 @@ mod tests {
                 [0.25, 0.5, 0.75, 1.0],
             ))
         });
-        let path = "/virtual/proxy-ready.exr";
+        // On Windows, `/virtual/...` is not absolute (no drive prefix), so
+        // `resolve_project_path` keeps it relative and `normalize_lexical_path`
+        // turns it into `\virtual\...`, which no longer matches the cache key.
+        let path = if cfg!(windows) {
+            r"C:\virtual\proxy-ready.exr"
+        } else {
+            "/virtual/proxy-ready.exr"
+        };
         let _ = cache.get_or_load(path.to_string(), None);
         assert!(wait_until(|| matches!(
             cache.status(path),
