@@ -165,6 +165,13 @@ impl RecentProjects {
         writer.get_ref().sync_all()?;
         drop(writer);
 
+        // Windows cannot `rename` over an existing file: clear the destination
+        // first so the recent-projects store can be rewritten on every save.
+        // This only runs after the temp file was written successfully, so a
+        // write failure still leaves the existing store intact.
+        #[cfg(windows)]
+        let _ = fs::remove_file(path);
+
         if let Err(e) = fs::rename(&temp, path) {
             let _ = fs::remove_file(&temp);
             return Err(e);

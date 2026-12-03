@@ -113,6 +113,31 @@ pub fn resolve_project_path(raw: &str, project_dir: Option<&Path>) -> PathBuf {
     normalize_lexical_path(p)
 }
 
+/// Compares two path components for relativization.
+///
+/// Drive-letter prefixes are case-insensitive on Windows (`c:` and `C:` are the
+/// same drive); every other component comparison is case-sensitive and
+/// identical to `Component::PartialEq`.
+fn component_eq(a: &Component, b: &Component) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        match (a, b) {
+            (Component::Prefix(pa), Component::Prefix(pb)) => {
+                pa.to_string_lossy().to_lowercase() == pb.to_string_lossy().to_lowercase()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 /// Attempts to express `media_path` relative to `project_dir`.
 ///
 /// Returns `None` if either path is not absolute, their prefix/root differ,
@@ -140,7 +165,7 @@ pub fn try_make_project_relative(
         .first()
         .filter(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
     match (media_root, project_root) {
-        (Some(m), Some(p)) if m != p => return None,
+        (Some(m), Some(p)) if !component_eq(m, p) => return None,
         (Some(_), None) | (None, Some(_)) => return None,
         _ => {}
     }
@@ -148,7 +173,7 @@ pub fn try_make_project_relative(
     // Longest common component prefix.
     let mut common = 0;
     for (m, p) in media_comps.iter().zip(project_comps.iter()) {
-        if m == p {
+        if component_eq(m, p) {
             common += 1;
         } else {
             break;
@@ -337,24 +362,38 @@ mod tests {
         assert_eq!(p, PathBuf::new());
     }
 
+    /// Platform-correct absolute root for relativization fixtures.
+    /// Windows: `C:/proj` (absolute via drive prefix). Unix: `/proj`.
+    #[cfg(windows)]
+    const TEST_ROOT: &str = "C:/proj";
+    #[cfg(not(windows))]
+    const TEST_ROOT: &str = "/proj";
+
     #[test]
     fn try_make_project_relative_same_dir() {
-        let rel = try_make_project_relative(Path::new("/proj/shot.exr"), Path::new("/proj"), 10);
+        let rel = try_make_project_relative(
+            Path::new(&format!("{TEST_ROOT}/shot.exr")),
+            Path::new(TEST_ROOT),
+            10,
+        );
         assert_eq!(rel, Some(PathBuf::from("shot.exr")));
     }
 
     #[test]
     fn try_make_project_relative_child_dir() {
-        let rel =
-            try_make_project_relative(Path::new("/proj/plates/shot.exr"), Path::new("/proj"), 10);
+        let rel = try_make_project_relative(
+            Path::new(&format!("{TEST_ROOT}/plates/shot.exr")),
+            Path::new(TEST_ROOT),
+            10,
+        );
         assert_eq!(rel, Some(PathBuf::from("plates/shot.exr")));
     }
 
     #[test]
     fn try_make_project_relative_parent_hops() {
         let rel = try_make_project_relative(
-            Path::new("/proj/plates/shot.%04d.exr"),
-            Path::new("/proj/renders"),
+            Path::new(&format!("{TEST_ROOT}/plates/shot.%04d.exr")),
+            Path::new(&format!("{TEST_ROOT}/renders")),
             10,
         );
         assert_eq!(rel, Some(PathBuf::from("../plates/shot.%04d.exr")));
@@ -362,23 +401,68 @@ mod tests {
 
     #[test]
     fn try_make_project_relative_exceeds_max_hops() {
-        let rel = try_make_project_relative(Path::new("/a/b/c/d.exr"), Path::new("/x/y/z/w"), 2);
+        let rel = try_make_project_relative(
+            Path::new(&format!("{TEST_ROOT}/a/b/c/d.exr")),
+            Path::new(&format!("{TEST_ROOT}/x/y/z/w")),
+            2,
+        );
         assert_eq!(rel, None);
     }
 
     #[test]
     fn try_make_project_relative_relative_inputs() {
-        let rel = try_make_project_relative(Path::new("relative.exr"), Path::new("/proj"), 10);
+        let rel = try_make_project_relative(Path::new("relative.exr"), Path::new(TEST_ROOT), 10);
         assert_eq!(rel, None);
-        let rel = try_make_project_relative(Path::new("/abs.exr"), Path::new("relative/proj"), 10);
+        let rel = try_make_project_relative(
+            Path::new(&format!("{TEST_ROOT}/abs.exr")),
+            Path::new("relative/proj"),
+            10,
+        );
         assert_eq!(rel, None);
     }
 
     #[test]
-    fn try_make_project_relative_diff_roots() {
-        let rel = try_make_project_relative(Path::new("/foo/exr"), Path::new("/bar/proj"), 10);
-        // Same root (/), common prefix is just RootDir, parent_hops = 2
-        assert_eq!(rel, Some(PathBuf::from("../../foo/exr")));
+    fn try_make_project_relative_cross_drive_none() {
+        // Cross-drive relative paths cannot be expressed with `..`.
+        #[cfg(windows)]
+        {
+            let rel = try_make_project_relative(
+                Path::new(r"D:\other\shot.exr"),
+                Path::new(r"C:\show"),
+                10,
+            );
+            assert_eq!(rel, None);
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix has no drives: differing first components still relativize via `..`.
+            let rel =
+                try_make_project_relative(Path::new("/other/shot.exr"), Path::new("/show"), 10);
+            assert_eq!(rel, Some(PathBuf::from("../other/shot.exr")));
+        }
+    }
+
+    #[test]
+    fn try_make_project_relative_case_insensitive_drive() {
+        // Windows drive letters are case-insensitive; `c:` and `C:` are the same drive.
+        #[cfg(windows)]
+        {
+            let rel = try_make_project_relative(
+                Path::new(r"C:\Show\plates\shot.exr"),
+                Path::new(r"c:\show"),
+                10,
+            );
+            assert_eq!(rel, Some(PathBuf::from("plates/shot.exr")));
+        }
+        #[cfg(not(windows))]
+        {
+            let rel = try_make_project_relative(
+                Path::new(&format!("{TEST_ROOT}/Show/plates/shot.exr")),
+                Path::new(TEST_ROOT),
+                10,
+            );
+            assert_eq!(rel, Some(PathBuf::from("Show/plates/shot.exr")));
+        }
     }
 
     #[test]
@@ -391,8 +475,17 @@ mod tests {
 
     #[test]
     fn format_portable_path_absolute_preserved() {
-        let s = format_portable_path(Path::new("/abs/dir/file.exr"));
-        assert_eq!(s, "/abs/dir/file.exr");
+        // A native root must be preserved verbatim on every platform.
+        let abs = if cfg!(windows) {
+            r"C:\abs\dir\file.exr"
+        } else {
+            "/abs/dir/file.exr"
+        };
+        assert_eq!(
+            format_portable_path(Path::new(abs)),
+            abs,
+            "absolute paths must be preserved verbatim"
+        );
     }
 
     #[test]

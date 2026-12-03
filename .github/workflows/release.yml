@@ -24,7 +24,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libvulkan1 mesa-vulkan-drivers file
       - name: Test workspace
         if: ${{ !inputs.skip_tests }}
-        run: RUST_TEST_THREADS=1 cargo test --locked --workspace
+        run: RUST_TEST_THREADS=1 cargo test --locked --workspace --no-fail-fast
       - name: Build and verify release binaries
         run: |
           cargo build --locked --release -p tanova-app -p tanova-cli
@@ -58,7 +58,7 @@ jobs:
         if: ${{ !inputs.skip_tests }}
         run: |
           $env:RUST_TEST_THREADS = '1'
-          cargo test --locked --workspace
+          cargo test --locked --workspace --no-fail-fast
       - name: Build and verify release binaries
         run: |
           cargo build --locked --release -p tanova-app -p tanova-cli

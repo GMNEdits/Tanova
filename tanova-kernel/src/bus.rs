@@ -108,6 +108,12 @@ pub fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::R
         // Drop the handle before renaming: Windows refuses to rename an open
         // file, and closing first is correct everywhere.
         drop(file);
+        // Windows cannot `rename` over an existing file: clear the destination
+        // first so repeated project saves and autosaves to the same path keep
+        // working. This only runs on the success path, so a failed write still
+        // preserves the destination.
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp_path, path)
     })();
 

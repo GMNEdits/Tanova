@@ -122,6 +122,12 @@ fn write_atomically(
     });
     drop(writer);
     let result = result.and_then(|()| {
+        // Windows cannot `rename` over an existing file: clear the destination
+        // first so repeated EXR writes to the same path keep working. This only
+        // runs after a successful encode, so a failed write preserves the
+        // destination (and the temp file is cleaned up below on error).
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(path);
         std::fs::rename(&temp, path).map_err(|error| write_io_error(path, "Replace EXR", error))
     });
     if result.is_err() {
