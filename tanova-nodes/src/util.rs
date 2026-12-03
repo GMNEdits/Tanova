@@ -54,6 +54,29 @@ pub fn raster_input(inputs: &[Packet], port: usize) -> Option<&Raster2D> {
     inputs.get(port).and_then(|packet| packet.get::<Raster2D>())
 }
 
+/// Wraps a raster in a packet stamped with its estimated byte footprint.
+///
+/// The kernel's RAM cache cannot inspect cartridge payloads, so every node
+/// output carrying a raster records [`Raster2D::estimated_bytes`] here.
+pub fn raster_packet(raster: Raster2D) -> Packet {
+    let bytes = raster.estimated_bytes();
+    let mut packet = Packet::new();
+    packet.insert(raster);
+    packet.set_estimated_bytes(bytes);
+    packet
+}
+
+/// Re-stamps `packet` with the estimated bytes of the raster it carries.
+///
+/// For cartridges that build a packet incrementally (e.g. insert the raster in
+/// one of several branches), this updates the estimate once the raster is in.
+pub fn stamp_raster_bytes(packet: &mut Packet) {
+    let bytes = packet
+        .get::<Raster2D>()
+        .map_or(0, Raster2D::estimated_bytes);
+    packet.set_estimated_bytes(bytes);
+}
+
 /// Formats an RGBA color for TCL serialization.
 pub fn format_color(color: [f32; 4]) -> String {
     format!("{} {} {} {}", color[0], color[1], color[2], color[3])

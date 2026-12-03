@@ -100,9 +100,7 @@ impl NodeTrait for PremultNode {
         let active = [true, true, true, false];
         let mut planes: [ChannelPlane; 4] = std::array::from_fn(|_| ChannelPlane::new());
         if op.mix == 0.0 || op.alpha == AlphaSource::None {
-            let mut packet = Packet::new();
-            packet.insert(output);
-            return Ok(packet);
+            return Ok(crate::util::raster_packet(output));
         }
         for tile in input.bbox.tile_coords() {
             let region = tile.to_bbox().intersection(&input.bbox);
@@ -174,9 +172,7 @@ impl NodeTrait for PremultNode {
                 output.insert_channel(channel, std::mem::take(&mut planes[c]));
             }
         }
-        let mut packet = Packet::new();
-        packet.insert(output);
-        Ok(packet)
+        Ok(crate::util::raster_packet(output))
     }
     fn serialize_to_tcl(&self) -> String {
         let op = PremultOp::from_knobs(&self.knobs);

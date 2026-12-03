@@ -349,6 +349,7 @@ impl NodeTrait for GlowNode {
             }
         }
         packet.insert(output);
+        crate::util::stamp_raster_bytes(&mut packet);
         Ok(packet)
     }
 

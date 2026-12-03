@@ -595,6 +595,12 @@ fn format_curve_scalar(value: f64) -> String {
 #[derive(Debug, Clone)]
 pub struct Packet {
     data: TypeMap,
+    /// Caller-supplied estimate of the heavy payload bytes this packet pins.
+    ///
+    /// The kernel cannot inspect cartridge types, so cartridges stamp this
+    /// (e.g. a raster's dense tile bytes) and the RAM cache uses it to bound
+    /// memory. Cloning preserves the estimate; `clear` resets it.
+    estimated_bytes: usize,
 }
 
 impl Default for Packet {
@@ -608,6 +614,7 @@ impl Packet {
     pub fn new() -> Self {
         Self {
             data: TypeMap::new(),
+            estimated_bytes: 0,
         }
     }
 
@@ -615,6 +622,7 @@ impl Packet {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             data: TypeMap::with_capacity(capacity),
+            estimated_bytes: 0,
         }
     }
 
@@ -656,6 +664,23 @@ impl Packet {
     /// Drops every value from the packet.
     pub fn clear(&mut self) {
         self.data.clear();
+        self.estimated_bytes = 0;
+    }
+
+    /// Estimated heavy-payload bytes carried by this packet.
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+
+    /// Records the estimated heavy-payload bytes carried by this packet.
+    pub fn set_estimated_bytes(&mut self, bytes: usize) {
+        self.estimated_bytes = bytes;
+    }
+
+    /// Builder-style [`Self::set_estimated_bytes`].
+    pub fn with_estimated_bytes(mut self, bytes: usize) -> Self {
+        self.set_estimated_bytes(bytes);
+        self
     }
 }
 

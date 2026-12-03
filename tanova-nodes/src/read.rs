@@ -216,9 +216,7 @@ fn missing_packet(
 }
 
 fn packet_from_raster(raster: Raster2D) -> Packet {
-    let mut packet = Packet::new();
-    packet.insert(raster);
-    packet
+    crate::util::raster_packet(raster)
 }
 
 /// Builds a solid raster out of collapsed uniform tiles.

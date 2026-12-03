@@ -137,9 +137,7 @@ impl NodeTrait for ChromaKeyNode {
 
         let raster = rasterize_chroma_key(input, mask, &params, ctx.governor())?;
 
-        let mut packet = Packet::new();
-        packet.insert(raster);
-        Ok(packet)
+        Ok(crate::util::raster_packet(raster))
     }
 
     fn upstream_inputs(

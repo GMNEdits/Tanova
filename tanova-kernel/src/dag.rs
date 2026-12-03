@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -232,10 +233,10 @@ impl From<blake3::Hash> for OpHash {
 /// One cache entry for the bounded GreedyDual-Size packet cache.
 ///
 /// `priority` orders entries for eviction: the lowest-priority entry is the
-/// victim when the cache is full. A cache hit refreshes `priority` to
-/// `global_clock + cost_us`, so actively scrubbed nodes stay hot, while
-/// expensive entries (high `cost_us`) are inherently harder to evict than
-/// cheap ones.
+/// victim when the cache is full. A cache hit refreshes `priority` to the
+/// entry's cost-per-KiB value, so actively scrubbed nodes stay hot, while
+/// expensive-but-compact entries (high `cost_us` per KiB) are inherently
+/// harder to evict than large-cheap ones.
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
     /// Node that produced the packet.
@@ -248,8 +249,20 @@ pub struct CacheEntry {
     pub packet: Arc<Packet>,
     /// Measured evaluation cost in microseconds (floored at 1).
     pub cost_us: u64,
-    /// `global_clock + cost_us` at insert or last hit time.
+    /// Estimated heavy-payload bytes of `packet` at admission.
+    pub size_bytes: usize,
+    /// Cost-per-KiB plus the recency clock at insert or last hit time.
     pub priority: f64,
+}
+
+/// GreedyDual-Size priority: recency plus measured cost per estimated KiB.
+///
+/// `size_bytes` is floored at 1024 so packets with no byte estimate (or tiny
+/// control packets) keep the historical cost-only ordering: `size_kib == 1.0`
+/// makes the value exactly `global_clock + cost_us`.
+fn entry_priority(global_clock: f64, cost_us: u64, size_bytes: usize) -> f64 {
+    let size_kib = (size_bytes.max(1024) as f64) / 1024.0;
+    global_clock + (cost_us.max(1) as f64) / size_kib
 }
 
 /// The kernel's graph: nodes, edges, and the packet cache.
@@ -264,6 +277,10 @@ pub struct Dag {
     project_format: Option<ProjectFormat>,
     /// Maximum number of cached packets (0 disables caching entirely).
     pub max_cache_entries: usize,
+    /// Maximum estimated bytes of cached packets (0 disables caching).
+    max_cache_bytes: usize,
+    /// Sum of `CacheEntry::size_bytes` currently held in `cache`.
+    cached_bytes: usize,
     /// Monotonic recency clock, advanced to evicted priorities on eviction.
     pub global_clock: f64,
     /// Per-node timing samples from the last `evaluate_pull` traversal.
@@ -276,9 +293,42 @@ pub struct Dag {
     current_frame: f64,
 }
 
+/// Mutable view of the packet cache that re-syncs the byte total on drop.
+///
+/// Some callers replace or clear the whole map through [`Dag::cache_mut`]
+/// (e.g. render-trigger invalidation and command rollback). Recomputing
+/// `cached_bytes` when the view goes away keeps the accounting exact without
+/// changing those call sites.
+pub struct CacheMut<'a> {
+    dag: &'a mut Dag,
+}
+
+impl Deref for CacheMut<'_> {
+    type Target = HashMap<OpHash, CacheEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dag.cache
+    }
+}
+
+impl DerefMut for CacheMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.dag.cache
+    }
+}
+
+impl Drop for CacheMut<'_> {
+    fn drop(&mut self) {
+        self.dag.cached_bytes = self.dag.cache.values().map(|entry| entry.size_bytes).sum();
+    }
+}
+
 impl Dag {
     /// Default number of cached packets kept by [`Dag::new`].
     pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 64;
+
+    /// Default estimated-byte budget for the mid-graph packet cache (512 MiB).
+    pub const DEFAULT_MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
     /// Creates an empty graph with the default cache capacity.
     pub fn new() -> Self {
@@ -296,6 +346,8 @@ impl Dag {
             node_hashes: HashMap::new(),
             project_format: None,
             max_cache_entries: capacity,
+            max_cache_bytes: Self::DEFAULT_MAX_CACHE_BYTES,
+            cached_bytes: 0,
             global_clock: 0.0,
             perf_samples: Vec::new(),
             current_frame: 1.0,
@@ -363,8 +415,8 @@ impl Dag {
     }
 
     /// Mutably borrows the packet cache.
-    pub fn cache_mut(&mut self) -> &mut HashMap<OpHash, CacheEntry> {
-        &mut self.cache
+    pub fn cache_mut(&mut self) -> CacheMut<'_> {
+        CacheMut { dag: self }
     }
 
     /// Maximum number of cached packets (0 disables caching entirely).
@@ -386,6 +438,26 @@ impl Dag {
         self.cache.len()
     }
 
+    /// Estimated-byte budget for cached packets (0 disables caching).
+    pub fn max_cache_bytes(&self) -> usize {
+        self.max_cache_bytes
+    }
+
+    /// Sets the estimated-byte budget and immediately evicts down to it.
+    ///
+    /// Unlike the entry-count cap, shrinking the byte budget takes effect at
+    /// once so a tighter limit never leaves the cache over budget until the
+    /// next admission.
+    pub fn set_max_cache_bytes(&mut self, bytes: usize) {
+        self.max_cache_bytes = bytes;
+        while self.cached_bytes > bytes && self.evict_one_lowest_priority() {}
+    }
+
+    /// Estimated bytes currently held by cached packets.
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
     /// Drains and returns per-node timing samples from the last `evaluate_pull`
     /// traversal. Called by the kernel after each `render_viewer()` frame to
     /// emit a single `KernelEvent::PerfSnapshot`.
@@ -396,6 +468,7 @@ impl Dag {
     /// Clears the cache and resets the recency clock.
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.cached_bytes = 0;
         self.global_clock = 0.0;
     }
 
@@ -414,7 +487,11 @@ impl Dag {
             return false;
         };
         self.global_clock = victim_priority;
-        self.cache.remove(&victim_hash).is_some()
+        let removed = self.cache.remove(&victim_hash);
+        if let Some(entry) = &removed {
+            self.cached_bytes = self.cached_bytes.saturating_sub(entry.size_bytes);
+        }
+        removed.is_some()
     }
 
     /// Removes cached packets for `node_id` and every node downstream of it
@@ -440,16 +517,26 @@ impl Dag {
             }
         }
         for node in &downstream {
-            if let Some(hash) = self.node_hashes.get(node) {
-                self.cache.remove(hash);
+            if let Some(hash) = self.node_hashes.get(node)
+                && let Some(entry) = self.cache.remove(hash)
+            {
+                self.cached_bytes = self.cached_bytes.saturating_sub(entry.size_bytes);
             }
         }
         // A node evaluated at several frames has one cache entry per frame but
         // only one slot in `node_hashes`, so also drop every entry by node id.
         // This keeps a `TimeOffset` branch from serving a stale frame after an
         // upstream knob edit.
-        self.cache
-            .retain(|_, entry| !downstream.contains(&entry.node_id));
+        let mut removed_bytes = 0usize;
+        self.cache.retain(|_, entry| {
+            if downstream.contains(&entry.node_id) {
+                removed_bytes = removed_bytes.saturating_add(entry.size_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.cached_bytes = self.cached_bytes.saturating_sub(removed_bytes);
     }
 
     /// Serializes the whole graph back into Nuke `.nk` stack syntax.
@@ -1188,7 +1275,7 @@ impl Dag {
         self.node_hashes.insert(id, hash);
         // Cache hit: refresh priority so actively scrubbed nodes stay hot.
         if let Some(entry) = self.cache.get_mut(&hash) {
-            entry.priority = self.global_clock + (entry.cost_us as f64);
+            entry.priority = entry_priority(self.global_clock, entry.cost_us, entry.size_bytes);
             self.perf_samples.push(NodePerfSample {
                 node: id,
                 eval_us: entry.cost_us,
@@ -1346,12 +1433,12 @@ impl Dag {
             }
         };
 
-        // GreedyDual-Size admission: when the cache is full, evict the entry
-        // with the lowest priority and advance the recency clock to the
-        // victim's priority before inserting. Entries are never evicted on a
-        // hit; hits only refresh priority. A capacity of zero disables
-        // caching entirely.
-        if self.max_cache_entries > 0 {
+        // Byte-aware GreedyDual-Size admission. A packet larger than the whole
+        // budget is still returned to the caller but never enters the cache,
+        // so one giant 8K/multi-layer result cannot flush the useful cache.
+        let entry_bytes = packet.estimated_bytes();
+        let oversized = self.max_cache_bytes > 0 && entry_bytes > self.max_cache_bytes;
+        if self.max_cache_entries > 0 && self.max_cache_bytes > 0 && !oversized {
             // Keep the cache comfortably below 75% of the RAM ceiling by
             // evicting lowest-priority entries under governor pressure.
             while governor.max_bytes() < usize::MAX
@@ -1360,26 +1447,27 @@ impl Dag {
             {
                 self.evict_one_lowest_priority();
             }
-            if self.cache.len() >= self.max_cache_entries && !self.cache.contains_key(&hash) {
-                let victim = self
-                    .cache
-                    .iter()
-                    .min_by(|(_, a), (_, b)| a.priority.total_cmp(&b.priority))
-                    .map(|(hash, entry)| (*hash, entry.priority));
-                if let Some((victim_hash, victim_priority)) = victim {
-                    self.global_clock = victim_priority;
-                    self.cache.remove(&victim_hash);
-                }
+            let replacing = self.cache.contains_key(&hash);
+            while !self.cache.is_empty()
+                && ((!replacing && self.cache.len() >= self.max_cache_entries)
+                    || self.cached_bytes.saturating_add(entry_bytes) > self.max_cache_bytes)
+            {
+                self.evict_one_lowest_priority();
             }
-            self.cache.insert(
+            if let Some(old) = self.cache.insert(
                 hash,
                 CacheEntry {
                     node_id: id,
                     packet: Arc::clone(&packet),
                     cost_us,
-                    priority: self.global_clock + (cost_us as f64),
+                    size_bytes: entry_bytes,
+                    priority: entry_priority(self.global_clock, cost_us, entry_bytes),
                 },
-            );
+            ) {
+                // Replacing the same hash must not double-count its bytes.
+                self.cached_bytes = self.cached_bytes.saturating_sub(old.size_bytes);
+            }
+            self.cached_bytes = self.cached_bytes.saturating_add(entry_bytes);
         }
 
         visiting.remove(&id);
@@ -2832,6 +2920,178 @@ mod tests {
             .evaluate_pull(NodeId(1), &ctx, &governor, &epoch, target_epoch)
             .unwrap();
         assert_eq!(packet.get::<u32>(), Some(&42));
+    }
+
+    #[test]
+    fn dag_cache_evicts_by_byte_budget_and_prefers_high_cost_per_byte_entries() {
+        /// Test node that stamps a byte estimate and can sleep to look costly.
+        struct SizedCostNode {
+            bytes: usize,
+            sleep_ms: u64,
+            tag: u32,
+        }
+
+        impl NodeTrait for SizedCostNode {
+            fn evaluate(
+                &self,
+                _ctx: &EvalContext,
+                _inputs: &[Packet],
+            ) -> Result<Packet, NodeError> {
+                if self.sleep_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(self.sleep_ms));
+                }
+                let mut packet = Packet::new();
+                packet.insert(self.tag);
+                packet.set_estimated_bytes(self.bytes);
+                Ok(packet)
+            }
+
+            fn serialize_to_tcl(&self) -> String {
+                format!("SizedCostNode {}", self.tag)
+            }
+        }
+
+        let mut dag = Dag::new();
+        dag.set_max_cache_bytes(4096);
+        dag.add_node_with_implementation(
+            NodeId(1),
+            "LargeCheap",
+            Arc::new(SizedCostNode {
+                bytes: 4096,
+                sleep_ms: 0,
+                tag: 1,
+            }),
+        )
+        .unwrap();
+        dag.add_node_with_implementation(
+            NodeId(2),
+            "SmallExpensive",
+            Arc::new(SizedCostNode {
+                bytes: 512,
+                sleep_ms: 5,
+                tag: 2,
+            }),
+        )
+        .unwrap();
+        dag.connect_edge(Edge::new(NodeId(1), PortId(0), NodeId(2), PortId(0)))
+            .unwrap();
+
+        let ctx = EvalContext::new();
+        let governor = MemoryGovernor::new(usize::MAX);
+        let epoch = RenderEpoch::new();
+        let target_epoch = epoch.bump();
+
+        // Pull the large-cheap node first so its entry occupies the budget.
+        let large = dag
+            .evaluate_pull(NodeId(1), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        assert_eq!(large.estimated_bytes(), 4096);
+        assert_eq!(dag.cached_bytes(), 4096);
+
+        // Node 2 needs 512 more bytes, so the byte budget must evict the
+        // large-cheap entry rather than the compact-expensive one.
+        let small = dag
+            .evaluate_pull(NodeId(2), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        assert_eq!(small.estimated_bytes(), 512);
+        assert_eq!(small.get::<u32>(), Some(&2));
+        assert!(dag.cached_bytes() <= dag.max_cache_bytes());
+        assert_eq!(dag.cached_bytes(), 512);
+
+        let large_hash = dag.compute_op_hash(NodeId(1), &ctx).unwrap();
+        let small_hash = dag.compute_op_hash(NodeId(2), &ctx).unwrap();
+        assert!(
+            !dag.cache().contains_key(&large_hash),
+            "large-cheap entry should be evicted before the compact-expensive one"
+        );
+        assert!(
+            dag.cache().contains_key(&small_hash),
+            "compact-expensive entry should survive"
+        );
+
+        // Node 2 is downstream of Node 1, so invalidating Node 1 drops it and
+        // its bytes from the accounting.
+        dag.invalidate_downstream(NodeId(1));
+        assert_eq!(dag.cached_bytes(), 0);
+        assert_eq!(dag.cache_len(), 0);
+
+        // `clear_cache` also resets the byte accounting.
+        dag.evaluate_pull(NodeId(2), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        assert!(dag.cached_bytes() > 0);
+        dag.clear_cache();
+        assert_eq!(dag.cached_bytes(), 0);
+        assert_eq!(dag.cache_len(), 0);
+    }
+
+    #[test]
+    fn dag_cache_skips_oversized_packet_without_flushing_existing_cache() {
+        /// Test node that stamps a byte estimate into its packet.
+        struct SizedNode {
+            bytes: usize,
+            tag: u32,
+        }
+
+        impl NodeTrait for SizedNode {
+            fn evaluate(
+                &self,
+                _ctx: &EvalContext,
+                _inputs: &[Packet],
+            ) -> Result<Packet, NodeError> {
+                let mut packet = Packet::new();
+                packet.insert(self.tag);
+                packet.set_estimated_bytes(self.bytes);
+                Ok(packet)
+            }
+
+            fn serialize_to_tcl(&self) -> String {
+                format!("SizedNode {}", self.tag)
+            }
+        }
+
+        let mut dag = Dag::new();
+        dag.set_max_cache_bytes(1024);
+        dag.add_node_with_implementation(
+            NodeId(1),
+            "Small",
+            Arc::new(SizedNode { bytes: 256, tag: 1 }),
+        )
+        .unwrap();
+        dag.add_node_with_implementation(
+            NodeId(2),
+            "Oversized",
+            Arc::new(SizedNode {
+                bytes: 8192,
+                tag: 2,
+            }),
+        )
+        .unwrap();
+
+        let ctx = EvalContext::new();
+        let governor = MemoryGovernor::new(usize::MAX);
+        let epoch = RenderEpoch::new();
+        let target_epoch = epoch.bump();
+
+        dag.evaluate_pull(NodeId(1), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        let small_hash = dag.compute_op_hash(NodeId(1), &ctx).unwrap();
+        assert!(dag.cache().contains_key(&small_hash));
+        assert_eq!(dag.cached_bytes(), 256);
+
+        // The oversized node still returns its packet, but skips admission
+        // instead of flushing the one useful entry.
+        let oversized = dag
+            .evaluate_pull(NodeId(2), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        assert_eq!(oversized.estimated_bytes(), 8192);
+        assert_eq!(oversized.get::<u32>(), Some(&2));
+
+        assert!(
+            dag.cache().contains_key(&small_hash),
+            "existing cache must survive an oversized admission"
+        );
+        assert_eq!(dag.cached_bytes(), 256);
+        assert_eq!(dag.cache_len(), 1);
     }
 
     #[test]

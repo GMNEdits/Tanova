@@ -151,9 +151,7 @@ impl NodeTrait for MirrorNode {
             }
         }
 
-        let mut packet = Packet::new();
-        packet.insert(output);
-        Ok(packet)
+        Ok(crate::util::raster_packet(output))
     }
 
     fn serialize_to_tcl(&self) -> String {

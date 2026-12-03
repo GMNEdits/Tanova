@@ -111,9 +111,7 @@ impl NodeTrait for ShuffleNode {
         for ((_, channel), selector) in OUTPUTS.into_iter().zip(op.selectors) {
             output.insert_channel(channel, selector.plane(input));
         }
-        let mut packet = Packet::new();
-        packet.insert(output);
-        Ok(packet)
+        Ok(crate::util::raster_packet(output))
     }
 
     fn serialize_to_tcl(&self) -> String {

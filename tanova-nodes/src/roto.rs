@@ -221,6 +221,7 @@ impl NodeTrait for RotoNode {
             packet.insert(output);
         }
 
+        crate::util::stamp_raster_bytes(&mut packet);
         Ok(packet)
     }
 

@@ -102,9 +102,7 @@ impl NodeTrait for GradeNode {
 
         let raster = grade_raster(input, mask, &op, ctx.governor(), ctx.gpu())?;
 
-        let mut packet = Packet::new();
-        packet.insert(raster);
-        Ok(packet)
+        Ok(crate::util::raster_packet(raster))
     }
 
     fn serialize_to_tcl(&self) -> String {

@@ -86,15 +86,13 @@ impl NodeTrait for CubeLutNode {
         }
         let path = tanova_io::resolve_project_path(path.trim(), ctx.project_dir());
         let lut = load_cached(&path)?;
-        let mut packet = Packet::new();
-        packet.insert(cube_lut_raster(
+        Ok(crate::util::raster_packet(cube_lut_raster(
             input,
             raster_input(inputs, 1),
             &lut,
             mix,
             ctx.governor(),
-        )?);
-        Ok(packet)
+        )?))
     }
 
     fn serialize_to_tcl(&self) -> String {

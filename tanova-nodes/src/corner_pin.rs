@@ -142,9 +142,7 @@ impl NodeTrait for CornerPinNode {
                     output.insert_channel(channel.clone(), plane.clone());
                 }
             }
-            let mut packet = Packet::new();
-            packet.insert(output);
-            return Ok(packet);
+            return Ok(crate::util::raster_packet(output));
         };
 
         let output_bbox = output_bbox(from, to, fw, fh);
@@ -152,9 +150,7 @@ impl NodeTrait for CornerPinNode {
         let governor = ctx.governor();
         let output = perspective_warp_raster(input, &homography, output_bbox, governor)?;
 
-        let mut packet = Packet::new();
-        packet.insert(output);
-        Ok(packet)
+        Ok(crate::util::raster_packet(output))
     }
 
     fn serialize_to_tcl(&self) -> String {

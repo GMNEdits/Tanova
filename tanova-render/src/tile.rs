@@ -5,7 +5,7 @@
 //! permit travels with the buffer into the RAM cache and returns its bytes the
 //! moment the last `Arc<TileBuffer>` is dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -127,6 +127,17 @@ impl TileBuffer {
         match &self.storage {
             TileStorage::Uniform(_) => 0,
             TileStorage::Dense { permit, .. } => permit.as_ref().map_or(0, MemoryPermit::bytes),
+        }
+    }
+
+    /// Bytes held by this tile's dense `Vec<f32>`, or `0` for a uniform tile.
+    ///
+    /// Unlike [`Self::governed_bytes`], this stays accurate when the tile was
+    /// built without a governor (e.g. a unit test or an ungoverned caller).
+    pub fn dense_bytes(&self) -> usize {
+        match &self.storage {
+            TileStorage::Uniform(_) => 0,
+            TileStorage::Dense { data, .. } => data.len() * std::mem::size_of::<f32>(),
         }
     }
 
@@ -438,6 +449,25 @@ impl Raster2D {
         plane: ChannelPlane,
     ) -> Option<ChannelPlane> {
         self.channels.insert(channel, plane)
+    }
+
+    /// Estimated bytes of dense tile storage in this raster.
+    ///
+    /// Shared `Arc<TileBuffer>` handles (e.g. a matte tile fanned out to every
+    /// channel) are counted once, and uniform tiles contribute nothing, so the
+    /// result tracks what the raster actually holds alive.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut total = 0usize;
+        for plane in self.channels.values() {
+            for (_, tile) in plane.iter() {
+                let key = Arc::as_ptr(tile) as usize;
+                if seen.insert(key) {
+                    total = total.saturating_add(tile.dense_bytes());
+                }
+            }
+        }
+        total
     }
 
     /// Samples one channel at a world-space pixel.
@@ -1389,5 +1419,47 @@ mod tests {
 
         drop(buffer2);
         assert_eq!(governor.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn raster_estimated_bytes_counts_dense_tiles_deduplicates_shared_arcs_and_ignores_uniform() {
+        let governor = MemoryGovernor::new(16 * TILE_BYTES);
+
+        // A uniform raster holds no dense storage even though every plane has
+        // the same tile in every tile slot.
+        let mut uniform = Raster2D::for_format(Format::new("Uniform", 512, 512, 1.0));
+        let uniform_tile = Arc::new(TileBuffer::new_uniform(0.5));
+        for channel in [Channel::RgbaRed, Channel::RgbaGreen, Channel::RgbaBlue] {
+            let mut plane = ChannelPlane::new();
+            for tile in uniform.bbox.tile_coords() {
+                plane.insert(tile, Arc::clone(&uniform_tile));
+            }
+            uniform.insert_channel(channel, plane);
+        }
+        assert_eq!(uniform.estimated_bytes(), 0);
+
+        // A 256x256 raster is exactly one tile. Sharing one dense tile across
+        // red and green must count once; a second distinct dense tile in blue
+        // adds exactly one more TILE_BYTES.
+        let mut dense = Raster2D::for_format(Format::new("Dense", 256, 256, 1.0));
+        let tile = dense.bbox.tile_coords().into_iter().next().unwrap();
+        let shared = Arc::new(TileBuffer::new_dense(0.25, Some(&governor)).unwrap());
+        assert_eq!(shared.dense_bytes(), TILE_BYTES);
+
+        let mut red = ChannelPlane::new();
+        red.insert(tile, Arc::clone(&shared));
+        let mut green = ChannelPlane::new();
+        green.insert(tile, Arc::clone(&shared));
+        let mut blue = ChannelPlane::new();
+        blue.insert(
+            tile,
+            Arc::new(TileBuffer::new_dense(0.75, Some(&governor)).unwrap()),
+        );
+
+        dense.insert_channel(Channel::RgbaRed, red);
+        dense.insert_channel(Channel::RgbaGreen, green);
+        dense.insert_channel(Channel::RgbaBlue, blue);
+
+        assert_eq!(dense.estimated_bytes(), 2 * TILE_BYTES);
     }
 }

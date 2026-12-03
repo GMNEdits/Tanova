@@ -102,9 +102,7 @@ impl NodeTrait for ConstantNode {
         raster.insert_channel(Channel::RgbaBlue, blue);
         raster.insert_channel(Channel::RgbaAlpha, alpha);
 
-        let mut packet = Packet::new();
-        packet.insert(raster);
-        Ok(packet)
+        Ok(crate::util::raster_packet(raster))
     }
 
     fn serialize_to_tcl(&self) -> String {

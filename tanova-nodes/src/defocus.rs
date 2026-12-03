@@ -81,9 +81,7 @@ impl NodeTrait for DefocusNode {
 
         // Guard against non-finite knob values before passing to the raster.
         if !defocus.is_finite() || !aspect.is_finite() || !mix.is_finite() {
-            let mut packet = Packet::new();
-            packet.insert(input.clone());
-            return Ok(packet);
+            return Ok(crate::util::raster_packet(input.clone()));
         }
 
         let op = DefocusOp {
@@ -96,9 +94,7 @@ impl NodeTrait for DefocusNode {
         let roi = crate::blur::effective_roi(ctx, input.format.to_bbox());
         let output = defocus_raster_with_roi(input, mask, &op, roi, governor)?;
 
-        let mut packet = Packet::new();
-        packet.insert(output);
-        Ok(packet)
+        Ok(crate::util::raster_packet(output))
     }
 
     fn serialize_to_tcl(&self) -> String {

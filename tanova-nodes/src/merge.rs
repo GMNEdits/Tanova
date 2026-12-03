@@ -88,9 +88,7 @@ impl NodeTrait for Merge2Node {
             ctx.gpu(),
         )?;
 
-        let mut packet = Packet::new();
-        packet.insert(raster);
-        Ok(packet)
+        Ok(crate::util::raster_packet(raster))
     }
 
     fn serialize_to_tcl(&self) -> String {

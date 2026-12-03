@@ -108,9 +108,7 @@ impl NodeTrait for InvertNode {
         let active = op.channels.active();
         let mut planes: [ChannelPlane; 4] = std::array::from_fn(|_| ChannelPlane::new());
         if op.mix == 0.0 || !active.iter().any(|&enabled| enabled) {
-            let mut packet = Packet::new();
-            packet.insert(output);
-            return Ok(packet);
+            return Ok(crate::util::raster_packet(output));
         }
         for tile in input.bbox.tile_coords() {
             let region = tile.to_bbox().intersection(&input.bbox);
@@ -169,9 +167,7 @@ impl NodeTrait for InvertNode {
                 output.insert_channel(channel, std::mem::take(&mut planes[c]));
             }
         }
-        let mut packet = Packet::new();
-        packet.insert(output);
-        Ok(packet)
+        Ok(crate::util::raster_packet(output))
     }
     fn serialize_to_tcl(&self) -> String {
         let op = InvertOp::from_knobs(&self.knobs);

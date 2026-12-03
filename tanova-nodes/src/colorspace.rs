@@ -73,9 +73,7 @@ impl NodeTrait for ColorspaceNode {
         let to = parse_space(knobs, "out_space")?;
         let mix = float_knob(knobs, "mix", 1.0);
         let result: Raster2D = colorspace_raster(input, mask, from, to, mix, ctx.governor())?;
-        let mut packet = Packet::new();
-        packet.insert(result);
-        Ok(packet)
+        Ok(crate::util::raster_packet(result))
     }
 
     fn serialize_to_tcl(&self) -> String {

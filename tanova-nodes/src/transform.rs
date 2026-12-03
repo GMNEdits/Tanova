@@ -140,8 +140,7 @@ impl NodeTrait for TransformNode {
             output.insert_channel(Channel::RgbaGreen, green);
             output.insert_channel(Channel::RgbaBlue, blue);
             output.insert_channel(Channel::RgbaAlpha, alpha);
-            let mut packet = Packet::new();
-            packet.insert(output.clone());
+            let mut packet = crate::util::raster_packet(output.clone());
             // Downstream Transform nodes can keep chaining from the blank.
             packet.insert(TransformChain::new(Arc::new(output), Mat3x3::identity()));
             return Ok(packet);
@@ -218,8 +217,7 @@ impl NodeTrait for TransformNode {
                 output
             };
 
-        let mut packet = Packet::new();
-        packet.insert(output);
+        let mut packet = crate::util::raster_packet(output);
         let chain = chained.unwrap_or_else(|| TransformChain::new(Arc::new(input.clone()), matrix));
         packet.insert(chain);
         Ok(packet)
