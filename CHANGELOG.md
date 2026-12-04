@@ -7,9 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.7.5] - 2026-12-03
-
-**Milestone 36 — Byte-Aware Mid-Graph Cache & `v0.7.5` Cross-Platform Packaging.**
+## [0.7.5] - 2026-12-04
 
 ### Added
 
@@ -24,15 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added Linux packaging (`scripts/package-linux.sh`, `AppRun`, `.desktop`, `tanova-mime.xml`, `install.sh`, `uninstall.sh`) producing portable `.tar.gz` and `.AppImage` bundles with `SHA256SUMS`.
   - Added Windows packaging (`scripts/package-windows.ps1`, `packaging/windows/tanova.iss`) producing an Inno Setup `.exe` installer (Start Menu/Desktop shortcuts, `.tnv` file association, uninstaller) and portable `.zip`.
   - Added `.github/workflows/release.yml` to build and verify Linux (`.AppImage`, `.tar.gz`) and Windows (`-setup.exe`, `.zip`) artifacts with combined `SHA256SUMS.txt` on `v*` tags and manual `workflow_dispatch` dry-runs.
-
-### Known issues and limitations
-
-- Windows `.exe`/`.zip`, Linux `.AppImage`, and `.github/workflows/release.yml` are verified in GitHub Actions rather than locally on this Linux host (no local `appimagetool` or Inno Setup); local Linux `.tar.gz` install/uninstall and checksum verification passed.
-- Running `cargo test --workspace` with default parallel threads can still occasionally hit a `tanova-render` test-process segfault on Linux; `RUST_TEST_THREADS=1 cargo test --workspace` passes all 511 tests deterministically.
-
-**Milestone 35 — Pure-Rust Color Pipeline, `.cube` 1D/3D LUTs & `Read`/`Write` Colorspace Tags.**
-
-### Added
 
 - **Pure-Rust Color Pipeline & Adobe `.cube` 1D/3D LUT Engine (`tanova-render/src/color.rs`, `tanova-render/src/lib.rs`):**
   - `ColorSpace` (`Linear`, `sRGB`, `Rec.709`, `Cineon`, `LogC3`, `ACEScg`) with sign-preserving extended transfer functions, Kodak Cineon / ARRI LogC3 log curves, and Bradford-adapted ACEScg AP1 ↔ Linear sRGB 3×3 matrices.
@@ -52,17 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Rendered `ColorSpace::ALL` dropdowns for `Colorspace`, `Read`, and `Write` in Properties with full per-knob and universal `Reset` support.
   - Added `FileModalState::BrowseCubeLut` (`Select Cube LUT (.cube)`) with case-insensitive `.cube` filtering and validation, project-relative path formatting, and undoable `SetKnob` updates.
 
-### Known issues and limitations
-
-- Optional external OpenColorIO (`.ocio`) config loading is not yet implemented (tracked separately in `V1_BUCKET.md`).
-- `tanova-cli --out-exr` writes the evaluated target raster directly and does not apply a `Write` node's `colorspace` tag; use `Write` export or a `Colorspace` node for encoded CLI output.
-- Updating an external `.cube` file on disk is detected automatically on the next node evaluation; an already-cached Viewer frame may require a refresh or `Purge` to re-evaluate.
-- Running `cargo test --workspace` with default parallel threads can still occasionally hit a `tanova-render` test-process segfault on Linux; `RUST_TEST_THREADS=1 cargo test --workspace` passes all 505 tests deterministically.
-
-**Milestone 34 — Curve Editor Depth & Properties Workflow Polish.**
-
-### Added
-
 - **Cubic Hermite Tangents & Lossless `.tnv`/`.nk` Slope Round-Trip (`tanova-kernel`, `tanova-parse`):**
   - Extended `Keyframe` with `in_slope: Option<f64>`, `out_slope: Option<f64>`, `broken: bool`, and `Keyframe::new`.
   - Added `auto_slope` (overshoot-free local extrema clamping with smooth interior flow), `effective_in_slope`, `effective_out_slope`, `set_key_slopes`, `flatten_key_tangents`, and `reset_key_tangents` on `AnimationCurve`, preserving existing tangents on `Smooth` value updates.
@@ -77,20 +55,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added lazily cached `default_knobs_cache` on `TanovaApp`, epsilon-safe default comparison, pure-vector `paint_icon_reset`, inline per-knob Reset icons, and a universal `Reset` button beside `[Bypass (D)]` in the Properties header.
   - Both reset actions clear modified editable values and associated animation curves in a single atomic Undo command while preserving hidden/structural node state.
 
-### Fixed
+- **Studio Typography (`tanova-ui/src/fonts.rs`, `tanova-ui/assets/fonts/`):**
+  - Embedded static `OFL-1.1` **IBM Plex Sans** (Regular, SemiBold) and **IBM Plex Mono** (Regular) fonts, installed once per `egui::Context` via a sentinel flag so there are zero per-frame font-atlas rebuilds.
 
-- **Properties Panel Minimum-Width Snap-Back (`tanova-app/src/main.rs`, `tanova-ui/src/properties.rs`):** Enabled shrinking the right Properties panel cleanly down to `220 px` even when wide RGBA nodes (e.g., `Grade`) are selected by keeping the header compact and scrolling wide knob rows horizontally.
-- **Curve Editor Toolbar Overlap & Clipped Axis Labels (`tanova-ui/src/curve_editor.rs`):** Moved keyframe telemetry onto a dedicated non-selectable status strip so readout text never collides with toolbar buttons or hijacks the cursor, reserved clean axis label gutters, clipped curve/handle painting to the inner plot rect, and aligned zoom/coordinate minimum spans (`1.0` frame / `0.01` value) to eliminate pointer drift at tight zoom.
+- **Theme-Matched Pro-Tool Modal System (`tanova-ui/src/modal_style.rs`):**
+  - Unified modal shell adapting dynamically to `Classic`, `Slate`, and `Midnight` themes, with theme-accent primary CTAs, translucent selection highlights, pure `egui::Painter` vector icons (zero Unicode `▯` tofu boxes), and full-width headers/dividers/footers.
 
-### Known issues and limitations
-
-- Curve Editor currently edits one channel at a time from the left channel list rather than overlaying multiple curves simultaneously in the same plot.
-- Tangent handle weight (horizontal Bezier handle length) is currently slope-driven (Hermite) rather than weighted cubic Bezier control points.
-- Running `cargo test --workspace` with default parallel threads can still occasionally hit a `tanova-render` test-process segfault on Linux; `RUST_TEST_THREADS=1 cargo test --workspace` passes all 495 tests deterministically.
-
-**Milestone 33 — Bounded Playback RAM Cache, Top-Down ROI Culling & Border-Tile Optimization.**
-
-### Added
+- **Redesigned All Five Popup Surfaces (`render_dialog.rs`, `canvas.rs`, `tanova-app/src/main.rs`):**
+  - Two-pane `Add Node` (`Tab`) browser with left category rail (`All`, `I/O`, `Color`, `Filter`, `Transform`, `Keyer`, `Utility`), recessed search bar, and custom-painted rows with vector glyphs.
+  - Aligned `Render Sequence` (`480 px`) and `Render Cancelled`/`Complete` (`450 px`) dialogs with `Range`/`Scale` dropdowns and clean single-line telemetry.
+  - Two-pane `640 px` File Browser (`Open Project`, `Save Project`, `Select Read/Write EXR`) with `Location:` bar, `Places`/`Recent` sidebar, and 3-column `Name | Type | Size` table.
+  - Compact `430 px` `Save Changes` and `Crash Recovery` alerts with painted document icon, left-aligned destructive actions, and right-aligned primary confirmations.
 
 - **Bounded Viewer Playback RAM Cache & Green Timeline Bar (`tanova-kernel`, `tanova-ui`, `tanova-app`):**
   - `PlaybackRamCache` owned by `kernel_loop` (`max_frames = 128`, O(1) lookup keyed by `(viewer_node, frame_i64, graph_generation)`, LRU eviction enforcing 70% `MemoryGovernor` headroom, fractional `SetTime` bypass, and skipping the 2-16 ms post-render yield on RAM hits).
@@ -110,66 +85,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Interactive `Render Sequence` Dialog Controls (`tanova-ui`, `tanova-app`):**
   - Directly editable `Node:` (`WriteNodeOption` switcher), `Output:` (`TextEdit` with plain `Ctrl+V` paste, safe `Enter` focus release, and seamless `BrowseWriteExr` folder-picker round-trip), and `Channels:` (`rgba` / `all`) controls that dispatch `SetKnob` before export only when values actually changed.
 
-### Fixed
-
-- **`Transform` & `Merge2` High-Resolution Cropping (`tanova-nodes/src/{transform.rs,merge.rs}`):** Fixed `Transform` (including concatenated transform chains at `1:1` and `1:2` Proxy) and `Merge2` using `ctx.project_format()` (`256x256`) instead of upstream input formats, eliminating the bottom-left `256x256` crop on `1920x1080` plates.
-- **`Render Sequence` `Range: Current` Reset (`tanova-ui/src/render_dialog.rs`):** Added explicit `RenderRangePreset` (`Write`, `Timeline`, `Current`, `Custom`) tracking so selecting `Current` remains on `Current` even when `Write`'s default range is also `1..=1`, switching to `Custom` only on manual `First`/`Last` edits.
-- **`Defocus` Empty-Active Border Allocation (`tanova-render/src/ops.rs`):** Fixed `compute_defocus_tile` allocating a 1 MiB dense zero vector when `active.is_empty()`, returning `DefocusTileResult::Uniform([0.0; 4])` instead.
-
-### Known issues and limitations
-
-- Clicking `Fit` after modifying `Blur`/`Defocus` while tightly zoomed into a `1920x1080` frame at `1:1` incurs a brief CPU recompute (~0.5-0.8 s) to evaluate the previously skipped off-screen tiles (`1:2` Proxy via `Ctrl+P` cuts this by ~5x).
-- Viewer playback currently advances by 1 frame per UI draw tick rather than a wall-clock target-FPS pacing accumulator (e.g., 24/30 fps).
-- `PlaybackRamCache` enforces a 128-frame cap plus 70% `MemoryGovernor` headroom eviction rather than exact per-entry byte-budget accounting (tracked under upcoming byte-aware cache hardening).
-- Running `cargo test --workspace` with default parallel threads can occasionally trigger a `tanova-render` test-process segfault on Linux; `RUST_TEST_THREADS=1 cargo test --workspace` passes all 481 tests deterministically.
-- ROI tile culling is currently implemented on `Blur`, `Defocus`, `Glow`, and `CheckerBoard2`; other generators/filters still evaluate full format tiles.
-
-**Modal UI Polish & Studio Typography.**
-
-### Added
-
-- **Studio Typography (`tanova-ui/src/fonts.rs`, `tanova-ui/assets/fonts/`):** Embedded static `OFL-1.1` **IBM Plex Sans** (Regular, SemiBold) and **IBM Plex Mono** (Regular) fonts, installed once per `egui::Context` via a sentinel flag so there are zero per-frame font-atlas rebuilds.
-- **Theme-Matched Pro-Tool Modal System (`tanova-ui/src/modal_style.rs`):** Unified modal shell adapting dynamically to `Classic`, `Slate`, and `Midnight` themes, with theme-accent primary CTAs, translucent selection highlights, pure `egui::Painter` vector icons (zero Unicode `▯` tofu boxes), and full-width headers/dividers/footers.
-- **Redesigned All Five Popup Surfaces (`render_dialog.rs`, `canvas.rs`, `tanova-app/src/main.rs`):**
-  - Two-pane `Add Node` (`Tab`) browser with left category rail (`All`, `I/O`, `Color`, `Filter`, `Transform`, `Keyer`, `Utility`), recessed search bar, and custom-painted rows with vector glyphs.
-  - Aligned `Render Sequence` (`480 px`) and `Render Cancelled`/`Complete` (`450 px`) dialogs with `Range`/`Scale` dropdowns and clean single-line telemetry.
-  - Two-pane `640 px` File Browser (`Open Project`, `Save Project`, `Select Read/Write EXR`) with `Location:` bar, `Places`/`Recent` sidebar, and 3-column `Name | Type | Size` table.
-  - Compact `430 px` `Save Changes` and `Crash Recovery` alerts with painted document icon, left-aligned destructive actions, and right-aligned primary confirmations.
-
-### Changed
-
-- **Modal shell:** Replaced stock `egui::Modal`/`egui::Window` chrome with the restrained achromatic pro-tool system; removed all literal `[Square Brackets]` from visual button labels; `draw_tab_search` keeps `Area::fixed_pos` geometry so the existing Tab-click test passes untouched.
-
-**Milestone 32 — Studio File & Workspace UX.**
-
-### Added
-
 - **Project-Relative Media Paths (`tanova-io`, `tanova-kernel`, `tanova-nodes`, `tanova-cli`, `tanova-app`):**
   - Pure-`std` lexical path helpers in `tanova-io/src/path.rs`: `normalize_lexical_path`, `resolve_project_path`, `try_make_project_relative` (with 2-parent-hop cap and cross-drive/root guard), and `format_portable_path`.
   - `ProjectDir` on `EvalContext` (`tanova-kernel`) with `OpHash` differentiation when `Some`, `KernelMessage::SetProjectDir` cache invalidation, and automatic directory sync on `NewScript`, `Open`, `SaveScript`, and `Restore Session`.
   - Additive `ContextFrameExporter` and `ContextFramePathResolver` callbacks (with legacy fallback) so `Write` exports and `skip_existing` resume resolve relative paths in `ActiveWriteJob`.
   - Project-relative path resolution in `ReadNode`, `Write` (`resolve_write_output_path_in_context` / `export_packet_with_write_knobs_in_context`), and `tanova-cli --script`, plus the `"Store relative to project"` toggle in the EXR browser (opening relative knobs directly in their resolved directory).
+
 - **Recent Projects (`tanova-io/src/recent.rs`, `tanova-app`):**
   - Atomic pure-`std` `RecentProjects` store (`MAX_RECENT_PROJECTS = 10`, same-directory temp file + `sync_all` + `rename`, `default_recent_projects_path`, isolated to `None` in `--check-headless` and unit tests).
   - `File -> Open Recent` submenu with full-path hover tooltips, `Clear Recent`, automatic self-healing removal of missing files with an error notice, and `PendingUnsavedAction::OpenRecent` unsaved-changes guard (never recording `autosave.tnv`).
+
 - **File Browser Navigation & Filtering (`tanova-app`):**
   - `"Show all files"` checkbox in the file browser displaying non-project/EXR files with pure-ASCII `[FILE]` prefixes.
   - Editable `Path:` address bar with `Go`/`Enter` navigation (`~` expansion, relative resolution, file/parent jumping), one-click quick-jump buttons (`[Home]`, `[/tmp]`, `[Project]`), and `+ Create Folder` directly inside `Save As`.
+
 - **Smart Duplicate & Paste Placement (`tanova-ui/src/canvas.rs`, `tanova-app`):**
   - Collision-aware `compute_smart_paste_offset` (ignoring `BackdropNode` obstacles) placing repeated `Ctrl+D` duplicates side-by-side without overlaps and centering `Ctrl+V` pastes at the canvas cursor when hovering over empty space.
 
+### Changed
+
+- Bumped workspace and crate version to `0.7.5`.
+- Updated GitHub Actions `ci.yml` and `release.yml` to run workspace tests deterministically with `RUST_TEST_THREADS=1` and `--no-fail-fast` for full multi-crate visibility on Linux and Windows.
+- Moved `pollster` to `[dev-dependencies]` in `tanova-render/Cargo.toml` and scoped Linux-only `/proc/meminfo` constants in `tanova-kernel/src/governor.rs` under `#[cfg(target_os = "linux")]` for zero-warning Windows builds.
+- **Modal shell:** Replaced stock `egui::Modal`/`egui::Window` chrome with the restrained achromatic pro-tool system; removed all literal `[Square Brackets]` from visual button labels; `draw_tab_search` keeps `Area::fixed_pos` geometry so the existing Tab-click test passes untouched.
+
 ### Fixed
 
+- **Windows path & file persistence fixes (`tanova-io`, `tanova-app`, `tanova-kernel`, `tanova-nodes`):**
+  - Preserved native Windows drive (`C:\...`) and UNC (`\\server\share\...`) roots in `format_portable_path` so saved recent-project paths never lose their root separator.
+  - Fixed `try_make_project_relative` to handle Windows drive prefixes cleanly with case-insensitive drive-letter matching and return `None` across different drives; removed the `#[cfg(windows)]` blind spot in `component_eq` using `PrefixComponent::as_os_str()`.
+  - Removed `.escape_default()` from `"Recent project not found"` status messages so Windows paths display with single backslashes instead of doubled backslashes.
+  - Added Windows-safe pre-rename destination cleanup (`remove_file` on the success path before `std::fs::rename`) in project saves, autosaves, EXR atomic writes, and recent-projects persistence.
+  - Updated `tanova-nodes` read-cache unit tests to use platform-correct drive-rooted virtual paths on Windows.
+- **CI reliability:** Replaced a fixed 50 ms sleep in `autosave_schedules_wakeup_fires_after_idle_and_stops_spinning` with a frame-pumping poll loop so async kernel autosaves pass deterministically on contended CI runners.
+- **Properties Panel Minimum-Width Snap-Back (`tanova-app/src/main.rs`, `tanova-ui/src/properties.rs`):** Enabled shrinking the right Properties panel cleanly down to `220 px` even when wide RGBA nodes (e.g., `Grade`) are selected by keeping the header compact and scrolling wide knob rows horizontally.
+- **Curve Editor Toolbar Overlap & Clipped Axis Labels (`tanova-ui/src/curve_editor.rs`):** Moved keyframe telemetry onto a dedicated non-selectable status strip so readout text never collides with toolbar buttons or hijacks the cursor, reserved clean axis label gutters, clipped curve/handle painting to the inner plot rect, and aligned zoom/coordinate minimum spans (`1.0` frame / `0.01` value) to eliminate pointer drift at tight zoom.
+- **`Transform` & `Merge2` High-Resolution Cropping (`tanova-nodes/src/{transform.rs,merge.rs}`):** Fixed `Transform` (including concatenated transform chains at `1:1` and `1:2` Proxy) and `Merge2` using `ctx.project_format()` (`256x256`) instead of upstream input formats, eliminating the bottom-left `256x256` crop on `1920x1080` plates.
+- **`Render Sequence` `Range: Current` Reset (`tanova-ui/src/render_dialog.rs`):** Added explicit `RenderRangePreset` (`Write`, `Timeline`, `Current`, `Custom`) tracking so selecting `Current` remains on `Current` even when `Write`'s default range is also `1..=1`, switching to `Custom` only on manual `First`/`Last` edits.
+- **`Defocus` Empty-Active Border Allocation (`tanova-render/src/ops.rs`):** Fixed `compute_defocus_tile` allocating a 1 MiB dense zero vector when `active.is_empty()`, returning `DefocusTileResult::Uniform([0.0; 4])` instead.
 - **Linux Plain `Ctrl+V` Clipboard Paste (`tanova-app/src/main.rs`):** Disabled `eframe`'s native Linux clipboard shortcut translation (which silently swallowed plain `Ctrl+V` when `egui-winit`'s `clipboard` feature was disabled and its app-local buffer was empty) and handled fresh OS clipboard paste via `arboard` in `raw_input_hook`, fixing plain `Ctrl+V` across `Path:`, `New Folder:`, `File:`, and Properties inputs without double-pasting or breaking canvas `Ctrl+C`/`Ctrl+V`.
 - **Disappearing `New Folder:` Text & Modal `Enter` Scoping (`tanova-app/src/main.rs`):** Persisted `file_browser_new_folder` across frames in `Save As` (replacing a per-frame temporary `String::new()`) and scoped `Enter` strictly to the active input (`Path:` navigates, `New Folder:` creates folder, `File:` confirms).
 - **Readable Inline Error Banner (`tanova-app/src/main.rs`):** Replaced the generic `"Script error"` dock label with the actual sanitized pure-ASCII error message (full text on hover) and a clickable `[x]` dismiss button.
 
 ### Known issues and limitations
 
+- Running `cargo test --workspace` with default parallel threads on Linux can occasionally hit a `tanova-render` test-process segfault; running with `RUST_TEST_THREADS=1` passes all 514 tests deterministically.
+- Windows `.exe` installer and binaries are currently unsigned, so Windows SmartScreen may show an unknown-publisher warning on first launch.
+- `cargo-deny` (`deny.toml`) automated license auditing is still pending.
 - Unsaved (`Untitled.tnv`) projects keep absolute media paths until saved; media located more than 2 parent directories above the `.tnv` file (or on a different Windows drive letter) intentionally remains absolute.
 - Using `Save As` to move a `.tnv` into a different directory updates `ProjectDir` for subsequent evaluation, but does not automatically rewrite existing relative path strings already stored inside `Read`/`Write` knobs.
 - Smart duplicate/paste avoids overlapping non-`BackdropNode` cards, but does not automatically resize an enclosing `BackdropNode` to fit newly duplicated nodes inside it.
-- Popup modals (`File Browser`, `Unsaved Changes`, `Crash Recovery`, `Render Dialog`, `Tab` search) still use stock `egui::Window` styling (scheduled for the upcoming Modal UI Polish pass).
+- Curve Editor currently edits one channel at a time from the left channel list rather than overlaying multiple curves simultaneously in the same plot.
+- Tangent handle weight (horizontal Bezier handle length) is currently slope-driven (Hermite) rather than weighted cubic Bezier control points.
+- Optional external OpenColorIO (`.ocio`) config loading is not yet implemented (tracked separately in `V1_BUCKET.md`).
+- `tanova-cli --out-exr` writes the evaluated target raster directly and does not apply a `Write` node's `colorspace` tag; use `Write` export or a `Colorspace` node for encoded CLI output.
+- Updating an external `.cube` file on disk is detected automatically on the next node evaluation; an already-cached Viewer frame may require a refresh or `Purge` to re-evaluate.
+- Clicking `Fit` after modifying `Blur`/`Defocus` while tightly zoomed into a `1920x1080` frame at `1:1` incurs a brief CPU recompute (~0.5-0.8 s) to evaluate the previously skipped off-screen tiles (`1:2` Proxy via `Ctrl+P` cuts this by ~5x).
+- Viewer playback currently advances by 1 frame per UI draw tick rather than a wall-clock target-FPS pacing accumulator (e.g., 24/30 fps).
+- `PlaybackRamCache` enforces a 128-frame cap plus 70% `MemoryGovernor` headroom eviction rather than exact per-entry byte-budget accounting (tracked under upcoming byte-aware cache hardening).
+- ROI tile culling is currently implemented on `Blur`, `Defocus`, `Glow`, and `CheckerBoard2`; other generators/filters still evaluate full format tiles.
 
 ## [0.7.0] - 2026-11-29
 
