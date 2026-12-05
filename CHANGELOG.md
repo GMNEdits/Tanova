@@ -5,6 +5,18 @@ All notable changes to Tanova are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- CLI EXR output accepts `--colorspace` and honors the selected Write node's colorspace and channel settings by default.
+- CubeLUT uses tetrahedral 3D interpolation. The render API retains trilinear interpolation and exposes both modes.
+
+### Fixed
+
+- ColorCorrect bounds HDR power and gain results to finite RGB. A regression sweep checks negative RGB, bright highlights, and zero and near-zero alpha across input cartridges.
+- Documented the active `deny.toml` policy and `cargo-deny-action@v2` CI checks.
+
 ## [0.7.5] - 2026-12-04
 
 ### Added

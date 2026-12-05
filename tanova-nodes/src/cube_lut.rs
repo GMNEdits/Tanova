@@ -8,7 +8,8 @@ use std::time::SystemTime;
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{CubeLut, cube_lut_raster};
+use tanova_render::CubeLut;
+use tanova_render::color::{LutInterpolation, cube_lut_raster_with_interp};
 
 use crate::util::{float_knob, format_float, raster_input, text_knob};
 
@@ -86,12 +87,13 @@ impl NodeTrait for CubeLutNode {
         }
         let path = tanova_io::resolve_project_path(path.trim(), ctx.project_dir());
         let lut = load_cached(&path)?;
-        Ok(crate::util::raster_packet(cube_lut_raster(
+        Ok(crate::util::raster_packet(cube_lut_raster_with_interp(
             input,
             raster_input(inputs, 1),
             &lut,
             mix,
             ctx.governor(),
+            LutInterpolation::Tetrahedral,
         )?))
     }
 

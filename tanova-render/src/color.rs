@@ -247,6 +247,13 @@ pub struct CubeLut {
     pub kind: CubeLutKind,
 }
 
+/// Interpolation within a 3D Cube lattice cell. Both modes use linear 1D sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LutInterpolation {
+    Trilinear,
+    Tetrahedral,
+}
+
 impl CubeLut {
     /// Parses Adobe Cube 1.0 text.
     ///
@@ -356,6 +363,14 @@ impl CubeLut {
 
     /// Evaluates the LUT at one RGB input.
     pub fn evaluate(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.evaluate_with(rgb, LutInterpolation::Trilinear)
+    }
+
+    pub fn evaluate_tetrahedral(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.evaluate_with(rgb, LutInterpolation::Tetrahedral)
+    }
+
+    pub fn evaluate_with(&self, rgb: [f32; 3], mode: LutInterpolation) -> [f32; 3] {
         let mut normalized = [0.0_f32; 3];
         for (channel, value) in rgb.iter().enumerate() {
             let span = self.domain_max[channel] - self.domain_min[channel];
@@ -379,7 +394,7 @@ impl CubeLut {
                 }
                 out
             }
-            CubeLutKind::Lut3D { size, table } => eval_3d(table, *size, normalized),
+            CubeLutKind::Lut3D { size, table } => eval_3d(table, *size, normalized, mode),
         }
     }
 }
@@ -463,7 +478,7 @@ fn eval_1d(table: &[[f32; 3]], size: usize, channel: usize, u: f32) -> f32 {
     lerp(table[lower][channel], table[upper][channel], fraction)
 }
 
-fn eval_3d(table: &[[f32; 3]], size: usize, u: [f32; 3]) -> [f32; 3] {
+fn eval_3d(table: &[[f32; 3]], size: usize, u: [f32; 3], mode: LutInterpolation) -> [f32; 3] {
     let Some(expected) = size
         .checked_mul(size)
         .and_then(|value| value.checked_mul(size))
@@ -489,6 +504,26 @@ fn eval_3d(table: &[[f32; 3]], size: usize, u: [f32; 3]) -> [f32; 3] {
     let index = |r: usize, g: usize, b: usize| r + g * size + b * size * size;
     let sample =
         |r: usize, g: usize, b: usize| table.get(index(r, g, b)).copied().unwrap_or([0.0_f32; 3]);
+
+    if mode == LutInterpolation::Tetrahedral {
+        // Descending fractions select one of the six simplices along 000 -> 111.
+        let mut axes = [0, 1, 2];
+        axes.sort_unstable_by(|&a, &b| fraction[b].total_cmp(&fraction[a]));
+        let [high, mid, low] = axes.map(|axis| f64::from(fraction[axis]));
+        let [mut first, mut second] = [lower; 2];
+        first[axes[0]] = upper[axes[0]];
+        second[axes[0]] = upper[axes[0]];
+        second[axes[1]] = upper[axes[1]];
+        let vertices = [lower, first, second, upper].map(|[r, g, b]| sample(r, g, b));
+        let weights = [1.0 - high, high - mid, mid - low, low];
+        return std::array::from_fn(|channel| {
+            vertices
+                .iter()
+                .zip(weights)
+                .map(|(vertex, weight)| f64::from(vertex[channel]) * weight)
+                .sum::<f64>() as f32
+        });
+    }
 
     let [r0, r1] = [lower[0], upper[0]];
     let [g0, g1] = [lower[1], upper[1]];
@@ -548,10 +583,23 @@ pub fn cube_lut_raster(
     mix: f32,
     governor: Option<&MemoryGovernor>,
 ) -> Result<Raster2D, NodeError> {
+    cube_lut_raster_with_interp(input, mask, lut, mix, governor, LutInterpolation::Trilinear)
+}
+
+pub fn cube_lut_raster_with_interp(
+    input: &Raster2D,
+    mask: Option<&Raster2D>,
+    lut: &CubeLut,
+    mix: f32,
+    governor: Option<&MemoryGovernor>,
+    mode: LutInterpolation,
+) -> Result<Raster2D, NodeError> {
     if mix <= 0.0 {
         return Ok(input.clone());
     }
-    transform_raster(input, mask, mix, governor, |rgb| lut.evaluate(rgb))
+    transform_raster(input, mask, mix, governor, |rgb| {
+        lut.evaluate_with(rgb, mode)
+    })
 }
 
 fn transform_raster(
@@ -972,6 +1020,46 @@ mod tests {
                 .get(&tile)
                 .expect("mapped tile");
             assert!(buffer.is_uniform().is_some());
+        }
+    }
+
+    #[test]
+    fn tetrahedral_matches_affine_lut_in_all_six_simplices() {
+        let lut = CubeLut::parse("LUT_3D_SIZE 2\n0 0 0\n0.5 0.25 0\n0 0.5 0\n0.5 0.75 0\n0.25 0 1\n0.75 0.25 1\n0.25 0.5 1\n0.75 0.75 1").expect("affine LUT");
+        for input in [
+            [0.8, 0.5, 0.2],
+            [0.8, 0.2, 0.5],
+            [0.5, 0.2, 0.8],
+            [0.5, 0.8, 0.2],
+            [0.2, 0.8, 0.5],
+            [0.2, 0.5, 0.8],
+            [-2.5, 25.0, 0.3],
+            [f32::NAN, f32::INFINITY, 0.2],
+        ] {
+            for (tetra, tri) in lut
+                .evaluate_tetrahedral(input)
+                .into_iter()
+                .zip(lut.evaluate(input))
+            {
+                assert!((tetra - tri).abs() < 1e-6, "{input:?}: {tetra} vs {tri}");
+            }
+        }
+    }
+
+    #[test]
+    fn tetrahedral_preserves_nonlinear_minimum_channel_ramp() {
+        // The lattice samples min(r,g,b). Its exact piecewise-linear form
+        // follows the tetrahedra, including the neutral 000 -> 111 diagonal.
+        let lut =
+            CubeLut::parse("LUT_3D_SIZE 2\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n1 1 1")
+                .expect("nonlinear LUT");
+        for n in 1..16 {
+            let t = n as f32 / 16.0;
+            for input in [[t; 3], [t, 0.75, 0.5]] {
+                let expected = input[0].min(input[1]).min(input[2]);
+                assert_close(lut.evaluate_tetrahedral(input), [expected; 3]);
+                assert!(lut.evaluate(input)[0] < expected);
+            }
         }
     }
 

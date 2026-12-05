@@ -56,6 +56,14 @@ pub struct ColorCorrectOp {
     pub mix: f32,
     inverse_gamma: f32,
 }
+fn finite_rgb(value: f64) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+    }
+}
+
 impl ColorCorrectOp {
     pub fn from_knobs(knobs: &KnobTable) -> Self {
         let gamma = float_knob(knobs, "gamma", 1.0);
@@ -96,24 +104,27 @@ impl ColorCorrectOp {
         let luma = 0.2126 * work[0] + 0.7152 * work[1] + 0.0722 * work[2];
         let mut graded = work;
         for value in &mut graded {
-            *value = luma + (*value - luma) * self.saturation;
-            *value = 0.18 + (*value - 0.18) * self.contrast;
-            let gamma = self.gamma;
-            if *value > 0.0 && gamma > 1e-6 {
-                *value = value.powf(self.inverse_gamma);
+            let saturated = f64::from(luma)
+                + (f64::from(*value) - f64::from(luma)) * f64::from(self.saturation);
+            let mut corrected = 0.18 + (saturated - 0.18) * f64::from(self.contrast);
+            if corrected > 0.0 && self.gamma > 1e-6 {
+                // Bound the power before gain so even a zero gain stays finite.
+                corrected = corrected
+                    .powf(f64::from(self.inverse_gamma))
+                    .min(f64::from(f32::MAX));
             }
-            *value = *value * self.gain + self.offset;
+            corrected = corrected * f64::from(self.gain) + f64::from(self.offset);
+            if unpremultiply && !alpha_invalid {
+                corrected *= f64::from(alpha);
+            }
+            *value = finite_rgb(corrected);
         }
 
         // Always repremultiply: `offset`/`gain` can never leak RGB onto
         // transparent or non-finite alpha pixels because the processed RGB is
         // forced to `[0, 0, 0]` there.
-        if unpremultiply {
-            graded = if alpha_invalid {
-                [0.0, 0.0, 0.0]
-            } else {
-                graded.map(|value| value * alpha)
-            };
+        if unpremultiply && alpha_invalid {
+            graded = [0.0; 3];
         }
 
         if mix >= 1.0 {
@@ -121,7 +132,9 @@ impl ColorCorrectOp {
         }
         let mut out = rgba;
         for c in 0..3 {
-            out[c] = rgba[c] + (graded[c] - rgba[c]) * mix;
+            out[c] = finite_rgb(
+                f64::from(rgba[c]) * (1.0 - f64::from(mix)) + f64::from(graded[c]) * f64::from(mix),
+            );
         }
         out
     }

@@ -16,8 +16,8 @@ use tanova_kernel::{
 };
 use tanova_parse::{ParsedScript, load_nk_into_dag};
 use tanova_render::{
-    Channel, ChannelPlane, DisplayTransform, Format, Raster2D, RotoDocument, RotoKeyframe,
-    RotoPoint, RotoShape, TILE_SIZE, TileBuffer, ViewerChannel,
+    Channel, ChannelPlane, ColorSpace, DisplayTransform, Format, Raster2D, RotoDocument,
+    RotoKeyframe, RotoPoint, RotoShape, TILE_SIZE, TileBuffer, ViewerChannel,
 };
 
 type CliError = Box<dyn Error + Send + Sync>;
@@ -106,7 +106,7 @@ fn run() -> Result<(), CliError> {
         .script
         .ok_or("missing --script <path.nk> (or use --check-headless)")?;
     let script = std::fs::read_to_string(&script_path)?;
-    let (raster, _parsed, target) = render_script(
+    let (raster, parsed, target) = render_script(
         &script,
         args.frame,
         args.node.as_deref(),
@@ -126,7 +126,7 @@ fn run() -> Result<(), CliError> {
         let resolved =
             resolve_sequence_path(path.to_str().ok_or("invalid --out-exr path")?, args.frame);
         let resolved_path = PathBuf::from(resolved);
-        write_exr_to_path(&resolved_path, &raster, "all")?;
+        export_exr(&resolved_path, &raster, &parsed, target, args.colorspace)?;
         println!("wrote {}", resolved_path.display());
     }
     Ok(())
@@ -139,6 +139,7 @@ struct Args {
     node: Option<String>,
     out_ppm: Option<PathBuf>,
     out_exr: Option<PathBuf>,
+    colorspace: Option<ColorSpace>,
     check_headless: bool,
     bench_1080p: bool,
 }
@@ -151,6 +152,7 @@ impl Args {
             node: None,
             out_ppm: None,
             out_exr: None,
+            colorspace: None,
             check_headless: false,
             bench_1080p: false,
         };
@@ -177,6 +179,10 @@ impl Args {
                 "--out-exr" => {
                     args.out_exr = Some(iter.next().ok_or("--out-exr needs a path")?.into());
                 }
+                "--colorspace" => {
+                    let name = iter.next().ok_or("--colorspace needs a name")?;
+                    args.colorspace = Some(parse_colorspace(&name)?);
+                }
                 "--check-headless" => args.check_headless = true,
                 "--bench-1080p" => args.bench_1080p = true,
                 "--help" | "-h" => {
@@ -196,9 +202,11 @@ fn print_usage() {
         "tanova-cli {}\n\
          \n\
          Usage:\n\
-           tanova-cli --script <path.nk> [--frame <f64>] [--node <name|id>] [--out-ppm <path>] [--out-exr <path>]\n\
+           tanova-cli --script <path.nk> [--frame <f64>] [--node <name|id>] [--out-ppm <path>] [--out-exr <path> [--colorspace <name>]]\n\
            tanova-cli --check-headless\n\
-           tanova-cli --version | -V\n",
+           tanova-cli --bench-1080p\n\
+           tanova-cli --version | -V\n\
+         EXR output spaces: Linear, sRGB, Rec.709, Cineon, LogC3, ACEScg.\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -244,6 +252,46 @@ fn resolve_target(parsed: &ParsedScript, node: Option<&str>) -> Result<NodeId, C
         .or(parsed.stack_top)
         .or_else(|| parsed.nodes.last().map(|node| node.id))
         .ok_or_else(|| "the script contains no renderable node".into())
+}
+
+fn parse_colorspace(name: &str) -> Result<ColorSpace, CliError> {
+    ColorSpace::from_name(name).ok_or_else(|| format!("unknown colorspace `{name}`").into())
+}
+
+fn export_exr(
+    path: &Path,
+    raster: &Raster2D,
+    parsed: &ParsedScript,
+    target: NodeId,
+    override_space: Option<ColorSpace>,
+) -> Result<(), CliError> {
+    let write = parsed
+        .nodes
+        .iter()
+        .find(|node| node.id == target && node.class == "Write");
+    let text = |key| match write.and_then(|node| node.knobs.get(key)) {
+        Some(KnobValue::Text(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    let space = match override_space {
+        Some(space) => space,
+        None => parse_colorspace(text("colorspace").unwrap_or("Linear"))?,
+    };
+    let channels = text("channels").unwrap_or(if write.is_some() {
+        tanova_nodes::write::DEFAULT_CHANNELS
+    } else {
+        "all"
+    });
+    let encoded;
+    let output = if space == ColorSpace::Linear {
+        raster
+    } else {
+        encoded =
+            tanova_render::colorspace_raster(raster, None, ColorSpace::Linear, space, 1.0, None)?;
+        &encoded
+    };
+    write_exr_to_path(path, output, channels)?;
+    Ok(())
 }
 
 /// Writes a binary portable pixmap (P6) from the display-transformed frame.
@@ -701,6 +749,69 @@ mod tests {
 
     use super::*;
     use tanova_kernel::{KnobTable, NodeTrait};
+
+    #[test]
+    fn exr_export_matches_desktop_and_round_trips_all_color_spaces() {
+        tanova_nodes::ensure_linked();
+        let dir =
+            std::env::temp_dir().join(format!("tanova-cli-colorspace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        for space in ColorSpace::ALL {
+            let name = space.as_str();
+            let script = format!(
+                "Constant {{\n inputs 0\n color {{0.18 0.4 1.2 1}}\n format_width 2\n format_height 2\n}}\nWrite {{\n inputs 1\n name Output\n colorspace {name}\n channels rgba\n}}"
+            );
+            let (raster, parsed, target) =
+                render_script(&script, 1.0, Some("Output"), Some(&dir)).expect("render");
+            let expected = raster.sample_rgba(0, 0);
+            let mut raster = raster;
+            raster
+                .set_pixel(Channel::DepthZ, 0, 0, 3.0, None)
+                .expect("depth");
+            let output = dir.join("cli.exr");
+            export_exr(&output, &raster, &parsed, target, None).expect("CLI export");
+            let mut packet = Packet::new();
+            packet.insert(raster);
+            let mut knobs = parsed
+                .nodes
+                .iter()
+                .find(|node| node.id == target)
+                .expect("Write")
+                .knobs
+                .clone();
+            knobs.insert(
+                "file",
+                KnobValue::Text(dir.join("desktop.exr").to_string_lossy().into_owned()),
+            );
+            let desktop = tanova_nodes::export_packet_with_write_knobs(&packet, &knobs, 1.0)
+                .expect("desktop export");
+            let raw =
+                |path: &Path| tanova_io::load_exr(&path.to_string_lossy(), None).expect("load EXR");
+            let cli = raw(&output);
+            assert!(cli.channel(&Channel::DepthZ).is_none());
+            assert_eq!(cli.sample_rgba(0, 0), raw(&desktop).sample_rgba(0, 0));
+            let read = format!("Read {{\n inputs 0\n file cli.exr\n colorspace {name}\n}}");
+            let (decoded, _, _) =
+                render_script(&read, 1.0, None, Some(&dir)).expect("read CLI EXR");
+            for (actual, expected) in decoded.sample_rgba(0, 0).into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-4,
+                    "{name}: {actual} vs {expected}"
+                );
+            }
+            export_exr(
+                &output,
+                packet.get::<Raster2D>().expect("raster"),
+                &parsed,
+                target,
+                Some(ColorSpace::Linear),
+            )
+            .expect("override");
+            assert_eq!(raw(&output).sample_rgba(0, 0), expected);
+        }
+        assert!(parse_colorspace("unknown").is_err());
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
 
     #[test]
     fn chroma_key_tnv_round_trips_cartridge_and_live_graph_values() {
