@@ -182,7 +182,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[ \] \*\*Undo/Redo \& Nuke Keyboard Shortcuts Audit:\*\* Confirm every user action (\`Roto\` points, gizmos, curve keys, knobs, node/wire changes) supports predictable \`Ctrl+Z\` / \`Ctrl+Shift+Z\`, and verify 92–93% Nuke shortcut consistency.
 
-\- \[ \] \*\*CLI / Headless Render Parity \& Packaging:\*\* Verify batch CLI rendering matches GUI output identically, set up GitHub Actions CI + \`deny.toml\`, and package lean, clean release binaries. (release binaries, Linux .tar.gz/.AppImage, Windows .exe/.zip & release.yml shipped in v0.7.5; deny.toml pending)
+\- \[ \] \*\*CLI / Headless Render Parity \& Packaging:\*\* Verify batch CLI rendering matches GUI output identically, set up GitHub Actions CI + \`deny.toml\`, and package lean, clean release binaries. (release binaries, Linux .tar.gz/.AppImage, Windows .exe/.zip & release.yml shipped in v0.7.5; cargo-deny active in CI; Write colorspace and channel parity covered in M37)
 
 \---
 

@@ -171,7 +171,6 @@ Pre-built packages are the easiest way to run Tanova, but you can also build fro
 - **No OpenColorIO (`.ocio`) or OpenFX (`.ofx`) plugins yet:** Built-in pure-Rust ColorSpace transforms and `.cube` 1D/3D LUTs are included; optional `.ocio` and sandboxed `.ofx` support are planned before `v1.0`.
 - **Curve Editor:** No dedicated Dope Sheet yet (multi-node re-timing is planned).
 - **Partial `.nk` compatibility:** Unsupported proprietary nodes are preserved safely as pass-through nodes, while `Group` sub-graphs and live Python/TCL scripting expressions are not yet active.
-- **Automated `cargo-deny` (`deny.toml`) license audit** is still pending (do not assume it is already configured).
 
 ## License & Trademark Notice
 

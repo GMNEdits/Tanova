@@ -134,3 +134,10 @@ Extensible per-node data model; interactive `Roto` shape drawing with Viewer ove
 - **Milestone 33 - Viewer Playback & Render Efficiency:** Bounded Viewer playback RAM cache with a green timeline bar, top-down ROI culling, and small-format `Blur`/`Defocus` border-tile optimization.
 - **Milestone 34 - Curve Editor Depth:** Draggable Bezier tangents, `{curve ...}` slope serialization, and multi-key box selection.
 - **Milestone 35 - Pure-Rust Color Pipeline:** Linear, sRGB, Rec.709, and camera log on `Read`, `Viewer`, and `Write`, plus a 1D/3D `.cube` `LUT` cartridge.
+
+# Phase 12 (v0.8.0): Core Completeness, Stability, 1080p Performance & Artist Tooling Depth
+
+- **Milestone 37 — Core correctness:** CLI and desktop EXR colorspace parity, tetrahedral 3D LUT interpolation, and HDR finite-output regressions.
+- **Milestone 38 — Stability:** Harden project round-trips, undo/redo, missing-media recovery, and render error handling.
+- **Milestone 39 — 1080p performance:** Profile representative compositing graphs and improve render latency and memory use.
+- **Milestone 40 — Artist tooling depth:** Refine node, Viewer, and animation workflows and verify them with production-style projects.
