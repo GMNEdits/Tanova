@@ -900,8 +900,18 @@ pub fn blur_padded_rgba(
     padded_width: u32,
     blur_alpha: bool,
 ) -> Vec<[f32; 4]> {
-    let radius_i = radius as i32;
+    let transparent_tile = || vec![[0.0; 4]; TILE_PIXELS];
+    let Some(required) = radius
+        .checked_mul(2)
+        .and_then(|halo| TILE_SIZE.checked_add(halo))
+    else {
+        return transparent_tile();
+    };
     let stride = padded_width as usize;
+    if padded_width < required || padded.len() / stride < required as usize {
+        return transparent_tile();
+    }
+    let radius_i = radius as i32;
     let padded_height = padded.len() / stride;
     let taps = (2 * radius + 1) as usize;
     let denom = (2.0 * sigma * sigma).max(1e-10);
@@ -952,11 +962,10 @@ pub fn blur_padded_rgba(
     let use_parallel = radius >= 4 && worker_thread_count() > 1;
     if use_parallel {
         let row_indices: Vec<usize> = (0..padded_height).collect();
-        let rows: Vec<Vec<[f32; 4]>> =
-            parallel_map_ordered(&row_indices, |&in_y| -> Result<Vec<[f32; 4]>, NodeError> {
-                Ok(compute_pass1_row(in_y))
-            })
-            .expect("pass-1 row closure never errors");
+        let Ok(rows) = parallel_map_ordered(&row_indices, |&in_y| Ok(compute_pass1_row(in_y)))
+        else {
+            return transparent_tile();
+        };
         for (in_y, row_data) in row_indices.iter().zip(rows.iter()) {
             let out_row = *in_y * tsize;
             intermediate[out_row..out_row + tsize].copy_from_slice(row_data);
@@ -1003,11 +1012,10 @@ pub fn blur_padded_rgba(
 
     if use_parallel {
         let row_indices: Vec<usize> = (0..TILE_SIZE as usize).collect();
-        let rows: Vec<Vec<[f32; 4]>> =
-            parallel_map_ordered(&row_indices, |&out_y| -> Result<Vec<[f32; 4]>, NodeError> {
-                Ok(compute_pass2_row(out_y))
-            })
-            .expect("pass-2 row closure never errors");
+        let Ok(rows) = parallel_map_ordered(&row_indices, |&out_y| Ok(compute_pass2_row(out_y)))
+        else {
+            return transparent_tile();
+        };
         for (out_y, row_data) in row_indices.iter().zip(rows.iter()) {
             let out_row = *out_y * tsize;
             out[out_row..out_row + tsize].copy_from_slice(row_data);
@@ -1390,7 +1398,9 @@ fn gather_rgba_tile(raster: &Raster2D, tile: TileCoord) -> Vec<f32> {
                         }
                     }
                     None => {
-                        let src = buffer.as_dense_slice().expect("dense tile slice");
+                        let Some(src) = buffer.as_dense_slice() else {
+                            continue;
+                        };
                         let src_off = ly * stride + lx;
                         for k in 0..run {
                             out[base + k * 4 + index] = src[src_off + k];
@@ -1462,9 +1472,10 @@ fn gather_mask_tile(mask: Option<&Raster2D>, tile: TileCoord) -> Vec<f32> {
                 match buffer.is_uniform() {
                     Some(value) => out[base..base + run].fill(value),
                     None => {
-                        let src = buffer.as_dense_slice().expect("dense tile slice");
-                        let src_off = ly as usize * stride + lx as usize;
-                        out[base..base + run].copy_from_slice(&src[src_off..src_off + run]);
+                        if let Some(src) = buffer.as_dense_slice() {
+                            let src_off = ly as usize * stride + lx as usize;
+                            out[base..base + run].copy_from_slice(&src[src_off..src_off + run]);
+                        }
                     }
                 }
             }
@@ -1730,7 +1741,9 @@ pub fn downsample_raster(
             };
             // Reserve the dense tile before allocating it, including in workers.
             let mut buffer = TileBuffer::new_dense(0.0, governor)?;
-            let pixels = buffer.as_dense_slice_mut().expect("new dense tile");
+            let pixels = buffer
+                .as_dense_slice_mut()
+                .ok_or_else(|| NodeError::Other("downsample tile is not dense".into()))?;
             let (ox, oy) = tile.origin_world();
             let left = (region.min_x - ox) as usize;
             let bottom = (region.min_y - oy) as usize;
@@ -2319,30 +2332,12 @@ pub fn defocus_raster_with_roi(
                 Channel::RgbaBlue,
                 Channel::RgbaAlpha,
             ];
-            let mut channel_values: [Option<f32>; 4] = [None; 4];
-            let mut all_uniform = true;
-            for (channel, channel_id) in channels.iter().enumerate() {
-                match region_uniform_value(input, channel_id, padded_region) {
-                    Some(value) => channel_values[channel] = Some(value),
-                    None => {
-                        all_uniform = false;
-                        break;
-                    }
-                }
-            }
-
-            if all_uniform {
-                if let Some(mask_value) = region_mask_uniform(mask, padded_region) {
-                    let _ = (op.mix * mask_value).clamp(0.0, 1.0);
-                    // A uniform region convolves to itself; blending with itself is a no-op.
-                    let rgba = [
-                        channel_values[0].unwrap(),
-                        channel_values[1].unwrap(),
-                        channel_values[2].unwrap(),
-                        channel_values[3].unwrap(),
-                    ];
-                    return Ok((tile, DefocusTileResult::Uniform(rgba)));
-                }
+            if let [Some(r), Some(g), Some(b), Some(a)] =
+                channels.map(|channel| region_uniform_value(input, &channel, padded_region))
+                && region_mask_uniform(mask, padded_region).is_some()
+            {
+                // A uniform region convolves to itself; blending with itself is a no-op.
+                return Ok((tile, DefocusTileResult::Uniform([r, g, b, a])));
             }
 
             // Dense path.
@@ -2388,16 +2383,16 @@ pub fn defocus_raster_with_roi(
             };
 
             let alpha_padded = if alpha_uniform.is_none() {
-                if alpha_missing {
-                    Some(extract_implicit_alpha_padded(input, tile, apron as u32))
-                } else {
+                if let Some(plane) = alpha_plane {
                     Some(extract_padded_tile(
-                        alpha_plane.unwrap(),
+                        plane,
                         tile,
                         apron as u32,
                         input.bbox,
                         input.edge_mode,
                     ))
+                } else {
+                    Some(extract_implicit_alpha_padded(input, tile, apron as u32))
                 }
             } else {
                 None
@@ -2448,14 +2443,14 @@ pub fn defocus_raster_with_roi(
                 }
             }
 
-            let alpha_prefixes = alpha_padded.as_ref().map(|_| {
+            let alpha_prefixes = alpha_padded.as_ref().map(|padded| {
                 let mut prefixes = vec![0.0f64; prefix_rows * prefix_stride];
                 for py in py_start..py_end {
                     let row_offset = (py - py_start) * prefix_stride;
                     let data_offset = py * pw;
                     let mut acc = 0.0f64;
                     for x in 0..pw {
-                        acc += alpha_padded.as_ref().unwrap()[data_offset + x] as f64;
+                        acc += padded[data_offset + x] as f64;
                         prefixes[row_offset + x + 1] = acc;
                     }
                 }
@@ -2509,8 +2504,11 @@ pub fn defocus_raster_with_roi(
                     let alpha_val = match alpha_uniform {
                         Some(a) => a as f64,
                         None => {
-                            let ap = alpha_padded.as_ref().unwrap();
-                            let apfx = alpha_prefixes.as_ref().unwrap();
+                            let (Some(ap), Some(apfx)) = (&alpha_padded, &alpha_prefixes) else {
+                                return Err(NodeError::Other(
+                                    "defocus alpha buffers are missing".into(),
+                                ));
+                            };
                             let mut alpha_acc = 0.0f64;
                             for span in &spans {
                                 let py = (cy + span.dy) as usize;
@@ -2769,7 +2767,7 @@ mod tests {
             }
         }
 
-        let Some(engine) = test_render_engine() else {
+        let Some(engine) = crate::shader::shared_test_engine() else {
             eprintln!("no GPU adapter available; skipping Merge2 GPU parity test");
             return;
         };
@@ -3014,7 +3012,7 @@ mod tests {
         }
 
         // GPU vs CPU parity within 1e-4.
-        if let Some(engine) = test_render_engine() {
+        if let Some(engine) = crate::shader::shared_test_engine() {
             let gpu = blur_padded_tile(&padded, radius, sigma, padded_width, true, Some(&engine))
                 .expect("blur dispatch");
             assert_eq!(gpu.len(), crate::shader::TILE_RGBA_VALUES);
@@ -3031,26 +3029,6 @@ mod tests {
         } else {
             eprintln!("no GPU adapter available; skipping blur GPU parity test");
         }
-    }
-
-    fn test_render_engine() -> Option<crate::shader::GpuComputeEngine> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("tanova-test-device"),
-            ..Default::default()
-        }))
-        .ok()?;
-        Some(crate::shader::GpuComputeEngine::new(
-            Arc::new(device),
-            Arc::new(queue),
-        ))
     }
 
     #[test]

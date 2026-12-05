@@ -22,6 +22,8 @@ jobs:
       - run: cargo test --workspace --no-fail-fast
         env:
           RUST_TEST_THREADS: "1"
+      - name: Parallel render thread-safety check
+        run: cargo test -p tanova-render -- --test-threads=4
       - run: cargo run -p tanova-cli -- --check-headless
       - run: cargo run -p tanova-app -- --check-headless
 

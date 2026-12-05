@@ -8,7 +8,7 @@
 //! [`EvalContextGpu::gpu`] (or `ctx.get::<GpuComputeEngine>()`) and fall back to
 //! the identical Rust math in [`crate::ops`] when no GPU is available.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use tanova_kernel::{EvalContext, NodeError};
@@ -178,6 +178,7 @@ struct ComputePass {
 /// Shared, immutable GPU state. `Arc` makes the engine cheap to clone and safe
 /// to share between the UI and render threads.
 struct EngineInner {
+    dispatch_lock: Mutex<()>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     grade: ComputePass,
@@ -280,6 +281,7 @@ impl GpuComputeEngine {
 
         Self {
             inner: Arc::new(EngineInner {
+                dispatch_lock: Mutex::new(()),
                 device,
                 queue,
                 grade,
@@ -321,6 +323,11 @@ impl GpuComputeEngine {
             )));
         }
 
+        let _dispatch = self
+            .inner
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
         let input = create_buffer(device, "tanova-grade-input", input_rgba, true);
         let mask_buffer = create_buffer(device, "tanova-grade-mask", mask, true);
@@ -365,6 +372,11 @@ impl GpuComputeEngine {
             )));
         }
 
+        let _dispatch = self
+            .inner
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
         let background_buffer = create_buffer(device, "tanova-merge-b", background, true);
         let foreground_buffer = create_buffer(device, "tanova-merge-a", foreground, true);
@@ -408,6 +420,11 @@ impl GpuComputeEngine {
             )));
         }
 
+        let _dispatch = self
+            .inner
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
         let padded_height = padded_width; // input is square
         let intermediate_pixels = padded_height * TILE_SIZE as usize;
@@ -483,6 +500,11 @@ impl GpuComputeEngine {
             )));
         }
 
+        let _dispatch = self
+            .inner
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
         let input = create_buffer(device, "tanova-transform-input", gathered, true);
         let uniform = create_uniform_buffer(device, "tanova-transform-params", &[*params]);
@@ -538,7 +560,8 @@ impl GpuComputeEngine {
     }
 
     /// Copies `output` to a mappable readback buffer, waits for the GPU, and
-    /// returns the pixel data as `f32` values.
+    /// returns the pixel data as `f32` values. The tile method holds the
+    /// dispatch lock through this call so readback cannot interleave with another tile.
     fn readback(&self, output: &wgpu::Buffer, output_bytes: u64) -> Result<Vec<f32>, NodeError> {
         let device = &self.inner.device;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1182,26 +1205,33 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 #[cfg(test)]
+pub(crate) fn shared_test_engine() -> Option<GpuComputeEngine> {
+    static ENGINE: std::sync::OnceLock<Option<GpuComputeEngine>> = std::sync::OnceLock::new();
+    ENGINE.get_or_init(create_test_engine).clone()
+}
+
+#[cfg(test)]
+fn create_test_engine() -> Option<GpuComputeEngine> {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))
+    .ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("tanova-test-device"),
+        ..Default::default()
+    }))
+    .ok()?;
+    Some(GpuComputeEngine::new(Arc::new(device), Arc::new(queue)))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::merge_pixel;
-
-    fn test_engine() -> Option<GpuComputeEngine> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("tanova-test-device"),
-            ..Default::default()
-        }))
-        .ok()?;
-        Some(GpuComputeEngine::new(Arc::new(device), Arc::new(queue)))
-    }
 
     fn ramp_rgba() -> Vec<f32> {
         (0..TILE_PIXELS)
@@ -1224,6 +1254,49 @@ mod tests {
     }
 
     #[test]
+    fn shared_engine_dispatches_exact_pixels_from_four_threads() {
+        let Some(engine) = shared_test_engine() else {
+            eprintln!("no GPU adapter available; skipping concurrent dispatch test");
+            return;
+        };
+        let workers = (1..=4)
+            .map(|index| {
+                let engine = engine.clone();
+                std::thread::spawn(move || {
+                    let v = index as f32 / 8.0;
+                    let input = [v, 0.25, 0.5, 1.0].repeat(TILE_PIXELS);
+                    let black = [0.0, 0.0, 0.0, 1.0].repeat(TILE_PIXELS);
+                    let mask = vec![1.0; TILE_PIXELS];
+                    let grade = GradeOp {
+                        offset: [0.125, 0.0, 0.0, 0.0],
+                        ..GradeOp::default()
+                    };
+                    let graded = engine
+                        .grade_tile(&input, &mask, &GradeParams::new(&grade))
+                        .expect("grade tile");
+                    assert!(
+                        graded
+                            .chunks_exact(4)
+                            .all(|pixel| pixel == [v + 0.125, 0.25, 0.5, 1.0])
+                    );
+                    let merged = engine
+                        .merge_tile(
+                            &black,
+                            &graded,
+                            &mask,
+                            &MergeParams::new(MergeOp::Over, 1.0),
+                        )
+                        .expect("merge tile");
+                    assert_eq!(merged, graded);
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().expect("dispatch thread");
+        }
+    }
+
+    #[test]
     fn uniform_structs_match_wgsl_alignment() {
         assert_eq!(std::mem::size_of::<GradeParams>(), 144);
         assert_eq!(std::mem::size_of::<MergeParams>(), 32);
@@ -1234,7 +1307,7 @@ mod tests {
 
     #[test]
     fn gpu_grade_matches_cpu_fallback() {
-        let Some(engine) = test_engine() else {
+        let Some(engine) = shared_test_engine() else {
             eprintln!("no GPU adapter available; skipping Grade parity test");
             return;
         };
@@ -1275,7 +1348,7 @@ mod tests {
 
     #[test]
     fn extreme_grade_gamma_stays_finite_and_matches_gpu() {
-        let engine = test_engine();
+        let engine = shared_test_engine();
         let pixels = [
             [-2.5, 0.0, 25.0, 0.0],
             [-0.5, 0.18, 12.0, 1e-6],
@@ -1314,7 +1387,7 @@ mod tests {
 
     #[test]
     fn gpu_blur_matches_cpu_fallback() {
-        let Some(engine) = test_engine() else {
+        let Some(engine) = shared_test_engine() else {
             eprintln!("no GPU adapter available; skipping Blur parity test");
             return;
         };
@@ -1354,7 +1427,7 @@ mod tests {
 
     #[test]
     fn gpu_transform_matches_cpu_bilinear_fallback() {
-        let Some(engine) = test_engine() else {
+        let Some(engine) = shared_test_engine() else {
             eprintln!("no GPU adapter available; skipping Transform parity test");
             return;
         };
@@ -1431,7 +1504,7 @@ mod tests {
             raster
         }
 
-        let engine = test_engine();
+        let engine = shared_test_engine();
         let a = [1.0, 0.3, 0.1, 1.0];
         let b = [0.18, 0.35, 0.65, 1.0];
         let ops = [
@@ -1487,7 +1560,7 @@ mod tests {
     #[test]
     fn overlay_hard_light_and_soft_light_preserve_background_where_foreground_is_transparent_on_cpu_and_gpu()
      {
-        let engine = test_engine();
+        let engine = shared_test_engine();
         let foreground = [1.0, 0.3, 0.1, 1.0];
         let background = [0.18, 0.35, 0.65, 1.0];
         let black = [0.0, 0.0, 0.0, 1.0];
@@ -1555,7 +1628,7 @@ mod tests {
 
     #[test]
     fn grade_unpremult_changes_semi_transparent_offset_and_gamma_on_cpu_and_gpu() {
-        let engine = test_engine();
+        let engine = shared_test_engine();
         let rgba = [0.25, 0.25, 0.25, 0.5];
         for (unpremult, offset_result) in [(false, 0.45_f32), (true, 0.35_f32)] {
             for gamma in [1.0, 2.0] {
@@ -1594,7 +1667,7 @@ mod tests {
 
     #[test]
     fn gpu_merge_matches_cpu_fallback() {
-        let Some(engine) = test_engine() else {
+        let Some(engine) = shared_test_engine() else {
             eprintln!("no GPU adapter available; skipping Merge2 parity test");
             return;
         };

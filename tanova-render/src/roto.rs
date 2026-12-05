@@ -814,13 +814,15 @@ pub fn rasterize_roto_matte(
                 );
                 continue;
             }
-            let raw_tile = raw_plane.get(&tile).unwrap();
-            if let Some(uv) = raw_tile.is_uniform() {
+            let raw_tile = raw_plane.get(&tile);
+            if let Some(uv) = raw_tile.and_then(|buffer| buffer.is_uniform()) {
                 let v = out_value(uv);
                 out_plane.insert(tile, Arc::new(TileBuffer::new_uniform(v)));
                 continue;
             }
-            let slice = raw_tile.as_dense_slice().unwrap();
+            let slice = raw_tile
+                .and_then(|buffer| buffer.as_dense_slice())
+                .unwrap_or_default();
             let values: Vec<f32> = slice.iter().map(|&c| out_value(c)).collect();
             // Check uniform after transform.
             let mut first: Option<f32> = None;

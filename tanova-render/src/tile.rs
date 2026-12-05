@@ -621,18 +621,13 @@ impl Raster2D {
             }
             to_unorm8(apply_display_transform(value, transform))
         };
+        let solo_pixel = |value| [value, value, value, 255];
         let encode = |[r, g, b, a]: [f32; 4]| match channel {
             ViewerChannel::Rgba => [rgb8(r), rgb8(g), rgb8(b), to_unorm8(a)],
-            solo => {
-                let v = match solo {
-                    ViewerChannel::Red => rgb8(r),
-                    ViewerChannel::Green => rgb8(g),
-                    ViewerChannel::Blue => rgb8(b),
-                    ViewerChannel::Alpha => to_unorm8(a),
-                    ViewerChannel::Rgba => unreachable!(),
-                };
-                [v, v, v, 255]
-            }
+            ViewerChannel::Red => solo_pixel(rgb8(r)),
+            ViewerChannel::Green => solo_pixel(rgb8(g)),
+            ViewerChannel::Blue => solo_pixel(rgb8(b)),
+            ViewerChannel::Alpha => solo_pixel(to_unorm8(a)),
         };
         // Outside `self.bbox` is transparent black in every case; a missing
         // alpha plane is only implicitly opaque *inside* the bbox.
@@ -707,7 +702,11 @@ impl Raster2D {
             std::thread::scope(|scope| {
                 for (i, chunk) in out.chunks_mut(rows_per_worker * row_bytes).enumerate() {
                     let render = &render_rows;
-                    scope.spawn(move || render(chunk, i * rows_per_worker));
+                    scope.spawn(move || {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            render(chunk, i * rows_per_worker);
+                        }));
+                    });
                 }
             });
         } else {
@@ -838,12 +837,9 @@ pub fn extract_padded_tile(
 
             if let Some(buffer) = plane.get(&start_tile) {
                 let dst = &mut out[out_row + col..out_row + col + run];
-                match buffer.is_uniform() {
-                    Some(value) => dst.fill(value),
-                    None => {
-                        let src = buffer
-                            .as_dense_slice()
-                            .expect("dense tile must expose its slice");
+                match &buffer.storage {
+                    TileStorage::Uniform(value) => dst.fill(*value),
+                    TileStorage::Dense { data: src, .. } => {
                         let src_off = ly as usize * TILE_STRIDE + lx as usize;
                         dst.copy_from_slice(&src[src_off..src_off + run]);
                     }
