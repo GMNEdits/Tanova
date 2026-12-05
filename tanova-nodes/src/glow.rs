@@ -334,7 +334,8 @@ impl NodeTrait for GlowNode {
                     }
                 }
             }
-            let first = first.expect("nonempty output tile");
+            let first = first
+                .ok_or_else(|| NodeError::ExecutionFailed("nonempty output tile".to_string()))?;
             for (c, (channel, values)) in RGBA.into_iter().zip(values).enumerate() {
                 let buffer = if uniform[c] {
                     TileBuffer::new_uniform(first[c])

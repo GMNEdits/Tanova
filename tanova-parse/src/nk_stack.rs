@@ -259,7 +259,12 @@ impl<'a> Machine<'a> {
                 format!("invalid stack index `{}`", index.trim()),
             )
         })?;
-        let stack = self.stacks.last().expect("root stack always exists");
+        let stack = self.stacks.last().ok_or_else(|| {
+            self.syntax(
+                line_number,
+                "internal stack state is missing the root stack",
+            )
+        })?;
         let top = stack.iter().rev().nth(index).copied().flatten();
         self.vars.insert(variable.to_string(), top);
         Ok(())
@@ -274,7 +279,9 @@ impl<'a> Machine<'a> {
         } else {
             self.vars.get(token).copied().flatten()
         };
-        self.stacks.last_mut().expect("root stack").push(value);
+        if let Some(stack) = self.stacks.last_mut() {
+            stack.push(value);
+        }
     }
 
     fn end_group(&mut self) {
@@ -284,10 +291,9 @@ impl<'a> Machine<'a> {
         if self.stacks.len() > 1 {
             self.stacks.pop();
         }
-        self.stacks
-            .last_mut()
-            .expect("root stack")
-            .push(Some(group));
+        if let Some(stack) = self.stacks.last_mut() {
+            stack.push(Some(group));
+        }
     }
 
     fn handle_block(&mut self, class: &str, body: &[(usize, String)]) -> Result<(), ParseError> {
@@ -477,7 +483,9 @@ impl<'a> Machine<'a> {
             self.group_stack.push(id);
             self.stacks.push(Vec::new());
         } else if !NON_PUSHING.contains(&class) {
-            self.stacks.last_mut().expect("root stack").push(Some(id));
+            if let Some(stack) = self.stacks.last_mut() {
+                stack.push(Some(id));
+            }
         }
 
         Ok(())

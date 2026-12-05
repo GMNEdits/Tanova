@@ -154,7 +154,12 @@ impl NodeTrait for RampNode {
             for ((plane, values), uniform) in planes.iter_mut().zip(dense).zip(&uniform) {
                 let buffer = match values {
                     Some(values) => Arc::new(TileBuffer::from_vec(values, ctx.governor())?),
-                    None => Arc::clone(uniform.as_ref().expect("uniform ramp channel")),
+                    None => {
+                        let buf = uniform.as_ref().ok_or_else(|| {
+                            NodeError::ExecutionFailed("uniform ramp channel missing".to_string())
+                        })?;
+                        Arc::clone(buf)
+                    }
                 };
                 plane.insert(tile, buffer);
             }
