@@ -573,6 +573,63 @@ pub struct TabSearchState {
     pub primary_snapshot: Option<NodeId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackdropResizeMode {
+    Corner,
+    RightEdge,
+    BottomEdge,
+}
+
+impl BackdropResizeMode {
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            Self::Corner => egui::CursorIcon::ResizeNwSe,
+            Self::RightEdge => egui::CursorIcon::ResizeHorizontal,
+            Self::BottomEdge => egui::CursorIcon::ResizeVertical,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BackdropResize {
+    node: NodeId,
+    mode: BackdropResizeMode,
+    start_pointer: Pos2,
+    initial: Vec2,
+    current: Vec2,
+}
+
+impl BackdropResize {
+    fn update(&mut self, pointer: Pos2, zoom: f32) {
+        let delta = (pointer - self.start_pointer) / zoom;
+        if self.mode != BackdropResizeMode::BottomEdge {
+            self.current.x = (self.initial.x + delta.x).max(140.0);
+        }
+        if self.mode != BackdropResizeMode::RightEdge {
+            self.current.y = (self.initial.y + delta.y).max(90.0);
+        }
+    }
+
+    fn command(self) -> Option<UndoableCommand> {
+        let edits = [
+            ("bdwidth", self.initial.x, self.current.x),
+            ("bdheight", self.initial.y, self.current.y),
+        ];
+        UndoableCommand::from_vec(
+            edits
+                .into_iter()
+                .filter(|&(_, previous, value)| (value - previous).abs() > 0.5)
+                .map(|(knob, previous, value)| UndoableCommand::SetKnob {
+                    node: self.node,
+                    knob: knob.to_string(),
+                    value: KnobValue::Float(f64::from(value)),
+                    previous: KnobValue::Float(f64::from(previous)),
+                })
+                .collect(),
+        )
+    }
+}
+
 /// Visual-only canvas state.
 #[derive(Debug, Clone)]
 pub struct NodeCanvasState {
@@ -629,16 +686,8 @@ pub struct NodeCanvasState {
     node_menu_pos: Option<Pos2>,
     node_menu_node: Option<NodeId>,
     node_menu_open: bool,
-    /// Active corner-resize gesture on a `BackdropNode`.
-    ///
-    /// Stores `(backdrop_id, initial_bdwidth, initial_bdheight)` so release can
-    /// emit one `Batch` of two `SetKnob`s whose `previous` values are the size
-    /// the artist started the drag from, making `Ctrl+Z` undo the resize in a
-    /// single step.
-    pub resizing_backdrop: Option<(NodeId, f32, f32)>,
-    /// Live `(backdrop_id, width, height)` preview while a corner-resize drag is
-    /// in flight. Committed to the kernel as one `Batch` on release.
-    resize_preview: Option<(NodeId, f32, f32)>,
+    /// Active backdrop resize with a local, uncommitted size preview.
+    pub resizing_backdrop: Option<BackdropResize>,
     /// Active studio theme for card colors, canvas background, pins, and wires.
     pub theme: StudioTheme,
     /// Whether to draw the Node Graph Minimap inset in the bottom-right corner.
@@ -675,7 +724,6 @@ impl Default for NodeCanvasState {
             node_menu_node: None,
             node_menu_open: false,
             resizing_backdrop: None,
-            resize_preview: None,
             theme: StudioTheme::Classic,
             show_minimap: false,
             dragging_minimap: false,
@@ -727,7 +775,6 @@ impl NodeCanvasState {
         self.box_selection = None;
         self.dragging_nodes = false;
         self.resizing_backdrop = None;
-        self.resize_preview = None;
         self.tab_search = None;
         self.pan = Vec2::ZERO;
         self.zoom = 1.0;
@@ -1052,7 +1099,8 @@ impl NodeCanvas {
         // Minimap click/drag: pan the canvas viewport to center the clicked
         // world point. Clamp the pointer to the minimap rect so dragging past
         // the border still works cleanly.
-        if (primary_down || primary_pressed) && minimap_active {
+        if (primary_down || primary_pressed) && minimap_active && state.resizing_backdrop.is_none()
+        {
             if let (Some(mr), Some(pointer)) = (minimap_rect, pointer_pos) {
                 // Clamp pointer into the minimap rect.
                 let clamped = pointer.clamp(mr.min, mr.max);
@@ -1195,7 +1243,7 @@ impl NodeCanvas {
         // before the spawn is handled (frame-order bug).
         let spawn_ui_open = search_open || state.context_menu_open || state.node_menu_open;
 
-        if response.hovered() && scroll.abs() > 0.0 {
+        if response.hovered() && scroll.abs() > 0.0 && state.resizing_backdrop.is_none() {
             if let Some(pointer) = pointer_pos {
                 zoom_around(state, rect, pointer, scroll);
             }
@@ -1260,24 +1308,22 @@ impl NodeCanvas {
                     // `from`, so undo returns the whole group to this exact
                     // spot even if the moves never coalesce.
                     latch_drag_start(state, graph);
-                } else if let Some(backdrop) =
+                } else if let Some((node, mode)) =
                     hit_backdrop_resize_handle(state, graph, pointer, rect)
                 {
-                    // Bottom-right grip: begin a corner-resize gesture.
-                    if !state.selected_nodes.contains(&backdrop) {
+                    if !state.selected_nodes.contains(&node.id) {
                         state.selected_nodes.clear();
-                        state.selected_nodes.insert(backdrop);
+                        state.selected_nodes.insert(node.id);
                     }
-                    state.primary_selected = Some(backdrop);
-                    let node = graph.node(backdrop);
-                    let (w, h) = node
-                        .map(|node| {
-                            let size = node_world_size(node);
-                            (size.x, size.y)
-                        })
-                        .unwrap_or((320.0, 200.0));
-                    state.resizing_backdrop = Some((backdrop, w, h));
-                    state.resize_preview = Some((backdrop, w, h));
+                    state.primary_selected = Some(node.id);
+                    let initial = node_world_size(node);
+                    state.resizing_backdrop = Some(BackdropResize {
+                        node: node.id,
+                        mode,
+                        start_pointer: pointer,
+                        initial,
+                        current: initial,
+                    });
                     state.dragging_nodes = false;
                     state.box_selection = None;
                     state.box_dragging = false;
@@ -1318,16 +1364,10 @@ impl NodeCanvas {
                         state.box_selection = Some((start, pointer));
                     }
                 }
-            } else if let Some((backdrop, _initial_w, _initial_h)) = state.resizing_backdrop {
-                // Corner resize: track the pointer in world space. The size is
-                // only committed to the kernel on release (one undo step).
+            } else if let Some(resize) = &mut state.resizing_backdrop {
                 if let Some(pointer) = pointer_pos {
-                    if let Some(position) = state.node_position(backdrop) {
-                        let world = state.screen_to_world(rect, pointer);
-                        let width = (world.x - position.x).max(140.0);
-                        let height = (world.y - position.y).max(90.0);
-                        state.resize_preview = Some((backdrop, width, height));
-                    }
+                    resize.update(pointer, state.zoom);
+                    ui.ctx().request_repaint();
                 }
             } else if state.dragging_nodes {
                 // Apply the pointer delta in world units so motion matches the
@@ -1373,27 +1413,17 @@ impl NodeCanvas {
             }
         }
 
+        // Keep the final size for this draw pass until the mirror receives the edit.
+        let mut released_resize = None;
         if primary_released && !spawn_ui_open {
-            // Commit a corner-resize as one atomic `Batch` of two `SetKnob`s.
-            if let Some((backdrop, initial_w, initial_h)) = state.resizing_backdrop.take() {
-                if let Some((id, width, height)) = state.resize_preview.take() {
-                    if id == backdrop && (width != initial_w || height != initial_h) {
-                        messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
-                            UndoableCommand::SetKnob {
-                                node: backdrop,
-                                knob: "bdwidth".to_string(),
-                                value: KnobValue::Float(width as f64),
-                                previous: KnobValue::Float(initial_w as f64),
-                            },
-                            UndoableCommand::SetKnob {
-                                node: backdrop,
-                                knob: "bdheight".to_string(),
-                                value: KnobValue::Float(height as f64),
-                                previous: KnobValue::Float(initial_h as f64),
-                            },
-                        ])));
-                    }
+            if let Some(mut resize) = state.resizing_backdrop.take() {
+                if let Some(pointer) = pointer_pos {
+                    resize.update(pointer, state.zoom);
                 }
+                if let Some(command) = resize.command() {
+                    messages.push(KernelMessage::Execute(command));
+                }
+                released_resize = Some(resize);
             }
 
             if let Some(drag) = state.active_wire_drag.take() {
@@ -1503,7 +1533,7 @@ impl NodeCanvas {
             }
         }
 
-        if middle_down && !minimap_active {
+        if middle_down && !minimap_active && state.resizing_backdrop.is_none() {
             if response.hovered() || state.panning {
                 state.panning = true;
                 state.pan += pointer_delta;
@@ -1898,6 +1928,37 @@ impl NodeCanvas {
 
         draw_grid(&painter, rect, state.pan, state.zoom, &pal);
 
+        let resize_hover = if modal_open || spawn_ui_open {
+            None
+        } else if let Some(resize) = state.resizing_backdrop {
+            Some((resize.node, resize.mode))
+        } else if minimap_active
+            || state.panning
+            || state.dragging_nodes
+            || state.box_dragging
+            || state.active_wire_drag.is_some()
+        {
+            None
+        } else {
+            pointer_pos
+                .filter(|point| rect.contains(*point))
+                .and_then(|point| {
+                    if hit_dot_body(state, graph, point, rect).is_some()
+                        || hit_input_port(state, graph, point, rect).is_some()
+                        || hit_output_port(state, graph, point, rect).is_some()
+                        || hit_node(state, graph, point, rect).is_some()
+                    {
+                        return None;
+                    }
+                    hit_backdrop_resize_handle(state, graph, point, rect)
+                        .map(|(node, mode)| (node.id, mode))
+                })
+        };
+        if let Some((_, mode)) = resize_hover {
+            ui.ctx().set_cursor_icon(mode.cursor());
+        }
+        let resize_preview = state.resizing_backdrop.or(released_resize);
+
         // PASS 1 — Draw all `BackdropNode`s first, behind wires and nodes.
         // They are canvas containers, not part of the image pipeline.
         for node in graph.nodes() {
@@ -1907,10 +1968,9 @@ impl NodeCanvas {
             let Some(position) = state.node_position(node.id) else {
                 continue;
             };
-            let node_size = match state.resize_preview {
-                Some((id, w, h)) if id == node.id => Vec2::new(w, h),
-                _ => node_world_size(node),
-            };
+            let node_size = resize_preview
+                .filter(|resize| resize.node == node.id)
+                .map_or_else(|| node_world_size(node), |resize| resize.current);
             let node_rect = node_screen_rect_at(state, position, node_size, rect);
             draw_backdrop(
                 &painter,
@@ -1919,6 +1979,7 @@ impl NodeCanvas {
                 state.zoom,
                 &pal,
                 state.selected_nodes.contains(&node.id),
+                resize_hover.is_some_and(|(id, _)| id == node.id),
             );
         }
 
@@ -3476,7 +3537,7 @@ fn backdrop_header_rect(rect: Rect, zoom: f32) -> Rect {
 
 /// Screen rect of a backdrop's bottom-right resize grip.
 fn backdrop_resize_handle_rect(rect: Rect, zoom: f32) -> Rect {
-    let grip = 16.0 * zoom;
+    let grip = (16.0 * zoom).max(14.0);
     Rect::from_min_size(rect.right_bottom() - Vec2::splat(grip), Vec2::splat(grip))
 }
 
@@ -3499,23 +3560,43 @@ fn hit_backdrop_header(
         .map(|node| node.id)
 }
 
-/// Topmost `BackdropNode` whose bottom-right resize grip contains `pointer`.
-fn hit_backdrop_resize_handle(
+/// Topmost backdrop resize zone under the pointer. The corner wins when
+/// either edge overlaps it.
+fn hit_backdrop_resize_handle<'a>(
     state: &NodeCanvasState,
-    graph: &GraphMirror,
+    graph: &'a GraphMirror,
     pointer: Pos2,
     rect: Rect,
-) -> Option<NodeId> {
+) -> Option<(&'a CanvasNode, BackdropResizeMode)> {
     graph
         .nodes()
         .iter()
         .rev()
         .filter(|node| is_backdrop_node(&node.kind))
-        .find(|node| {
-            let node_rect = node_screen_rect(state, node.id, rect, graph);
-            backdrop_resize_handle_rect(node_rect, state.zoom).contains(pointer)
+        .find_map(|node| {
+            let bounds = node_screen_rect(state, node.id, rect, graph);
+            let band = (8.0 * state.zoom).max(8.0);
+            let right = Rect::from_min_max(
+                Pos2::new(
+                    bounds.right() - band * 0.5,
+                    backdrop_header_rect(bounds, state.zoom).bottom(),
+                ),
+                Pos2::new(bounds.right() + band * 0.5, bounds.bottom()),
+            );
+            let bottom = Rect::from_min_max(
+                Pos2::new(bounds.left(), bounds.bottom() - band * 0.5),
+                Pos2::new(bounds.right(), bounds.bottom() + band * 0.5),
+            );
+            if backdrop_resize_handle_rect(bounds, state.zoom).contains(pointer) {
+                Some((node, BackdropResizeMode::Corner))
+            } else if right.contains(pointer) {
+                Some((node, BackdropResizeMode::RightEdge))
+            } else if bottom.contains(pointer) {
+                Some((node, BackdropResizeMode::BottomEdge))
+            } else {
+                None
+            }
         })
-        .map(|node| node.id)
 }
 
 /// Non-backdrop nodes whose world-space center lies inside `backdrop`'s rect.
@@ -3712,6 +3793,7 @@ fn draw_backdrop(
     zoom: f32,
     pal: &ThemePalette,
     selected: bool,
+    resize_hot: bool,
 ) {
     let color_name = node
         .knobs
@@ -3767,24 +3849,28 @@ fn draw_backdrop(
             _ => None,
         })
         .unwrap_or("Backdrop");
-    painter.text(
-        header_rect.min + Vec2::new(10.0, header_h / 2.0),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional((11.0 * zoom).clamp(8.0, 14.0)),
-        Color32::WHITE,
-    );
+    if zoom >= 0.28 {
+        painter.with_clip_rect(header_rect.shrink(1.0)).text(
+            header_rect.min + Vec2::new(10.0 * zoom, header_h / 2.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional((11.0 * zoom).clamp(6.0, 16.0)),
+            Color32::WHITE,
+        );
+    }
 
-    // Subtle diagonal resize grip in the bottom-right corner.
-    let grip = 14.0 * zoom;
-    let grip_rect = Rect::from_min_size(rect.right_bottom() - Vec2::splat(grip), Vec2::splat(grip));
-    let grip_stroke = Stroke::new((1.0 * zoom).max(0.5), Color32::from_black_alpha(140));
+    let corner = rect.right_bottom() - Vec2::splat(3.0);
+    let size = (14.0 * zoom).clamp(9.0, 20.0);
+    let grip_stroke = Stroke::new(
+        (1.1 * zoom).clamp(0.8, 2.0),
+        Color32::from_white_alpha(if resize_hot { 220 } else { 130 }),
+    );
     for step in 1..=3 {
-        let offset = grip * step as f32 / 4.0;
+        let offset = size * step as f32 / 3.0;
         painter.line_segment(
             [
-                Pos2::new(grip_rect.right() - offset, grip_rect.bottom()),
-                Pos2::new(grip_rect.right(), grip_rect.bottom() - offset),
+                corner - Vec2::new(offset, 0.0),
+                corner - Vec2::new(0.0, offset),
             ],
             grip_stroke,
         );
@@ -3943,7 +4029,7 @@ fn draw_node(
             if active { WIRE_ACTIVE } else { pin_color },
         );
         let label = input_port_label(&node.kind, count, port);
-        if !label.is_empty() {
+        if zoom >= 0.45 && !label.is_empty() {
             painter.text(
                 input_port_label_position(position, side, zoom),
                 input_port_label_align(side),
@@ -3960,36 +4046,29 @@ fn draw_node(
     painter.line_segment([rect.center_bottom(), output], stub);
     painter.circle_filled(output, (4.0 * zoom).max(2.5), pal.card_border);
 
-    // 5. Crisp shadowed typography: 1 px dark drop-shadow behind bright white kind text.
-    let header_font = FontId::proportional((13.0 * zoom).clamp(9.0, 17.0));
-    let kind_pos = rect.left_top() + Vec2::new(8.0 * zoom, 4.0 * zoom);
-    painter.text(
-        kind_pos + Vec2::new(1.0, 1.0),
-        Align2::LEFT_TOP,
-        node.kind.as_str(),
-        header_font.clone(),
-        Color32::from_black_alpha(160),
-    );
-    painter.text(
-        kind_pos,
-        Align2::LEFT_TOP,
-        node.kind.as_str(),
-        header_font,
-        Color32::WHITE,
-    );
-
-    let body_font = FontId::proportional((12.0 * zoom).clamp(9.0, 16.0));
-    painter.text(
-        rect.left_bottom() + Vec2::new(8.0 * zoom, -6.0 * zoom),
-        Align2::LEFT_BOTTOM,
-        format!("#{}", node.id.0),
-        body_font,
-        if disabled {
-            Color32::from_gray(130)
-        } else {
-            Color32::from_gray(190)
-        },
-    );
+    let interior = painter.with_clip_rect(rect.shrink(1.0));
+    if zoom >= 0.28 {
+        interior.text(
+            header_rect.left_center() + Vec2::new(8.0 * zoom, 0.0),
+            Align2::LEFT_CENTER,
+            node.kind.as_str(),
+            FontId::proportional((12.5 * zoom).clamp(6.0, 20.0)),
+            Color32::WHITE,
+        );
+    }
+    if zoom >= 0.50 {
+        interior.text(
+            rect.left_bottom() + Vec2::new(8.0 * zoom, -6.0 * zoom),
+            Align2::LEFT_BOTTOM,
+            format!("#{}", node.id.0),
+            FontId::proportional((12.0 * zoom).clamp(6.0, 16.0)),
+            if disabled {
+                Color32::from_gray(130)
+            } else {
+                Color32::from_gray(190)
+            },
+        );
+    }
 
     // Per-node evaluation heat bar: 2.5 px along the bottom interior edge, plus
     // a compact timing label beside `#id` when zoomed in (>= 0.75). The label
@@ -4017,7 +4096,7 @@ fn draw_node(
             } else {
                 format!("{:.1}ms", eval_ms)
             };
-            painter.text(
+            interior.text(
                 rect.left_bottom() + Vec2::new(48.0 * zoom, -6.0 * zoom),
                 Align2::LEFT_BOTTOM,
                 text,
@@ -4030,7 +4109,7 @@ fn draw_node(
     // Error badge pill: "CRASH" for airbag panics, "ERR" for other failures.
     // Placed at the top-right interior so it never collides with the `#id`
     // title (bottom-left) or the `VIEWER 1`/`VIEWER 2` pill (bottom-right).
-    if let Some((message, crashed)) = error {
+    if let Some((_, crashed)) = error.filter(|_| zoom >= 0.5) {
         let label = if *crashed { "CRASH" } else { "ERR" };
         let font = FontId::proportional((9.0 * zoom).clamp(8.0, 12.0));
         let galley = painter.layout_no_wrap(label.to_string(), font, Color32::from_rgb(30, 24, 8));
@@ -4038,16 +4117,14 @@ fn draw_node(
             rect.right_top() + Vec2::new(-galley.size().x - 10.0 * zoom, 6.0 * zoom),
             galley.size() + Vec2::splat(8.0 * zoom),
         );
-        painter.rect_filled(pill, 2.0 * zoom, Color32::from_rgb(235, 75, 70));
-        painter.galley(
+        interior.rect_filled(pill, 2.0 * zoom, Color32::from_rgb(235, 75, 70));
+        interior.galley(
             pill.min + Vec2::splat(4.0 * zoom),
             galley,
             Color32::from_rgb(30, 24, 8),
         );
-        // Truncated reason, shown on hover via the canvas tooltip.
-        let _ = message;
-    } else if crashed {
-        painter.text(
+    } else if crashed && zoom >= 0.5 {
+        interior.text(
             rect.right_top() + Vec2::new(-7.0 * zoom, 5.0 * zoom),
             Align2::RIGHT_TOP,
             "CRASHED",
@@ -4098,18 +4175,20 @@ fn draw_node(
             Stroke::new(2.0, pal.viewer_badge_accent),
             StrokeKind::Outside,
         );
-        let tag = Rect::from_min_size(
-            rect.right_bottom() + Vec2::new(-58.0 * zoom, -16.0 * zoom),
-            Vec2::new(54.0 * zoom, 13.0 * zoom),
-        );
-        painter.rect_filled(tag, CornerRadius::same(2), pal.viewer_badge_accent);
-        painter.text(
-            tag.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional((9.0 * zoom).clamp(7.0, 11.0)),
-            Color32::from_rgb(30, 24, 8),
-        );
+        if zoom >= 0.55 {
+            let tag = Rect::from_min_size(
+                rect.right_bottom() + Vec2::new(-58.0 * zoom, -16.0 * zoom),
+                Vec2::new(54.0 * zoom, 13.0 * zoom),
+            );
+            interior.rect_filled(tag, CornerRadius::same(2), pal.viewer_badge_accent);
+            interior.text(
+                tag.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional((9.0 * zoom).clamp(6.0, 14.0)),
+                Color32::from_rgb(30, 24, 8),
+            );
+        }
     }
 }
 
@@ -5316,6 +5395,136 @@ mod tests {
             }),
             "the Dot must move by (+60, +20), got {moves:?}"
         );
+    }
+
+    #[test]
+    fn backdrop_corner_and_edge_resize_previews_live_and_commits_single_undo_batch() {
+        let ctx = egui::Context::default();
+        let mut graph = GraphMirror::default();
+        let backdrop = NodeId(1);
+        graph.apply_event(&KernelEvent::Applied(UndoableCommand::AddNode {
+            id: backdrop,
+            kind: "BackdropNode".into(),
+            x: 40.0,
+            y: 40.0,
+        }));
+        graph.apply_event(&KernelEvent::Applied(add_node(2, 70.0, 98.0)));
+        let mut canvas = NodeCanvasState {
+            zoom: 0.25,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));
+        run_canvas_pass(&ctx, screen, vec![], &mut canvas, &graph);
+        let rect = canvas.last_canvas_rect.expect("canvas bounds");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+
+        for (mode, delta, knobs) in [
+            (
+                BackdropResizeMode::Corner,
+                Vec2::new(32.0, 24.0),
+                &["bdwidth", "bdheight"][..],
+            ),
+            (
+                BackdropResizeMode::RightEdge,
+                Vec2::new(32.0, 0.0),
+                &["bdwidth"][..],
+            ),
+            (
+                BackdropResizeMode::BottomEdge,
+                Vec2::new(0.0, 24.0),
+                &["bdheight"][..],
+            ),
+        ] {
+            let bounds = node_screen_rect(&canvas, backdrop, rect, &graph);
+            let start = match mode {
+                BackdropResizeMode::Corner => bounds.right_bottom() - Vec2::new(8.0, 8.0),
+                BackdropResizeMode::RightEdge => bounds.right_center() + Vec2::new(2.0, 0.0),
+                BackdropResizeMode::BottomEdge => bounds.center_bottom() + Vec2::new(0.0, 2.0),
+            };
+            let initial = node_world_size(graph.node(backdrop).expect("backdrop"));
+            let messages = run_canvas_pass(
+                &ctx,
+                screen,
+                vec![egui::Event::PointerMoved(start), button(start, true)],
+                &mut canvas,
+                &graph,
+            );
+            assert!(messages.is_empty());
+            let resize = canvas.resizing_backdrop.expect("resize press");
+            assert_eq!((resize.mode, resize.current), (mode, initial));
+
+            for fraction in [0.5, 1.0] {
+                let pointer = start + Vec2::new(8.0, 6.0) * fraction;
+                let messages = run_canvas_pass(
+                    &ctx,
+                    screen,
+                    vec![egui::Event::PointerMoved(pointer)],
+                    &mut canvas,
+                    &graph,
+                );
+                assert!(messages.is_empty(), "a preview must never commit");
+                assert!(canvas.box_selection.is_none() && !canvas.dragging_nodes);
+                let current = canvas.resizing_backdrop.expect("active preview").current;
+                assert_eq!(current, initial + delta * fraction);
+                assert_eq!(
+                    node_world_size(graph.node(backdrop).expect("backdrop")),
+                    initial
+                );
+            }
+
+            let end = start + Vec2::new(8.0, 6.0);
+            let messages =
+                run_canvas_pass(&ctx, screen, vec![button(end, false)], &mut canvas, &graph);
+            let [KernelMessage::Execute(command)] = messages.as_slice() else {
+                panic!("expected one resize command, got {messages:?}");
+            };
+            let edits = match command {
+                UndoableCommand::Batch(edits) => edits.as_slice(),
+                command => std::slice::from_ref(command),
+            };
+            assert_eq!(edits.len(), knobs.len());
+            for (edit, expected) in edits.iter().zip(knobs) {
+                let UndoableCommand::SetKnob {
+                    node,
+                    knob,
+                    previous,
+                    value,
+                } = edit
+                else {
+                    panic!("expected size knob, got {edit:?}");
+                };
+                assert_eq!((*node, knob.as_str()), (backdrop, *expected));
+                let (initial, delta) = if knob == "bdwidth" {
+                    (initial.x, delta.x)
+                } else {
+                    (initial.y, delta.y)
+                };
+                assert_eq!(*previous, KnobValue::Float(f64::from(initial)));
+                assert_eq!(*value, KnobValue::Float(f64::from(initial + delta)));
+            }
+            assert!(canvas.resizing_backdrop.is_none());
+            graph.apply_event(&KernelEvent::Applied(command.clone()));
+        }
+
+        // Put the enclosed card under the corner grip and verify node priority.
+        let bounds = node_screen_rect(&canvas, backdrop, rect, &graph);
+        let corner = bounds.right_bottom() - Vec2::splat(6.0);
+        let world = canvas.screen_to_world(rect, corner) - NODE_SIZE * 0.5;
+        graph.apply_event(&KernelEvent::Applied(add_node(3, world.x, world.y)));
+        run_canvas_pass(
+            &ctx,
+            screen,
+            vec![egui::Event::PointerMoved(corner), button(corner, true)],
+            &mut canvas,
+            &graph,
+        );
+        assert_eq!(canvas.primary_selected, Some(NodeId(3)));
+        assert!(canvas.dragging_nodes && canvas.resizing_backdrop.is_none());
     }
 
     /// Sweeping an empty backdrop across existing cards must never capture or

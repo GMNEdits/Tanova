@@ -742,14 +742,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             work_rgb = vec3<f32>(0.0);
         } else {
             let divided = rgba.rgb / alpha;
-            if (!is_finite(divided.x) ||
-                !is_finite(divided.y) ||
-                !is_finite(divided.z)) {
-                zero_processed = true;
-                work_rgb = vec3<f32>(0.0);
-            } else {
-                work_rgb = divided;
-            }
+            work_rgb = vec3<f32>(
+                select(rgba.x, divided.x, is_finite(divided.x)),
+                select(rgba.y, divided.y, is_finite(divided.y)),
+                select(rgba.z, divided.z, is_finite(divided.z)),
+            );
         }
     }
 
@@ -774,7 +771,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         let gamma = params.gamma[channel];
         if (value > 0.0 && gamma > 1e-6 && abs(gamma - 1.0) > 1e-6) {
-            value = pow(value, 1.0 / gamma);
+            let exponent = 1.0 / gamma;
+            if (value > 1.0 && log2(value) * exponent >= 120.0) {
+                value = bitcast<f32>(0x7b800000u); // 2^120, matching the CPU.
+            } else {
+                value = pow(value, exponent);
+            }
         }
         graded[channel] = value;
     }
@@ -812,19 +814,45 @@ fn merge_union_alpha(a: vec4<f32>, b: vec4<f32>) -> f32 {
     return a.a + b.a * (1.0 - a.a);
 }
 
-fn soft_light_channel(ca: f32, cb: f32) -> f32 {
-    let a = ca;
-    let b = max(cb, 0.0);
-    if (b <= 0.5) {
-        return a - (1.0 - 2.0 * b) * a * (1.0 - a);
+fn soft_light_channel(source: f32, backdrop: f32) -> f32 {
+    if (source <= 0.5) {
+        return backdrop - (1.0 - 2.0 * source) * backdrop * (1.0 - backdrop);
     }
-    var d = a;
-    if (a <= 0.25) {
-        d = ((16.0 * a - 12.0) * a + 4.0) * a;
-    } else {
-        d = sqrt(max(a, 0.0));
+    var d = sqrt(max(backdrop, 0.0));
+    if (backdrop <= 0.25) {
+        d = ((16.0 * backdrop - 12.0) * backdrop + 4.0) * backdrop;
     }
-    return a + (2.0 * b - 1.0) * (d - a);
+    return backdrop + (2.0 * source - 1.0) * (d - backdrop);
+}
+
+fn blend_separable(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    let aa = clamp(a.a, 0.0, 1.0);
+    let ba = clamp(b.a, 0.0, 1.0);
+    let overlap = aa * ba;
+    var rgb = a.rgb * (1.0 - ba) + b.rgb * (1.0 - aa);
+    if (overlap > 0.0) {
+        var source = vec3<f32>(0.0);
+        var backdrop = vec3<f32>(0.0);
+        if (aa > 1e-6) { source = a.rgb / aa; }
+        if (ba > 1e-6) { backdrop = b.rgb / ba; }
+        for (var i = 0; i < 3; i++) {
+            let sa = source[i];
+            let sb = backdrop[i];
+            var blended = 0.0;
+            if (op == 21u) {
+                blended = soft_light_channel(sa, sb);
+            } else {
+                let control = select(sb, sa, op == 20u);
+                if (2.0 * control < 1.0) {
+                    blended = 2.0 * sa * sb;
+                } else {
+                    blended = 1.0 - 2.0 * (1.0 - sa) * (1.0 - sb);
+                }
+            }
+            rgb[i] += overlap * blended;
+        }
+    }
+    return vec4<f32>(rgb, a.a + b.a * (1.0 - aa));
 }
 
 fn apply(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
@@ -915,41 +943,8 @@ fn apply(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
             out.a = union_alpha;
             return out;
         }
-        case 19u: {
-            var out = vec4<f32>(0.0);
-            for (var i: i32 = 0; i < 3; i = i + 1) {
-                let av = a[i];
-                let bv = b[i];
-                if (2.0 * bv < 1.0) {
-                    out[i] = 2.0 * av * bv;
-                } else {
-                    out[i] = 1.0 - 2.0 * (1.0 - av) * (1.0 - bv);
-                }
-            }
-            out.a = union_alpha;
-            return out;
-        }
-        case 20u: {
-            var out = vec4<f32>(0.0);
-            for (var i: i32 = 0; i < 3; i = i + 1) {
-                let av = a[i];
-                let bv = b[i];
-                if (2.0 * av < 1.0) {
-                    out[i] = 2.0 * av * bv;
-                } else {
-                    out[i] = 1.0 - 2.0 * (1.0 - av) * (1.0 - bv);
-                }
-            }
-            out.a = union_alpha;
-            return out;
-        }
-        case 21u: {
-            var out = vec4<f32>(0.0);
-            for (var i: i32 = 0; i < 3; i = i + 1) {
-                out[i] = soft_light_channel(a[i], b[i]);
-            }
-            out.a = union_alpha;
-            return out;
+        case 19u, 20u, 21u: {
+            return blend_separable(op, a, b);
         }
         case 22u: {
             return a * aa + b * (1.0 - aa);
@@ -1181,7 +1176,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let top = mix(c00, c10, fx);
     let bottom = mix(c01, c11, fx);
-    output_pixels[index] = mix(top, bottom, fy);
+    let result = mix(top, bottom, fy);
+    output_pixels[index] = vec4<f32>(result.rgb, clamp(result.a, 0.0, 1.0));
 }
 "#;
 
@@ -1278,6 +1274,45 @@ mod tests {
     }
 
     #[test]
+    fn extreme_grade_gamma_stays_finite_and_matches_gpu() {
+        let engine = test_engine();
+        let pixels = [
+            [-2.5, 0.0, 25.0, 0.0],
+            [-0.5, 0.18, 12.0, 1e-6],
+            [25.0, 0.0, -1.0, 1.0],
+        ];
+        for mix in [0.0, 0.5, 1.0] {
+            let op = GradeOp {
+                gamma: [0.01; 4],
+                unpremult: true,
+                mix,
+                ..GradeOp::default()
+            };
+            for rgba in pixels {
+                let expected = op.apply_pixel(rgba, 1.0);
+                assert!(expected.into_iter().all(f32::is_finite));
+                if mix == 0.0 {
+                    assert_eq!(expected, rgba);
+                } else if rgba[3] == 0.0 {
+                    assert_eq!(expected[2], rgba[2] * (1.0 - mix));
+                } else {
+                    assert!(expected[0].max(expected[2]) > 1e20);
+                }
+                if let Some(engine) = &engine {
+                    let input = rgba.repeat(256 * 256);
+                    let mask = vec![1.0; 256 * 256];
+                    let actual = engine
+                        .grade_tile(&input, &mask, &GradeParams::new(&op))
+                        .expect("grade dispatch");
+                    for (actual, expected) in actual[..4].iter().zip(expected) {
+                        assert!((actual - expected).abs() <= 1e-5, "{actual} vs {expected}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gpu_blur_matches_cpu_fallback() {
         let Some(engine) = test_engine() else {
             eprintln!("no GPU adapter available; skipping Blur parity test");
@@ -1360,6 +1395,199 @@ mod tests {
                     actual[channel],
                     expected[channel]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_modes_distinguish_reported_colors_on_uniform_cpu_dense_cpu_and_gpu() {
+        use crate::{
+            Channel, ChannelPlane, Format, MergeRequest, Raster2D, TileBuffer, TileCoord,
+            merge_raster,
+        };
+
+        fn raster(pixel: [f32; 4], dense: bool) -> Raster2D {
+            let mut raster = Raster2D::for_format(Format::new("merge fixture", 256, 256, 1.0));
+            for (channel, value) in [
+                Channel::RgbaRed,
+                Channel::RgbaGreen,
+                Channel::RgbaBlue,
+                Channel::RgbaAlpha,
+            ]
+            .into_iter()
+            .zip(pixel)
+            {
+                let mut plane = ChannelPlane::new();
+                let buffer = if dense {
+                    let mut values = vec![value; TILE_PIXELS];
+                    values[1] = value + 0.01;
+                    TileBuffer::from_vec(values, None).expect("dense fixture")
+                } else {
+                    TileBuffer::new_uniform(value)
+                };
+                plane.insert(TileCoord::new(0, 0), Arc::new(buffer));
+                raster.insert_channel(channel, plane);
+            }
+            raster
+        }
+
+        let engine = test_engine();
+        let a = [1.0, 0.3, 0.1, 1.0];
+        let b = [0.18, 0.35, 0.65, 1.0];
+        let ops = [
+            MergeOp::Stencil,
+            MergeOp::Difference,
+            MergeOp::HardLight,
+            MergeOp::SoftLight,
+        ];
+        let expected = ops.map(|op| op.apply(a, b));
+        assert_eq!(expected[0], [0.0; 4]);
+        assert!(expected[1][0] > 0.8);
+        assert_eq!(expected[1][3], 0.0);
+        assert!((expected[2][1] - expected[3][1]).abs() > 0.01);
+        let render = |dense, gpu| {
+            let foreground = raster(a, dense);
+            let background = raster(b, dense);
+            ops.map(|operation| {
+                merge_raster(
+                    MergeRequest {
+                        background: &background,
+                        foreground: &foreground,
+                        mask: None,
+                        operation,
+                        output_bbox: background.bbox,
+                        mix: 1.0,
+                        invert_mask: false,
+                    },
+                    None,
+                    gpu,
+                )
+                .expect("Merge2 raster")
+                .sample_rgba(0, 0)
+            })
+        };
+        assert_eq!(render(false, None), expected);
+        assert_eq!(render(true, None), expected);
+        if let Some(engine) = engine.as_ref() {
+            let actual = render(true, Some(engine));
+            for (actual, expected) in actual
+                .into_iter()
+                .flatten()
+                .zip(expected.into_iter().flatten())
+            {
+                assert!((actual - expected).abs() < 1e-5);
+            }
+            assert_ne!(actual[0], actual[1]);
+            assert_ne!(actual[2], actual[3]);
+        } else {
+            eprintln!("no GPU adapter available; skipping dense Merge2 GPU comparison");
+        }
+    }
+
+    #[test]
+    fn overlay_hard_light_and_soft_light_preserve_background_where_foreground_is_transparent_on_cpu_and_gpu()
+     {
+        let engine = test_engine();
+        let foreground = [1.0, 0.3, 0.1, 1.0];
+        let background = [0.18, 0.35, 0.65, 1.0];
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let inputs = [
+            ([0.0; 4], background),
+            (foreground, background),
+            (foreground, black),
+            ([0.5, 0.15, 0.05, 0.5], background),
+            (foreground, [0.0; 4]),
+        ];
+        let ops = [MergeOp::Overlay, MergeOp::HardLight, MergeOp::SoftLight];
+        let expected = [
+            [
+                background,
+                [0.36, 0.21, 0.37, 1.0],
+                black,
+                [0.27, 0.28, 0.51, 1.0],
+                foreground,
+            ],
+            [
+                background,
+                [1.0, 0.21, 0.13, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+                [0.59, 0.28, 0.39, 1.0],
+                foreground,
+            ],
+            [
+                background,
+                [0.424_512, 0.259, 0.468, 1.0],
+                black,
+                [0.302_256, 0.3045, 0.559, 1.0],
+                foreground,
+            ],
+        ];
+        let mut a = vec![0.0; TILE_RGBA_VALUES];
+        let mut b = vec![0.0; TILE_RGBA_VALUES];
+        for (i, (fg, bg)) in inputs.into_iter().enumerate() {
+            a[i * 4..i * 4 + 4].copy_from_slice(&fg);
+            b[i * 4..i * 4 + 4].copy_from_slice(&bg);
+        }
+        let mask = vec![1.0; TILE_PIXELS];
+        for (op, expected) in ops.into_iter().zip(expected) {
+            let gpu = engine.as_ref().map(|engine| {
+                engine
+                    .merge_tile(&b, &a, &mask, &MergeParams::new(op, 1.0))
+                    .expect("merge dispatch")
+            });
+            for (i, ((fg, bg), expected)) in inputs.into_iter().zip(expected).enumerate() {
+                let cpu = op.apply(fg, bg);
+                for c in 0..4 {
+                    assert!(
+                        (cpu[c] - expected[c]).abs() < 1e-5,
+                        "{op:?} sample {i}: {cpu:?} vs {expected:?}"
+                    );
+                    if let Some(gpu) = &gpu {
+                        assert!(
+                            (gpu[i * 4 + c] - cpu[c]).abs() < 1e-5,
+                            "{op:?} sample {i} CPU/GPU differ"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grade_unpremult_changes_semi_transparent_offset_and_gamma_on_cpu_and_gpu() {
+        let engine = test_engine();
+        let rgba = [0.25, 0.25, 0.25, 0.5];
+        for (unpremult, offset_result) in [(false, 0.45_f32), (true, 0.35_f32)] {
+            for gamma in [1.0, 2.0] {
+                let op = GradeOp {
+                    unpremult,
+                    offset: [0.2, 0.2, 0.2, 0.0],
+                    gamma: [gamma; 4],
+                    ..GradeOp::default()
+                };
+                let expected = if gamma == 1.0 {
+                    offset_result
+                } else if unpremult {
+                    0.7_f32.sqrt() * 0.5
+                } else {
+                    0.45_f32.sqrt()
+                };
+                let cpu = op.apply_pixel(rgba, 1.0);
+                for (actual, expected) in cpu.into_iter().zip([expected, expected, expected, 0.5]) {
+                    assert!((actual - expected).abs() < 1e-6);
+                }
+                if let Some(engine) = &engine {
+                    let gpu = engine
+                        .grade_tile(
+                            &rgba.repeat(TILE_PIXELS),
+                            &vec![1.0; TILE_PIXELS],
+                            &GradeParams::new(&op),
+                        )
+                        .expect("grade dispatch");
+                    for (actual, expected) in gpu[..4].iter().zip(cpu) {
+                        assert!((actual - expected).abs() < 1e-5);
+                    }
+                }
             }
         }
     }

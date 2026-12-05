@@ -1312,6 +1312,26 @@ mod tests {
     const NODE: NodeId = NodeId(2);
 
     #[test]
+    fn merge2_properties_dropdown_strings_all_parse() {
+        use tanova_render::MergeOp;
+
+        let operations = choice_options("Merge2", "operation").expect("operation choices");
+        assert_eq!(operations.len(), MergeOp::ALL.len());
+        for (&name, op) in operations.iter().zip(MergeOp::ALL) {
+            assert_eq!(MergeOp::from_name(name), Some(op), "{name}");
+            assert_eq!(op.as_str(), name);
+        }
+        assert_eq!(
+            choice_options("Merge2", "bbox"),
+            Some(&["union", "intersection", "B", "A"][..])
+        );
+        let filters = choice_options("CornerPin2D", "filter").expect("filter choices");
+        for (&name, filter) in filters.iter().zip(tanova_render::SampleFilter::ALL) {
+            assert_eq!(tanova_render::SampleFilter::from_name(name), Some(filter));
+        }
+    }
+
+    #[test]
     fn chromakey_text_choices_use_dropdown_options() {
         assert_eq!(
             choice_options("ChromaKey", "view"),

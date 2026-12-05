@@ -1,5 +1,5 @@
-use tanova_kernel::{EvalContext, KnobValue, Packet, ProjectFormat, find_cartridge};
-use tanova_render::{Channel, Format, Raster2D};
+use tanova_kernel::{EvalContext, KnobTable, KnobValue, Packet, ProjectFormat, find_cartridge};
+use tanova_render::{Channel, Format, MergeOp, Raster2D};
 
 #[test]
 fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
@@ -87,24 +87,82 @@ fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
         if matches!(kind, "Grade" | "ColorCorrect" | "Saturation") {
             knobs.insert("unpremult", KnobValue::Bool(true));
         }
-        let mut ctx = context.clone();
-        ctx.insert(knobs);
-        let output = (descriptor.factory)()
-            .evaluate(&ctx, std::slice::from_ref(&packet))
-            .unwrap_or_else(|err| panic!("{kind}: {err}"));
-        let raster = output
-            .get::<Raster2D>()
-            .unwrap_or_else(|| panic!("{kind}: missing raster"));
-        assert!(!raster.bbox.is_empty(), "{kind}: empty raster");
-        for y in raster.bbox.min_y..raster.bbox.max_y {
-            for x in raster.bbox.min_x..raster.bbox.max_x {
-                let rgba = raster.sample_rgba(x, y);
-                assert!(
-                    rgba.into_iter().all(f32::is_finite),
-                    "{kind} at ({x}, {y}): {rgba:?}"
-                );
-            }
+        assert_finite(kind, &context, knobs, std::slice::from_ref(&packet));
+    }
+    for mix in [0.0, 0.5, 1.0] {
+        let mut knobs = tanova_nodes::grade::default_knobs();
+        knobs.insert("gamma", KnobValue::Color([0.01; 4]));
+        knobs.insert("mix", KnobValue::Float(mix));
+        knobs.insert("unpremult", KnobValue::Bool(true));
+        assert_finite("Grade", &context, knobs, std::slice::from_ref(&packet));
+    }
+    let mut background = Raster2D::for_format(Format::new("HDR background", 3, 1, 1.0));
+    background
+        .set_pixel(Channel::RgbaRed, 0, 0, 2.5, None)
+        .expect("cancelling denominator");
+    background
+        .set_pixel(Channel::RgbaRed, 1, 0, -5.0, None)
+        .expect("negative pair");
+    background
+        .set_pixel(Channel::RgbaAlpha, 0, 0, 0.0, None)
+        .expect("transparent background");
+    let mut b = Packet::new();
+    b.insert(background);
+    let inputs = [b, packet.clone()];
+    for op in MergeOp::ALL {
+        let mut knobs = tanova_nodes::merge::default_knobs();
+        knobs.insert("operation", KnobValue::Text(op.as_str().into()));
+        assert_finite("Merge2", &context, knobs, &inputs);
+    }
+    for filter in ["impulse", "bilinear", "cubic", "mitchell", "lanczos4"] {
+        let mut transform = tanova_nodes::transform::default_knobs();
+        transform.insert("translate", KnobValue::Color([0.5, 0.0, 0.0, 1.0]));
+        transform.insert("filter", KnobValue::Text(filter.into()));
+        assert_finite(
+            "Transform",
+            &context,
+            transform,
+            std::slice::from_ref(&packet),
+        );
+
+        let mut corner = tanova_nodes::corner_pin::default_knobs();
+        for (name, [x, y]) in ["to1", "to2", "to3", "to4"].into_iter().zip([
+            [0.5, 0.0],
+            [3.5, 0.0],
+            [3.5, 1.0],
+            [0.5, 1.0],
+        ]) {
+            corner.insert(name, KnobValue::Color([x, y, 0.0, 0.0]));
         }
+        corner.insert("filter", KnobValue::Text(filter.into()));
+        assert_finite(
+            "CornerPin2D",
+            &context,
+            corner,
+            std::slice::from_ref(&packet),
+        );
     }
     std::fs::remove_file(lut_path).expect("cleanup");
+}
+
+fn assert_finite(kind: &str, context: &EvalContext, knobs: KnobTable, inputs: &[Packet]) {
+    let descriptor = find_cartridge(kind).expect("registered cartridge");
+    let mut ctx = context.clone();
+    ctx.insert(knobs);
+    let output = (descriptor.factory)()
+        .evaluate(&ctx, inputs)
+        .unwrap_or_else(|err| panic!("{kind}: {err}"));
+    let raster = output
+        .get::<Raster2D>()
+        .unwrap_or_else(|| panic!("{kind}: missing raster"));
+    assert!(!raster.bbox.is_empty(), "{kind}: empty raster");
+    for y in raster.bbox.min_y..raster.bbox.max_y {
+        for x in raster.bbox.min_x..raster.bbox.max_x {
+            let rgba = raster.sample_rgba(x, y);
+            assert!(
+                rgba.into_iter().all(f32::is_finite),
+                "{kind} at ({x}, {y}): {rgba:?}"
+            );
+        }
+    }
 }

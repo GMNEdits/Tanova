@@ -9,13 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- CLI EXR output accepts `--colorspace` and honors the selected Write node's colorspace and channel settings by default.
-- CubeLUT uses tetrahedral 3D interpolation. The render API retains trilinear interpolation and exposes both modes.
+- **Complete 28-Op `Merge2` (`tanova-render/src/{ops.rs,shader.rs}`, `tanova-nodes/src/merge.rs`, `tanova-ui/src/properties.rs`):**
+  - Expanded `MergeOp` from 8 to all 28 standard Nuke blend and Porter-Duff operations (`over`, `under`, `plus`, `from`, `minus`, `multiply`, `screen`, `divide`, `max`, `min`, `stencil`, `mask`, `in`, `out`, `atop`, `xor`, `copy`, `difference`, `exclusion`, `overlay`, `hard-light`, `soft-light`, `matte`, `disjoint-over`, `conjoint-over`, `average`, `geometric`, `hypot`) with matching CPU and `MERGE_WGSL` GPU implementations, `NaN`/`Inf`-safe zero-denominator guards, and full Properties dropdowns.
+  - Wired `Merge2`'s `bbox` knob (`union`, `intersection`, `B`, `A`) preserving `B`'s format canvas and handling empty intersections safely, and added `invert_mask` (applied only when a mask is connected; conditionally serialized in TCL when `true`).
+- **Spatial Filter Modes on `Transform` & `CornerPin2D` (`tanova-render/src/{ops.rs,lib.rs}`, `tanova-nodes/src/{transform.rs,corner_pin.rs}`, `tanova-ui/src/properties.rs`):**
+  - Added `SampleFilter` (`impulse`, `bilinear` default, `cubic`, `mitchell`, `lanczos4`) with `tap_radius() + 1` gather margins, verified `+0.5` pixel-center alignment, alpha clamping, conditional TCL serialization (default `bilinear` omitted for backwards compatibility), and Properties filter dropdowns.
+- **`tanova-cli` Colorspace & Channels Parity (`tanova-cli/src/main.rs`):**
+  - `--out-exr` now honors target `Write` node `colorspace` and `channels` knobs automatically and supports an explicit `--colorspace <name>` override across all 6 spaces (`Linear`, `sRGB`, `Rec.709`, `Cineon`, `LogC3`, `ACEScg`) with desktop round-trip parity tests and updated `--help` text.
+- **Tetrahedral 3D `.cube` LUT Interpolation (`tanova-render/src/color.rs`):**
+  - Added Sakamoto 6-tetrahedra interpolation (`LutInterpolation::Tetrahedral`) for 3D `.cube` LUTs, preserving nonlinear neutral ramps accurately.
+- **Interactive `BackdropNode` Corner & Edge Resizing (`tanova-ui/src/canvas.rs`):**
+  - Added screen-sized bottom-right corner, right-edge, and bottom-edge resize handles (usable down to 25% zoom) with matching OS resize cursors, 60 FPS live local preview, enclosed-node click priority, and single-step atomic Undo.
+- **HDR Numerical Safety Suite & Roadmap (`tanova-nodes/tests/hdr_safety.rs`, `ROADMAP.md`):**
+  - Added workspace HDR stress tests verifying finite zero-`NaN`/zero-`Inf` outputs across cartridges, all 28 `Merge2` ops, all 5 spatial filters, and extreme-gamma `Grade`.
+  - Recorded Phase 12 (`v0.8.0`) Milestones 37–40 in `ROADMAP.md`.
+
+### Changed
+
+- **Zoomed-Out Node Card Clipping & Readability LOD (`tanova-ui/src/canvas.rs`):**
+  - Clipped all interior node titles, `#id`, timing readouts, `VIEWER 1`/`2` pills, and `BackdropNode` header labels strictly to their box interiors, scaled title typography smoothly with zoom, and hid secondary labels at low zoom while keeping colored silhouettes, port pins, and active Viewer rings clear.
+- **Premultiplied Viewer Texture Upload (`tanova-ui/src/viewer.rs`):**
+  - Switched `ViewerPanel` `egui::ColorImage` upload from `from_rgba_unmultiplied` to `from_rgba_premultiplied` so zero-alpha non-black RGB outputs (`difference`, `minus`, `from`, additive glows) display visibly over the checkerboard and semi-transparent edges avoid double-premultiplication darkening.
+- **Documentation Sync (`README.md`, `V1_BUCKET.md`, `CHANGELOG.md`):**
+  - Removed stale `deny.toml` / `cargo-deny` pending notices (already configured and running in `.github/workflows/ci.yml`).
 
 ### Fixed
 
-- ColorCorrect bounds HDR power and gain results to finite RGB. A regression sweep checks negative RGB, bright highlights, and zero and near-zero alpha across input cartridges.
-- Documented the active `deny.toml` policy and `cargo-deny-action@v2` CI checks.
+- **Separable `Merge2` Premultiplied Alpha Compositing (`tanova-render/src/{ops.rs,shader.rs}`):**
+  - Fixed `overlay`, `hard-light`, and `soft-light` blacking out background pixels where foreground `A` is transparent (`A.a == 0`) by applying exact premultiplied W3C/Nuke alpha compositing identically across CPU and `MERGE_WGSL`.
+- **HDR Extreme-Gamma Overflow (`tanova-nodes/src/color_correct.rs`, `tanova-render/src/{ops.rs,shader.rs}`):**
+  - Fixed low-gamma bright-HDR overflow to `Inf`/`NaN` in `ColorCorrect` and `Grade` (both CPU and `GRADE_WGSL`) via pre-overflow gamma ceilings.
+- **Spatial Resampler Accuracy (`tanova-render/src/{ops.rs,shader.rs}`, `tanova-nodes/src/corner_pin.rs`):**
+  - Fixed `Impulse` filter selecting the lower tap instead of the nearest pixel center, and added missing bilinear alpha clamping across affine CPU/GPU and perspective CPU paths.
+- **`Merge2` `union`/`intersection` Bounds (`tanova-nodes/src/merge.rs`):**
+  - Fixed `union` and `intersection` bbox modes to derive from the background's data window while preserving its format.
+- **Deterministic Viewer ROI Test (`tanova-ui/src/viewer.rs`):**
+  - Hardened `viewer_sends_tile_aligned_roi_only_until_fit` against environment-dependent viewport/font layout differences.
+
+### Known issues and limitations
+
+- Higher-order spatial filters (`impulse`, `cubic`, `mitchell`, `lanczos4`) on `Transform` and `CornerPin2D` currently evaluate on CPU (only `bilinear` uses `TRANSFORM_WGSL` on GPU) to guarantee exact parity.
+- `Merge2` merges RGBA channels only; non-RGBA AOV planes pass through from `B` via zero-copy `Arc` clone (`also_merge` / multi-layer routing is not yet implemented).
+- Worker-thread panic isolation (`tanova-render/src/pool.rs`) and intermittent Linux parallel `tanova-render` test segfaults remain scheduled for Milestone 38 (`RUST_TEST_THREADS=1 cargo test --workspace --no-fail-fast` passes all 534 tests deterministically).
+- Heavy 1080p filters (`Glow`, `Blur`, `Defocus`, `CornerPin2D`) remain scheduled for Milestone 39's 1080p performance pass.
 
 ## [0.7.5] - 2026-12-04
 

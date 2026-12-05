@@ -468,6 +468,62 @@ mod tests {
     }
 
     #[test]
+    fn corner_pin_filter_modes_produce_distinct_warped_pixels() {
+        use tanova_kernel::{Dag, MemoryGovernor, NodeId, PortId, RenderEpoch};
+        crate::ensure_linked();
+        let mut dag = Dag::new();
+        let source = NodeId(1);
+        let corner = NodeId(2);
+        dag.add_node(source, "CheckerBoard2").expect("checkerboard");
+        dag.add_node(corner, "CornerPin2D").expect("corner pin");
+        dag.connect(source, corner, PortId(0)).expect("connect");
+        for (knob, value) in [("format_width", 32), ("format_height", 32), ("boxsize", 8)] {
+            dag.set_knob(source, knob, KnobValue::Int(value))
+                .expect("checkerboard knob");
+        }
+        for (knob, [x, y]) in [
+            ("to1", [2.5, 1.0]),
+            ("to2", [29.0, 3.5]),
+            ("to3", [30.5, 30.0]),
+            ("to4", [1.0, 31.5]),
+        ] {
+            dag.set_knob(corner, knob, KnobValue::Color([x, y, 0.0, 0.0]))
+                .expect("quad");
+        }
+
+        let ctx = EvalContext::new();
+        let governor = MemoryGovernor::new(32 * 1024 * 1024);
+        let epoch = RenderEpoch::new();
+        let mut hashes = Vec::new();
+        let mut images = Vec::new();
+        for filter in SampleFilter::ALL {
+            dag.set_knob(corner, "filter", KnobValue::Text(filter.as_str().into()))
+                .expect("filter");
+            let hash = dag.compute_op_hash(corner, &ctx).expect("operation hash");
+            assert!(!hashes.contains(&hash), "{filter:?} shared a cache key");
+            hashes.push(hash);
+
+            let result = dag
+                .evaluate_pull(corner, &ctx, &governor, &epoch, epoch.current())
+                .expect("warp");
+            let raster = result.get::<Raster2D>().expect("warped raster");
+            images.push(
+                (4..28)
+                    .flat_map(|y| (4..28).map(move |x| raster.sample_rgba(x, y)[0]))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let differs = |a: usize, b: usize| {
+            images[a]
+                .iter()
+                .zip(&images[b])
+                .any(|(x, y)| (x - y).abs() > 0.01)
+        };
+        assert!(differs(0, 1), "impulse and bilinear should differ");
+        assert!(differs(1, 4), "bilinear and lanczos4 should differ");
+    }
+
+    #[test]
     fn filter_modes_evaluate_cleanly_and_serialize() {
         let input = uniform_raster(64, 64, 0.5, EdgeMode::BlackOutside);
         let mut packet = Packet::new();

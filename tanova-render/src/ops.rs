@@ -111,7 +111,15 @@ impl GradeOp {
 
             let gamma = self.gamma[channel];
             if value > 0.0 && gamma > 1e-6 && (gamma - 1.0).abs() > 1e-6 {
-                value = value.powf(1.0 / gamma);
+                // Saturate before pow can overflow. The power-of-two ceiling
+                // leaves headroom for premultiplication and mix arithmetic.
+                let exponent = 1.0 / gamma;
+                const LOG2_GRADE_LIMIT: f32 = 120.0;
+                value = if value > 1.0 && value.log2() * exponent >= LOG2_GRADE_LIMIT {
+                    f32::from_bits(0x7b80_0000) // 2^120
+                } else {
+                    value.powf(exponent)
+                };
             }
             graded[channel] = value;
         }
@@ -428,9 +436,9 @@ impl MergeOp {
             Self::Copy => a,
             Self::Difference => map2(a, b, |x, y| (x - y).abs()),
             Self::Exclusion => map_rgb(a, b, |x, y| x + y - 2.0 * x * y, union_alpha),
-            Self::Overlay => map_rgb(a, b, overlay_channel, union_alpha),
-            Self::HardLight => map_rgb(a, b, hard_light_channel, union_alpha),
-            Self::SoftLight => map_rgb(a, b, soft_light_channel, union_alpha),
+            Self::Overlay => blend_separable(a, b, overlay_channel),
+            Self::HardLight => blend_separable(a, b, hard_light_channel),
+            Self::SoftLight => blend_separable(a, b, soft_light_channel),
             Self::Matte => {
                 let inv_alpha = 1.0 - aa;
                 map2(a, b, |x, y| x * aa + y * inv_alpha)
@@ -494,18 +502,34 @@ fn hard_light_channel(a: f32, b: f32) -> f32 {
     }
 }
 
-fn soft_light_channel(a: f32, b: f32) -> f32 {
-    let b = b.max(0.0);
-    if b <= 0.5 {
-        a - (1.0 - 2.0 * b) * a * (1.0 - a)
+fn soft_light_channel(source: f32, backdrop: f32) -> f32 {
+    if source <= 0.5 {
+        backdrop - (1.0 - 2.0 * source) * backdrop * (1.0 - backdrop)
     } else {
-        let d = if a <= 0.25 {
-            ((16.0 * a - 12.0) * a + 4.0) * a
+        let d = if backdrop <= 0.25 {
+            ((16.0 * backdrop - 12.0) * backdrop + 4.0) * backdrop
         } else {
-            a.max(0.0).sqrt()
+            backdrop.max(0.0).sqrt()
         };
-        a + (2.0 * b - 1.0) * (d - a)
+        backdrop + (2.0 * source - 1.0) * (d - backdrop)
     }
+}
+
+fn blend_separable(a: [f32; 4], b: [f32; 4], blend: impl Fn(f32, f32) -> f32) -> [f32; 4] {
+    let aa = a[3].clamp(0.0, 1.0);
+    let ba = b[3].clamp(0.0, 1.0);
+    let overlap = aa * ba;
+    let mut out = [0.0; 4];
+    for c in 0..3 {
+        out[c] = a[c] * (1.0 - ba) + b[c] * (1.0 - aa);
+        if overlap > 0.0 {
+            let source = if aa > 1e-6 { a[c] / aa } else { 0.0 };
+            let backdrop = if ba > 1e-6 { b[c] / ba } else { 0.0 };
+            out[c] += overlap * blend(source, backdrop);
+        }
+    }
+    out[3] = a[3] + b[3] * (1.0 - aa);
+    out
 }
 
 fn geometric_channel(a: f32, b: f32) -> f32 {
@@ -672,7 +696,7 @@ fn filter_taps(coordinate: f32, base: i32, filter: SampleFilter) -> Vec<(i32, f3
         return vec![(rounded as i32, 1.0)];
     }
     if filter == SampleFilter::Impulse {
-        return vec![(base, 1.0)];
+        return vec![(rounded as i32, 1.0)];
     }
     let radius = filter.tap_radius();
     let start = base - (radius - 1);
@@ -1070,7 +1094,12 @@ pub fn transform_gathered_rgba(
             for channel in 0..4 {
                 let top = c00[channel] * (1.0 - fx) + c10[channel] * fx;
                 let bottom = c01[channel] * (1.0 - fx) + c11[channel] * fx;
-                output.push(top * (1.0 - fy) + bottom * fy);
+                let value = top * (1.0 - fy) + bottom * fy;
+                output.push(if channel == 3 {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    value
+                });
             }
         }
     }
@@ -1947,6 +1976,7 @@ pub fn perspective_warp_raster(
             let bottom = c01 * (1.0 - fx) + c11 * fx;
             out[channel] = top * (1.0 - fy) + bottom * fy;
         }
+        out[3] = out[3].clamp(0.0, 1.0);
         out
     }
 
@@ -2562,6 +2592,16 @@ pub fn defocus_raster_with_roi(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn impulse_uses_the_nearest_pixel_center() {
+        for (coordinate, expected) in [(3.25_f32, 3), (3.75, 4), (-0.25, 0), (-0.75, -1)] {
+            assert_eq!(
+                filter_taps(coordinate, coordinate.floor() as i32, SampleFilter::Impulse),
+                [(expected, 1.0)]
+            );
+        }
+    }
+
+    #[test]
     fn downsample_preserves_planes_bounds_uniform_tiles_and_governor() {
         use super::*;
         use crate::Format;
@@ -2688,11 +2728,12 @@ mod tests {
         use crate::shader::{MergeParams, TILE_RGBA_VALUES};
 
         // Edge-case premultiplied pairs: transparent, B=0, super-black, HDR>1.
-        let pairs: [([f32; 4], [f32; 4]); 5] = [
+        let pairs: [([f32; 4], [f32; 4]); 6] = [
             ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]),
             ([0.5, 0.25, 0.1, 1.0], [0.0, 0.0, 0.0, 0.0]),
             ([-0.25, -0.1, 0.0, 1.0], [-0.5, -0.3, 0.0, 0.5]),
             ([2.0, 1.5, 0.25, 1.0], [3.0, 0.5, 0.0, 0.25]),
+            ([-2.5, 25.0, 0.0, 1.0], [2.5, -25.0, 0.0, 0.0]),
             ([0.75, 0.5, 0.25, 0.5], [0.5, 0.75, 1.0, 0.75]),
         ];
 

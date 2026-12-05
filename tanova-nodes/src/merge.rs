@@ -75,12 +75,11 @@ impl NodeTrait for Merge2Node {
         // The background defines the canvas; the `bbox` knob only changes the
         // output data window so the format (and proxy resolution) is preserved.
         let bbox_mode = text_knob(knobs, "bbox", DEFAULT_BBOX);
-        let background_canvas = background.format.to_bbox();
         let output_bbox = match bbox_mode.trim().to_ascii_lowercase().as_str() {
-            "intersection" => background_canvas.intersection(&foreground.bbox),
+            "intersection" => background.bbox.intersection(&foreground.bbox),
             "b" | "background" => background.bbox,
             "a" | "foreground" => foreground.bbox,
-            _ => background_canvas.union(&foreground.bbox),
+            _ => background.bbox.union(&foreground.bbox),
         };
         let mix = float_knob(knobs, "mix", DEFAULT_MIX);
         let invert_mask = bool_knob(knobs, "invert_mask", false);
@@ -291,6 +290,31 @@ mod tests {
     }
 
     #[test]
+    fn cropped_merge_bbox_masks_pixels_in_the_viewer_upload() {
+        let full = BBox::new(0, 0, 256, 256);
+        let crop = BBox::new(64, 64, 192, 192);
+        let background = raster_bbox(256, 256, full, [0.18, 0.35, 0.65, 1.0]);
+        let foreground = raster_bbox(256, 256, crop, [1.0, 0.3, 0.1, 1.0]);
+        for (name, expected) in [
+            ("union", full),
+            ("intersection", crop),
+            ("B", full),
+            ("A", crop),
+        ] {
+            let output = evaluate_with(background.clone(), foreground.clone(), None, name, false);
+            assert_eq!(output.bbox, expected, "{name}");
+            assert_eq!(output.format, background.format);
+            let upload = output.to_top_left_rgba8(full);
+            assert_eq!(upload[3], if expected == full { 255 } else { 0 }, "{name}");
+            if expected == crop {
+                assert_eq!(&upload[..4], &[0; 4], "{name}");
+                assert_eq!(output.sample_rgba(32, 32), [0.0; 4]);
+            }
+            assert_eq!(output.sample_rgba(128, 128), [1.0, 0.3, 0.1, 1.0]);
+        }
+    }
+
+    #[test]
     fn merge2_bbox_modes_and_invert_mask_work_accurately() {
         let background_bbox = BBox::new(0, 0, 512, 256);
         let foreground_bbox = BBox::new(64, 32, 320, 288);
@@ -325,6 +349,20 @@ mod tests {
         let far = raster_bbox(256, 256, BBox::new(600, 600, 856, 856), [1.0; 4]);
         let empty = evaluate_with(background.clone(), far, None, "intersection", false);
         assert!(empty.bbox.is_empty());
+
+        let cropped = raster_bbox(512, 256, BBox::new(30, 20, 50, 40), [1.0; 4]);
+        let union = evaluate_with(cropped.clone(), foreground.clone(), None, "union", false);
+        assert_eq!(union.bbox, cropped.bbox.union(&foreground.bbox));
+        assert_eq!(union.format, background.format);
+        let intersection = evaluate_with(
+            cropped.clone(),
+            foreground.clone(),
+            None,
+            "intersection",
+            false,
+        );
+        assert!(intersection.bbox.is_empty());
+        assert_eq!(intersection.format, background.format);
 
         // invert_mask flips the sampled mask only when a mask is connected.
         let mask = raster_bbox(512, 256, background_bbox, [0.0, 0.0, 0.0, 0.25]);

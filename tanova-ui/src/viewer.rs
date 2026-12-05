@@ -989,7 +989,7 @@ impl ViewerPanel {
         )
     }
 
-    fn upload(&mut self, ctx: &egui::Context, raster: &Raster2D) {
+    fn display_image(&self, raster: &Raster2D) -> ColorImage {
         let width = raster.format.width.max(1) as usize;
         let height = raster.format.height.max(1) as usize;
         let bytes = raster.to_top_left_rgba8_with_view(
@@ -999,7 +999,13 @@ impl ViewerPanel {
             self.display_transform,
             self.channel,
         );
-        let image = ColorImage::from_rgba_unmultiplied([width, height], &bytes);
+        // The compositor already premultiplies RGB. Keep additive RGB even
+        // when alpha is zero, and avoid multiplying translucent edges twice.
+        ColorImage::from_rgba_premultiplied([width, height], &bytes)
+    }
+
+    fn upload(&mut self, ctx: &egui::Context, raster: &Raster2D) {
+        let image = self.display_image(raster);
 
         match &mut self.texture {
             Some(texture) => texture.set(image, TextureOptions::NEAREST),
@@ -1133,6 +1139,57 @@ fn draw_checkerboard(painter: &egui::Painter, rect: Rect) {
 mod tests {
     use super::*;
     use tanova_render::{EdgeMode, Format};
+
+    #[test]
+    fn viewer_display_image_preserves_premultiplied_rgb() {
+        use tanova_render::Channel;
+
+        let mut raster = Raster2D::for_format(Format::new("Viewer alpha", 4, 1, 1.0));
+        for (x, pixel) in [
+            [0.82, 0.05, 0.55, 0.0],
+            [0.0; 4],
+            [0.4, 0.2, 0.0, 0.5],
+            [0.4, 0.2, 0.0, 1.0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (channel, value) in [
+                Channel::RgbaRed,
+                Channel::RgbaGreen,
+                Channel::RgbaBlue,
+                Channel::RgbaAlpha,
+            ]
+            .into_iter()
+            .zip(pixel)
+            {
+                raster
+                    .set_pixel(channel, x as i32, 0, value, None)
+                    .expect("fixture pixel");
+            }
+        }
+
+        let mut viewer = ViewerPanel::new();
+        let image = viewer.display_image(&raster);
+        assert_eq!(image.size, [4, 1]);
+        assert_eq!(image.pixels[0].to_array(), [209, 13, 140, 0]);
+        assert_eq!(image.pixels[1].to_array(), [0; 4]);
+        assert_eq!(image.pixels[2].to_array(), [102, 51, 0, 128]);
+        assert_eq!(image.pixels[3].to_array(), [102, 51, 0, 255]);
+
+        for (channel, expected) in [
+            (ViewerChannel::Red, 209),
+            (ViewerChannel::Green, 13),
+            (ViewerChannel::Blue, 140),
+            (ViewerChannel::Alpha, 0),
+        ] {
+            viewer.channel = channel;
+            assert_eq!(
+                viewer.display_image(&raster).pixels[0].to_array(),
+                [expected, expected, expected, 255]
+            );
+        }
+    }
 
     #[test]
     fn set_time_is_only_sent_when_the_whole_frame_changes() {
@@ -1391,17 +1448,35 @@ mod tests {
         let mut packet = Packet::new();
         packet.insert(Raster2D::for_format(Format::new("ROI", 1024, 1024, 1.0)));
         viewer.set_frame(&FrameNotification::frame(NodeId(1), 1, Arc::new(packet)));
-        viewer.zoom = 4.0;
-        let messages = run_corner_viewer(&context, &mut viewer, &graph, vec![]);
-        assert!(messages.iter().any(|message| matches!(
-            message,
-            KernelMessage::SetViewportRoi(Some(ViewportRoi {
+        // Keep the visible edges away from tile thresholds at different UI scales.
+        viewer.zoom = 8.0;
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0));
+        let raster = viewer.raster().expect("ROI raster");
+        let image = viewer.image_rect(viewport, raster);
+        assert_eq!(
+            viewer.visible_roi(viewport, image, raster),
+            Some(ViewportRoi {
                 min_x: 256,
                 min_y: 256,
                 max_x: 768,
                 max_y: 768
-            }))
-        )));
+            })
+        );
+        let messages = run_corner_viewer(&context, &mut viewer, &graph, vec![]);
+        let roi = messages
+            .iter()
+            .find_map(|message| match message {
+                KernelMessage::SetViewportRoi(Some(roi)) => Some(roi),
+                _ => None,
+            })
+            .expect("zoomed viewer sends a clipped ROI");
+        assert!(
+            [roi.min_x, roi.min_y, roi.max_x, roi.max_y]
+                .into_iter()
+                .all(|edge| edge % 256 == 0)
+        );
+        assert!(roi.min_x < roi.max_x && roi.min_y < roi.max_y);
+        assert!(roi.max_x - roi.min_x < 1024 || roi.max_y - roi.min_y < 1024);
         assert!(
             !run_corner_viewer(&context, &mut viewer, &graph, vec![])
                 .iter()
