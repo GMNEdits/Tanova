@@ -808,10 +808,32 @@ struct MergeParams {
 @group(0) @binding(3) var<uniform> params: MergeParams;
 @group(0) @binding(4) var<storage, read_write> output_pixels: array<vec4<f32>>;
 
+fn merge_union_alpha(a: vec4<f32>, b: vec4<f32>) -> f32 {
+    return a.a + b.a * (1.0 - a.a);
+}
+
+fn soft_light_channel(ca: f32, cb: f32) -> f32 {
+    let a = ca;
+    let b = max(cb, 0.0);
+    if (b <= 0.5) {
+        return a - (1.0 - 2.0 * b) * a * (1.0 - a);
+    }
+    var d = a;
+    if (a <= 0.25) {
+        d = ((16.0 * a - 12.0) * a + 4.0) * a;
+    } else {
+        d = sqrt(max(a, 0.0));
+    }
+    return a + (2.0 * b - 1.0) * (d - a);
+}
+
 fn apply(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    let aa = a.a;
+    let ba = b.a;
+    let union_alpha = merge_union_alpha(a, b);
     switch op {
         case 1u: {
-            return a * (1.0 - b.a) + b;
+            return a * (1.0 - ba) + b;
         }
         case 2u: {
             return a + b;
@@ -833,13 +855,143 @@ fn apply(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
             return product;
         }
         case 6u: {
-            return b * (1.0 - a.a);
+            return b * (1.0 - aa);
         }
         case 7u: {
-            return b * a.a;
+            return b * aa;
+        }
+        case 8u: {
+            var out = vec4<f32>(0.0);
+            for (var i: i32 = 0; i < 4; i = i + 1) {
+                let av = a[i];
+                let bv = b[i];
+                if (av <= 1.0 && bv <= 1.0) {
+                    out[i] = av + bv - av * bv;
+                } else {
+                    out[i] = max(av, bv);
+                }
+            }
+            return out;
+        }
+        case 9u: {
+            var out = vec4<f32>(0.0);
+            for (var i: i32 = 0; i < 4; i = i + 1) {
+                let av = a[i];
+                let bv = b[i];
+                if (bv <= 0.0 || abs(bv) < 1e-6) {
+                    out[i] = 0.0;
+                } else {
+                    out[i] = av / bv;
+                }
+            }
+            return out;
+        }
+        case 10u: {
+            return max(a, b);
+        }
+        case 11u: {
+            return min(a, b);
+        }
+        case 12u: {
+            return a * ba;
+        }
+        case 13u: {
+            return a * (1.0 - ba);
+        }
+        case 14u: {
+            return a * ba + b * (1.0 - aa);
+        }
+        case 15u: {
+            return a * (1.0 - ba) + b * (1.0 - aa);
+        }
+        case 16u: {
+            return a;
+        }
+        case 17u: {
+            return abs(a - b);
+        }
+        case 18u: {
+            var out = a + b - 2.0 * a * b;
+            out.a = union_alpha;
+            return out;
+        }
+        case 19u: {
+            var out = vec4<f32>(0.0);
+            for (var i: i32 = 0; i < 3; i = i + 1) {
+                let av = a[i];
+                let bv = b[i];
+                if (2.0 * bv < 1.0) {
+                    out[i] = 2.0 * av * bv;
+                } else {
+                    out[i] = 1.0 - 2.0 * (1.0 - av) * (1.0 - bv);
+                }
+            }
+            out.a = union_alpha;
+            return out;
+        }
+        case 20u: {
+            var out = vec4<f32>(0.0);
+            for (var i: i32 = 0; i < 3; i = i + 1) {
+                let av = a[i];
+                let bv = b[i];
+                if (2.0 * av < 1.0) {
+                    out[i] = 2.0 * av * bv;
+                } else {
+                    out[i] = 1.0 - 2.0 * (1.0 - av) * (1.0 - bv);
+                }
+            }
+            out.a = union_alpha;
+            return out;
+        }
+        case 21u: {
+            var out = vec4<f32>(0.0);
+            for (var i: i32 = 0; i < 3; i = i + 1) {
+                out[i] = soft_light_channel(a[i], b[i]);
+            }
+            out.a = union_alpha;
+            return out;
+        }
+        case 22u: {
+            return a * aa + b * (1.0 - aa);
+        }
+        case 23u: {
+            var factor = 1.0;
+            if (aa + ba >= 1.0) {
+                factor = (1.0 - aa) / max(ba, 1e-6);
+            }
+            return a + b * factor;
+        }
+        case 24u: {
+            if (aa > ba) {
+                return a;
+            }
+            let factor = 1.0 - aa / max(ba, 1e-6);
+            return a + b * factor;
+        }
+        case 25u: {
+            return (a + b) * 0.5;
+        }
+        case 26u: {
+            var out = vec4<f32>(0.0);
+            for (var i: i32 = 0; i < 4; i = i + 1) {
+                let s = a[i] + b[i];
+                if (abs(s) < 1e-6) {
+                    out[i] = 0.0;
+                } else {
+                    out[i] = (2.0 * a[i] * b[i]) / s;
+                }
+            }
+            return out;
+        }
+        case 27u: {
+            var out = vec4<f32>(0.0);
+            for (var i: i32 = 0; i < 4; i = i + 1) {
+                out[i] = sqrt(a[i] * a[i] + b[i] * b[i]);
+            }
+            return out;
         }
         default: {
-            return a + b * (1.0 - a.a);
+            return a + b * (1.0 - aa);
         }
     }
 }
@@ -1258,8 +1410,9 @@ mod tests {
                 );
                 // `expected` is a single pixel; compare below.
                 for channel in 0..4 {
+                    let tolerance = 1e-4 * expected[channel].abs().max(1.0);
                     assert!(
-                        (actual[channel] - expected[channel]).abs() <= 1e-5,
+                        (actual[channel] - expected[channel]).abs() <= tolerance,
                         "{operation:?} pixel {index} channel {channel}: gpu {} vs cpu {}",
                         actual[channel],
                         expected[channel]

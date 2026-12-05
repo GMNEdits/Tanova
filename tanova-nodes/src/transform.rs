@@ -12,11 +12,11 @@ use tanova_kernel::{
     NodeTrait, Packet,
 };
 use tanova_render::{
-    Channel, ChannelPlane, EvalContextGpu, Mat3x3, Raster2D, TILE_SIZE, TileBuffer, TileCoord,
-    TransformChain, transform_gathered_tile,
+    Channel, ChannelPlane, EvalContextGpu, Mat3x3, Raster2D, SampleFilter, TILE_SIZE, TileBuffer,
+    TileCoord, TransformChain, transform_gathered_tile,
 };
 
-use crate::util::{color_knob, float_knob, format_color, format_float, raster_input};
+use crate::util::{color_knob, float_knob, format_color, format_float, raster_input, text_knob};
 
 /// Default translation.
 pub const DEFAULT_TRANSLATE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -26,18 +26,17 @@ pub const DEFAULT_ROTATE: f32 = 0.0;
 pub const DEFAULT_SCALE: f32 = 1.0;
 /// Default rotation/scale pivot.
 pub const DEFAULT_CENTER: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-
-/// Extra gathered pixels around the inverse-mapped tile footprint, covering
-/// the bilinear tap.
-const GATHER_MARGIN: i32 = 2;
+/// Default spatial reconstruction filter.
+pub const DEFAULT_FILTER: &str = "bilinear";
 
 /// Default knob values for a fresh [`TransformNode`].
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(4);
+    let mut knobs = KnobTable::with_capacity(5);
     knobs.insert("translate", KnobValue::Color(DEFAULT_TRANSLATE));
     knobs.insert("rotate", KnobValue::Float(DEFAULT_ROTATE as f64));
     knobs.insert("scale", KnobValue::Float(DEFAULT_SCALE as f64));
     knobs.insert("center", KnobValue::Color(DEFAULT_CENTER));
+    knobs.insert("filter", KnobValue::Text(DEFAULT_FILTER.into()));
     knobs
 }
 
@@ -89,6 +88,11 @@ impl NodeTrait for TransformNode {
         let center = color_knob(knobs, "center", DEFAULT_CENTER);
         let rotate = float_knob(knobs, "rotate", DEFAULT_ROTATE);
         let scale = float_knob(knobs, "scale", DEFAULT_SCALE);
+        let filter = SampleFilter::from_name(&text_knob(knobs, "filter", DEFAULT_FILTER))
+            .unwrap_or(SampleFilter::Bilinear);
+        // Ordered filters need a wider apron than bilinear so the outer taps
+        // are never clipped at tile borders.
+        let gather_margin = filter.tap_radius() + 1;
         let proxy = ctx.proxy_scale();
 
         // The input format already includes the requested proxy scale.
@@ -170,7 +174,7 @@ impl NodeTrait for TransformNode {
                 for tile in output_bbox.tile_coords() {
                     let (origin_x, origin_y) = tile.origin_world();
                     let Some((gx0, gy0, gx1, gy1)) =
-                        gather_bounds(source, &inverse, origin_x, origin_y)
+                        gather_bounds(source, &inverse, origin_x, origin_y, gather_margin)
                     else {
                         insert_uniform(&mut red, tile, 0.0);
                         insert_uniform(&mut green, tile, 0.0);
@@ -200,6 +204,7 @@ impl NodeTrait for TransformNode {
                         gathered_width,
                         gathered_height,
                         &tile_inverse,
+                        filter,
                         gpu,
                     )?;
                     insert_dense(
@@ -225,12 +230,20 @@ impl NodeTrait for TransformNode {
 
     fn serialize_to_tcl(&self) -> String {
         let knobs = &self.knobs;
+        let filter = SampleFilter::from_name(&text_knob(knobs, "filter", DEFAULT_FILTER))
+            .unwrap_or(SampleFilter::Bilinear);
+        let filter_line = if filter == SampleFilter::Bilinear {
+            String::new()
+        } else {
+            format!("\n filter \"{}\"", filter.as_str())
+        };
         format!(
-            "Transform {{\n translate {{{}}}\n rotate {}\n scale {}\n center {{{}}}\n}}",
+            "Transform {{\n translate {{{}}}\n rotate {}\n scale {}\n center {{{}}}{}\n}}",
             format_color(color_knob(knobs, "translate", DEFAULT_TRANSLATE)),
             format_float(float_knob(knobs, "rotate", DEFAULT_ROTATE)),
             format_float(float_knob(knobs, "scale", DEFAULT_SCALE)),
-            format_color(color_knob(knobs, "center", DEFAULT_CENTER))
+            format_color(color_knob(knobs, "center", DEFAULT_CENTER)),
+            filter_line
         )
     }
 }
@@ -254,13 +267,15 @@ pub fn transform_matrix(
 /// World-space bounds of the input region needed by one output tile.
 ///
 /// The output tile's four corners are mapped back through the inverse matrix,
-/// expanded by [`GATHER_MARGIN`] for the bilinear tap, and clipped to the input
-/// data window. `None` means the tile lies entirely outside the input.
+/// expanded by `margin` (the filter's tap radius plus one) for the
+/// reconstruction kernel, and clipped to the input data window. `None` means
+/// the tile lies entirely outside the input.
 fn gather_bounds(
     input: &Raster2D,
     inverse: &Mat3x3,
     origin_x: i32,
     origin_y: i32,
+    margin: i32,
 ) -> Option<(i32, i32, i32, i32)> {
     let size = TILE_SIZE as f32;
     let corners = [
@@ -282,10 +297,10 @@ fn gather_bounds(
         max_y = max_y.max(ty);
     }
 
-    let gx0 = (min_x.floor() as i32 - GATHER_MARGIN).max(input.bbox.min_x);
-    let gy0 = (min_y.floor() as i32 - GATHER_MARGIN).max(input.bbox.min_y);
-    let gx1 = (max_x.ceil() as i32 + GATHER_MARGIN).min(input.bbox.max_x);
-    let gy1 = (max_y.ceil() as i32 + GATHER_MARGIN).min(input.bbox.max_y);
+    let gx0 = (min_x.floor() as i32 - margin).max(input.bbox.min_x);
+    let gy0 = (min_y.floor() as i32 - margin).max(input.bbox.min_y);
+    let gx1 = (max_x.ceil() as i32 + margin).min(input.bbox.max_x);
+    let gy1 = (max_y.ceil() as i32 + margin).min(input.bbox.max_y);
 
     (gx0 < gx1 && gy0 < gy1).then_some((gx0, gy0, gx1, gy1))
 }
@@ -710,6 +725,153 @@ mod tests {
                     assert!(
                         (actual[channel] - expected[channel]).abs() < 1e-6,
                         "({x}, {y}) channel {channel}: expected {expected:?}, got {actual:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn context_filter(
+        translate: [f32; 4],
+        rotate: f32,
+        scale: f32,
+        center: [f32; 4],
+        filter: &str,
+    ) -> EvalContext {
+        let mut knobs = KnobTable::with_capacity(5);
+        knobs.insert("translate", KnobValue::Color(translate));
+        knobs.insert("rotate", KnobValue::Float(rotate as f64));
+        knobs.insert("scale", KnobValue::Float(scale as f64));
+        knobs.insert("center", KnobValue::Color(center));
+        knobs.insert("filter", KnobValue::Text(filter.into()));
+        let mut ctx = EvalContext::new();
+        ctx.insert(knobs);
+        ctx
+    }
+
+    fn sharp_raster(width: i32, height: i32) -> Raster2D {
+        let mut raster =
+            Raster2D::for_format(Format::new("test", width as u32, height as u32, 1.0));
+        for y in 0..height {
+            for x in 0..width {
+                let value = if x < width / 2 { 0.0 } else { 1.0 };
+                for channel in [Channel::RgbaRed, Channel::RgbaGreen, Channel::RgbaBlue] {
+                    raster
+                        .set_pixel(channel, x, y, value, None)
+                        .expect("set rgb");
+                }
+                raster
+                    .set_pixel(Channel::RgbaAlpha, x, y, 1.0, None)
+                    .expect("set alpha");
+            }
+        }
+        raster
+    }
+
+    #[test]
+    fn impulse_keeps_hard_edges_and_filters_serialize_round_trip() {
+        let width = 64;
+        let height = 64;
+        let source = sharp_raster(width, height);
+        // A half-pixel translation exposes the filter's reconstruction.
+        let impulse = evaluate(
+            source.clone(),
+            &context_filter([0.5, 0.0, 0.0, 1.0], 0.0, 1.0, DEFAULT_CENTER, "impulse"),
+        );
+        for y in 0..height {
+            for x in 0..width {
+                let value = impulse.sample(&Channel::RgbaRed, x, y);
+                assert!(
+                    value.abs() <= 1e-5 || (value - 1.0).abs() <= 1e-5,
+                    "impulse introduced an intermediate value {value} at ({x}, {y})"
+                );
+            }
+        }
+
+        let bilinear = evaluate(
+            source.clone(),
+            &context_filter([0.5, 0.0, 0.0, 1.0], 0.0, 1.0, DEFAULT_CENTER, "bilinear"),
+        );
+        let mut softened = false;
+        for y in 0..height {
+            for x in 0..width {
+                let value = bilinear.sample(&Channel::RgbaRed, x, y);
+                if value > 0.05 && value < 0.95 {
+                    softened = true;
+                }
+            }
+        }
+        assert!(softened, "bilinear should soften the hard edge");
+
+        for filter in ["cubic", "mitchell", "lanczos4"] {
+            let output = evaluate(
+                source.clone(),
+                &context_filter([0.5, 0.0, 0.0, 1.0], 0.0, 1.0, DEFAULT_CENTER, filter),
+            );
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel = output.sample_rgba(x, y);
+                    assert!(
+                        pixel.iter().all(|value| value.is_finite()),
+                        "{filter} produced a non-finite pixel at ({x}, {y}): {pixel:?}"
+                    );
+                    assert!(
+                        (0.0..=1.0).contains(&pixel[3]),
+                        "{filter} alpha out of range at ({x}, {y}): {}",
+                        pixel[3]
+                    );
+                }
+            }
+        }
+
+        // Default serialization omits `filter`; non-default emits it.
+        let default_text = TransformNode::new().serialize_to_tcl();
+        assert!(!default_text.contains("filter"), "got {default_text}");
+        let mut knobs = default_knobs();
+        knobs.insert("filter", KnobValue::Text("cubic".into()));
+        let text = TransformNode::from_knobs(knobs).serialize_to_tcl();
+        assert!(text.contains("filter \"cubic\""), "got {text}");
+    }
+
+    #[test]
+    fn filters_match_corner_pin_on_constant_rasters() {
+        use crate::corner_pin::CornerPinNode;
+
+        let color = [0.2, 0.4, 0.6, 0.8];
+        let source = solid_raster(64, 64, color);
+
+        for filter in ["impulse", "bilinear", "cubic", "mitchell", "lanczos4"] {
+            let mut knobs = crate::corner_pin::default_knobs();
+            knobs.insert("to2", KnobValue::Color([64.0, 0.0, 0.0, 0.0]));
+            knobs.insert("to3", KnobValue::Color([64.0, 64.0, 0.0, 0.0]));
+            knobs.insert("to4", KnobValue::Color([0.0, 64.0, 0.0, 0.0]));
+            knobs.insert("filter", KnobValue::Text(filter.into()));
+            let mut ctx = EvalContext::new();
+            ctx.insert(knobs);
+
+            let mut corner_packet = Packet::new();
+            corner_packet.insert(source.clone());
+            let corner = CornerPinNode::new()
+                .evaluate(&ctx, &[corner_packet])
+                .expect("corner pin should evaluate");
+            let corner_raster = corner.get::<Raster2D>().expect("raster");
+
+            let transform = evaluate(
+                source.clone(),
+                &context_filter(DEFAULT_TRANSLATE, 0.0, 1.0, DEFAULT_CENTER, filter),
+            );
+
+            for (x, y) in [(0, 0), (32, 32), (63, 63)] {
+                let corner_pixel = corner_raster.sample_rgba(x, y);
+                let transform_pixel = transform.sample_rgba(x, y);
+                for channel in 0..4 {
+                    assert!(
+                        (corner_pixel[channel] - color[channel]).abs() <= 1e-4,
+                        "CornerPin2D {filter} lost the constant at ({x}, {y})"
+                    );
+                    assert!(
+                        (transform_pixel[channel] - corner_pixel[channel]).abs() <= 1e-4,
+                        "Transform/CornerPin2D mismatch for {filter} at ({x}, {y})"
                     );
                 }
             }

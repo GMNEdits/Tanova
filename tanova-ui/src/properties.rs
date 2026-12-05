@@ -158,9 +158,36 @@ thread_local! {
 }
 
 const OPERATIONS: &[&str] = &[
-    "over", "under", "plus", "from", "minus", "multiply", "stencil", "mask",
+    "over",
+    "under",
+    "plus",
+    "from",
+    "minus",
+    "multiply",
+    "stencil",
+    "mask",
+    "screen",
+    "divide",
+    "max",
+    "min",
+    "in",
+    "out",
+    "atop",
+    "xor",
+    "copy",
+    "difference",
+    "exclusion",
+    "overlay",
+    "hard-light",
+    "soft-light",
+    "matte",
+    "disjoint-over",
+    "conjoint-over",
+    "average",
+    "geometric",
+    "hypot",
 ];
-const BBOX_MODES: &[&str] = &["union", "B", "A", "intersection"];
+const BBOX_MODES: &[&str] = &["union", "intersection", "B", "A"];
 /// Channel export modes for the `Write` node's `channels` knob.
 const CHANNELS_MODES: &[&str] = &["rgba", "all"];
 /// Alpha plane source modes for the `Premult` and `Unpremult` nodes' `alpha` knob.
@@ -183,6 +210,8 @@ const RAMP_MODES: &[&str] = &["linear", "smooth", "plinear"];
 const ROTO_OUTPUT_MODES: &[&str] = &["rgba", "alpha"];
 /// Missing-frame policies for the `Read` node's `missing_frames` knob.
 const MISSING_FRAMES_MODES: &[&str] = &["error", "black", "nearest"];
+/// Spatial reconstruction filters for `Transform` and `CornerPin2D`.
+const FILTER_MODES: &[&str] = &["impulse", "bilinear", "cubic", "mitchell", "lanczos4"];
 /// Nuke's keyframe blue: the knob has a key on the current frame.
 const KEYFRAME_BLUE: Color32 = Color32::from_rgb(80, 175, 255);
 /// Interpolated teal: the knob is animated but has no key on this frame.
@@ -1266,6 +1295,7 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "ramp_type" if kind == "Ramp" => Some(RAMP_MODES),
         "output" if kind == "Roto" => Some(ROTO_OUTPUT_MODES),
         "missing_frames" if kind == "Read" => Some(MISSING_FRAMES_MODES),
+        "filter" if kind == "Transform" || kind == "CornerPin2D" => Some(FILTER_MODES),
         "view" if kind == "ChromaKey" => Some(&["final", "status", "alpha", "despilled", "source"]),
         "mask_mode" if kind == "ChromaKey" => Some(&["cut_inside", "keep_inside", "holdout"]),
         _ => None,

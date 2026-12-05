@@ -10,24 +10,28 @@
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{BBox, Mat3x3, Raster2D, perspective_warp_raster};
+use tanova_render::{BBox, Mat3x3, Raster2D, SampleFilter, perspective_warp_raster};
 
-use crate::util::{color_knob, format_color, raster_input};
+use crate::util::{color_knob, format_color, raster_input, text_knob};
 
 /// Number of corners in the pin quad.
 const CORNER_COUNT: usize = 4;
+
+/// Default spatial reconstruction filter.
+pub const DEFAULT_FILTER: &str = "bilinear";
 
 /// Default knob values for a fresh [`CornerPin2D`].
 ///
 /// Corners are stored as `KnobValue::Color([x, y, 0.0, 0.0])`, matching
 /// `Transform.translate` and `Crop.box_min` conventions.
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(5);
+    let mut knobs = KnobTable::with_capacity(6);
     knobs.insert("to1", KnobValue::Color([0.0, 0.0, 0.0, 0.0]));
     knobs.insert("to2", KnobValue::Color([256.0, 0.0, 0.0, 0.0]));
     knobs.insert("to3", KnobValue::Color([256.0, 256.0, 0.0, 0.0]));
     knobs.insert("to4", KnobValue::Color([0.0, 256.0, 0.0, 0.0]));
     knobs.insert("invert", KnobValue::Bool(false));
+    knobs.insert("filter", KnobValue::Text(DEFAULT_FILTER.into()));
     knobs
 }
 
@@ -81,6 +85,8 @@ impl NodeTrait for CornerPinNode {
         let to3 = color_knob(knobs, "to3", [256.0, 256.0, 0.0, 0.0]);
         let to4 = color_knob(knobs, "to4", [0.0, 256.0, 0.0, 0.0]);
         let invert = Self::bool_knob(knobs, "invert", false);
+        let filter = SampleFilter::from_name(&text_knob(knobs, "filter", DEFAULT_FILTER))
+            .unwrap_or(SampleFilter::Bilinear);
 
         let fw = input.format.width as f32;
         let fh = input.format.height as f32;
@@ -148,7 +154,7 @@ impl NodeTrait for CornerPinNode {
         let output_bbox = output_bbox(from, to, fw, fh);
 
         let governor = ctx.governor();
-        let output = perspective_warp_raster(input, &homography, output_bbox, governor)?;
+        let output = perspective_warp_raster(input, &homography, output_bbox, filter, governor)?;
 
         Ok(crate::util::raster_packet(output))
     }
@@ -159,12 +165,20 @@ impl NodeTrait for CornerPinNode {
         let to3 = color_knob(&self.knobs, "to3", [256.0, 256.0, 0.0, 0.0]);
         let to4 = color_knob(&self.knobs, "to4", [0.0, 256.0, 0.0, 0.0]);
         let invert = Self::bool_knob(&self.knobs, "invert", false);
+        let filter = SampleFilter::from_name(&text_knob(&self.knobs, "filter", DEFAULT_FILTER))
+            .unwrap_or(SampleFilter::Bilinear);
+        let filter_line = if filter == SampleFilter::Bilinear {
+            String::new()
+        } else {
+            format!(" filter \"{}\"\n", filter.as_str())
+        };
         format!(
-            "CornerPin2D {{\n to1 {{{}}}\n to2 {{{}}}\n to3 {{{}}}\n to4 {{{}}}\n invert {}\n}}",
+            "CornerPin2D {{\n to1 {{{}}}\n to2 {{{}}}\n to3 {{{}}}\n to4 {{{}}}\n{} invert {}\n}}",
             format_color(to1),
             format_color(to2),
             format_color(to3),
             format_color(to4),
+            filter_line,
             if invert { 1 } else { 0 },
         )
     }
@@ -451,5 +465,50 @@ mod tests {
         assert!(text.contains("to3"), "got {text}");
         assert!(text.contains("to4"), "got {text}");
         assert!(text.contains("invert"), "got {text}");
+    }
+
+    #[test]
+    fn filter_modes_evaluate_cleanly_and_serialize() {
+        let input = uniform_raster(64, 64, 0.5, EdgeMode::BlackOutside);
+        let mut packet = Packet::new();
+        packet.insert(input);
+
+        for filter in ["impulse", "bilinear", "cubic", "mitchell", "lanczos4"] {
+            let mut knobs = default_knobs();
+            // A gently moved quad forces the perspective sampling path.
+            knobs.insert("to1", KnobValue::Color([4.0, 2.0, 0.0, 0.0]));
+            knobs.insert("to2", KnobValue::Color([60.0, 0.0, 0.0, 0.0]));
+            knobs.insert("to3", KnobValue::Color([64.0, 64.0, 0.0, 0.0]));
+            knobs.insert("to4", KnobValue::Color([0.0, 64.0, 0.0, 0.0]));
+            knobs.insert("filter", KnobValue::Text(filter.into()));
+            let mut ctx = EvalContext::new();
+            ctx.insert(knobs);
+
+            let output = CornerPinNode::new()
+                .evaluate(&ctx, &[packet.clone()])
+                .expect("filtered corner pin should evaluate");
+            let raster = output.get::<Raster2D>().expect("raster");
+            for y in (0..64).step_by(7) {
+                for x in (0..64).step_by(7) {
+                    let pixel = raster.sample_rgba(x, y);
+                    assert!(
+                        pixel.iter().all(|value| value.is_finite()),
+                        "{filter} produced a non-finite pixel at ({x}, {y})"
+                    );
+                    assert!(
+                        (0.0..=1.0).contains(&pixel[3]),
+                        "{filter} alpha out of range at ({x}, {y}): {}",
+                        pixel[3]
+                    );
+                }
+            }
+        }
+
+        // Default serialization omits `filter`; non-default emits it.
+        assert!(!CornerPinNode::new().serialize_to_tcl().contains("filter"));
+        let mut knobs = default_knobs();
+        knobs.insert("filter", KnobValue::Text("mitchell".into()));
+        let text = CornerPinNode::from_knobs(knobs).serialize_to_tcl();
+        assert!(text.contains("filter \"mitchell\""), "got {text}");
     }
 }

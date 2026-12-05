@@ -140,7 +140,11 @@ impl GradeOp {
 }
 
 /// Nuke `Merge2` operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The variants and their operation codes mirror Nuke's complete merge menu and
+/// the `MERGE_WGSL` kernel one-for-one. `A` is the foreground and `B` the
+/// background. All math is premultiplied and NaN/Inf-free for finite inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MergeOp {
     /// `A + B * (1 - A.a)`.
     Over,
@@ -158,11 +162,51 @@ pub enum MergeOp {
     Stencil,
     /// `B * A.a`.
     Mask,
+    /// `A + B - A * B`, guarding HDR with `max(A, B)` above 1.0.
+    Screen,
+    /// `A / B`, returning zero where `B <= 0` or `|B| < 1e-6`.
+    Divide,
+    /// Component-wise `max(A, B)`.
+    Max,
+    /// Component-wise `min(A, B)`.
+    Min,
+    /// `A * B.a`.
+    In,
+    /// `A * (1 - B.a)`.
+    Out,
+    /// `A * B.a + B * (1 - A.a)`.
+    Atop,
+    /// `A * (1 - B.a) + B * (1 - A.a)`.
+    Xor,
+    /// `A`.
+    Copy,
+    /// Component-wise `|A - B|`.
+    Difference,
+    /// `A + B - 2 * A * B` in RGB, union alpha.
+    Exclusion,
+    /// Nuke overlay blend in RGB, union alpha.
+    Overlay,
+    /// Hard-light blend in RGB, union alpha.
+    HardLight,
+    /// W3C soft-light blend in RGB, union alpha.
+    SoftLight,
+    /// `A * A.a + B * (1 - A.a)`.
+    Matte,
+    /// `A + B` below full opacity, else `A + B * (1 - A.a) / B.a`.
+    DisjointOver,
+    /// `A` when `A.a > B.a`, else `A + B * (1 - A.a / B.a)`.
+    ConjointOver,
+    /// `(A + B) * 0.5`.
+    Average,
+    /// `2 * A * B / (A + B)` per component.
+    Geometric,
+    /// `sqrt(A * A + B * B)` per component.
+    Hypot,
 }
 
 impl MergeOp {
-    /// Every operation, in Nuke menu order.
-    pub const ALL: [Self; 8] = [
+    /// Every operation, in the stable code order shared with the WGSL kernel.
+    pub const ALL: [Self; 28] = [
         Self::Over,
         Self::Under,
         Self::Plus,
@@ -171,11 +215,32 @@ impl MergeOp {
         Self::Multiply,
         Self::Stencil,
         Self::Mask,
+        Self::Screen,
+        Self::Divide,
+        Self::Max,
+        Self::Min,
+        Self::In,
+        Self::Out,
+        Self::Atop,
+        Self::Xor,
+        Self::Copy,
+        Self::Difference,
+        Self::Exclusion,
+        Self::Overlay,
+        Self::HardLight,
+        Self::SoftLight,
+        Self::Matte,
+        Self::DisjointOver,
+        Self::ConjointOver,
+        Self::Average,
+        Self::Geometric,
+        Self::Hypot,
     ];
 
-    /// Parses the `operation` knob (case-insensitive).
+    /// Parses the `operation` knob (case-insensitive, `_` accepted for `-`).
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
+        let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
+        match normalized.as_str() {
             "over" => Some(Self::Over),
             "under" => Some(Self::Under),
             "plus" => Some(Self::Plus),
@@ -184,7 +249,61 @@ impl MergeOp {
             "multiply" => Some(Self::Multiply),
             "stencil" => Some(Self::Stencil),
             "mask" => Some(Self::Mask),
+            "screen" => Some(Self::Screen),
+            "divide" => Some(Self::Divide),
+            "max" => Some(Self::Max),
+            "min" => Some(Self::Min),
+            "in" => Some(Self::In),
+            "out" => Some(Self::Out),
+            "atop" => Some(Self::Atop),
+            "xor" => Some(Self::Xor),
+            "copy" => Some(Self::Copy),
+            "difference" => Some(Self::Difference),
+            "exclusion" => Some(Self::Exclusion),
+            "overlay" => Some(Self::Overlay),
+            "hard-light" => Some(Self::HardLight),
+            "soft-light" => Some(Self::SoftLight),
+            "matte" => Some(Self::Matte),
+            "disjoint-over" => Some(Self::DisjointOver),
+            "conjoint-over" => Some(Self::ConjointOver),
+            "average" => Some(Self::Average),
+            "geometric" => Some(Self::Geometric),
+            "hypot" => Some(Self::Hypot),
             _ => None,
+        }
+    }
+
+    /// Canonical Nuke-menu name for this operation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Over => "over",
+            Self::Under => "under",
+            Self::Plus => "plus",
+            Self::From => "from",
+            Self::Minus => "minus",
+            Self::Multiply => "multiply",
+            Self::Stencil => "stencil",
+            Self::Mask => "mask",
+            Self::Screen => "screen",
+            Self::Divide => "divide",
+            Self::Max => "max",
+            Self::Min => "min",
+            Self::In => "in",
+            Self::Out => "out",
+            Self::Atop => "atop",
+            Self::Xor => "xor",
+            Self::Copy => "copy",
+            Self::Difference => "difference",
+            Self::Exclusion => "exclusion",
+            Self::Overlay => "overlay",
+            Self::HardLight => "hard-light",
+            Self::SoftLight => "soft-light",
+            Self::Matte => "matte",
+            Self::DisjointOver => "disjoint-over",
+            Self::ConjointOver => "conjoint-over",
+            Self::Average => "average",
+            Self::Geometric => "geometric",
+            Self::Hypot => "hypot",
         }
     }
 
@@ -199,7 +318,32 @@ impl MergeOp {
             Self::Multiply => 5,
             Self::Stencil => 6,
             Self::Mask => 7,
+            Self::Screen => 8,
+            Self::Divide => 9,
+            Self::Max => 10,
+            Self::Min => 11,
+            Self::In => 12,
+            Self::Out => 13,
+            Self::Atop => 14,
+            Self::Xor => 15,
+            Self::Copy => 16,
+            Self::Difference => 17,
+            Self::Exclusion => 18,
+            Self::Overlay => 19,
+            Self::HardLight => 20,
+            Self::SoftLight => 21,
+            Self::Matte => 22,
+            Self::DisjointOver => 23,
+            Self::ConjointOver => 24,
+            Self::Average => 25,
+            Self::Geometric => 26,
+            Self::Hypot => 27,
         }
+    }
+
+    /// Alias for [`MergeOp::code`] matching the public API name.
+    pub fn as_u32(self) -> u32 {
+        self.code()
     }
 
     /// Rebuilds an operation from its WGSL code.
@@ -212,39 +356,173 @@ impl MergeOp {
             5 => Self::Multiply,
             6 => Self::Stencil,
             7 => Self::Mask,
+            8 => Self::Screen,
+            9 => Self::Divide,
+            10 => Self::Max,
+            11 => Self::Min,
+            12 => Self::In,
+            13 => Self::Out,
+            14 => Self::Atop,
+            15 => Self::Xor,
+            16 => Self::Copy,
+            17 => Self::Difference,
+            18 => Self::Exclusion,
+            19 => Self::Overlay,
+            20 => Self::HardLight,
+            21 => Self::SoftLight,
+            22 => Self::Matte,
+            23 => Self::DisjointOver,
+            24 => Self::ConjointOver,
+            25 => Self::Average,
+            26 => Self::Geometric,
+            27 => Self::Hypot,
             _ => Self::Over,
         }
     }
 
     /// Applies the operation to foreground `a` and background `b`.
     pub fn apply(self, a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        let aa = a[3];
+        let ba = b[3];
+        let union_alpha = merge_over_alpha(a, b);
         match self {
             Self::Over => {
-                let inv_alpha = 1.0 - a[3];
-                map2(a, b, |a, b| a + b * inv_alpha)
+                let inv_alpha = 1.0 - aa;
+                map2(a, b, |x, y| x + y * inv_alpha)
             }
             Self::Under => {
-                let inv_alpha = 1.0 - b[3];
-                map2(a, b, |a, b| a * inv_alpha + b)
+                let inv_alpha = 1.0 - ba;
+                map2(a, b, |x, y| x * inv_alpha + y)
             }
-            Self::Plus => map2(a, b, |a, b| a + b),
-            Self::From => map2(a, b, |a, b| b - a),
-            Self::Minus => map2(a, b, |a, b| a - b),
-            Self::Multiply => map2(a, b, |a, b| {
+            Self::Plus => map2(a, b, |x, y| x + y),
+            Self::From => map2(a, b, |x, y| y - x),
+            Self::Minus => map2(a, b, |x, y| x - y),
+            Self::Multiply => map2(a, b, |x, y| {
                 // Nuke's `multiply`: two super-blacks stay negative instead of
                 // flipping positive, per component.
-                if a < 0.0 && b < 0.0 { a } else { a * b }
+                if x < 0.0 && y < 0.0 { x } else { x * y }
             }),
             Self::Stencil => {
-                let inv_alpha = 1.0 - a[3];
-                map2(a, b, |_, b| b * inv_alpha)
+                let inv_alpha = 1.0 - aa;
+                map2(a, b, |_, y| y * inv_alpha)
             }
-            Self::Mask => {
-                let alpha = a[3];
-                map2(a, b, |_, b| b * alpha)
+            Self::Mask => map2(a, b, |_, y| y * aa),
+            Self::Screen => map2(a, b, screen_channel),
+            Self::Divide => map2(a, b, divide_channel),
+            Self::Max => map2(a, b, |x, y| x.max(y)),
+            Self::Min => map2(a, b, |x, y| x.min(y)),
+            Self::In => map2(a, b, |x, _| x * ba),
+            Self::Out => {
+                let inv_alpha = 1.0 - ba;
+                map2(a, b, |x, _| x * inv_alpha)
             }
+            Self::Atop => {
+                let inv_alpha = 1.0 - aa;
+                map2(a, b, |x, y| x * ba + y * inv_alpha)
+            }
+            Self::Xor => {
+                let inv_a = 1.0 - aa;
+                let inv_b = 1.0 - ba;
+                map2(a, b, |x, y| x * inv_b + y * inv_a)
+            }
+            Self::Copy => a,
+            Self::Difference => map2(a, b, |x, y| (x - y).abs()),
+            Self::Exclusion => map_rgb(a, b, |x, y| x + y - 2.0 * x * y, union_alpha),
+            Self::Overlay => map_rgb(a, b, overlay_channel, union_alpha),
+            Self::HardLight => map_rgb(a, b, hard_light_channel, union_alpha),
+            Self::SoftLight => map_rgb(a, b, soft_light_channel, union_alpha),
+            Self::Matte => {
+                let inv_alpha = 1.0 - aa;
+                map2(a, b, |x, y| x * aa + y * inv_alpha)
+            }
+            Self::DisjointOver => {
+                let factor = if aa + ba < 1.0 {
+                    1.0
+                } else {
+                    (1.0 - aa) / ba.max(1e-6)
+                };
+                map2(a, b, |x, y| x + y * factor)
+            }
+            Self::ConjointOver => {
+                if aa > ba {
+                    a
+                } else {
+                    let factor = 1.0 - aa / ba.max(1e-6);
+                    map2(a, b, |x, y| x + y * factor)
+                }
+            }
+            Self::Average => map2(a, b, |x, y| (x + y) * 0.5),
+            Self::Geometric => map2(a, b, geometric_channel),
+            Self::Hypot => map2(a, b, hypot_channel),
         }
     }
+}
+
+fn merge_over_alpha(a: [f32; 4], b: [f32; 4]) -> f32 {
+    a[3] + b[3] * (1.0 - a[3])
+}
+
+fn screen_channel(a: f32, b: f32) -> f32 {
+    if a <= 1.0 && b <= 1.0 {
+        a + b - a * b
+    } else {
+        a.max(b)
+    }
+}
+
+fn divide_channel(a: f32, b: f32) -> f32 {
+    if b <= 0.0 || b.abs() < 1e-6 {
+        0.0
+    } else {
+        a / b
+    }
+}
+
+fn overlay_channel(a: f32, b: f32) -> f32 {
+    if 2.0 * b < 1.0 {
+        2.0 * a * b
+    } else {
+        1.0 - 2.0 * (1.0 - a) * (1.0 - b)
+    }
+}
+
+fn hard_light_channel(a: f32, b: f32) -> f32 {
+    if 2.0 * a < 1.0 {
+        2.0 * a * b
+    } else {
+        1.0 - 2.0 * (1.0 - a) * (1.0 - b)
+    }
+}
+
+fn soft_light_channel(a: f32, b: f32) -> f32 {
+    let b = b.max(0.0);
+    if b <= 0.5 {
+        a - (1.0 - 2.0 * b) * a * (1.0 - a)
+    } else {
+        let d = if a <= 0.25 {
+            ((16.0 * a - 12.0) * a + 4.0) * a
+        } else {
+            a.max(0.0).sqrt()
+        };
+        a + (2.0 * b - 1.0) * (d - a)
+    }
+}
+
+fn geometric_channel(a: f32, b: f32) -> f32 {
+    let sum = a + b;
+    if sum.abs() < 1e-6 {
+        0.0
+    } else {
+        (2.0 * a * b) / sum
+    }
+}
+
+fn hypot_channel(a: f32, b: f32) -> f32 {
+    (a * a + b * b).sqrt()
+}
+
+fn map_rgb(a: [f32; 4], b: [f32; 4], f: impl Fn(f32, f32) -> f32, alpha: f32) -> [f32; 4] {
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), alpha]
 }
 
 /// Optical defocus parameters: disk radius, anamorphic aspect, and blend.
@@ -260,6 +538,161 @@ pub struct DefocusOp {
 
 fn map2(a: [f32; 4], b: [f32; 4], f: impl Fn(f32, f32) -> f32) -> [f32; 4] {
     [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])]
+}
+
+/// Spatial reconstruction filter used by `Transform` and `CornerPin2D`.
+///
+/// Sampling coordinates are pixel-center based: an integer coordinate lands on
+/// a pixel center, so identity and integer translations are pixel-exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SampleFilter {
+    /// Nearest pixel center (`floor`).
+    Impulse,
+    /// Exact 2x2 linear interpolation; the historical default.
+    #[default]
+    Bilinear,
+    /// Catmull-Rom / Nuke Keys cubic (`B = 0, C = 0.5`, 4x4 taps).
+    Cubic,
+    /// Mitchell-Netravali cubic (`B = 1/3, C = 1/3`, 4x4 taps).
+    Mitchell,
+    /// 8x8 windowed-sinc (`sinc(x) * sinc(x / 4)`).
+    Lanczos4,
+}
+
+impl SampleFilter {
+    /// Every filter, in menu order.
+    pub const ALL: [Self; 5] = [
+        Self::Impulse,
+        Self::Bilinear,
+        Self::Cubic,
+        Self::Mitchell,
+        Self::Lanczos4,
+    ];
+
+    /// Canonical knob name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Impulse => "impulse",
+            Self::Bilinear => "bilinear",
+            Self::Cubic => "cubic",
+            Self::Mitchell => "mitchell",
+            Self::Lanczos4 => "lanczos4",
+        }
+    }
+
+    /// Parses a `filter` knob value, accepting common aliases.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "impulse" | "nearest" => Some(Self::Impulse),
+            "bilinear" | "linear" => Some(Self::Bilinear),
+            "cubic" | "keys" => Some(Self::Cubic),
+            "mitchell" => Some(Self::Mitchell),
+            "lanczos4" | "lanczos" => Some(Self::Lanczos4),
+            _ => None,
+        }
+    }
+
+    /// Filter radius in pixels (`0`, `1`, `2`, `2`, `4`).
+    pub fn tap_radius(self) -> i32 {
+        match self {
+            Self::Impulse => 0,
+            Self::Bilinear => 1,
+            Self::Cubic | Self::Mitchell => 2,
+            Self::Lanczos4 => 4,
+        }
+    }
+
+    /// One-dimensional kernel evaluated at signed distance `t`.
+    pub fn kernel(self, t: f32) -> f32 {
+        match self {
+            Self::Impulse => {
+                if t.abs() < 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::Bilinear => (1.0 - t.abs()).max(0.0),
+            Self::Cubic => cubic_kernel(t, 0.0, 0.5),
+            Self::Mitchell => cubic_kernel(t, 1.0 / 3.0, 1.0 / 3.0),
+            Self::Lanczos4 => lanczos4_kernel(t),
+        }
+    }
+}
+
+/// General cubic reconstruction kernel with Mitchell-Netravali `B`/`C`.
+fn cubic_kernel(t: f32, b: f32, c: f32) -> f32 {
+    let x = t.abs();
+    if x <= 1.0 {
+        ((12.0 - 9.0 * b - 6.0 * c) * x * x * x
+            + (-18.0 + 12.0 * b + 6.0 * c) * x * x
+            + (6.0 - 2.0 * b))
+            / 6.0
+    } else if x < 2.0 {
+        ((-b - 6.0 * c) * x * x * x
+            + (6.0 * b + 30.0 * c) * x * x
+            + (-12.0 * b - 48.0 * c) * x
+            + (8.0 * b + 24.0 * c))
+            / 6.0
+    } else {
+        0.0
+    }
+}
+
+fn sinc(x: f32) -> f32 {
+    if x.abs() < 1e-8 {
+        1.0
+    } else {
+        let pi_x = std::f32::consts::PI * x;
+        pi_x.sin() / pi_x
+    }
+}
+
+fn lanczos4_kernel(t: f32) -> f32 {
+    if t.abs() < 4.0 {
+        sinc(t) * sinc(t / 4.0)
+    } else {
+        0.0
+    }
+}
+
+/// Builds the normalized 1D tap list for one axis.
+///
+/// `coordinate` is in pixel-center space; `base` is `floor(coordinate)`.
+/// Returns `(index, weight)` pairs. When the kernel weights cancel to zero
+/// (pathological HDR input) it falls back to the nearest tap so the result is
+/// always finite.
+fn filter_taps(coordinate: f32, base: i32, filter: SampleFilter) -> Vec<(i32, f32)> {
+    // Pixel-center snap: when the sample lands exactly on a pixel center, take
+    // that pixel verbatim. This keeps identity and integer translations
+    // pixel-exact for non-interpolating kernels (Mitchell) too, and avoids
+    // needless softening from a shift-invariant but smoothing kernel.
+    let rounded = coordinate.round();
+    if (coordinate - rounded).abs() < 1e-6 {
+        return vec![(rounded as i32, 1.0)];
+    }
+    if filter == SampleFilter::Impulse {
+        return vec![(base, 1.0)];
+    }
+    let radius = filter.tap_radius();
+    let start = base - (radius - 1);
+    let end = base + radius;
+    let mut taps = Vec::with_capacity((end - start + 1) as usize);
+    let mut sum = 0.0f32;
+    for tap in start..=end {
+        let weight = filter.kernel(coordinate - tap as f32);
+        taps.push((tap, weight));
+        sum += weight;
+    }
+    if sum.abs() > 1e-6 {
+        for (_, weight) in taps.iter_mut() {
+            *weight /= sum;
+        }
+    } else {
+        taps.clear();
+        taps.push((base, 1.0));
+    }
+    taps
 }
 
 /// Merges one background/foreground pixel, blending the operation with `mix`.
@@ -644,14 +1077,82 @@ pub fn transform_gathered_rgba(
     output
 }
 
-/// Runs inverse-sampled bilinear transform over one gathered region.
+/// Inverse-samples one gathered RGBA region using an explicit reconstruction
+/// filter on the CPU.
+///
+/// `Bilinear` delegates to [`transform_gathered_rgba`] so the historical math
+/// (and its GPU parity) is preserved exactly. Every other filter normalizes its
+/// separable kernel, clamps alpha to `0.0..=1.0` to stop negative-lobe ringing,
+/// and leaves linear HDR RGB unclamped.
+pub fn transform_gathered_rgba_with_filter(
+    gathered: &[f32],
+    width: u32,
+    height: u32,
+    matrix: &Mat3x3,
+    filter: SampleFilter,
+) -> Vec<f32> {
+    if filter == SampleFilter::Bilinear {
+        return transform_gathered_rgba(gathered, width, height, matrix);
+    }
+
+    let stride = width as usize;
+    let mut output = Vec::with_capacity(TILE_PIXELS * 4);
+    let sample = |tx: i32, ty: i32| -> [f32; 4] {
+        if tx < 0 || ty < 0 || tx >= width as i32 || ty >= height as i32 {
+            return [0.0; 4];
+        }
+        let idx = (ty as usize * stride + tx as usize) * 4;
+        [
+            gathered[idx],
+            gathered[idx + 1],
+            gathered[idx + 2],
+            gathered[idx + 3],
+        ]
+    };
+
+    for y in 0..TILE_SIZE {
+        for x in 0..TILE_SIZE {
+            let (u, v) = matrix.transform_point(x as f32, y as f32);
+            let taps_x = filter_taps(u, u.floor() as i32, filter);
+            let taps_y = filter_taps(v, v.floor() as i32, filter);
+
+            let mut accum = [0.0f32; 4];
+            for &(tx, weight_x) in &taps_x {
+                for &(ty, weight_y) in &taps_y {
+                    let weight = weight_x * weight_y;
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    let texel = sample(tx, ty);
+                    for channel in 0..4 {
+                        accum[channel] += texel[channel] * weight;
+                    }
+                }
+            }
+            accum[3] = accum[3].clamp(0.0, 1.0);
+            output.extend_from_slice(&accum);
+        }
+    }
+    output
+}
+
+/// Runs inverse-sampled transform over one gathered region.
+///
+/// `Bilinear` may use the GPU kernel; the higher-order filters are CPU-only so
+/// CPU and GPU output are identical by construction.
 pub fn transform_gathered_tile(
     gathered: &[f32],
     width: u32,
     height: u32,
     matrix: &Mat3x3,
+    filter: SampleFilter,
     gpu: Option<&GpuComputeEngine>,
 ) -> Result<Vec<f32>, NodeError> {
+    if filter != SampleFilter::Bilinear {
+        return Ok(transform_gathered_rgba_with_filter(
+            gathered, width, height, matrix, filter,
+        ));
+    }
     match gpu {
         Some(engine) => {
             engine.transform_tile(gathered, &TransformParams::new(matrix, width, height))
@@ -967,6 +1468,8 @@ pub struct MergeRequest<'a> {
     pub output_bbox: BBox,
     /// Blend amount.
     pub mix: f32,
+    /// Invert the sampled mask (`1 - mask`) when a mask is connected.
+    pub invert_mask: bool,
 }
 
 /// Applies `Merge2` over `output_bbox`, preserving the background's AOVs.
@@ -982,6 +1485,7 @@ pub fn merge_raster(
         operation,
         output_bbox,
         mix,
+        invert_mask,
     } = request;
 
     let mut output = background.clone();
@@ -1005,6 +1509,16 @@ pub fn merge_raster(
 
     let compute_merge_tile = |tile: TileCoord| -> Result<(TileCoord, MergeTileResult), NodeError> {
         let region = tile.to_bbox().intersection(&output_bbox);
+        // Only invert when a mask plane is actually connected; a missing mask
+        // still means "fully opaque".
+        let invert_connected_mask = invert_mask && mask.is_some();
+        let mask_factor = |value: f32| {
+            if invert_connected_mask {
+                1.0 - value
+            } else {
+                value
+            }
+        };
         let uniform = uniform_rgba(background, tile, region)
             .zip(uniform_rgba(foreground, tile, region))
             .zip(uniform_mask_value(mask, tile, region))
@@ -1015,7 +1529,7 @@ pub fn merge_raster(
                 operation,
                 background_pixel,
                 foreground_pixel,
-                mask_value,
+                mask_factor(mask_value),
                 mix,
             );
             return Ok((
@@ -1024,8 +1538,16 @@ pub fn merge_raster(
             ));
         }
 
-        let (background_pixels, foreground_pixels, mask_values) =
+        let (background_pixels, foreground_pixels, gathered_mask_values) =
             gather_merge_inputs(background, foreground, mask, tile);
+        let mask_values: Vec<f32> = if invert_connected_mask {
+            gathered_mask_values
+                .iter()
+                .map(|value| 1.0 - value)
+                .collect()
+        } else {
+            gathered_mask_values
+        };
         let output_pixels = match gpu {
             Some(engine) => engine.merge_tile(
                 &background_pixels,
@@ -1218,6 +1740,7 @@ pub fn perspective_warp_raster(
     input: &Raster2D,
     forward_matrix: &Mat3x3,
     output_bbox: BBox,
+    filter: SampleFilter,
     governor: Option<&MemoryGovernor>,
 ) -> Result<Raster2D, NodeError> {
     let Some(inverse) = forward_matrix.inverse_projective() else {
@@ -1326,10 +1849,10 @@ pub fn perspective_warp_raster(
         0.0
     }
 
-    /// Bilinearly samples one RGBA pixel at `x, y` in pixel-index space using
-    /// the pre-built tile-pointer grids for O(1) lookups.
+    /// Samples one RGBA pixel at `x, y` in pixel-center space using the
+    /// pre-built tile-pointer grids for O(1) lookups, applying `filter`.
     #[allow(clippy::too_many_arguments)]
-    fn grid_bilinear(
+    fn grid_filtered(
         grids: &[Vec<Option<&Arc<TileBuffer>>>; 4],
         grid_w: usize,
         min_tx: i32,
@@ -1341,7 +1864,43 @@ pub fn perspective_warp_raster(
         alpha_missing: bool,
         x: f32,
         y: f32,
+        filter: SampleFilter,
     ) -> [f32; 4] {
+        if filter != SampleFilter::Bilinear {
+            let taps_x = filter_taps(x, x.floor() as i32, filter);
+            let taps_y = filter_taps(y, y.floor() as i32, filter);
+            let mut out = [0.0f32; 4];
+            for &(tx, weight_x) in &taps_x {
+                for &(ty, weight_y) in &taps_y {
+                    let weight = weight_x * weight_y;
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    for channel in 0..4 {
+                        let value = if channel == 3 && alpha_missing {
+                            if bbox.contains(tx, ty) { 1.0f32 } else { 0.0 }
+                        } else {
+                            grid_sample(
+                                &grids[channel],
+                                grid_w,
+                                min_tx,
+                                min_ty,
+                                max_tx,
+                                max_ty,
+                                edge_mode,
+                                bbox,
+                                tx,
+                                ty,
+                            )
+                        };
+                        out[channel] += value * weight;
+                    }
+                }
+            }
+            out[3] = out[3].clamp(0.0, 1.0);
+            return out;
+        }
+
         // Each bilinear tap is resolved independently against `edge_mode`:
         // exterior taps read transparent black instead of the whole sample
         // being rejected, so the half-pixel strip before the first / after the
@@ -1407,7 +1966,7 @@ pub fn perspective_warp_raster(
                 let world_x = origin_x + lx as i32;
                 let world_y = origin_y + ly as i32;
                 let rgba = match inverse.project_point(world_x as f32 + 0.5, world_y as f32 + 0.5) {
-                    Some(source) => grid_bilinear(
+                    Some(source) => grid_filtered(
                         &grids,
                         grid_w,
                         min_tx,
@@ -1419,6 +1978,7 @@ pub fn perspective_warp_raster(
                         alpha_missing,
                         source[0] - 0.5,
                         source[1] - 0.5,
+                        filter,
                     ),
                     None => [0.0; 4],
                 };
@@ -2120,17 +2680,178 @@ mod tests {
     }
 
     fn operation_name(operation: MergeOp) -> String {
-        match operation {
-            MergeOp::Over => "Over",
-            MergeOp::Under => "Under",
-            MergeOp::Plus => "Plus",
-            MergeOp::From => "From",
-            MergeOp::Minus => "Minus",
-            MergeOp::Multiply => "Multiply",
-            MergeOp::Stencil => "Stencil",
-            MergeOp::Mask => "Mask",
+        operation.as_str().to_string()
+    }
+
+    #[test]
+    fn all_merge_ops_produce_finite_expected_pixels_and_match_gpu() {
+        use crate::shader::{MergeParams, TILE_RGBA_VALUES};
+
+        // Edge-case premultiplied pairs: transparent, B=0, super-black, HDR>1.
+        let pairs: [([f32; 4], [f32; 4]); 5] = [
+            ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]),
+            ([0.5, 0.25, 0.1, 1.0], [0.0, 0.0, 0.0, 0.0]),
+            ([-0.25, -0.1, 0.0, 1.0], [-0.5, -0.3, 0.0, 0.5]),
+            ([2.0, 1.5, 0.25, 1.0], [3.0, 0.5, 0.0, 0.25]),
+            ([0.75, 0.5, 0.25, 0.5], [0.5, 0.75, 1.0, 0.75]),
+        ];
+
+        // Spot-check exact formulas on known values (A = foreground).
+        let a = [0.5, 0.25, 0.75, 0.5];
+        let b = [0.25, 0.5, 0.125, 0.5];
+        let close = |x: f32, y: f32| (x - y).abs() <= 1e-6;
+        assert!(close(
+            MergeOp::Screen.apply(a, b)[0],
+            0.5 + 0.25 - 0.5 * 0.25
+        ));
+        assert!(close(MergeOp::Screen.apply([2.0; 4], [3.0; 4])[0], 3.0));
+        assert!(close(MergeOp::Divide.apply([1.0; 4], [0.5; 4])[0], 2.0));
+        assert_eq!(MergeOp::Divide.apply([1.0; 4], [0.0; 4])[0], 0.0);
+        assert!(close(MergeOp::Max.apply(a, b)[0], 0.5));
+        assert!(close(MergeOp::Min.apply(a, b)[0], 0.25));
+        assert!(close(
+            MergeOp::Hypot.apply([3.0, 0.0, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0])[0],
+            5.0
+        ));
+        assert!(close(MergeOp::Geometric.apply([0.0; 4], [0.0; 4])[0], 0.0));
+        assert!(close(MergeOp::Average.apply(a, b)[0], 0.375));
+        assert_eq!(MergeOp::Copy.apply(a, b), a);
+
+        // Every operation must stay finite on every edge pixel.
+        for operation in MergeOp::ALL {
+            for (foreground, background) in pairs {
+                let pixel = merge_pixel(operation, background, foreground, 1.0, 1.0);
+                assert!(
+                    pixel.iter().all(|value| value.is_finite()),
+                    "{operation:?} produced a non-finite pixel: {pixel:?}"
+                );
+            }
         }
-        .to_string()
+
+        let Some(engine) = test_render_engine() else {
+            eprintln!("no GPU adapter available; skipping Merge2 GPU parity test");
+            return;
+        };
+
+        let mut background = Vec::with_capacity(TILE_RGBA_VALUES);
+        let mut foreground = Vec::with_capacity(TILE_RGBA_VALUES);
+        for index in 0..TILE_RGBA_VALUES / 4 {
+            let (fg, bg) = pairs[index % pairs.len()];
+            foreground.extend_from_slice(&fg);
+            background.extend_from_slice(&bg);
+        }
+        let mask: Vec<f32> = (0..TILE_PIXELS)
+            .map(|index| (index as f32 / 97.0).fract())
+            .collect();
+
+        for operation in MergeOp::ALL {
+            let gpu = engine
+                .merge_tile(
+                    &background,
+                    &foreground,
+                    &mask,
+                    &MergeParams::new(operation, 0.9),
+                )
+                .expect("merge dispatch");
+            for (index, ((actual, bg), fg)) in gpu
+                .chunks_exact(4)
+                .zip(background.chunks_exact(4))
+                .zip(foreground.chunks_exact(4))
+                .enumerate()
+            {
+                let expected = merge_pixel(
+                    operation,
+                    [bg[0], bg[1], bg[2], bg[3]],
+                    [fg[0], fg[1], fg[2], fg[3]],
+                    mask[index],
+                    0.9,
+                );
+                for channel in 0..4 {
+                    let tolerance = 1e-4 * expected[channel].abs().max(1.0);
+                    assert!(
+                        (actual[channel] - expected[channel]).abs() <= tolerance,
+                        "{operation:?} pixel {index} channel {channel}: gpu {} vs cpu {}",
+                        actual[channel],
+                        expected[channel]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_filters_preserve_identity_constant_and_align_pixel_centers() {
+        let width = TILE_SIZE;
+        let height = TILE_SIZE;
+        let identity = Mat3x3::identity();
+
+        let constant_color = [0.25f32, 0.5, 0.75, 1.0];
+        let mut constant = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..width * height {
+            constant.extend_from_slice(&constant_color);
+        }
+        for filter in SampleFilter::ALL {
+            let out =
+                transform_gathered_rgba_with_filter(&constant, width, height, &identity, filter);
+            assert_eq!(out.len(), TILE_PIXELS * 4);
+            for pixel in out.chunks_exact(4) {
+                for channel in 0..3 {
+                    assert!(
+                        (pixel[channel] - constant_color[channel]).abs() <= 1e-4,
+                        "{filter:?} does not preserve a constant field on channel {channel}"
+                    );
+                }
+                assert!(
+                    (0.0..=1.0).contains(&pixel[3]),
+                    "{filter:?} alpha must stay clamped, got {}",
+                    pixel[3]
+                );
+            }
+        }
+
+        let mut gradient = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let red = x as f32 / 255.0;
+                let green = y as f32 / 255.0;
+                let blue = ((x + y) % 17) as f32 / 16.0;
+                gradient.extend_from_slice(&[red, green, blue, 0.5]);
+            }
+        }
+
+        // Identity must be pixel-exact for every filter at integer centers.
+        for filter in SampleFilter::ALL {
+            let out =
+                transform_gathered_rgba_with_filter(&gradient, width, height, &identity, filter);
+            for y in 0..height {
+                for x in 0..width {
+                    let index = ((y * width + x) * 4) as usize;
+                    for channel in 0..4 {
+                        assert!(
+                            (out[index + channel] - gradient[index + channel]).abs() <= 1e-4,
+                            "{filter:?} identity shifted pixel ({x}, {y}) channel {channel}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Integer translations must stay pixel-exact too (no 0.5 px drift).
+        let translated = Mat3x3::translate(-2.0, 1.0);
+        for filter in SampleFilter::ALL {
+            let out =
+                transform_gathered_rgba_with_filter(&gradient, width, height, &translated, filter);
+            for y in 1..height - 2 {
+                for x in 2..width - 2 {
+                    let out_index = ((y * width + x) * 4) as usize;
+                    let source_index = (((y + 1) * width + (x - 2)) * 4) as usize;
+                    assert!(
+                        (out[out_index] - gradient[source_index]).abs() <= 1e-4,
+                        "{filter:?} integer translation drifted at pixel ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2328,8 +3049,14 @@ mod tests {
         input.insert_channel(Channel::RgbaAlpha, alpha);
 
         // An identity quad reproduces every source pixel exactly.
-        let warped = perspective_warp_raster(&input, &Mat3x3::identity(), bbox, None)
-            .expect("identity warp should not fail");
+        let warped = perspective_warp_raster(
+            &input,
+            &Mat3x3::identity(),
+            bbox,
+            SampleFilter::Bilinear,
+            None,
+        )
+        .expect("identity warp should not fail");
         assert_eq!(warped.format, input.format);
         for y in 0..bbox.height() {
             for x in 0..bbox.width() {
@@ -2712,6 +3439,7 @@ mod tests {
             operation: MergeOp::Over,
             output_bbox: bbox,
             mix: 1.0,
+            invert_mask: false,
         };
         let merged = merge_raster(merge_req, Some(&governor), None).expect("merge");
         assert_eq!(merged.format, format);
@@ -2724,8 +3452,14 @@ mod tests {
 
         // --- Perspective warp: parallel tiles ---
         let forward = Mat3x3::identity();
-        let warped =
-            perspective_warp_raster(&input, &forward, bbox, Some(&governor)).expect("warp");
+        let warped = perspective_warp_raster(
+            &input,
+            &forward,
+            bbox,
+            SampleFilter::Bilinear,
+            Some(&governor),
+        )
+        .expect("warp");
         assert_eq!(warped.format, format);
         drop(warped);
         assert_eq!(

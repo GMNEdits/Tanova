@@ -11,7 +11,7 @@ use tanova_kernel::{
 };
 use tanova_render::{EvalContextGpu, MergeOp, MergeRequest, merge_raster};
 
-use crate::util::{float_knob, format_float, raster_input, text_knob};
+use crate::util::{bool_knob, float_knob, format_float, raster_input, text_knob};
 
 /// Default operation name.
 pub const DEFAULT_OPERATION: &str = "over";
@@ -24,10 +24,11 @@ pub const DEFAULT_MIX: f32 = 1.0;
 
 /// Default knob values for a fresh [`Merge2Node`].
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(3);
+    let mut knobs = KnobTable::with_capacity(4);
     knobs.insert("operation", KnobValue::Text(DEFAULT_OPERATION.to_string()));
     knobs.insert("bbox", KnobValue::Text(DEFAULT_BBOX.to_string()));
     knobs.insert("mix", KnobValue::Float(DEFAULT_MIX as f64));
+    knobs.insert("invert_mask", KnobValue::Bool(false));
     knobs
 }
 
@@ -71,9 +72,18 @@ impl NodeTrait for Merge2Node {
 
         let operation = MergeOp::from_name(&text_knob(knobs, "operation", DEFAULT_OPERATION))
             .unwrap_or(MergeOp::Over);
-        // B defines the compositing canvas at the input's delivered resolution.
-        let output_bbox = background.format.to_bbox();
+        // The background defines the canvas; the `bbox` knob only changes the
+        // output data window so the format (and proxy resolution) is preserved.
+        let bbox_mode = text_knob(knobs, "bbox", DEFAULT_BBOX);
+        let background_canvas = background.format.to_bbox();
+        let output_bbox = match bbox_mode.trim().to_ascii_lowercase().as_str() {
+            "intersection" => background_canvas.intersection(&foreground.bbox),
+            "b" | "background" => background.bbox,
+            "a" | "foreground" => foreground.bbox,
+            _ => background_canvas.union(&foreground.bbox),
+        };
         let mix = float_knob(knobs, "mix", DEFAULT_MIX);
+        let invert_mask = bool_knob(knobs, "invert_mask", false);
 
         let raster = merge_raster(
             MergeRequest {
@@ -83,6 +93,7 @@ impl NodeTrait for Merge2Node {
                 operation,
                 output_bbox,
                 mix,
+                invert_mask,
             },
             ctx.governor(),
             ctx.gpu(),
@@ -94,10 +105,17 @@ impl NodeTrait for Merge2Node {
     fn serialize_to_tcl(&self) -> String {
         let operation = text_knob(&self.knobs, "operation", DEFAULT_OPERATION);
         let bbox = text_knob(&self.knobs, "bbox", DEFAULT_BBOX);
+        let invert_mask = bool_knob(&self.knobs, "invert_mask", false);
+        let invert_line = if invert_mask {
+            "\n invert_mask true"
+        } else {
+            ""
+        };
         format!(
-            "Merge2 {{\n operation \"{}\"\n bbox \"{}\"\n mix {}\n}}",
+            "Merge2 {{\n operation \"{}\"\n bbox \"{}\"{}\n mix {}\n}}",
             operation,
             bbox,
+            invert_line,
             format_float(float_knob(&self.knobs, "mix", DEFAULT_MIX))
         )
     }
@@ -220,5 +238,123 @@ mod tests {
             text,
             "Merge2 {\n operation \"over\"\n bbox \"union\"\n mix 1.0\n}"
         );
+    }
+
+    /// Builds a solid raster of `format` size with an explicit data window.
+    fn raster_bbox(width: u32, height: u32, bbox: BBox, color: [f32; 4]) -> Raster2D {
+        let mut raster = Raster2D::new(
+            Format::new("t", width, height, 1.0),
+            bbox,
+            Default::default(),
+        );
+        for (channel, value) in [
+            (Channel::RgbaRed, color[0]),
+            (Channel::RgbaGreen, color[1]),
+            (Channel::RgbaBlue, color[2]),
+            (Channel::RgbaAlpha, color[3]),
+        ] {
+            let mut plane = ChannelPlane::new();
+            for tile in bbox.tile_coords() {
+                plane.insert(tile, Arc::new(TileBuffer::new_uniform(value)));
+            }
+            raster.insert_channel(channel, plane);
+        }
+        raster
+    }
+
+    fn context_with(bbox: &str, invert_mask: bool) -> EvalContext {
+        let mut knobs = KnobTable::with_capacity(4);
+        knobs.insert("operation", KnobValue::Text("over".into()));
+        knobs.insert("bbox", KnobValue::Text(bbox.into()));
+        knobs.insert("mix", KnobValue::Float(1.0));
+        knobs.insert("invert_mask", KnobValue::Bool(invert_mask));
+        let mut context = EvalContext::new();
+        context.insert(knobs);
+        context
+    }
+
+    fn evaluate_with(
+        background: Raster2D,
+        foreground: Raster2D,
+        mask: Option<Raster2D>,
+        bbox: &str,
+        invert_mask: bool,
+    ) -> Raster2D {
+        let mut inputs = vec![packet(background), packet(foreground)];
+        if let Some(mask) = mask {
+            inputs.push(packet(mask));
+        }
+        let output = Merge2Node::new()
+            .evaluate(&context_with(bbox, invert_mask), &inputs)
+            .expect("merge should evaluate");
+        output.get::<Raster2D>().expect("raster").clone()
+    }
+
+    #[test]
+    fn merge2_bbox_modes_and_invert_mask_work_accurately() {
+        let background_bbox = BBox::new(0, 0, 512, 256);
+        let foreground_bbox = BBox::new(64, 32, 320, 288);
+        let background = raster_bbox(512, 256, background_bbox, [0.0, 0.0, 0.0, 1.0]);
+        let foreground = raster_bbox(256, 256, foreground_bbox, [1.0, 1.0, 1.0, 1.0]);
+
+        let union = evaluate_with(background.clone(), foreground.clone(), None, "union", false);
+        assert_eq!(union.bbox, background_bbox.union(&foreground_bbox));
+        assert_eq!(union.format.to_bbox(), background_bbox);
+
+        let intersection = evaluate_with(
+            background.clone(),
+            foreground.clone(),
+            None,
+            "intersection",
+            false,
+        );
+        assert_eq!(
+            intersection.bbox,
+            background_bbox.intersection(&foreground_bbox)
+        );
+
+        let background_mode =
+            evaluate_with(background.clone(), foreground.clone(), None, "B", false);
+        assert_eq!(background_mode.bbox, background_bbox);
+
+        let foreground_mode =
+            evaluate_with(background.clone(), foreground.clone(), None, "a", false);
+        assert_eq!(foreground_mode.bbox, foreground_bbox);
+
+        // Empty intersection must not panic and yields an empty data window.
+        let far = raster_bbox(256, 256, BBox::new(600, 600, 856, 856), [1.0; 4]);
+        let empty = evaluate_with(background.clone(), far, None, "intersection", false);
+        assert!(empty.bbox.is_empty());
+
+        // invert_mask flips the sampled mask only when a mask is connected.
+        let mask = raster_bbox(512, 256, background_bbox, [0.0, 0.0, 0.0, 0.25]);
+        let plain = evaluate_with(
+            background.clone(),
+            foreground.clone(),
+            Some(mask.clone()),
+            "B",
+            false,
+        );
+        let inverted = evaluate_with(
+            background.clone(),
+            foreground.clone(),
+            Some(mask),
+            "B",
+            true,
+        );
+        let plain_red = plain.sample_rgba(128, 128)[0];
+        let inverted_red = inverted.sample_rgba(128, 128)[0];
+        assert!(
+            (plain_red - 0.25).abs() < 1e-5,
+            "0.25 mask should blend 25%%, got {plain_red}"
+        );
+        assert!(
+            (inverted_red - 0.75).abs() < 1e-5,
+            "inverted mask should blend 75%%, got {inverted_red}"
+        );
+
+        // Without a mask, invert_mask stays a no-op (mask factor is 1.0).
+        let no_mask = evaluate_with(background, foreground, None, "B", true);
+        assert_eq!(no_mask.sample_rgba(128, 128)[0], 1.0);
     }
 }
