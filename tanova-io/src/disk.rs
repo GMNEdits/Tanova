@@ -298,6 +298,44 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_exr_file_transitions_disk_cache_to_failed_without_crashing_worker() {
+        let (kernel_tx, _kernel_rx) = unbounded();
+        let cache = DiskCache::new(kernel_tx);
+
+        let path = std::env::temp_dir().join(format!(
+            "tanova-corrupt-{}-{}.exr",
+            std::process::id(),
+            "disk-cache"
+        ));
+        std::fs::write(&path, b"definitely not an OpenEXR file").expect("write corrupt EXR");
+        let path = path.to_string_lossy().into_owned();
+
+        assert!(cache.get_or_load(path.clone(), None).is_none());
+        assert!(wait_until(|| cache.is_failed(&path)));
+        assert!(matches!(cache.status(&path), CacheStatus::Failed));
+
+        // The worker survives a corrupt file and can still load a valid one.
+        let good = std::env::temp_dir().join(format!(
+            "tanova-good-{}-{}.exr",
+            std::process::id(),
+            "disk-cache"
+        ));
+        let good = good.to_string_lossy().into_owned();
+        exr::prelude::write_rgba_file(std::path::Path::new(&good), 1, 1, |_x, _y| {
+            (1.0_f32, 0.5, 0.25, 1.0)
+        })
+        .expect("write valid EXR");
+        assert!(cache.get_or_load(good.clone(), None).is_none());
+        assert!(wait_until(|| matches!(
+            cache.status(&good),
+            CacheStatus::Ready(_)
+        )));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&good);
+    }
+
+    #[test]
     fn a_panicking_loader_is_contained() {
         let (kernel_tx, _kernel_rx) = unbounded();
         let cache = DiskCache::with_loader(kernel_tx, |_path, _governor| {

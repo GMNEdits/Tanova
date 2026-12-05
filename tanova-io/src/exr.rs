@@ -4,6 +4,10 @@
 //! use a data window larger than the display window, or be truncated. Nothing
 //! in this module indexes a channel or a pixel without a bounds check, and
 //! every failure is reported as a [`NodeError`] so the kernel can keep running.
+//!
+//! Besides the RGBA beauty channels, the loader imports flat depth (`Z` or
+//! `depth.Z`) and arbitrary AOV channels (`specular.R`, `diffuse.B`, …) so a
+//! file written with `write_exr_to_path(..., "all")` round-trips losslessly.
 
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -16,7 +20,8 @@ use exr::prelude::{
 };
 use tanova_kernel::{MemoryGovernor, NodeError};
 use tanova_render::{
-    BBox, Channel, ChannelPlane, EdgeMode, Format, Raster2D, TileBuffer, world_to_tile,
+    BBox, Channel, ChannelPlane, EdgeMode, Format, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer,
+    world_to_tile,
 };
 
 /// Loads the first flat layer of an EXR file into a governed [`Raster2D`].
@@ -25,6 +30,8 @@ use tanova_render::{
 /// luminance channel `Y`, and then to `0.0`; a missing alpha channel defaults
 /// to `1.0`. Pixels are converted from EXR's Top-Left origin to Tanova's
 /// Bottom-Left origin, and any overscan outside the display window is dropped.
+/// Flat `Z`/`depth.Z` channels become [`Channel::DepthZ`] and every other flat
+/// channel becomes a [`Channel::Custom`] plane named exactly as in the file.
 pub fn load_exr(path: &str, governor: Option<&MemoryGovernor>) -> Result<Raster2D, NodeError> {
     if !Path::new(path).exists() {
         return Err(NodeError::Other(format!("EXR file not found: {path}")));
@@ -388,6 +395,68 @@ fn raster_from_image(
     raster.insert_channel(Channel::RgbaBlue, blue_plane);
     raster.insert_channel(Channel::RgbaAlpha, alpha_plane);
 
+    // Import every non-beauty flat channel. `Z`/`depth.Z` becomes the depth
+    // plane and everything else becomes a `Custom` plane named exactly as it
+    // appears in the file, so `"all"` writes round-trip through the loader.
+    // Base RGBA/luma channels are skipped even when they were selected through
+    // a layered name such as `beauty.R`.
+    let base_names = [
+        find_channel_name(&layer, "R"),
+        find_channel_name(&layer, "G"),
+        find_channel_name(&layer, "B"),
+        find_channel_name(&layer, "A"),
+        find_channel_name(&layer, "Y"),
+    ];
+    let mut aov_channels: Vec<(Channel, &FlatSamples)> = Vec::new();
+    for channel in &layer.channel_data.list {
+        let name = channel.name.as_slice();
+        if base_names.contains(&Some(name)) {
+            continue;
+        }
+        let Some(target) = aov_channel(name) else {
+            continue;
+        };
+        // `Z` and `depth.Z` both map to the depth plane; keep the first one.
+        if aov_channels.iter().any(|(existing, _)| *existing == target) {
+            continue;
+        }
+        aov_channels.push((target, &channel.sample_data));
+    }
+
+    for (target, samples) in aov_channels {
+        let mut plane = ChannelPlane::new();
+        for tile in bbox.tile_coords() {
+            let tile_bbox = tile.to_bbox();
+            let x0 = tile_bbox.min_x.max(bbox.min_x);
+            let y0 = tile_bbox.min_y.max(bbox.min_y);
+            let x1 = tile_bbox.max_x.min(bbox.max_x);
+            let y1 = tile_bbox.max_y.min(bbox.max_y);
+
+            let mut data = vec![0.0f32; TILE_PIXELS];
+            for nuke_y in y0..y1 {
+                for nuke_x in x0..x1 {
+                    let exr_x = nuke_x.saturating_add(display_min_x);
+                    let exr_y = display_max_y.saturating_sub(1).saturating_sub(nuke_y);
+                    let index = flat_index(exr_x, exr_y, data_min_x, data_min_y, data_width);
+                    let value = sample_channel(Some(samples), index).unwrap_or(0.0);
+                    let (_, lx, ly) = world_to_tile(nuke_x, nuke_y);
+                    let local = ly as usize * TILE_SIZE as usize + lx as usize;
+                    if let Some(slot) = data.get_mut(local) {
+                        *slot = value;
+                    }
+                }
+            }
+
+            // Uniform AOV tiles collapse to a constant buffer and reserve no
+            // governor bytes; varying tiles request one permit each.
+            plane.insert(
+                tile,
+                Arc::new(TileBuffer::from_vec_or_uniform(data, governor)?),
+            );
+        }
+        raster.insert_channel(target, plane);
+    }
+
     Ok(raster)
 }
 
@@ -398,6 +467,38 @@ fn find_channel<'a>(
     layer.channel_data.list.iter().find_map(|channel| {
         channel_matches(channel.name.as_slice(), name).then_some(&channel.sample_data)
     })
+}
+
+fn find_channel_name<'a>(
+    layer: &'a Layer<AnyChannels<FlatSamples>>,
+    name: &str,
+) -> Option<&'a [u8]> {
+    layer.channel_data.list.iter().find_map(|channel| {
+        (channel.name.as_slice() == name.as_bytes()).then_some(channel.name.as_slice())
+    })
+}
+
+/// Maps a non-beauty EXR channel name to its raster plane.
+///
+/// `Z` and `depth.Z` are the depth plane; every other flat channel becomes a
+/// `Custom` plane carrying its exact EXR name.
+fn aov_channel(name: &[u8]) -> Option<Channel> {
+    if name == &b"R"[..]
+        || name == &b"G"[..]
+        || name == &b"B"[..]
+        || name == &b"A"[..]
+        || name == &b"Y"[..]
+    {
+        return None;
+    }
+    if name == &b"Z"[..] || name == &b"depth.Z"[..] {
+        return Some(Channel::DepthZ);
+    }
+    let text = std::str::from_utf8(name).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    Some(Channel::Custom(text.to_string()))
 }
 
 /// Matches both a bare channel name and a layered one (`beauty.R`).
@@ -595,6 +696,23 @@ mod tests {
             .set_pixel(Channel::RgbaAlpha, 59, 59, 0.5, None)
             .unwrap();
 
+        // Non-beauty AOVs: a depth plane and two arbitrary custom channels.
+        raster.set_pixel(Channel::DepthZ, 4, 4, 12.5, None).unwrap();
+        raster
+            .set_pixel(Channel::DepthZ, 59, 59, 3.25, None)
+            .unwrap();
+        let specular = Channel::Custom("specular.R".to_string());
+        let motion = Channel::Custom("motion.Y".to_string());
+        raster
+            .set_pixel(specular.clone(), 4, 4, 0.75, None)
+            .unwrap();
+        raster
+            .set_pixel(specular.clone(), 59, 59, 0.125, None)
+            .unwrap();
+        raster
+            .set_pixel(motion.clone(), 10, 20, -2.0, None)
+            .unwrap();
+
         let path = temp_exr("roundtrip");
         write_exr_to_path(&path, &raster, "all").expect("write EXR");
 
@@ -620,5 +738,136 @@ mod tests {
                 && (tr[3] - 0.5).abs() < 1e-4,
             "top-right pixel mismatch: {tr:?}"
         );
+
+        // The depth plane survives the Y-inversion with its exact values.
+        assert!(
+            (loaded.sample(&Channel::DepthZ, 4, 4) - 12.5).abs() < 1e-4,
+            "depth bottom-left mismatch: {}",
+            loaded.sample(&Channel::DepthZ, 4, 4)
+        );
+        assert!(
+            (loaded.sample(&Channel::DepthZ, 59, 59) - 3.25).abs() < 1e-4,
+            "depth top-right mismatch: {}",
+            loaded.sample(&Channel::DepthZ, 59, 59)
+        );
+
+        // Custom AOVs keep their exact EXR names and values.
+        assert!(
+            (loaded.sample(&specular, 4, 4) - 0.75).abs() < 1e-4,
+            "specular bottom-left mismatch: {}",
+            loaded.sample(&specular, 4, 4)
+        );
+        assert!(
+            (loaded.sample(&specular, 59, 59) - 0.125).abs() < 1e-4,
+            "specular top-right mismatch: {}",
+            loaded.sample(&specular, 59, 59)
+        );
+        assert!(
+            (loaded.sample(&motion, 10, 20) + 2.0).abs() < 1e-4,
+            "motion mismatch: {}",
+            loaded.sample(&motion, 10, 20)
+        );
+        // Every AOV plane is present, not just the ones with a non-zero sample.
+        for channel in [Channel::DepthZ, specular, motion] {
+            assert!(
+                loaded.channel(&channel).is_some(),
+                "missing channel {channel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_empty_and_truncated_exr_files_return_errors_without_panicking() {
+        let empty = temp_exr("empty");
+        std::fs::write(&empty, b"").expect("write empty file");
+        let result = load_exr(empty.to_str().expect("utf-8 path"), None);
+        assert!(result.is_err(), "empty file must not load");
+        let _ = std::fs::remove_file(&empty);
+
+        // Header-only garbage, and a truncated valid file.
+        let garbage = temp_exr("garbage");
+        std::fs::write(&garbage, b"not an exr header at all").expect("write garbage file");
+        assert!(load_exr(garbage.to_str().expect("utf-8 path"), None).is_err());
+        let _ = std::fs::remove_file(&garbage);
+
+        let full = temp_exr("truncated");
+        write_rgba_file(&full, 8, 8, |x, y| {
+            (x as f32 / 8.0, y as f32 / 8.0, 0.5_f32, 1.0)
+        })
+        .expect("write test EXR");
+        let bytes = std::fs::read(&full).expect("read test EXR");
+        let truncated = temp_exr("truncated-cut");
+        std::fs::write(&truncated, &bytes[..bytes.len() / 2]).expect("write truncated EXR");
+        assert!(load_exr(truncated.to_str().expect("utf-8 path"), None).is_err());
+        let _ = std::fs::remove_file(&full);
+        let _ = std::fs::remove_file(&truncated);
+    }
+
+    #[test]
+    fn stress_4k_multi_layer_exr_round_trip_and_governor_cap() {
+        use tanova_render::{Channel, Format, Raster2D};
+
+        let width = 3840u32;
+        let height = 2160u32;
+        let format = Format::new("4K", width, height, 1.0);
+        let bbox = format.to_bbox();
+        let mut raster = Raster2D::new(format, bbox, Default::default());
+
+        // Sparse but spread across all four quadrants so multiple tiles exist.
+        let depth = Channel::DepthZ;
+        let normal = Channel::Custom("normal.R".to_string());
+        let points = [
+            (0i32, 0i32, 1.0f32),
+            (width as i32 - 1, 0, 2.0),
+            (0, height as i32 - 1, 3.0),
+            (width as i32 - 1, height as i32 - 1, 4.0),
+        ];
+        for (x, y, value) in points {
+            raster
+                .set_pixel(Channel::RgbaRed, x, y, value, None)
+                .expect("set red");
+            raster
+                .set_pixel(Channel::RgbaGreen, x, y, value * 0.5, None)
+                .expect("set green");
+            raster
+                .set_pixel(Channel::RgbaBlue, x, y, value * 0.25, None)
+                .expect("set blue");
+            raster
+                .set_pixel(Channel::RgbaAlpha, x, y, 1.0, None)
+                .expect("set alpha");
+            raster
+                .set_pixel(depth.clone(), x, y, value * 10.0, None)
+                .expect("set depth");
+            raster
+                .set_pixel(normal.clone(), x, y, value * 0.1, None)
+                .expect("set normal");
+        }
+
+        let path = temp_exr("4k");
+        write_exr_to_path(&path, &raster, "all").expect("write 4K EXR");
+
+        // A generous governor can hold the full frame.
+        let generous = MemoryGovernor::new(256 * 1024 * 1024);
+        let loaded =
+            load_exr(path.to_str().expect("utf-8 path"), Some(&generous)).expect("load 4K EXR");
+        assert_eq!(loaded.format.width, width);
+        assert_eq!(loaded.format.height, height);
+        for (x, y, value) in points {
+            let rgba = loaded.sample_rgba(x, y);
+            assert!((rgba[0] - value).abs() < 1e-4, "red at ({x},{y}): {rgba:?}");
+            assert!(
+                (loaded.sample(&depth, x, y) - value * 10.0).abs() < 1e-4,
+                "depth at ({x},{y})"
+            );
+            assert!(
+                (loaded.sample(&normal, x, y) - value * 0.1).abs() < 1e-4,
+                "normal at ({x},{y})"
+            );
+        }
+        // A tiny governor must fail cleanly instead of over-allocating.
+        let tiny = MemoryGovernor::new(1024 * 1024);
+        let denied = load_exr(path.to_str().expect("utf-8 path"), Some(&tiny));
+        assert!(matches!(denied, Err(NodeError::MemoryExceeded { .. })));
+        let _ = std::fs::remove_file(&path);
     }
 }
