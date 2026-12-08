@@ -609,3 +609,50 @@ Viewer {
         }
     }
 }
+
+#[test]
+fn roto_v2_hole_and_shutter_round_trip_exactly() {
+    let script = r#"
+Roto {
+ inputs 0
+ name ShutterMatte
+ roto_data {v2|s+:1a:1@8,8,0,0,0,0;40,8,0,0,0,0;40,40,0,0,0,0;8,40,0,0,0,0/2@20,8,0,0,0,0;52,8,0,0,0,0;52,40,0,0,0,0;20,40,0,0,0,0|s-:1:1@25,20,0,0,0,0;33,20,0,0,0,0;33,28,0,0,0,0;25,28,0,0,0,0}
+ motion_blur true
+ shutter 1.0
+ shutter_samples 7
+ format_width 64
+ format_height 64
+}
+Viewer {
+ inputs 1
+ name Viewer1
+}
+"#;
+    let (mut dag, parsed) = load(script);
+    let target = parsed.viewer_target.expect("source Viewer target");
+    let source = evaluate(&mut dag, target, 1.5);
+
+    let (mut restored, reloaded_target) = reload(&dag);
+    let before = dag.node(target).expect("source Roto");
+    let after = restored.node(reloaded_target).expect("reloaded Roto");
+    for knob in ["roto_data", "motion_blur", "shutter", "shutter_samples"] {
+        assert_eq!(before.knobs.get(knob), after.knobs.get(knob), "{knob}");
+    }
+
+    assert_eq!(source.sample_rgba(23, 24)[3], 1.0);
+    assert_eq!(source.sample_rgba(28, 24)[3], 0.0);
+    let trail = source.sample_rgba(10, 24)[3];
+    assert!(trail > 0.0 && trail < 1.0, "shutter trail: {trail}");
+
+    let result = evaluate(&mut restored, reloaded_target, 1.5);
+    assert_eq!(source.bbox, result.bbox);
+    for y in source.bbox.min_y..source.bbox.max_y {
+        for x in source.bbox.min_x..source.bbox.max_x {
+            assert_eq!(
+                source.sample_rgba(x, y),
+                result.sample_rgba(x, y),
+                "({x}, {y})"
+            );
+        }
+    }
+}

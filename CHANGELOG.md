@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Full 32-Node `.tnv`/`.nk` Round-Trip Suite (`tanova-parse/tests/round_trip_all_nodes.rs`):** Added end-to-end export-and-reload parity tests covering all 32 artist-facing nodes with non-default knobs, wired `Viewer`/`Dot`/`BackdropNode`/`disabled` topology, and multi-channel + broken-tangent animation curves.
 - **1080p Benchmark Baseline-Delta Reporting & `Merge2` Rows (`tanova-cli/src/main.rs`):** Added `v0.7.5` reference timings and signed `delta %` columns to `--bench-1080p`, plus 2-branch `Merge2 (over)` benchmark rows at `1:1` (`40.5 ms`) and `1:2` Proxy (`8.6 ms`) with unit test coverage.
 - **Multi-Tile Performance Parity & Zero-Copy AOV Test Suite (`tanova-nodes/tests/perf_parity.rs`):** Added `320×300` 4-tile regression tests guarding pixel accuracy, impulse symmetry, `Arc::ptr_eq` AOV preservation (`DepthZ`, `Custom`), and zero leaked `MemoryGovernor` permits across `Blur`, `Glow`, `Defocus`, `CornerPin2D` (all 5 filters), `Grade`, `Merge2`, and `Colorspace`.
+- **Roto Multi-Shape Spline Holes & Shutter Motion Blur (`tanova-render/src/roto.rs`, `tanova-nodes/src/roto.rs`, `tanova-ui/src/{overlay.rs,properties.rs}`):**
+  - Added ordered `RotoShapeOp` (`Add` / `Subtract`) shapes with backward-compatible `v2` ASCII encoding (single-shape `Add` stays byte-identical `v1`), shutter-sampled motion blur (`motion_blur`, `shutter`, `shutter_samples`) averaging fractional subframes with zero overhead when disabled, synchronized Viewer/Properties shape picker (`<`/`>`, `+ Shape`, `+ Hole`, `Add / Hole`, `Del Shape`), and single-gesture vertex/tangent drag Undo.
+- **Viewer Linear + Display Pixel Sampler HUD & `Overlays` Menu (`tanova-render/src/{tile.rs,lib.rs}`, `tanova-ui/src/viewer.rs`):**
+  - Added shared `apply_viewer_display_rgb` and `rec709_luma` helpers, upgraded the Viewer cursor HUD to a two-line scene-linear + display-transformed RGB + Rec.709 luma readout with a live color swatch, and added a compact `Overlays` toolbar menu toggling `Show BBox`, `Show ROI` (dashed cyan-teal ROI overlay mapped cleanly from proxy coordinates), and `Show Pixel HUD`.
+- **Expanded Nuke Shortcuts (`tanova-ui/src/{canvas.rs,viewer.rs}`, `tanova-app/src/main.rs`):**
+  - Added `Ctrl+A` (select all nodes), `Ctrl+X` (atomic cut with single-step Undo), Viewer hover `F` (fit image without moving the Node Graph), `Space` (timeline Play/Pause), and `Left` / `Right` (single-frame step).
+- **ChromaKey Calibration Suite & Golden `.nk` Pixel-Diff Regression Suite (`tanova-render/src/chroma_key_raster.rs`, `tanova-nodes/src/chroma_key.rs`, `tanova-parse/tests/nk_golden_pixel_diff.rs`):**
+  - Added 5 ChromaKey plate calibration and AOV `Arc::ptr_eq` tests (monotonic green/blue/red ramps, `screen_gain`/`screen_balance`/`clip_black`/`clip_white`, neutral-grey & skin-tone despill preservation, `Status`/`Alpha`/`Despilled` views, saturated HDR foregrounds) and 6 golden `.nk` end-to-end pixel-diff tests (`<= 1e-3` golden tolerance, `<= 1e-5` export-reload parity across premult/Merge2, spatial filters, LogC3/ACEScg, ChromaKey + Roto garbage matte, temporal/Bezier curves, and `v2` Roto holes + motion blur).
 
 ### Changed
 
@@ -45,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Zero-Clone AOV Pass-Through (`tanova-render/src/{ops.rs,color.rs}`):** Replaced clone-and-retain on `merge_raster`, `grade_raster`, and `color.rs::transform_raster` with fresh `Raster2D::new(...)` plus non-RGBA AOV `Arc` cloning only, eliminating wasted RGBA `HashMap` clones and `Arc` refcount churn per frame.
 - **Reusable Single-Submit GPU Scratch Buffers (`tanova-render/src/shader.rs`):** Replaced per-tile `wgpu::Buffer` allocations and multi-submit readbacks with grow-only reusable `GpuScratchBuffers` inside `EngineInner`'s serialized lock, encoding compute passes and staging copy in one `CommandEncoder` / `queue.submit`.
 - **Zero-Double-Copy Viewer Display Conversion (`tanova-render/src/{tile.rs,lib.rs}`, `tanova-ui/src/viewer.rs`):** Added `Raster2D::write_top_left_rgba8_with_view_into` and reused Viewer scratch storage to eliminate the redundant `7.91 MiB` intermediate `1080p` buffer allocation on every scrubbed frame.
+- **Shortcut Scope & Modifier Isolation (`tanova-ui/src/{canvas.rs,overlay.rs,curve_editor.rs}`, `tanova-app/src/main.rs`):** Tightened modifier, hover, panel-focus, and modal guards across Canvas (`Delete`/`Backspace`, `Tab`), Roto (`Z`/`Shift+Z`/`Enter`/`Delete`), Curve Editor, and App file shortcuts so panels never steal keys from each other or text widgets.
 
 ### Fixed
 
@@ -62,13 +71,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Outgoing-Only Broken Tangent Serialization (`tanova-kernel/src/types.rs`):** Fixed outgoing-only broken keyframes acquiring an unintended explicit incoming slope during `.tnv`/`.nk` export.
 - **`Blur` 4× Buffer Over-Reservation (`tanova-nodes/src/blur.rs`):** Fixed packed RGBA `[f32; 4]` apron vector over-reserving `padded_len * 4` elements instead of `padded_len`.
 - **`CornerPin2D` Tile-Grid Ordering (`tanova-render/src/ops.rs`):** Fixed tile-grid indexing order during multi-tile parallel perspective warps.
+- **Braced Text-Knob Parsing in `.nk` Loader (`tanova-parse/src/nk_stack.rs`):** Fixed the `.nk` parser treating braced string knob payloads such as `v2` `roto_data` as numeric lists instead of preserving text for declared string knobs.
 
 ### Known issues and limitations
 
-- Higher-order spatial filters (`impulse`, `cubic`, `mitchell`, `lanczos4`) on `Transform` and `CornerPin2D` currently evaluate on CPU (only `bilinear` uses `TRANSFORM_WGSL` on GPU) to guarantee exact parity.
+- Higher-order spatial filters (`impulse`, `cubic`, `mitchell`, `lanczos4`) on `Transform` and `CornerPin2D` currently evaluate on CPU (only `bilinear` runs on `TRANSFORM_WGSL`) to guarantee exact numerical parity.
 - `Merge2` merges RGBA channels only; non-RGBA AOV planes pass through from `B` via zero-copy `Arc` clone (`also_merge` / multi-layer routing is not yet implemented).
-- `Defocus (8.0)` remains CPU-only (`~39 ms` @ `1:2` Proxy).
-- `perf_parity` takes ~13 s in unoptimized debug builds (fast in release).
+- `Defocus (8.0)` currently runs on CPU (`~39 ms` at `1:2` Proxy on 1080p); GPU acceleration is deferred past `v0.8.0`.
+- Roto `[+Key Shape]` vertex keyframes are stored inside `roto_data` and are edited in the Viewer/Properties rather than displayed as numeric F-curves in the Curve Editor (numeric knob `K` curves load and edit normally in the Curve Editor).
+- `tanova-nodes/tests/perf_parity.rs` takes ~13 s in unoptimized debug builds due to 5-filter multi-tile `CornerPin2D` sweeps (fast in release).
 
 ## [0.7.5] - 2026-12-04
 

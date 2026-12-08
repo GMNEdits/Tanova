@@ -580,6 +580,16 @@ fn parse_knob_value(
         };
     }
 
+    // A declared text knob can use Tcl braces to preserve its literal value.
+    // In particular, Roto emits its ASCII shape data in this form.
+    if matches!(default, Some(KnobValue::Text(_)))
+        && let Some(text) = raw
+            .strip_prefix('{')
+            .and_then(|text| text.strip_suffix('}'))
+    {
+        return Ok(KnobValue::Text(text.to_string()));
+    }
+
     if raw.starts_with('{') {
         let numbers = parse_number_list(raw, line)?;
         let alpha = match default {
