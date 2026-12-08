@@ -573,6 +573,39 @@ impl Raster2D {
         let width = display_bbox.width() as usize;
         let height = display_bbox.height() as usize;
         let mut out = vec![0u8; width * height * 4];
+        self.write_top_left_rgba8_with_view_into(
+            display_bbox,
+            gain,
+            gamma,
+            transform,
+            channel,
+            &mut out,
+        );
+        out
+    }
+
+    /// Writes the display pixels into a reusable buffer. A short buffer is left untouched.
+    pub fn write_top_left_rgba8_with_view_into(
+        &self,
+        display_bbox: BBox,
+        gain: f32,
+        gamma: f32,
+        transform: DisplayTransform,
+        channel: ViewerChannel,
+        out: &mut [u8],
+    ) {
+        if display_bbox.is_empty() {
+            return;
+        }
+        let width = display_bbox.width() as usize;
+        let height = display_bbox.height() as usize;
+        let Some(out) = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .and_then(|bytes| out.get_mut(..bytes))
+        else {
+            return;
+        };
         let planes = [
             Channel::RgbaRed,
             Channel::RgbaGreen,
@@ -710,9 +743,8 @@ impl Raster2D {
                 }
             });
         } else {
-            render_rows(&mut out, 0);
+            render_rows(out, 0);
         }
-        out
     }
 }
 

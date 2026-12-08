@@ -13,7 +13,7 @@ use tanova_kernel::{
 };
 use tanova_render::{
     BBox, BlurParams, Channel, ChannelPlane, EdgeMode, EvalContextGpu, Raster2D, TILE_SIZE,
-    TileBuffer, TileCoord, TileRange, blur_padded_rgba_serial, extract_padded_tile,
+    TileBuffer, TileCoord, TileRange, blur_padded_planes_serial, extract_padded_tile,
     is_rgba_channel, parallel_map_ordered,
 };
 
@@ -217,21 +217,15 @@ impl NodeTrait for BlurNode {
                 ]));
             }
 
-            let mut padded = Vec::with_capacity(padded_pixels);
-            for index in 0..padded_pixels {
-                padded.push([
-                    red_values[index],
-                    green_values[index],
-                    blue_values[index],
-                    alpha_values[index],
-                ]);
-            }
-
             let params = BlurParams::new(radius, sigma, padded_width, true);
+            let planes = [&red_values[..], &green_values, &blue_values, &alpha_values];
             if let Some(engine) = gpu {
+                let padded: Vec<_> = (0..padded_pixels)
+                    .map(|index| planes.map(|plane| plane[index]))
+                    .collect();
                 engine.blur_tile(&padded, &params).map(BlurTile::Gpu)
             } else {
-                Ok(BlurTile::Cpu(blur_padded_rgba_serial(&padded, &params)))
+                Ok(BlurTile::Cpu(blur_padded_planes_serial(planes, &params)))
             }
         };
 
@@ -253,8 +247,7 @@ impl NodeTrait for BlurNode {
                 }
                 BlurTile::Gpu(pixels) => insert_dense(planes, tile, &pixels, governor)?,
                 BlurTile::Cpu(pixels) => {
-                    for (channel, plane) in planes.into_iter().enumerate() {
-                        let values = pixels.iter().map(|rgba| rgba[channel]).collect();
+                    for (plane, values) in planes.into_iter().zip(pixels) {
                         let buffer = TileBuffer::from_vec_or_uniform(values, governor)?;
                         plane.insert(tile, Arc::new(buffer));
                     }
@@ -279,7 +272,7 @@ impl NodeTrait for BlurNode {
 enum BlurTile {
     Uniform([f32; 4]),
     Gpu(Vec<f32>),
-    Cpu(Vec<[f32; 4]>),
+    Cpu([Vec<f32>; 4]),
 }
 
 /// Proves an apron constant from tile metadata before allocating a gather.

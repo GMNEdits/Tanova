@@ -77,6 +77,7 @@ pub struct ViewerPanel {
     last_packet: Option<Arc<Packet>>,
     texture: Option<TextureHandle>,
     dirty: bool,
+    upload_rgba8: Vec<u8>,
     uploaded_view: Option<(u32, u32, DisplayTransform, ViewerChannel)>,
     /// Last whole frame handed to the kernel as `SetTime`.
     ///
@@ -115,6 +116,7 @@ impl Default for ViewerPanel {
             last_packet: None,
             texture: None,
             dirty: true,
+            upload_rgba8: Vec::new(),
             uploaded_view: None,
             last_sent_frame: None,
             last_viewport_rect: None,
@@ -989,19 +991,21 @@ impl ViewerPanel {
         )
     }
 
-    fn display_image(&self, raster: &Raster2D) -> ColorImage {
+    fn display_image(&mut self, raster: &Raster2D) -> ColorImage {
         let width = raster.format.width.max(1) as usize;
         let height = raster.format.height.max(1) as usize;
-        let bytes = raster.to_top_left_rgba8_with_view(
+        self.upload_rgba8.resize(width * height * 4, 0);
+        raster.write_top_left_rgba8_with_view_into(
             raster.format.to_bbox(),
             self.gain,
             self.gamma,
             self.display_transform,
             self.channel,
+            &mut self.upload_rgba8,
         );
         // The compositor already premultiplies RGB. Keep additive RGB even
         // when alpha is zero, and avoid multiplying translucent edges twice.
-        ColorImage::from_rgba_premultiplied([width, height], &bytes)
+        ColorImage::from_rgba_premultiplied([width, height], &self.upload_rgba8)
     }
 
     fn upload(&mut self, ctx: &egui::Context, raster: &Raster2D) {

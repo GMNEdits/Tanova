@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Multi-Threaded Render CI Gate (`.github/workflows/ci.yml`, `tanova-render/src/shader.rs`):** Added a 4-thread concurrent `GpuComputeEngine` stress test and a dedicated `cargo test -p tanova-render -- --test-threads=4` step in GitHub Actions CI alongside the serial workspace gate.
 - **Multi-Layer EXR AOV Import & Stress Suite (`tanova-io/src/{exr.rs,disk.rs}`):** Extended `load_exr` to import `Z`/`depth.Z` into `Channel::DepthZ` and non-beauty flat channels into `Channel::Custom(name)` with `TileBuffer::from_vec_or_uniform` collapse, Y-inversion, and data-window clipping; added corrupt/empty/truncated EXR tests, `DiskCache` corrupt-file worker recovery tests, and a 4K (`3840×2160`) multi-layer EXR stress test under `MemoryGovernor` caps.
 - **Full 32-Node `.tnv`/`.nk` Round-Trip Suite (`tanova-parse/tests/round_trip_all_nodes.rs`):** Added end-to-end export-and-reload parity tests covering all 32 artist-facing nodes with non-default knobs, wired `Viewer`/`Dot`/`BackdropNode`/`disabled` topology, and multi-channel + broken-tangent animation curves.
+- **1080p Benchmark Baseline-Delta Reporting & `Merge2` Rows (`tanova-cli/src/main.rs`):** Added `v0.7.5` reference timings and signed `delta %` columns to `--bench-1080p`, plus 2-branch `Merge2 (over)` benchmark rows at `1:1` (`40.5 ms`) and `1:2` Proxy (`8.6 ms`) with unit test coverage.
+- **Multi-Tile Performance Parity & Zero-Copy AOV Test Suite (`tanova-nodes/tests/perf_parity.rs`):** Added `320×300` 4-tile regression tests guarding pixel accuracy, impulse symmetry, `Arc::ptr_eq` AOV preservation (`DepthZ`, `Custom`), and zero leaked `MemoryGovernor` permits across `Blur`, `Glow`, `Defocus`, `CornerPin2D` (all 5 filters), `Grade`, `Merge2`, and `Colorspace`.
 
 ### Changed
 
@@ -38,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Removed stale `deny.toml` / `cargo-deny` pending notices (already configured and running in `.github/workflows/ci.yml`).
 - **Serialized `GpuComputeEngine` & Shared Test Engine (`tanova-render/src/{shader.rs,ops.rs}`):** Serialized `wgpu::Device`/queue dispatch and readback behind an internal `Mutex` and shared one `OnceLock` test GPU engine across `tanova-render` tests, eliminating the intermittent Linux parallel `tanova-render` test segfault (verified 5/5 consecutive 4-thread runs).
 - **Zero Production Unwraps/Panics Across All 8 Crates (`tanova-render`, `tanova-parse`, `tanova-nodes`):** Removed every remaining non-test `.unwrap()`, `.expect()`, `panic!()`, `unreachable!()`, and `todo!()` call across all eight workspace crates (`0` remaining in production source code).
+- **Zero-Alloc Tile-Parallel `Blur` & 3-Stage Direct-Slice `Glow` (`tanova-render/src/ops.rs`, `tanova-nodes/src/{blur.rs,glow.rs}`):** Replaced per-tile nested row-thread barriers, 536 per-tile row `Vec` allocations, and 4 KiB strided Pass-2 reads with a contiguous cache-friendly separable Gaussian kernel (`blur_padded_rgba_serial`), tile-parallel `Blur` with pre-gather uniform skips, and 3-stage tile-parallel direct-slice `Glow` — cutting 1080p `Blur (size=12)` from `366.3 ms → 62.0 ms` (`-83.1%`, `13.2 ms` @ `1:2` Proxy) and `Glow (size=12)` from `818.4 ms → 146.5 ms` (`-82.1%`, `32.8 ms` @ `1:2` Proxy).
+- **Faster `CornerPin2D` Warp & Stack Filter Taps (`tanova-render/src/ops.rs`):** Resolved edge/tile geometry once per tap across all 4 RGBA channels instead of 4× per tap, replaced per-pixel heap `Vec` allocations on `Cubic`/`Mitchell`/`Lanczos4` with stack arrays, and skipped dense output allocations on uniform/transparent tiles — cutting 1080p `CornerPin2D` from `177.3 ms → 109.6 ms` (`-38.2%`, `37.9 ms` @ `1:2` Proxy).
+- **Zero-Clone AOV Pass-Through (`tanova-render/src/{ops.rs,color.rs}`):** Replaced clone-and-retain on `merge_raster`, `grade_raster`, and `color.rs::transform_raster` with fresh `Raster2D::new(...)` plus non-RGBA AOV `Arc` cloning only, eliminating wasted RGBA `HashMap` clones and `Arc` refcount churn per frame.
+- **Reusable Single-Submit GPU Scratch Buffers (`tanova-render/src/shader.rs`):** Replaced per-tile `wgpu::Buffer` allocations and multi-submit readbacks with grow-only reusable `GpuScratchBuffers` inside `EngineInner`'s serialized lock, encoding compute passes and staging copy in one `CommandEncoder` / `queue.submit`.
+- **Zero-Double-Copy Viewer Display Conversion (`tanova-render/src/{tile.rs,lib.rs}`, `tanova-ui/src/viewer.rs`):** Added `Raster2D::write_top_left_rgba8_with_view_into` and reused Viewer scratch storage to eliminate the redundant `7.91 MiB` intermediate `1080p` buffer allocation on every scrubbed frame.
 
 ### Fixed
 
@@ -53,12 +60,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Hardened `viewer_sends_tile_aligned_roi_only_until_fit` against environment-dependent viewport/font layout differences.
 - **Layered `rgba.*` EXR Channel Deduplication (`tanova-io/src/exr.rs`):** Fixed layered `rgba.*` beauty channels being imported a second time as `Channel::Custom(...)` and tightened exact channel-name matching so channels like `motion.Y` never collide with luma `Y`.
 - **Outgoing-Only Broken Tangent Serialization (`tanova-kernel/src/types.rs`):** Fixed outgoing-only broken keyframes acquiring an unintended explicit incoming slope during `.tnv`/`.nk` export.
+- **`Blur` 4× Buffer Over-Reservation (`tanova-nodes/src/blur.rs`):** Fixed packed RGBA `[f32; 4]` apron vector over-reserving `padded_len * 4` elements instead of `padded_len`.
+- **`CornerPin2D` Tile-Grid Ordering (`tanova-render/src/ops.rs`):** Fixed tile-grid indexing order during multi-tile parallel perspective warps.
 
 ### Known issues and limitations
 
 - Higher-order spatial filters (`impulse`, `cubic`, `mitchell`, `lanczos4`) on `Transform` and `CornerPin2D` currently evaluate on CPU (only `bilinear` uses `TRANSFORM_WGSL` on GPU) to guarantee exact parity.
 - `Merge2` merges RGBA channels only; non-RGBA AOV planes pass through from `B` via zero-copy `Arc` clone (`also_merge` / multi-layer routing is not yet implemented).
-- Heavy 1080p filters (`Glow`, `Blur`, `Defocus`, `CornerPin2D`) remain scheduled for Milestone 39's 1080p performance pass.
+- `Defocus (8.0)` remains CPU-only (`~39 ms` @ `1:2` Proxy).
+- `perf_parity` takes ~13 s in unoptimized debug builds (fast in release).
 
 ## [0.7.5] - 2026-12-04
 

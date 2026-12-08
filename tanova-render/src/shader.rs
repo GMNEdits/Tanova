@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use tanova_kernel::{EvalContext, NodeError};
-use wgpu::util::DeviceExt;
 
 use crate::coords::{TILE_PIXELS, TILE_SIZE};
 use crate::matrix::Mat3x3;
@@ -178,7 +177,7 @@ struct ComputePass {
 /// Shared, immutable GPU state. `Arc` makes the engine cheap to clone and safe
 /// to share between the UI and render threads.
 struct EngineInner {
-    dispatch_lock: Mutex<()>,
+    dispatch_lock: Mutex<GpuScratchBuffers>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     grade: ComputePass,
@@ -281,7 +280,7 @@ impl GpuComputeEngine {
 
         Self {
             inner: Arc::new(EngineInner {
-                dispatch_lock: Mutex::new(()),
+                dispatch_lock: Mutex::new(GpuScratchBuffers::default()),
                 device,
                 queue,
                 grade,
@@ -323,16 +322,47 @@ impl GpuComputeEngine {
             )));
         }
 
-        let _dispatch = self
+        let mut scratch = self
             .inner
             .dispatch_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
-        let input = create_buffer(device, "tanova-grade-input", input_rgba, true);
-        let mask_buffer = create_buffer(device, "tanova-grade-mask", mask, true);
-        let uniform = create_uniform_buffer(device, "tanova-grade-params", &[*params]);
-        let output = create_output_buffer(device, TILE_RGBA_BYTES);
+        let input = upload_buffer(
+            &mut scratch.input,
+            device,
+            &self.inner.queue,
+            input_rgba,
+            wgpu::BufferUsages::STORAGE,
+        )
+        .clone();
+        let mask_buffer = upload_buffer(
+            &mut scratch.mask,
+            device,
+            &self.inner.queue,
+            mask,
+            wgpu::BufferUsages::STORAGE,
+        )
+        .clone();
+        let uniform = upload_buffer(
+            &mut scratch.uniform,
+            device,
+            &self.inner.queue,
+            std::slice::from_ref(params),
+            wgpu::BufferUsages::UNIFORM,
+        )
+        .clone();
+        let output = scratch_buffer(
+            &mut scratch.output,
+            device,
+            "tanova-compute-output",
+            TILE_RGBA_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )
+        .clone();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tanova-compute-encoder"),
+        });
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tanova-grade-bind-group"),
@@ -345,8 +375,8 @@ impl GpuComputeEngine {
             ],
         });
 
-        self.dispatch(&self.inner.grade, &bind_group, DISPATCH_SIZE, DISPATCH_SIZE)?;
-        self.readback(&output, TILE_RGBA_BYTES)
+        Self::encode_dispatch(&mut encoder, &self.inner.grade, &bind_group, DISPATCH_SIZE);
+        self.readback(encoder, &output, &mut scratch.staging)
     }
 
     /// Runs `Merge2` over one dense background tile, foreground tile, and mask.
@@ -372,17 +402,55 @@ impl GpuComputeEngine {
             )));
         }
 
-        let _dispatch = self
+        let mut scratch = self
             .inner
             .dispatch_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
-        let background_buffer = create_buffer(device, "tanova-merge-b", background, true);
-        let foreground_buffer = create_buffer(device, "tanova-merge-a", foreground, true);
-        let mask_buffer = create_buffer(device, "tanova-merge-mask", mask, true);
-        let uniform = create_uniform_buffer(device, "tanova-merge-params", &[*params]);
-        let output = create_output_buffer(device, TILE_RGBA_BYTES);
+        let background_buffer = upload_buffer(
+            &mut scratch.input,
+            device,
+            &self.inner.queue,
+            background,
+            wgpu::BufferUsages::STORAGE,
+        )
+        .clone();
+        let foreground_buffer = upload_buffer(
+            &mut scratch.foreground,
+            device,
+            &self.inner.queue,
+            foreground,
+            wgpu::BufferUsages::STORAGE,
+        )
+        .clone();
+        let mask_buffer = upload_buffer(
+            &mut scratch.mask,
+            device,
+            &self.inner.queue,
+            mask,
+            wgpu::BufferUsages::STORAGE,
+        )
+        .clone();
+        let uniform = upload_buffer(
+            &mut scratch.uniform,
+            device,
+            &self.inner.queue,
+            std::slice::from_ref(params),
+            wgpu::BufferUsages::UNIFORM,
+        )
+        .clone();
+        let output = scratch_buffer(
+            &mut scratch.output,
+            device,
+            "tanova-compute-output",
+            TILE_RGBA_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )
+        .clone();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tanova-compute-encoder"),
+        });
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tanova-merge-bind-group"),
@@ -396,8 +464,8 @@ impl GpuComputeEngine {
             ],
         });
 
-        self.dispatch(&self.inner.merge, &bind_group, DISPATCH_SIZE, DISPATCH_SIZE)?;
-        self.readback(&output, TILE_RGBA_BYTES)
+        Self::encode_dispatch(&mut encoder, &self.inner.merge, &bind_group, DISPATCH_SIZE);
+        self.readback(encoder, &output, &mut scratch.staging)
     }
 
     /// Runs the separable Gaussian `Blur` over one padded RGBA tile.
@@ -420,7 +488,7 @@ impl GpuComputeEngine {
             )));
         }
 
-        let _dispatch = self
+        let mut scratch = self
             .inner
             .dispatch_lock
             .lock()
@@ -431,15 +499,41 @@ impl GpuComputeEngine {
         let intermediate_bytes =
             (intermediate_pixels * 4) as u64 * std::mem::size_of::<f32>() as u64;
 
-        let input = create_buffer(device, "tanova-blur-input", padded, true);
-        let uniform = create_uniform_buffer(device, "tanova-blur-params", &[*params]);
-        let intermediate = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tanova-blur-intermediate"),
-            size: intermediate_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
+        let input = upload_buffer(
+            &mut scratch.input,
+            device,
+            &self.inner.queue,
+            padded,
+            wgpu::BufferUsages::STORAGE,
+        )
+        .clone();
+        let uniform = upload_buffer(
+            &mut scratch.uniform,
+            device,
+            &self.inner.queue,
+            std::slice::from_ref(params),
+            wgpu::BufferUsages::UNIFORM,
+        )
+        .clone();
+        let intermediate = scratch_buffer(
+            &mut scratch.intermediate,
+            device,
+            "tanova-blur-intermediate",
+            intermediate_bytes,
+            wgpu::BufferUsages::STORAGE,
+        )
+        .clone();
+        let output = scratch_buffer(
+            &mut scratch.output,
+            device,
+            "tanova-compute-output",
+            TILE_RGBA_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )
+        .clone();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tanova-compute-encoder"),
         });
-        let output = create_output_buffer(device, TILE_RGBA_BYTES);
 
         // Pass 1: horizontal 1D convolution -> intermediate (padded_height x TILE_SIZE).
         let h_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -452,12 +546,12 @@ impl GpuComputeEngine {
             ],
         });
         let h_dispatch_y = (padded_height as u32).div_ceil(WORKGROUP_SIZE);
-        self.dispatch(
+        Self::encode_dispatch(
+            &mut encoder,
             &self.inner.blur_h,
             &h_bind_group,
-            DISPATCH_SIZE,
             h_dispatch_y,
-        )?;
+        );
 
         // Pass 2: vertical 1D convolution -> dense output (TILE_SIZE x TILE_SIZE).
         let v_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -469,14 +563,14 @@ impl GpuComputeEngine {
                 binding(2, &output),
             ],
         });
-        self.dispatch(
+        Self::encode_dispatch(
+            &mut encoder,
             &self.inner.blur_v,
             &v_bind_group,
             DISPATCH_SIZE,
-            DISPATCH_SIZE,
-        )?;
+        );
 
-        self.readback(&output, TILE_RGBA_BYTES)
+        self.readback(encoder, &output, &mut scratch.staging)
     }
 
     /// Runs inverse-sampled bilinear `Transform` over one gathered input tile.
@@ -500,15 +594,39 @@ impl GpuComputeEngine {
             )));
         }
 
-        let _dispatch = self
+        let mut scratch = self
             .inner
             .dispatch_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
-        let input = create_buffer(device, "tanova-transform-input", gathered, true);
-        let uniform = create_uniform_buffer(device, "tanova-transform-params", &[*params]);
-        let output = create_output_buffer(device, TILE_RGBA_BYTES);
+        let input = upload_buffer(
+            &mut scratch.input,
+            device,
+            &self.inner.queue,
+            gathered,
+            wgpu::BufferUsages::STORAGE,
+        )
+        .clone();
+        let uniform = upload_buffer(
+            &mut scratch.uniform,
+            device,
+            &self.inner.queue,
+            std::slice::from_ref(params),
+            wgpu::BufferUsages::UNIFORM,
+        )
+        .clone();
+        let output = scratch_buffer(
+            &mut scratch.output,
+            device,
+            "tanova-compute-output",
+            TILE_RGBA_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )
+        .clone();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tanova-compute-encoder"),
+        });
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tanova-transform-bind-group"),
@@ -520,61 +638,46 @@ impl GpuComputeEngine {
             ],
         });
 
-        self.dispatch(
+        Self::encode_dispatch(
+            &mut encoder,
             &self.inner.transform,
             &bind_group,
             DISPATCH_SIZE,
-            DISPATCH_SIZE,
-        )?;
-        self.readback(&output, TILE_RGBA_BYTES)
+        );
+        self.readback(encoder, &output, &mut scratch.staging)
     }
 
-    /// Records one compute dispatch with the given workgroup dimensions and
-    /// waits for the GPU to finish before returning.
-    fn dispatch(
-        &self,
+    fn encode_dispatch(
+        encoder: &mut wgpu::CommandEncoder,
         pass: &ComputePass,
         bind_group: &wgpu::BindGroup,
-        dispatch_x: u32,
         dispatch_y: u32,
-    ) -> Result<(), NodeError> {
-        let device = &self.inner.device;
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("tanova-compute-encoder"),
+    ) {
+        let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("tanova-compute-pass"),
+            timestamp_writes: None,
         });
-        {
-            let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tanova-compute-pass"),
-                timestamp_writes: None,
-            });
-            compute.set_pipeline(&pass.pipeline);
-            compute.set_bind_group(0, bind_group, &[]);
-            compute.dispatch_workgroups(dispatch_x, dispatch_y, 1);
-        }
-        self.inner.queue.submit(Some(encoder.finish()));
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map(|_| ())
-            .map_err(|error| NodeError::Other(format!("wgpu poll failed: {error}")))
+        compute.set_pipeline(&pass.pipeline);
+        compute.set_bind_group(0, bind_group, &[]);
+        compute.dispatch_workgroups(DISPATCH_SIZE, dispatch_y, 1);
     }
 
-    /// Copies `output` to a mappable readback buffer, waits for the GPU, and
-    /// returns the pixel data as `f32` values. The tile method holds the
-    /// dispatch lock through this call so readback cannot interleave with another tile.
-    fn readback(&self, output: &wgpu::Buffer, output_bytes: u64) -> Result<Vec<f32>, NodeError> {
+    /// Submits compute and copy together while the caller holds the scratch lock.
+    fn readback(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        output: &wgpu::Buffer,
+        staging: &mut Option<wgpu::Buffer>,
+    ) -> Result<Vec<f32>, NodeError> {
         let device = &self.inner.device;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tanova-readback"),
-            size: output_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("tanova-readback-encoder"),
-        });
-        encoder.copy_buffer_to_buffer(output, 0, &readback, 0, output_bytes);
+        let readback = scratch_buffer(
+            staging,
+            device,
+            "tanova-readback",
+            TILE_RGBA_BYTES,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
+        encoder.copy_buffer_to_buffer(output, 0, readback, 0, TILE_RGBA_BYTES);
         self.inner.queue.submit(Some(encoder.finish()));
 
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -583,24 +686,22 @@ impl GpuComputeEngine {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map(|_| ())
-            .map_err(|error| NodeError::Other(format!("wgpu poll failed: {error}")))?;
-        receiver
-            .recv()
-            .map_err(|error| NodeError::Other(format!("wgpu map callback lost: {error}")))?
-            .map_err(|error| NodeError::Other(format!("wgpu buffer map failed: {error}")))?;
-
-        let pixels = {
+        let pixels = (|| {
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|error| NodeError::Other(format!("wgpu poll failed: {error}")))?;
+            receiver
+                .recv()
+                .map_err(|error| NodeError::Other(format!("wgpu map callback lost: {error}")))?
+                .map_err(|error| NodeError::Other(format!("wgpu buffer map failed: {error}")))?;
             let view = readback
-                .slice(..)
+                .slice(..TILE_RGBA_BYTES)
                 .get_mapped_range()
                 .map_err(|error| NodeError::Other(format!("wgpu mapped range failed: {error}")))?;
-            bytemuck::cast_slice::<u8, f32>(&view[..]).to_vec()
-        };
+            Ok(bytemuck::cast_slice::<u8, f32>(&view[..]).to_vec())
+        })();
         readback.unmap();
-        Ok(pixels)
+        pixels
     }
 }
 
@@ -676,39 +777,56 @@ fn build_pass(
     ComputePass { layout, pipeline }
 }
 
-fn create_buffer<T: Pod>(
+#[derive(Default)]
+struct GpuScratchBuffers {
+    input: Option<wgpu::Buffer>,
+    foreground: Option<wgpu::Buffer>,
+    mask: Option<wgpu::Buffer>,
+    uniform: Option<wgpu::Buffer>,
+    intermediate: Option<wgpu::Buffer>,
+    output: Option<wgpu::Buffer>,
+    staging: Option<wgpu::Buffer>,
+}
+
+fn scratch_buffer<'a>(
+    slot: &'a mut Option<wgpu::Buffer>,
     device: &wgpu::Device,
     label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> &'a wgpu::Buffer {
+    if slot.as_ref().is_some_and(|buffer| buffer.size() < size) {
+        *slot = None;
+    }
+    slot.get_or_insert_with(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    })
+}
+
+fn upload_buffer<'a, T: Pod>(
+    slot: &'a mut Option<wgpu::Buffer>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
     data: &[T],
-    read_only: bool,
-) -> wgpu::Buffer {
-    let usage = if read_only {
-        wgpu::BufferUsages::STORAGE
-    } else {
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC
-    };
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: bytemuck::cast_slice(data),
-        usage,
-    })
-}
-
-fn create_uniform_buffer<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: bytemuck::cast_slice(data),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    })
-}
-
-fn create_output_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("tanova-compute-output"),
-        size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    })
+    usage: wgpu::BufferUsages,
+) -> &'a wgpu::Buffer {
+    let bytes = bytemuck::cast_slice(data);
+    let buffer = scratch_buffer(
+        slot,
+        device,
+        "tanova-compute-upload",
+        (bytes.len() as u64).max(16),
+        usage | wgpu::BufferUsages::COPY_DST,
+    );
+    if !bytes.is_empty() {
+        queue.write_buffer(buffer, 0, bytes);
+    }
+    buffer
 }
 
 fn binding<'a>(index: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {

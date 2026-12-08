@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use tanova_kernel::{MemoryGovernor, NodeError, ProxyScale};
 
+use crate::TileRange;
 use crate::coords::{
     BBox, EdgeMode, TILE_PIXELS, TILE_SIZE, TileCoord, tile_coords_for_roi, world_to_tile,
 };
@@ -686,37 +687,32 @@ fn lanczos4_kernel(t: f32) -> f32 {
 /// Returns `(index, weight)` pairs. When the kernel weights cancel to zero
 /// (pathological HDR input) it falls back to the nearest tap so the result is
 /// always finite.
-fn filter_taps(coordinate: f32, base: i32, filter: SampleFilter) -> Vec<(i32, f32)> {
-    // Pixel-center snap: when the sample lands exactly on a pixel center, take
-    // that pixel verbatim. This keeps identity and integer translations
-    // pixel-exact for non-interpolating kernels (Mitchell) too, and avoids
-    // needless softening from a shift-invariant but smoothing kernel.
+fn filter_taps(coordinate: f32, base: i32, filter: SampleFilter) -> ([(i32, f32); 8], usize) {
+    let mut taps = [(0, 0.0); 8];
     let rounded = coordinate.round();
-    if (coordinate - rounded).abs() < 1e-6 {
-        return vec![(rounded as i32, 1.0)];
-    }
-    if filter == SampleFilter::Impulse {
-        return vec![(rounded as i32, 1.0)];
+    if (coordinate - rounded).abs() < 1e-6 || filter == SampleFilter::Impulse {
+        taps[0] = (rounded as i32, 1.0);
+        return (taps, 1);
     }
     let radius = filter.tap_radius();
-    let start = base - (radius - 1);
-    let end = base + radius;
-    let mut taps = Vec::with_capacity((end - start + 1) as usize);
-    let mut sum = 0.0f32;
-    for tap in start..=end {
-        let weight = filter.kernel(coordinate - tap as f32);
-        taps.push((tap, weight));
+    let start = base.saturating_sub(radius - 1);
+    let len = (radius * 2) as usize;
+    let mut sum = 0.0;
+    for (offset, tap) in taps[..len].iter_mut().enumerate() {
+        let index = start.saturating_add(offset as i32);
+        let weight = filter.kernel(coordinate - index as f32);
+        *tap = (index, weight);
         sum += weight;
     }
     if sum.abs() > 1e-6 {
-        for (_, weight) in taps.iter_mut() {
+        for (_, weight) in &mut taps[..len] {
             *weight /= sum;
         }
+        (taps, len)
     } else {
-        taps.clear();
-        taps.push((base, 1.0));
+        taps[0] = (base, 1.0);
+        (taps, 1)
     }
-    taps
 }
 
 /// Merges one background/foreground pixel, blending the operation with `mix`.
@@ -933,15 +929,7 @@ fn blur_padded_rgba_with_workers(
         return out;
     }
 
-    let denom = (2.0 * params.sigma * params.sigma).max(1e-10);
-    let mut weights: Vec<f32> = (0..2 * radius + 1)
-        .map(|tap| (-((tap as i64 - radius as i64) as f32).powi(2) / denom).exp())
-        .collect();
-    let inverse_sum = weights.iter().sum::<f32>().recip();
-    for weight in &mut weights {
-        *weight *= inverse_sum;
-    }
-
+    let weights = gaussian_weights(radius, params.sigma);
     let mut intermediate = vec![[0.0; 4]; rows * size];
     let blur_alpha = params.blur_alpha != 0;
     write_blur_rows(&mut intermediate, workers, |y, dst| {
@@ -957,6 +945,67 @@ fn blur_padded_rgba_with_workers(
         accumulate_blur_row(dst, &intermediate[y * size..], &weights, size, blur_alpha);
     });
     out
+}
+
+fn gaussian_weights(radius: usize, sigma: f32) -> Vec<f32> {
+    let denom = (2.0 * sigma * sigma).max(1e-10);
+    let mut weights: Vec<f32> = (0..2 * radius + 1)
+        .map(|tap| (-((tap as i64 - radius as i64) as f32).powi(2) / denom).exp())
+        .collect();
+    let inverse_sum = weights.iter().sum::<f32>().recip();
+    for weight in &mut weights {
+        *weight *= inverse_sum;
+    }
+
+    weights
+}
+
+/// Filters four padded planes directly into dense planar tile storage.
+pub fn blur_padded_planes_serial(padded: [&[f32]; 4], params: &BlurParams) -> [Vec<f32>; 4] {
+    let size = TILE_SIZE as usize;
+    let radius = params.radius as usize;
+    let stride = params.padded_width as usize;
+    let mut output = std::array::from_fn(|_| vec![0.0; TILE_PIXELS]);
+    let Some(rows) = radius
+        .checked_mul(2)
+        .and_then(|halo| size.checked_add(halo))
+    else {
+        return output;
+    };
+    if stride < rows || padded.iter().any(|plane| plane.len() / stride < rows) {
+        return output;
+    }
+    let weights = gaussian_weights(radius, params.sigma);
+    let mut intermediate = vec![0.0; rows * size];
+    for (channel, (source, target)) in padded.into_iter().zip(&mut output).enumerate() {
+        if channel == 3 && params.blur_alpha == 0 {
+            for (y, row) in target.chunks_exact_mut(size).enumerate() {
+                let start = (y + radius) * stride + radius;
+                row.copy_from_slice(&source[start..start + size]);
+            }
+            continue;
+        }
+        intermediate.fill(0.0);
+        for (src, dst) in source
+            .chunks_exact(stride)
+            .zip(intermediate.chunks_exact_mut(size))
+        {
+            for (tap, &weight) in weights.iter().enumerate() {
+                for (out, &value) in dst.iter_mut().zip(&src[tap..tap + size]) {
+                    *out += weight * value;
+                }
+            }
+        }
+        for (y, dst) in target.chunks_exact_mut(size).enumerate() {
+            for (tap, &weight) in weights.iter().enumerate() {
+                let start = (y + tap) * size;
+                for (out, &value) in dst.iter_mut().zip(&intermediate[start..start + size]) {
+                    *out += weight * value;
+                }
+            }
+        }
+    }
+    output
 }
 
 fn write_blur_rows(
@@ -1136,12 +1185,12 @@ pub fn transform_gathered_rgba_with_filter(
     for y in 0..TILE_SIZE {
         for x in 0..TILE_SIZE {
             let (u, v) = matrix.transform_point(x as f32, y as f32);
-            let taps_x = filter_taps(u, u.floor() as i32, filter);
-            let taps_y = filter_taps(v, v.floor() as i32, filter);
+            let (taps_x, nx) = filter_taps(u, u.floor() as i32, filter);
+            let (taps_y, ny) = filter_taps(v, v.floor() as i32, filter);
 
             let mut accum = [0.0f32; 4];
-            for &(tx, weight_x) in &taps_x {
-                for &(ty, weight_y) in &taps_y {
+            for &(tx, weight_x) in &taps_x[..nx] {
+                for &(ty, weight_y) in &taps_y[..ny] {
                     let weight = weight_x * weight_y;
                     if weight == 0.0 {
                         continue;
@@ -1192,10 +1241,12 @@ pub fn grade_raster(
     governor: Option<&MemoryGovernor>,
     gpu: Option<&GpuComputeEngine>,
 ) -> Result<Raster2D, NodeError> {
-    let mut output = input.clone();
-    output
-        .channels
-        .retain(|channel, _| !is_rgba_channel(channel));
+    let mut output = Raster2D::new(input.format.clone(), input.bbox, input.edge_mode);
+    for (channel, plane) in &input.channels {
+        if !is_rgba_channel(channel) {
+            output.insert_channel(channel.clone(), plane.clone());
+        }
+    }
 
     let mut red = ChannelPlane::new();
     let mut green = ChannelPlane::new();
@@ -1514,11 +1565,12 @@ pub fn merge_raster(
         invert_mask,
     } = request;
 
-    let mut output = background.clone();
-    output.bbox = output_bbox;
-    output
-        .channels
-        .retain(|channel, _| !is_rgba_channel(channel));
+    let mut output = Raster2D::new(background.format.clone(), output_bbox, background.edge_mode);
+    for (channel, plane) in &background.channels {
+        if !is_rgba_channel(channel) {
+            output.insert_channel(channel.clone(), plane.clone());
+        }
+    }
 
     let mut red = ChannelPlane::new();
     let mut green = ChannelPlane::new();
@@ -1790,194 +1842,77 @@ pub fn perspective_warp_raster(
         }
     }
 
-    // Tile range of the input raster: every tile that can hold source pixels.
-    let input_empty = input.bbox.is_empty();
-    let ((min_tx, min_ty), (max_tx, max_ty)) = if input_empty {
-        ((0, 0), (-1, -1))
+    let bbox = input.bbox;
+    let tile_size = TILE_SIZE as i32;
+    let min_tx = bbox.min_x.div_euclid(tile_size);
+    let min_ty = bbox.min_y.div_euclid(tile_size);
+    let max_ty = bbox.max_y.saturating_sub(1).div_euclid(tile_size);
+    let grid_height = if bbox.is_empty() {
+        0
     } else {
-        let (min_tile, _, _) = world_to_tile(input.bbox.min_x, input.bbox.min_y);
-        let (max_tile, _, _) = world_to_tile(input.bbox.max_x - 1, input.bbox.max_y - 1);
-        ((min_tile.tx, min_tile.ty), (max_tile.tx, max_tile.ty))
+        (max_ty - min_ty + 1) as usize
     };
-    let grid_w = (max_tx - min_tx + 1).max(0) as usize;
-    let grid_h = (max_ty - min_ty + 1).max(0) as usize;
-
-    /// Builds a borrowed tile-pointer grid for one channel:
-    /// `Vec<Option<&Arc<TileBuffer>>>` indexed by `(ty - min_ty) * grid_w + (tx - min_tx)`.
-    /// Absent tiles are `None`.
-    fn build_grid(
-        input: &Raster2D,
-        channel: Channel,
-        min_tx: i32,
-        min_ty: i32,
-        grid_w: usize,
-        grid_h: usize,
-    ) -> Vec<Option<&Arc<TileBuffer>>> {
-        let mut grid = vec![None; grid_w * grid_h];
-        if let Some(plane) = input.channel(&channel) {
-            for ty in min_ty..=min_ty + grid_h as i32 - 1 {
-                for tx in min_tx..=min_tx + grid_w as i32 - 1 {
-                    let tile = TileCoord::new(tx, ty);
-                    if let Some(buffer) = plane.get(&tile) {
-                        let idx = ((ty - min_ty) as usize) * grid_w + ((tx - min_tx) as usize);
-                        grid[idx] = Some(buffer);
-                    }
-                }
-            }
-        }
-        grid
-    }
-
-    let rgba_channels = [
+    let planes = [
         Channel::RgbaRed,
         Channel::RgbaGreen,
         Channel::RgbaBlue,
         Channel::RgbaAlpha,
-    ];
-    let grids: [Vec<Option<&Arc<TileBuffer>>>; 4] = std::array::from_fn(|i| {
-        build_grid(
-            input,
-            rgba_channels[i].clone(),
-            min_tx,
-            min_ty,
-            grid_w,
-            grid_h,
-        )
-    });
-    let alpha_missing = input.channel(&Channel::RgbaAlpha).is_none();
+    ]
+    .map(|channel| input.channel(&channel));
+    let alpha_missing = planes[3].is_none();
+    let grid: Vec<_> = TileRange::from_bbox(bbox)
+        .map(|tile| planes.map(|plane| plane.and_then(|plane| plane.get(&tile)).map(Arc::as_ref)))
+        .collect();
 
-    /// Samples one channel from the grid at world pixel `(x, y)`, resolving
-    /// through `edge_mode`. `TileBuffer::Uniform(v)` returns `v` immediately;
-    /// `TileBuffer::Dense(buf)` indexes `buf[ly * TILE_SIZE + lx]` directly.
-    #[allow(clippy::too_many_arguments)]
-    fn grid_sample(
-        grid: &[Option<&Arc<TileBuffer>>],
-        grid_w: usize,
-        min_tx: i32,
-        min_ty: i32,
-        max_tx: i32,
-        max_ty: i32,
-        edge_mode: EdgeMode,
-        bbox: BBox,
-        x: i32,
-        y: i32,
-    ) -> f32 {
-        let Some((resolved_x, resolved_y)) = edge_mode.resolve_coord(x, y, bbox) else {
-            return 0.0;
-        };
-        let (tile, lx, ly) = world_to_tile(resolved_x, resolved_y);
-        let tx = tile.tx;
-        let ty = tile.ty;
-        if tx >= min_tx && tx <= max_tx && ty >= min_ty && ty <= max_ty {
-            let idx = ((ty - min_ty) as usize) * grid_w + ((tx - min_tx) as usize);
-            if let Some(buffer) = grid[idx] {
-                return buffer.get(lx, ly);
-            }
+    let sample = |x, y| {
+        let mut rgba = [0.0; 4];
+        if let Some((rx, ry)) = input.edge_mode.resolve_coord(x, y, bbox) {
+            let (tile, lx, ly) = world_to_tile(rx, ry);
+            let slot = (tile.tx - min_tx) as usize * grid_height + (tile.ty - min_ty) as usize;
+            rgba = grid[slot].map(|buffer| buffer.map_or(0.0, |buffer| buffer.get(lx, ly)));
         }
-        0.0
-    }
-
-    /// Samples one RGBA pixel at `x, y` in pixel-center space using the
-    /// pre-built tile-pointer grids for O(1) lookups, applying `filter`.
-    #[allow(clippy::too_many_arguments)]
-    fn grid_filtered(
-        grids: &[Vec<Option<&Arc<TileBuffer>>>; 4],
-        grid_w: usize,
-        min_tx: i32,
-        min_ty: i32,
-        max_tx: i32,
-        max_ty: i32,
-        edge_mode: EdgeMode,
-        bbox: BBox,
-        alpha_missing: bool,
-        x: f32,
-        y: f32,
-        filter: SampleFilter,
-    ) -> [f32; 4] {
-        if filter != SampleFilter::Bilinear {
-            let taps_x = filter_taps(x, x.floor() as i32, filter);
-            let taps_y = filter_taps(y, y.floor() as i32, filter);
-            let mut out = [0.0f32; 4];
-            for &(tx, weight_x) in &taps_x {
-                for &(ty, weight_y) in &taps_y {
-                    let weight = weight_x * weight_y;
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    for channel in 0..4 {
-                        let value = if channel == 3 && alpha_missing {
-                            if bbox.contains(tx, ty) { 1.0f32 } else { 0.0 }
-                        } else {
-                            grid_sample(
-                                &grids[channel],
-                                grid_w,
-                                min_tx,
-                                min_ty,
-                                max_tx,
-                                max_ty,
-                                edge_mode,
-                                bbox,
-                                tx,
-                                ty,
-                            )
-                        };
-                        out[channel] += value * weight;
+        if alpha_missing {
+            rgba[3] = if bbox.contains(x, y) { 1.0 } else { 0.0 };
+        }
+        rgba
+    };
+    let filtered = |x: f32, y: f32| {
+        let x0 = x.floor() as i32;
+        let y0 = y.floor() as i32;
+        let mut out = [0.0; 4];
+        if filter == SampleFilter::Bilinear {
+            let fx = x - x0 as f32;
+            let fy = y - y0 as f32;
+            let x1 = x0.saturating_add(1);
+            let y1 = y0.saturating_add(1);
+            let [a, b, c, d] = [
+                sample(x0, y0),
+                sample(x1, y0),
+                sample(x0, y1),
+                sample(x1, y1),
+            ];
+            for i in 0..4 {
+                let top = a[i] * (1.0 - fx) + b[i] * fx;
+                let bottom = c[i] * (1.0 - fx) + d[i] * fx;
+                out[i] = top * (1.0 - fy) + bottom * fy;
+            }
+        } else {
+            let (xs, nx) = filter_taps(x, x0, filter);
+            let (ys, ny) = filter_taps(y, y0, filter);
+            for &(tx, wx) in &xs[..nx] {
+                for &(ty, wy) in &ys[..ny] {
+                    let weight = wx * wy;
+                    if weight != 0.0 {
+                        for (value, tap) in out.iter_mut().zip(sample(tx, ty)) {
+                            *value += tap * weight;
+                        }
                     }
                 }
             }
-            out[3] = out[3].clamp(0.0, 1.0);
-            return out;
-        }
-
-        // Each bilinear tap is resolved independently against `edge_mode`:
-        // exterior taps read transparent black instead of the whole sample
-        // being rejected, so the half-pixel strip before the first / after the
-        // last pixel center blends toward zero.
-        let x0 = x.floor() as i32;
-        let y0 = y.floor() as i32;
-        let fx = x - x0 as f32;
-        let fy = y - y0 as f32;
-        let x1 = x0 + 1;
-        let y1 = y0 + 1;
-
-        let mut out = [0.0f32; 4];
-        for channel in 0..4 {
-            // A missing alpha plane is implicit opaque (`1.0`) inside `bbox`
-            // and transparent (`0.0`) outside, matching `sample_rgba`; resolve
-            // it per tap so the exterior half-pixel strip fades out.
-            if channel == 3 && alpha_missing {
-                let alpha_at = |tx: i32, ty: i32| {
-                    if bbox.contains(tx, ty) { 1.0f32 } else { 0.0 }
-                };
-                let c00 = alpha_at(x0, y0);
-                let c10 = alpha_at(x1, y0);
-                let c01 = alpha_at(x0, y1);
-                let c11 = alpha_at(x1, y1);
-                let top = c00 * (1.0 - fx) + c10 * fx;
-                let bottom = c01 * (1.0 - fx) + c11 * fx;
-                out[channel] = top * (1.0 - fy) + bottom * fy;
-                continue;
-            }
-            let g = &grids[channel];
-            let c00 = grid_sample(
-                g, grid_w, min_tx, min_ty, max_tx, max_ty, edge_mode, bbox, x0, y0,
-            );
-            let c10 = grid_sample(
-                g, grid_w, min_tx, min_ty, max_tx, max_ty, edge_mode, bbox, x1, y0,
-            );
-            let c01 = grid_sample(
-                g, grid_w, min_tx, min_ty, max_tx, max_ty, edge_mode, bbox, x0, y1,
-            );
-            let c11 = grid_sample(
-                g, grid_w, min_tx, min_ty, max_tx, max_ty, edge_mode, bbox, x1, y1,
-            );
-            let top = c00 * (1.0 - fx) + c10 * fx;
-            let bottom = c01 * (1.0 - fx) + c11 * fx;
-            out[channel] = top * (1.0 - fy) + bottom * fy;
         }
         out[3] = out[3].clamp(0.0, 1.0);
         out
-    }
+    };
 
     let mut red = ChannelPlane::new();
     let mut green = ChannelPlane::new();
@@ -1987,70 +1922,54 @@ pub fn perspective_warp_raster(
     let tiles: Vec<TileCoord> = output_bbox.tile_coords();
     let use_parallel = tiles.len() >= 2 && worker_thread_count() > 1;
 
-    let compute_warp_tile = |tile: TileCoord| -> Result<(TileCoord, Vec<[f32; 4]>), NodeError> {
-        let mut pixels = Vec::with_capacity(TILE_PIXELS);
+    let compute_warp_tile = |&tile: &TileCoord| {
         let (origin_x, origin_y) = tile.origin_world();
-        for ly in 0..TILE_SIZE {
-            for lx in 0..TILE_SIZE {
-                let world_x = origin_x + lx as i32;
-                let world_y = origin_y + ly as i32;
-                let rgba = match inverse.project_point(world_x as f32 + 0.5, world_y as f32 + 0.5) {
-                    Some(source) => grid_filtered(
-                        &grids,
-                        grid_w,
-                        min_tx,
-                        min_ty,
-                        max_tx,
-                        max_ty,
-                        input.edge_mode,
-                        input.bbox,
-                        alpha_missing,
-                        source[0] - 0.5,
-                        source[1] - 0.5,
-                        filter,
-                    ),
-                    None => [0.0; 4],
-                };
-                pixels.push(rgba);
-            }
-        }
-        Ok((tile, pixels))
-    };
-
-    let tile_pixel_results = if use_parallel {
-        parallel_map_ordered(&tiles, |tile| compute_warp_tile(*tile))
-    } else {
-        let mut results = Vec::with_capacity(tiles.len());
-        for tile in tiles {
-            results.push(compute_warp_tile(tile)?);
-        }
-        Ok(results)
-    };
-    let tile_pixel_results = tile_pixel_results?;
-
-    for (tile, pixels) in tile_pixel_results {
-        let mut firsts = [0.0f32; 4];
-        let mut uniform = [true; 4];
-        for channel in 0..4 {
-            firsts[channel] = pixels[0][channel];
-            for pixel in &pixels {
-                if pixel[channel] != firsts[channel] {
-                    uniform[channel] = false;
+        let pixel = |lx, ly| {
+            inverse
+                .project_point((origin_x + lx) as f32 + 0.5, (origin_y + ly) as f32 + 0.5)
+                .map_or([0.0; 4], |source| {
+                    filtered(source[0] - 0.5, source[1] - 0.5)
+                })
+        };
+        let first = pixel(0, 0);
+        let mut planes: [Option<Vec<f32>>; 4] = [None, None, None, None];
+        for i in 1..TILE_PIXELS {
+            let rgba = pixel(
+                (i % TILE_SIZE as usize) as i32,
+                (i / TILE_SIZE as usize) as i32,
+            );
+            for (c, plane) in planes.iter_mut().enumerate() {
+                if let Some(values) = plane {
+                    values.push(rgba[c]);
+                } else if rgba[c] != first[c] {
+                    let mut values = Vec::with_capacity(TILE_PIXELS);
+                    values.resize(i, first[c]);
+                    values.push(rgba[c]);
+                    *plane = Some(values);
                 }
             }
         }
-
-        for (channel, plane) in [
-            (0, &mut red),
-            (1, &mut green),
-            (2, &mut blue),
-            (3, &mut alpha),
-        ] {
-            if uniform[channel] {
-                insert_uniform(plane, tile, firsts[channel]);
-            } else {
-                let values: Vec<f32> = pixels.iter().map(|pixel| pixel[channel]).collect();
-                plane.insert(tile, Arc::new(TileBuffer::from_vec(values, governor)?));
+        Ok((tile, first, planes))
+    };
+    let results = if use_parallel {
+        parallel_map_ordered(&tiles, compute_warp_tile)?
+    } else {
+        tiles
+            .iter()
+            .map(compute_warp_tile)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (tile, first, planes) in results {
+        for ((plane, value), dense) in [&mut red, &mut green, &mut blue, &mut alpha]
+            .into_iter()
+            .zip(first)
+            .zip(planes)
+        {
+            match dense {
+                Some(values) => {
+                    plane.insert(tile, Arc::new(TileBuffer::from_vec(values, governor)?));
+                }
+                None => insert_uniform(plane, tile, value),
             }
         }
     }
@@ -2300,6 +2219,82 @@ pub fn defocus_raster_with_roi(
         Dense(Vec<f32>),
     }
 
+    struct DiskTileGeometry {
+        stride: usize,
+        apron: usize,
+        x: std::ops::Range<usize>,
+        y: std::ops::Range<usize>,
+        prefix_rows: std::ops::Range<usize>,
+    }
+
+    fn filter_disk_tile<const C: usize>(
+        planes: [&[f32]; C],
+        geometry: &DiskTileGeometry,
+        spans: &[DiskRowSpan],
+        inv_weight_sum: f64,
+        mix: impl Fn(usize, usize) -> f64,
+        out: &mut [f32],
+    ) {
+        let stride = geometry.stride;
+        let prefix_stride = stride + 1;
+        let prefix_start = geometry.prefix_rows.start;
+        let mut prefixes = vec![[0.0; C]; geometry.prefix_rows.len() * prefix_stride];
+        for (py, row) in geometry
+            .prefix_rows
+            .clone()
+            .zip(prefixes.chunks_exact_mut(prefix_stride))
+        {
+            let mut sum = [0.0; C];
+            let offset = py * stride;
+            for (x, entry) in row[1..].iter_mut().enumerate() {
+                for c in 0..C {
+                    sum[c] += planes[c][offset + x] as f64;
+                }
+                *entry = sum;
+            }
+        }
+
+        // Cache row offsets once per output row. Horizontal offsets are
+        // relative to the padded pixel center and keep the original tap order.
+        let mut span_rows = Vec::with_capacity(spans.len());
+        for y in geometry.y.clone() {
+            let cy = y + geometry.apron;
+            span_rows.clear();
+            span_rows.extend(spans.iter().map(|span| {
+                let py = cy.wrapping_add_signed(span.dy);
+                let prefix = (py - prefix_start) * prefix_stride;
+                (py * stride, &prefixes[prefix..prefix + prefix_stride], span)
+            }));
+            for x in geometry.x.clone() {
+                let cx = x + geometry.apron;
+                let mut acc = [0.0; C];
+                for &(row, prefix, span) in &span_rows {
+                    if let Some((dx0, dx1)) = span.inner {
+                        let left = prefix[cx.wrapping_add_signed(dx0)];
+                        let right = prefix[cx.wrapping_add_signed(dx1) + 1];
+                        for c in 0..C {
+                            acc[c] += right[c] - left[c];
+                        }
+                    }
+                    for &(dx, weight) in &span.edges {
+                        let index = row + cx.wrapping_add_signed(dx);
+                        for c in 0..C {
+                            acc[c] += planes[c][index] as f64 * weight;
+                        }
+                    }
+                }
+                let amount = mix(x, y);
+                let source = cy * stride + cx;
+                let pixel = (y * TILE_SIZE as usize + x) * 4;
+                for c in 0..C {
+                    let original = planes[c][source] as f64;
+                    out[pixel + c] =
+                        (original + (acc[c] * inv_weight_sum - original) * amount) as f32;
+                }
+            }
+        }
+    }
+
     let compute_defocus_tile =
         |tile: TileCoord| -> Result<(TileCoord, DefocusTileResult), NodeError> {
             let tile_bbox = tile.to_bbox();
@@ -2397,9 +2392,7 @@ pub fn defocus_raster_with_roi(
             let ly_start = (active.min_y - tile_bbox.min_y) as usize;
             let ly_end = (active.max_y - tile_bbox.min_y) as usize;
 
-            let pw = stride;
             let ph = stride;
-            let prefix_stride = pw + 1;
 
             // Prefix rows the active band needs: `cy = ly + apron` plus the
             // kernel's `dy` range. Building only these rows is exact because
@@ -2408,123 +2401,45 @@ pub fn defocus_raster_with_roi(
             let py_start = (ly_start + apron).saturating_sub(r_y as usize).min(ph);
             let py_end = (ly_end.saturating_sub(1) + apron + r_y as usize + 1).min(ph);
             let py_end = py_end.max(py_start);
-            let prefix_rows = py_end - py_start;
 
-            let mut red_prefixes = vec![0.0f64; prefix_rows * prefix_stride];
-            let mut green_prefixes = vec![0.0f64; prefix_rows * prefix_stride];
-            let mut blue_prefixes = vec![0.0f64; prefix_rows * prefix_stride];
-            for py in py_start..py_end {
-                let row_offset = (py - py_start) * prefix_stride;
-                let data_offset = py * pw;
-                let mut acc_r = 0.0f64;
-                let mut acc_g = 0.0f64;
-                let mut acc_b = 0.0f64;
-                for x in 0..pw {
-                    acc_r += red_padded[data_offset + x] as f64;
-                    acc_g += green_padded[data_offset + x] as f64;
-                    acc_b += blue_padded[data_offset + x] as f64;
-                    red_prefixes[row_offset + x + 1] = acc_r;
-                    green_prefixes[row_offset + x + 1] = acc_g;
-                    blue_prefixes[row_offset + x + 1] = acc_b;
-                }
-            }
-
-            let alpha_prefixes = alpha_padded.as_ref().map(|padded| {
-                let mut prefixes = vec![0.0f64; prefix_rows * prefix_stride];
-                for py in py_start..py_end {
-                    let row_offset = (py - py_start) * prefix_stride;
-                    let data_offset = py * pw;
-                    let mut acc = 0.0f64;
-                    for x in 0..pw {
-                        acc += padded[data_offset + x] as f64;
-                        prefixes[row_offset + x + 1] = acc;
-                    }
-                }
-                prefixes
-            });
-
+            let geometry = DiskTileGeometry {
+                stride,
+                apron,
+                x: lx_start..lx_end,
+                y: ly_start..ly_end,
+                prefix_rows: py_start..py_end,
+            };
             let (origin_x, origin_y) = tile.origin_world();
-            let mut out = vec![0.0f32; TILE_PIXELS * 4];
-            for ly in ly_start..ly_end {
-                for lx in lx_start..lx_end {
-                    let base = (ly + apron) * stride + lx + apron;
-                    let cx = (lx + apron) as isize;
-                    let cy = (ly + apron) as isize;
-
-                    let mut acc_r = 0.0f64;
-                    let mut acc_g = 0.0f64;
-                    let mut acc_b = 0.0f64;
-
-                    for span in &spans {
-                        let py = (cy + span.dy) as usize;
-                        let row_offset = (py - py_start) * prefix_stride;
-
-                        if let Some((dx0, dx1)) = span.inner {
-                            let x0 = (cx + dx0) as usize;
-                            let x1 = (cx + dx1 + 1) as usize;
-                            acc_r += red_prefixes[row_offset + x1] - red_prefixes[row_offset + x0];
-                            acc_g +=
-                                green_prefixes[row_offset + x1] - green_prefixes[row_offset + x0];
-                            acc_b +=
-                                blue_prefixes[row_offset + x1] - blue_prefixes[row_offset + x0];
-                        }
-                        for &(dx, w) in &span.edges {
-                            let x = (cx + dx) as usize;
-                            let idx = py * pw + x;
-                            acc_r += red_padded[idx] as f64 * w;
-                            acc_g += green_padded[idx] as f64 * w;
-                            acc_b += blue_padded[idx] as f64 * w;
-                        }
+            let mix = |x, y| {
+                (op.mix * mask_value(mask, origin_x + x as i32, origin_y + y as i32))
+                    .clamp(0.0, 1.0) as f64
+            };
+            let mut out = vec![0.0; TILE_PIXELS * 4];
+            if let Some(alpha) = alpha_uniform {
+                for y in geometry.y.clone() {
+                    for x in geometry.x.clone() {
+                        out[(y * TILE_SIZE as usize + x) * 4 + 3] = alpha;
                     }
-
-                    let orig_r = red_padded[base] as f64;
-                    let orig_g = green_padded[base] as f64;
-                    let orig_b = blue_padded[base] as f64;
-
-                    let world_x = origin_x + lx as i32;
-                    let world_y = origin_y + ly as i32;
-                    let effective_mix =
-                        (op.mix * mask_value(mask, world_x, world_y)).clamp(0.0, 1.0);
-
-                    let effective_mix_f64 = effective_mix as f64;
-                    let alpha_val = match alpha_uniform {
-                        Some(a) => a as f64,
-                        None => {
-                            let (Some(ap), Some(apfx)) = (&alpha_padded, &alpha_prefixes) else {
-                                return Err(NodeError::Other(
-                                    "defocus alpha buffers are missing".into(),
-                                ));
-                            };
-                            let mut alpha_acc = 0.0f64;
-                            for span in &spans {
-                                let py = (cy + span.dy) as usize;
-                                let row_offset = (py - py_start) * prefix_stride;
-
-                                if let Some((dx0, dx1)) = span.inner {
-                                    let x0 = (cx + dx0) as usize;
-                                    let x1 = (cx + dx1 + 1) as usize;
-                                    alpha_acc += apfx[row_offset + x1] - apfx[row_offset + x0];
-                                }
-                                for &(dx, w) in &span.edges {
-                                    let x = (cx + dx) as usize;
-                                    let idx = py * pw + x;
-                                    alpha_acc += ap[idx] as f64 * w;
-                                }
-                            }
-                            let orig_a = ap[base] as f64;
-                            orig_a + (alpha_acc * inv_weight_sum - orig_a) * effective_mix_f64
-                        }
-                    };
-
-                    let pixel = (ly * TILE_SIZE as usize + lx) * 4;
-                    out[pixel] =
-                        (orig_r + (acc_r * inv_weight_sum - orig_r) * effective_mix_f64) as f32;
-                    out[pixel + 1] =
-                        (orig_g + (acc_g * inv_weight_sum - orig_g) * effective_mix_f64) as f32;
-                    out[pixel + 2] =
-                        (orig_b + (acc_b * inv_weight_sum - orig_b) * effective_mix_f64) as f32;
-                    out[pixel + 3] = alpha_val as f32;
                 }
+                filter_disk_tile(
+                    [&red_padded, &green_padded, &blue_padded],
+                    &geometry,
+                    &spans,
+                    inv_weight_sum,
+                    mix,
+                    &mut out,
+                );
+            } else if let Some(alpha) = alpha_padded.as_deref() {
+                filter_disk_tile(
+                    [&red_padded, &green_padded, &blue_padded, alpha],
+                    &geometry,
+                    &spans,
+                    inv_weight_sum,
+                    mix,
+                    &mut out,
+                );
+            } else {
+                return Err(NodeError::Other("defocus alpha buffer is missing".into()));
             }
 
             Ok((tile, DefocusTileResult::Dense(out)))
@@ -2579,7 +2494,7 @@ mod tests {
     fn impulse_uses_the_nearest_pixel_center() {
         for (coordinate, expected) in [(3.25_f32, 3), (3.75, 4), (-0.25, 0), (-0.75, -1)] {
             assert_eq!(
-                filter_taps(coordinate, coordinate.floor() as i32, SampleFilter::Impulse),
+                filter_taps(coordinate, coordinate.floor() as i32, SampleFilter::Impulse).0[..1],
                 [(expected, 1.0)]
             );
         }

@@ -136,7 +136,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*Region of Interest (ROI) Optimization:\*\* Avoid evaluating off-screen or cropped upstream pixels when zoomed in or cropped.
 
-\- \[ \] \*\*GPU-Ready Buffer Discipline:\*\* Keep tiled raster/buffer abstractions clean and decoupled from CPU-only assumptions so optional GPU acceleration can be added later without rewriting all 29+ nodes.
+\- \[x\] \*\*GPU-Ready Buffer Discipline (Milestone 39):\*\* Keep tiled raster/buffer abstractions clean and decoupled from CPU-only assumptions so optional GPU acceleration can be added later without rewriting all 29+ nodes. Added grow-only reusable \`GpuScratchBuffers\` with single-submit compute/staging in \`tanova-render/src/shader.rs\` alongside decoupled \`TileBuffer\` abstractions.
 
 \- \[x\] \*\*Node Error Badges \& Missing-Media UX (Milestone 28):\*\* Clear red error highlight + hover reason on broken nodes (missing file, bad LUT, degenerate warp, plugin error) instead of silent black frames.
 
