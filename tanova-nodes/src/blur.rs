@@ -12,8 +12,9 @@ use tanova_kernel::{
     NodeTrait, Packet,
 };
 use tanova_render::{
-    BBox, Channel, ChannelPlane, EvalContextGpu, Raster2D, TILE_SIZE, TileBuffer, TileCoord,
-    blur_padded_tile, extract_padded_tile, is_rgba_channel,
+    BBox, BlurParams, Channel, ChannelPlane, EdgeMode, EvalContextGpu, Raster2D, TILE_SIZE,
+    TileBuffer, TileCoord, TileRange, blur_padded_rgba_serial, extract_padded_tile,
+    is_rgba_channel, parallel_map_ordered,
 };
 
 use crate::util::{float_knob, format_float, raster_input};
@@ -161,7 +162,32 @@ impl NodeTrait for BlurNode {
         let mut alpha = ChannelPlane::new();
 
         let roi = effective_roi(ctx, input.format.to_bbox());
-        for tile in tanova_render::tile_coords_for_roi(output_bbox, roi) {
+        let tiles = tanova_render::tile_coords_for_roi(output_bbox, roi);
+        let compute_tile = |&tile: &TileCoord| {
+            let channels = [
+                Channel::RgbaRed,
+                Channel::RgbaGreen,
+                Channel::RgbaBlue,
+                Channel::RgbaAlpha,
+            ];
+            let footprint = tile.to_bbox().pad(radius as i32);
+            let uniform = channels.map(|channel| {
+                if channel == Channel::RgbaAlpha && input.channel(&channel).is_none() {
+                    let overlap = footprint.intersection(&input.bbox);
+                    if overlap.is_empty() {
+                        Some(0.0)
+                    } else if overlap == footprint {
+                        Some(1.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    uniform_padded_channel(input, &channel, footprint)
+                }
+            });
+            if let [Some(r), Some(g), Some(b), Some(a)] = uniform {
+                return Ok(BlurTile::Uniform([r, g, b, a]));
+            }
             let red_values = padded_channel(input, &Channel::RgbaRed, tile, radius, padded_pixels);
             let green_values =
                 padded_channel(input, &Channel::RgbaGreen, tile, radius, padded_pixels);
@@ -183,14 +209,15 @@ impl NodeTrait for BlurNode {
                 uniform_value(&blue_values),
                 uniform_value(&alpha_values),
             ] {
-                insert_uniform(&mut red, tile, red_value);
-                insert_uniform(&mut green, tile, green_value);
-                insert_uniform(&mut blue, tile, blue_value);
-                insert_uniform(&mut alpha, tile, alpha_value);
-                continue;
+                return Ok(BlurTile::Uniform([
+                    red_value,
+                    green_value,
+                    blue_value,
+                    alpha_value,
+                ]));
             }
 
-            let mut padded = Vec::with_capacity(padded_pixels * 4);
+            let mut padded = Vec::with_capacity(padded_pixels);
             for index in 0..padded_pixels {
                 padded.push([
                     red_values[index],
@@ -200,13 +227,39 @@ impl NodeTrait for BlurNode {
                 ]);
             }
 
-            let pixels = blur_padded_tile(&padded, radius, sigma, padded_width, true, gpu)?;
-            insert_dense(
-                [&mut red, &mut green, &mut blue, &mut alpha],
-                tile,
-                &pixels,
-                governor,
-            )?;
+            let params = BlurParams::new(radius, sigma, padded_width, true);
+            if let Some(engine) = gpu {
+                engine.blur_tile(&padded, &params).map(BlurTile::Gpu)
+            } else {
+                Ok(BlurTile::Cpu(blur_padded_rgba_serial(&padded, &params)))
+            }
+        };
+
+        let results = if gpu.is_none() && tiles.len() >= 2 {
+            parallel_map_ordered(&tiles, compute_tile)?
+        } else {
+            tiles
+                .iter()
+                .map(compute_tile)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (tile, result) in tiles.into_iter().zip(results) {
+            let planes = [&mut red, &mut green, &mut blue, &mut alpha];
+            match result {
+                BlurTile::Uniform(values) => {
+                    for (plane, value) in planes.into_iter().zip(values) {
+                        insert_uniform(plane, tile, value);
+                    }
+                }
+                BlurTile::Gpu(pixels) => insert_dense(planes, tile, &pixels, governor)?,
+                BlurTile::Cpu(pixels) => {
+                    for (channel, plane) in planes.into_iter().enumerate() {
+                        let values = pixels.iter().map(|rgba| rgba[channel]).collect();
+                        let buffer = TileBuffer::from_vec_or_uniform(values, governor)?;
+                        plane.insert(tile, Arc::new(buffer));
+                    }
+                }
+            }
         }
 
         output.insert_channel(Channel::RgbaRed, red);
@@ -221,6 +274,55 @@ impl NodeTrait for BlurNode {
         let size = float_knob(&self.knobs, "size", DEFAULT_SIZE);
         format!("Blur {{\n size {}\n}}", format_float(size))
     }
+}
+
+enum BlurTile {
+    Uniform([f32; 4]),
+    Gpu(Vec<f32>),
+    Cpu(Vec<[f32; 4]>),
+}
+
+/// Proves an apron constant from tile metadata before allocating a gather.
+pub(crate) fn uniform_padded_channel(
+    raster: &Raster2D,
+    channel: &Channel,
+    footprint: BBox,
+) -> Option<f32> {
+    let Some(plane) = raster.channel(channel) else {
+        return Some(0.0);
+    };
+    let overlap = footprint.intersection(&raster.bbox);
+    let (region, mut uniform) = if overlap == footprint {
+        (overlap, None)
+    } else if raster.edge_mode == EdgeMode::BlackOutside || raster.bbox.is_empty() {
+        (overlap, Some(0.0))
+    } else if raster.edge_mode == EdgeMode::ClampToEdge {
+        let (x0, y0) =
+            raster
+                .edge_mode
+                .resolve_coord(footprint.min_x, footprint.min_y, raster.bbox)?;
+        let (x1, y1) = raster.edge_mode.resolve_coord(
+            footprint.max_x - 1,
+            footprint.max_y - 1,
+            raster.bbox,
+        )?;
+        (BBox::new(x0, y0, x1 + 1, y1 + 1), None)
+    } else {
+        // A reflected footprint can cover disconnected spans. Proving the
+        // entire data window constant also proves those spans constant.
+        (raster.bbox, None)
+    };
+    for tile in TileRange::from_bbox(region) {
+        let value = plane
+            .get(&tile)
+            .map_or(Some(0.0), |buffer| buffer.is_uniform())?;
+        match uniform {
+            Some(first) if value != first => return None,
+            Some(_) => {}
+            None => uniform = Some(value),
+        }
+    }
+    uniform.or(Some(0.0))
 }
 
 /// Extracts one channel's apron-padded tile, filling missing planes with the

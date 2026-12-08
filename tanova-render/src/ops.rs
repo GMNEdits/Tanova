@@ -900,134 +900,120 @@ pub fn blur_padded_rgba(
     padded_width: u32,
     blur_alpha: bool,
 ) -> Vec<[f32; 4]> {
-    let transparent_tile = || vec![[0.0; 4]; TILE_PIXELS];
-    let Some(required) = radius
+    let params = BlurParams::new(radius, sigma, padded_width, blur_alpha);
+    let workers = if radius >= 4 {
+        worker_thread_count()
+    } else {
+        1
+    };
+    blur_padded_rgba_with_workers(padded, &params, workers)
+}
+
+/// Filters one tile without spawning workers or allocating temporary rows.
+pub fn blur_padded_rgba_serial(padded: &[[f32; 4]], params: &BlurParams) -> Vec<[f32; 4]> {
+    blur_padded_rgba_with_workers(padded, params, 1)
+}
+
+fn blur_padded_rgba_with_workers(
+    padded: &[[f32; 4]],
+    params: &BlurParams,
+    workers: usize,
+) -> Vec<[f32; 4]> {
+    let size = TILE_SIZE as usize;
+    let radius = params.radius as usize;
+    let stride = params.padded_width as usize;
+    let mut out = vec![[0.0; 4]; TILE_PIXELS];
+    let Some(rows) = radius
         .checked_mul(2)
-        .and_then(|halo| TILE_SIZE.checked_add(halo))
+        .and_then(|halo| size.checked_add(halo))
     else {
-        return transparent_tile();
+        return out;
     };
-    let stride = padded_width as usize;
-    if padded_width < required || padded.len() / stride < required as usize {
-        return transparent_tile();
-    }
-    let radius_i = radius as i32;
-    let padded_height = padded.len() / stride;
-    let taps = (2 * radius + 1) as usize;
-    let denom = (2.0 * sigma * sigma).max(1e-10);
-
-    // 1D Gaussian weights, normalized once per tile.
-    let mut weights = vec![0.0f32; taps];
-    let mut weight_sum = 0.0f32;
-    for dx in -radius_i..=radius_i {
-        let i = (dx + radius_i) as usize;
-        let weight = (-((dx as f32).powi(2)) / denom).exp();
-        weights[i] = weight;
-        weight_sum += weight;
-    }
-    let inv_weight_sum = 1.0 / weight_sum;
-
-    let tsize = TILE_SIZE as usize;
-    // Pass 1 output: one row per padded row, but only the inner TILE_SIZE columns.
-    let mut intermediate = vec![[0.0f32; 4]; padded_height * tsize];
-
-    // Compute one Pass-1 (horizontal) row of the intermediate buffer.
-    let compute_pass1_row = |in_y: usize| -> Vec<[f32; 4]> {
-        let mut row = Vec::with_capacity(tsize);
-        let row_offset = in_y * stride;
-        for out_x in 0..TILE_SIZE {
-            let center_x = out_x as i32 + radius_i;
-            let center = padded[row_offset + center_x as usize];
-            let mut out = [0.0f32; 4];
-            for dx in -radius_i..=radius_i {
-                let weight = weights[(dx + radius_i) as usize] * inv_weight_sum;
-                let sample = padded[row_offset + (center_x + dx) as usize];
-                if blur_alpha {
-                    out[0] += sample[0] * weight;
-                    out[1] += sample[1] * weight;
-                    out[2] += sample[2] * weight;
-                    out[3] += sample[3] * weight;
-                } else {
-                    out[0] += sample[0] * weight;
-                    out[1] += sample[1] * weight;
-                    out[2] += sample[2] * weight;
-                    out[3] = center[3];
-                }
-            }
-            row.push(out);
-        }
-        row
-    };
-
-    let use_parallel = radius >= 4 && worker_thread_count() > 1;
-    if use_parallel {
-        let row_indices: Vec<usize> = (0..padded_height).collect();
-        let Ok(rows) = parallel_map_ordered(&row_indices, |&in_y| Ok(compute_pass1_row(in_y)))
-        else {
-            return transparent_tile();
-        };
-        for (in_y, row_data) in row_indices.iter().zip(rows.iter()) {
-            let out_row = *in_y * tsize;
-            intermediate[out_row..out_row + tsize].copy_from_slice(row_data);
-        }
-    } else {
-        for in_y in 0..padded_height {
-            let row_data = compute_pass1_row(in_y);
-            let out_row = in_y * tsize;
-            intermediate[out_row..out_row + tsize].copy_from_slice(&row_data);
-        }
+    if stride < rows || padded.len() / stride < rows {
+        return out;
     }
 
-    // Pass 2: vertical 1D convolution.
-    let mut out = Vec::with_capacity(TILE_PIXELS);
-    out.resize(TILE_PIXELS, [0.0f32; 4]);
-
-    // Compute one Pass-2 (vertical) output row.
-    let compute_pass2_row = |out_y: usize| -> Vec<[f32; 4]> {
-        let center_y = out_y as i32 + radius_i;
-        let mut row = Vec::with_capacity(tsize);
-        for out_x in 0..TILE_SIZE {
-            let center_index = center_y as usize * tsize + out_x as usize;
-            let center_alpha = intermediate[center_index][3];
-            let mut out = [0.0f32; 4];
-            for dy in -radius_i..=radius_i {
-                let weight = weights[(dy + radius_i) as usize] * inv_weight_sum;
-                let sample = intermediate[((center_y + dy) as usize) * tsize + out_x as usize];
-                if blur_alpha {
-                    out[0] += sample[0] * weight;
-                    out[1] += sample[1] * weight;
-                    out[2] += sample[2] * weight;
-                    out[3] += sample[3] * weight;
-                } else {
-                    out[0] += sample[0] * weight;
-                    out[1] += sample[1] * weight;
-                    out[2] += sample[2] * weight;
-                    out[3] = center_alpha;
-                }
-            }
-            row.push(out);
-        }
-        row
-    };
-
-    if use_parallel {
-        let row_indices: Vec<usize> = (0..TILE_SIZE as usize).collect();
-        let Ok(rows) = parallel_map_ordered(&row_indices, |&out_y| Ok(compute_pass2_row(out_y)))
-        else {
-            return transparent_tile();
-        };
-        for (out_y, row_data) in row_indices.iter().zip(rows.iter()) {
-            let out_row = *out_y * tsize;
-            out[out_row..out_row + tsize].copy_from_slice(row_data);
-        }
-    } else {
-        for out_y in 0..TILE_SIZE as usize {
-            let row_data = compute_pass2_row(out_y);
-            let out_row = out_y * tsize;
-            out[out_row..out_row + tsize].copy_from_slice(&row_data);
-        }
+    let denom = (2.0 * params.sigma * params.sigma).max(1e-10);
+    let mut weights: Vec<f32> = (0..2 * radius + 1)
+        .map(|tap| (-((tap as i64 - radius as i64) as f32).powi(2) / denom).exp())
+        .collect();
+    let inverse_sum = weights.iter().sum::<f32>().recip();
+    for weight in &mut weights {
+        *weight *= inverse_sum;
     }
+
+    let mut intermediate = vec![[0.0; 4]; rows * size];
+    let blur_alpha = params.blur_alpha != 0;
+    write_blur_rows(&mut intermediate, workers, |y, dst| {
+        accumulate_blur_row(
+            dst,
+            &padded[y * stride..][..stride],
+            &weights,
+            1,
+            blur_alpha,
+        );
+    });
+    write_blur_rows(&mut out, workers, |y, dst| {
+        accumulate_blur_row(dst, &intermediate[y * size..], &weights, size, blur_alpha);
+    });
     out
+}
+
+fn write_blur_rows(
+    pixels: &mut [[f32; 4]],
+    workers: usize,
+    write_row: impl Fn(usize, &mut [[f32; 4]]) + Sync,
+) {
+    let stride = TILE_SIZE as usize;
+    let write_chunk = |first_row, chunk: &mut [[f32; 4]]| {
+        for (offset, row) in chunk.chunks_exact_mut(stride).enumerate() {
+            write_row(first_row + offset, row);
+        }
+    };
+    if workers == 1 {
+        write_chunk(0, pixels);
+        return;
+    }
+
+    let rows_per_worker = (pixels.len() / stride).div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (worker, chunk) in pixels.chunks_mut(rows_per_worker * stride).enumerate() {
+            let write_chunk = &write_chunk;
+            scope.spawn(move || write_chunk(worker * rows_per_worker, chunk));
+        }
+    });
+}
+
+fn accumulate_blur_row(
+    dst: &mut [[f32; 4]],
+    src: &[[f32; 4]],
+    weights: &[f32],
+    tap_stride: usize,
+    blur_alpha: bool,
+) {
+    for (tap, &weight) in weights.iter().enumerate() {
+        let start = tap * tap_stride;
+        let samples = &src[start..start + dst.len()];
+        if blur_alpha {
+            for (out, sample) in dst.iter_mut().zip(samples) {
+                for c in 0..4 {
+                    out[c] += weight * sample[c];
+                }
+            }
+        } else {
+            for (out, sample) in dst.iter_mut().zip(samples) {
+                for c in 0..3 {
+                    out[c] += weight * sample[c];
+                }
+            }
+        }
+    }
+    if !blur_alpha {
+        let center = weights.len() / 2 * tap_stride;
+        for (out, sample) in dst.iter_mut().zip(&src[center..]) {
+            out[3] = sample[3];
+        }
+    }
 }
 
 /// Runs the Gaussian blur over one padded tile, using the GPU when present.
