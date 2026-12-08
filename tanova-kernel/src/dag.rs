@@ -1537,6 +1537,13 @@ impl Dag {
             hasher.update(&canonical_f64(time).to_bits().to_le_bytes());
         }
         resolved_knobs.feed_hash(&mut hasher);
+        let salt = node.implementation.as_ref().map_or(0, |implementation| {
+            implementation.cache_salt(&resolved_knobs, ctx.project_dir())
+        });
+        if salt != 0 {
+            hasher.update(b"cache_salt");
+            hasher.update(&salt.to_le_bytes());
+        }
         feed_eval_context(&mut hasher, &node_ctx);
 
         let mut edges: Vec<Edge> = self

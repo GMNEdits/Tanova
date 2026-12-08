@@ -869,6 +869,11 @@ pub trait NodeTrait: Send + Sync {
     /// resulting packet. Must not mutate the node.
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError>;
 
+    /// Contributes a fingerprint of external input state to this render's cache key.
+    fn cache_salt(&self, _knobs: &KnobTable, _project_dir: Option<&std::path::Path>) -> u64 {
+        0
+    }
+
     /// Declares which connected input ports to pull and the `EvalContext` for
     /// each port.
     ///

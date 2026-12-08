@@ -312,6 +312,13 @@ impl GraphMirror {
             KernelEvent::Applied(command) | KernelEvent::Redone(command) => {
                 self.apply_command(command);
             }
+            KernelEvent::MediaPathsRebased(paths) => {
+                for (id, path) in paths {
+                    if let Some(node) = self.nodes.iter_mut().find(|node| node.id == *id) {
+                        node.knobs.insert("file", KnobValue::Text(path.clone()));
+                    }
+                }
+            }
             KernelEvent::Undone(command) => self.apply_command(&command.inverse()),
             KernelEvent::NodeCrashed { node, message } => {
                 if let Some(node) = self

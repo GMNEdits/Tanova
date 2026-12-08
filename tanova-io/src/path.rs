@@ -194,6 +194,26 @@ pub fn try_make_project_relative(
     }
 }
 
+/// Rewrites a relative media reference after moving a project, without probing the media.
+pub fn rebase_relative_media_path(
+    raw: &str,
+    old_project_dir: &Path,
+    new_project_dir: &Path,
+) -> Option<String> {
+    let path = Path::new(raw);
+    if raw.trim().is_empty() || path.is_absolute() || old_project_dir == new_project_dir {
+        return None;
+    }
+    let old_dir = std::path::absolute(old_project_dir).ok()?;
+    let new_dir = std::path::absolute(new_project_dir).ok()?;
+    if normalize_lexical_path(&old_dir) == normalize_lexical_path(&new_dir) {
+        return None;
+    }
+    let media = normalize_lexical_path(&old_dir.join(path));
+    let rebased = try_make_project_relative(&media, &new_dir, 2).unwrap_or(media);
+    Some(format_portable_path(&rebased))
+}
+
 /// Formats a path as a portable UTF-8 string with forward-slash separators
 /// for relative paths, preserving exact text for absolute paths.
 ///
@@ -231,6 +251,31 @@ pub fn format_portable_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebases_sequence_paths_lexically_without_existing_media() {
+        let root = std::env::temp_dir().join(format!("tanova-rebase-io-{}", std::process::id()));
+        let old = root.join("source");
+        let sibling = root.join("destination");
+        for pattern in ["plates/shot.%04d.exr", "renders/shot.####.exr"] {
+            assert_eq!(
+                rebase_relative_media_path(&format!("./unused/../{pattern}"), &old, &sibling),
+                Some(format!("../source/{pattern}"))
+            );
+            let deep = sibling.join("one").join("two");
+            assert_eq!(
+                rebase_relative_media_path(pattern, &old, &deep),
+                Some(format_portable_path(&old.join(pattern)))
+            );
+            assert_eq!(rebase_relative_media_path(pattern, &old, &old), None);
+        }
+        let abs = old.join("already.exr");
+        assert_eq!(
+            rebase_relative_media_path(&abs.to_string_lossy(), &old, &sibling),
+            None
+        );
+        assert_eq!(rebase_relative_media_path("", &old, &sibling), None);
+    }
 
     #[test]
     fn expands_variable_widths_and_unicode_paths() {

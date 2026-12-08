@@ -1,9 +1,10 @@
 //! Maskable Adobe Cube LUT with a bounded parsed-file cache.
 
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
@@ -76,16 +77,41 @@ impl CubeLutNode {
     }
 }
 
+fn resolved_lut_path(knobs: &KnobTable, project_dir: Option<&Path>) -> Option<PathBuf> {
+    let raw = text_knob(knobs, "file", "");
+    let path = raw.trim();
+    (!path.is_empty()).then(|| tanova_io::resolve_project_path(path, project_dir))
+}
+
 impl NodeTrait for CubeLutNode {
+    fn cache_salt(&self, knobs: &KnobTable, project_dir: Option<&Path>) -> u64 {
+        let Some(metadata) =
+            resolved_lut_path(knobs, project_dir).and_then(|path| path.metadata().ok())
+        else {
+            return 0;
+        };
+        let modified = metadata.modified().ok().map(|time| {
+            let (negative, duration) = match time.duration_since(UNIX_EPOCH) {
+                Ok(duration) => (false, duration),
+                Err(error) => (true, error.duration()),
+            };
+            (negative, duration.as_secs(), duration.subsec_nanos())
+        });
+        let mut hash = DefaultHasher::new();
+        (metadata.len(), modified).hash(&mut hash);
+        hash.finish().max(1)
+    }
+
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let input = raster_input(inputs, 0).ok_or(NodeError::MissingInput("main"))?;
         let knobs = ctx.knobs().unwrap_or(&self.knobs);
-        let path = text_knob(knobs, "file", "");
         let mix = float_knob(knobs, "mix", 1.0);
-        if path.trim().is_empty() || mix <= 0.0 {
+        if mix <= 0.0 {
             return Ok(inputs[0].clone());
         }
-        let path = tanova_io::resolve_project_path(path.trim(), ctx.project_dir());
+        let Some(path) = resolved_lut_path(knobs, ctx.project_dir()) else {
+            return Ok(inputs[0].clone());
+        };
         let lut = load_cached(&path)?;
         Ok(crate::util::raster_packet(cube_lut_raster_with_interp(
             input,
@@ -118,6 +144,68 @@ inventory::submit! {
 mod tests {
     use super::*;
     use tanova_render::{Channel, Format, Raster2D};
+
+    #[test]
+    fn dag_reloads_external_lut_on_the_same_frame_without_purge() {
+        use tanova_kernel::{Dag, MemoryGovernor, NodeId, PortId, ProjectDir, RenderEpoch, Time};
+
+        crate::ensure_linked();
+        let root = std::env::temp_dir().join(format!("tanova-cube-dag-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("fixture directory");
+        let path = root.join("live.cube");
+        std::fs::write(&path, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").expect("identity LUT");
+        let modified = path
+            .metadata()
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let mut dag = Dag::new();
+        let constant = NodeId(1);
+        let lut = NodeId(2);
+        dag.add_node(constant, "Constant").expect("Constant");
+        dag.add_node(lut, "CubeLUT").expect("CubeLUT");
+        dag.connect(constant, lut, PortId(0)).expect("connect");
+        for (name, value) in [
+            ("format_width", KnobValue::Int(1)),
+            ("format_height", KnobValue::Int(1)),
+            ("color", KnobValue::Color([0.2, 0.4, 0.8, 1.0])),
+        ] {
+            dag.set_knob(constant, name, value).expect("Constant knob");
+        }
+        dag.set_knob(lut, "file", KnobValue::Text("live.cube".into()))
+            .expect("LUT file");
+        let mut ctx = EvalContext::new();
+        ctx.insert(ProjectDir(root.clone()));
+        ctx.insert(Time(12.0));
+        let governor = MemoryGovernor::new(8 * 1024 * 1024);
+        let epoch = RenderEpoch::new();
+        let sample = |dag: &mut Dag| {
+            dag.evaluate_pull(lut, &ctx, &governor, &epoch, epoch.current())
+                .expect("same-frame evaluation")
+                .get::<Raster2D>()
+                .expect("LUT pixels")
+                .sample_rgba(0, 0)
+        };
+        assert_eq!(sample(&mut dag), [0.2, 0.4, 0.8, 1.0]);
+        std::fs::write(&path, "TITLE \"Black\"\nLUT_1D_SIZE 2\n0 0 0\n0 0 0\n").expect("new LUT");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("LUT")
+            .set_modified(modified)
+            .expect("restore identical timestamp");
+        assert_eq!(sample(&mut dag), [0.0, 0.0, 0.0, 1.0]);
+        std::fs::write(&path, "TITLE \"Black\"\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n")
+            .expect("same length refresh");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("LUT")
+            .set_modified(modified + std::time::Duration::from_secs(1))
+            .expect("new timestamp");
+        assert_eq!(sample(&mut dag), [0.2, 0.4, 0.8, 1.0]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
 
     #[test]
     fn cube_lut_node_passes_through_when_empty_and_applies_3d_cube_file_with_mix() {

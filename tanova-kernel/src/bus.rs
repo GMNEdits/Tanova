@@ -5,8 +5,8 @@
 //! can live on its own thread while the UI stays stateless.
 
 use std::collections::HashMap;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 
 use crate::command::EdgeSnapshot;
-use crate::dag::{Dag, TANOVA_SCHEMA_VERSION};
+use crate::dag::{Dag, OpHash, TANOVA_SCHEMA_VERSION};
 use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
 use crate::registry::find_cartridge;
@@ -64,6 +64,10 @@ pub type ContextFramePathResolverFn =
 
 #[derive(Clone)]
 pub struct ContextFramePathResolver(pub ContextFramePathResolverFn);
+
+/// Checks a candidate resume file without decoding its pixels.
+#[derive(Clone)]
+pub struct ExrHeaderValidator(pub Arc<dyn Fn(&Path) -> bool + Send + Sync>);
 
 /// Monotonic counter keeping temp-file names unique within one process.
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -573,6 +577,8 @@ pub enum KernelEvent {
     ScriptSaved {
         path: std::path::PathBuf,
     },
+    /// A successful Save As changed these live media path knobs.
+    MediaPathsRebased(Vec<(NodeId, String)>),
     /// A script save or load failed.
     ScriptError {
         message: String,
@@ -585,7 +591,7 @@ pub enum KernelEvent {
         last: i64,
         step: i64,
     },
-    /// A frame was written or resumed from a nonempty file.
+    /// A frame was written or resumed from a file with an EXR header.
     WriteProgress {
         node: NodeId,
         frame: i64,
@@ -1424,6 +1430,48 @@ enum WriteOutcome {
     Failed(String),
 }
 
+/// Standalone kernels have no EXR crate. Check the signature, version and
+/// attribute framing before trusting a file as a resume candidate.
+fn probe_exr_header(path: &Path) -> std::io::Result<bool> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < 32 {
+        return Ok(false);
+    }
+    let mut reader = std::io::BufReader::new(file);
+    let mut prefix = [0; 8];
+    reader.read_exact(&mut prefix)?;
+    if prefix[..4] != [0x76, 0x2f, 0x31, 0x01] || !matches!(prefix[4], 1 | 2) {
+        return Ok(false);
+    }
+    let mut text = Vec::new();
+    let mut has_attributes = false;
+    loop {
+        text.clear();
+        (&mut reader).take(256).read_until(0, &mut text)?;
+        match text.as_slice() {
+            [0] => return Ok(has_attributes && len.saturating_sub(reader.stream_position()?) >= 16),
+            [_, .., 0] => {}
+            _ => return Ok(false),
+        }
+        text.clear();
+        (&mut reader).take(256).read_until(0, &mut text)?;
+        if text.len() < 2 || text.last() != Some(&0) {
+            return Ok(false);
+        }
+        let mut size = [0; 4];
+        reader.read_exact(&mut size)?;
+        let end = reader
+            .stream_position()?
+            .saturating_add(u64::from(u32::from_le_bytes(size)));
+        if end >= len {
+            return Ok(false);
+        }
+        reader.seek(SeekFrom::Start(end))?;
+        has_attributes = true;
+    }
+}
+
 impl ActiveWriteJob {
     fn start(
         mut request: WriteRequest,
@@ -1520,8 +1568,11 @@ impl ActiveWriteJob {
             .as_ref()
             .map(|resolver| (resolver.0)(&self.knobs, &self.context, time))
             .filter(|path| {
-                path.metadata()
-                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+                path.is_file()
+                    && self.context.get::<ExrHeaderValidator>().map_or_else(
+                        || probe_exr_header(path).unwrap_or(false),
+                        |validator| (validator.0)(path),
+                    )
             });
         let (path, skipped, frame_ms) = if let Some(path) = existing {
             self.frames_skipped += 1;
@@ -1641,7 +1692,7 @@ impl ActiveWriteJob {
     }
 }
 
-type PlaybackKey = (NodeId, i64, u64);
+type PlaybackKey = (NodeId, i64, u64, Option<OpHash>);
 
 struct PlaybackRamCache {
     packets: HashMap<PlaybackKey, (Arc<Packet>, u64)>,
@@ -1667,11 +1718,18 @@ impl PlaybackRamCache {
         self.publish(events);
     }
 
-    fn key(&self, target: Option<NodeId>, context: &EvalContext) -> Option<PlaybackKey> {
+    fn key(&self, dag: &Dag, target: Option<NodeId>, context: &EvalContext) -> Option<PlaybackKey> {
         let time = context.time()?;
         let rounded = time.round();
         if (time - rounded).abs() <= 1e-6 && rounded.abs() <= (1_u64 << 53) as f64 {
-            Some((target?, rounded as i64, self.graph_generation))
+            let target = target?;
+            // A Viewer cache hit otherwise skips the DAG's external-file fingerprint.
+            let hash = if dag.nodes().any(|node| node.kind == "CubeLUT") {
+                Some(dag.compute_op_hash(target, context).ok()?)
+            } else {
+                None
+            };
+            Some((target, rounded as i64, self.graph_generation, hash))
         } else {
             None
         }
@@ -1719,6 +1777,7 @@ impl PlaybackRamCache {
     fn publish(&self, events: &Sender<KernelEvent>) {
         let mut frames: Vec<_> = self.packets.keys().map(|key| key.1).collect();
         frames.sort_unstable();
+        frames.dedup();
         let _ = events.send(KernelEvent::PlaybackCacheUpdated(frames));
     }
 }
@@ -1844,7 +1903,7 @@ fn kernel_loop(
         // A private epoch on retry avoids starving the Viewer under rapid edits.
         let retry_epoch = viewer_preempted.then(RenderEpoch::new);
         let viewer_epoch = retry_epoch.as_ref().unwrap_or(&epoch);
-        let key = playback.key(viewer_node, &base_ctx);
+        let key = playback.key(&dag, viewer_node, &base_ctx);
         if let Some(key) = key
             && let Some(packet) = playback.get(key)
         {
@@ -1900,6 +1959,183 @@ fn kernel_loop(
                 .max(Duration::from_millis(2)),
         );
     }
+}
+
+fn is_media_node(kind: &str) -> bool {
+    matches!(kind, "Read" | "Write" | "CubeLUT")
+}
+
+/// Mirrors tanova-io's lexical, two-parent-hop policy without a kernel I/O dependency.
+fn rebase_relative_media_path(raw: &str, old: &Path, new: &Path) -> Option<String> {
+    let path = Path::new(raw);
+    if raw.trim().is_empty() || path.is_absolute() || old == new {
+        return None;
+    }
+    let normalize = |path: &Path| -> Option<PathBuf> {
+        let absolute = std::path::absolute(path).ok()?;
+        let mut normalized = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                _ => normalized.push(component.as_os_str()),
+            }
+        }
+        Some(normalized)
+    };
+    let old = normalize(old)?;
+    let new = normalize(new)?;
+    if old == new {
+        return None;
+    }
+    let media = normalize(&old.join(path))?;
+    let shared = media.components().zip(new.components()).take_while(|(a, b)| {
+        a == b || matches!((a, b), (Component::Prefix(a), Component::Prefix(b))
+            if a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()))
+    }).count();
+    let hops = new.components().count().saturating_sub(shared);
+    if shared == 0 || hops > 2 {
+        return Some(media.to_string_lossy().into_owned());
+    }
+    let parts: Vec<_> = std::iter::repeat_n("..".into(), hops)
+        .chain(
+            media
+                .components()
+                .skip(shared)
+                .map(|part| part.as_os_str().to_string_lossy()),
+        )
+        .collect();
+    Some(if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    })
+}
+
+fn rebase_file_value(value: &KnobValue, old: &Path, new: &Path) -> Option<KnobValue> {
+    let KnobValue::Text(raw) = value else {
+        return None;
+    };
+    let rebased = rebase_relative_media_path(raw, old, new)?;
+    (rebased != *raw).then_some(KnobValue::Text(rebased))
+}
+
+fn rebase_save_history(undo: &mut UndoStack, dag: &Dag, old: &Path, new: &Path) {
+    use std::collections::HashSet;
+
+    fn record_media_nodes(command: &UndoableCommand, ids: &mut HashSet<NodeId>) {
+        match command {
+            UndoableCommand::Batch(commands) => {
+                for command in commands {
+                    record_media_nodes(command, ids);
+                }
+            }
+            UndoableCommand::AddNode { id, kind, .. }
+            | UndoableCommand::RemoveNode { id, kind, .. }
+            | UndoableCommand::RestoreNode { id, kind, .. }
+                if is_media_node(kind) =>
+            {
+                ids.insert(*id);
+            }
+            _ => {}
+        }
+    }
+
+    fn rebase_command(
+        command: &mut UndoableCommand,
+        ids: &HashSet<NodeId>,
+        old: &Path,
+        new: &Path,
+    ) {
+        match command {
+            UndoableCommand::Batch(commands) => {
+                for command in commands {
+                    rebase_command(command, ids, old, new);
+                }
+            }
+            UndoableCommand::SetKnob {
+                node,
+                knob,
+                value,
+                previous,
+            } if knob == "file" && ids.contains(node) => {
+                for current in [value, previous] {
+                    if let Some(rebased) = rebase_file_value(current, old, new) {
+                        *current = rebased;
+                    }
+                }
+            }
+            UndoableCommand::RemoveNode { kind, knobs, .. }
+            | UndoableCommand::RestoreNode { kind, knobs, .. }
+                if is_media_node(kind) =>
+            {
+                if let Some(rebased) = knobs
+                    .get("file")
+                    .and_then(|value| rebase_file_value(value, old, new))
+                {
+                    knobs.insert("file", rebased);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut ids: HashSet<_> = dag
+        .nodes()
+        .filter(|node| is_media_node(&node.kind))
+        .map(|node| node.id)
+        .collect();
+    for (_, command) in undo.undo.iter().chain(&undo.redo) {
+        record_media_nodes(command, &mut ids);
+    }
+    for (_, command) in undo.undo.iter_mut().chain(&mut undo.redo) {
+        rebase_command(command, &ids, old, new);
+    }
+}
+
+fn write_script(
+    dag: &mut Dag,
+    undo: &mut UndoStack,
+    path: &Path,
+    directories: Option<(&Path, &Path)>,
+) -> std::io::Result<Vec<(NodeId, String)>> {
+    let edits: Vec<_> = directories.map_or_else(Vec::new, |(old, new)| {
+        dag.nodes()
+            .filter(|node| is_media_node(&node.kind))
+            .filter_map(|node| {
+                let prior = node.knobs.get("file")?;
+                let KnobValue::Text(rebased) = rebase_file_value(prior, old, new)? else {
+                    return None;
+                };
+                Some((node.id, prior.clone(), rebased))
+            })
+            .collect()
+    });
+    for (id, _, rebased) in &edits {
+        if let Some(node) = dag.node_mut(*id) {
+            node.knobs.insert("file", KnobValue::Text(rebased.clone()));
+        }
+    }
+    if let Err(error) = atomic_write_string(path, &dag.export_to_tcl()) {
+        for (id, previous, _) in edits {
+            if let Some(node) = dag.node_mut(id) {
+                node.knobs.insert("file", previous);
+            }
+        }
+        return Err(error);
+    }
+    if let Some((old, new)) = directories.filter(|(old, new)| old != new) {
+        rebase_save_history(undo, dag, old, new);
+    }
+    Ok(edits
+        .into_iter()
+        .map(|(node, _, value)| {
+            dag.invalidate_downstream(node);
+            (node, value)
+        })
+        .collect())
 }
 
 fn set_project_dir(
@@ -2175,14 +2411,16 @@ fn apply_kernel_message(
             *render_dirty = true;
         }
         KernelMessage::SaveScript { path } => {
-            let tcl = dag.export_to_tcl();
-            match atomic_write_string(&path, &tcl) {
-                Ok(()) => {
-                    let dir = path
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .map(std::path::Path::to_path_buf);
+            let dir = std::path::absolute(&path)
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf));
+            let directories = base_ctx.project_dir().zip(dir.as_deref());
+            match write_script(dag, undo, &path, directories) {
+                Ok(rebased) => {
                     set_project_dir(dir, base_ctx, dag, epoch, events, render_dirty);
+                    if !rebased.is_empty() {
+                        let _ = events.send(KernelEvent::MediaPathsRebased(rebased));
+                    }
                     undo.mark_saved();
                     let _ = events.send(KernelEvent::ScriptSaved { path: path.clone() });
                     let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: false });
@@ -4225,11 +4463,100 @@ mod tests {
         kernel.shutdown();
     }
 
+    // A complete 1x1, uncompressed, single-channel scanline EXR, without an I/O crate.
+    fn resume_exr_fixture() -> Vec<u8> {
+        let mut file = vec![0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0];
+        let mut attribute = |name: &[u8], ty: &[u8], payload: &[u8]| {
+            file.extend(name);
+            file.push(0);
+            file.extend(ty);
+            file.push(0);
+            file.extend((payload.len() as u32).to_le_bytes());
+            file.extend(payload);
+        };
+        attribute(
+            b"channels",
+            b"chlist",
+            b"Y\0\x02\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\0",
+        );
+        attribute(b"compression", b"compression", &[0]);
+        attribute(b"dataWindow", b"box2i", &[0; 16]);
+        attribute(b"displayWindow", b"box2i", &[0; 16]);
+        attribute(b"lineOrder", b"lineOrder", &[0]);
+        attribute(b"pixelAspectRatio", b"float", &1.0_f32.to_le_bytes());
+        attribute(b"screenWindowCenter", b"v2f", &[0; 8]);
+        attribute(b"screenWindowWidth", b"float", &1.0_f32.to_le_bytes());
+        file.push(0);
+        file.extend((file.len() as u64 + 8).to_le_bytes());
+        file.extend(0_i32.to_le_bytes());
+        file.extend(4_u32.to_le_bytes());
+        file.extend(0.0_f32.to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn write_resume_skips_a_valid_exr_and_renders_garbage_and_truncated_headers() {
+        let root =
+            std::env::temp_dir().join(format!("tanova-resume-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("fixture directory");
+        let valid = resume_exr_fixture();
+        std::fs::write(root.join("1.exr"), &valid).expect("complete EXR");
+        std::fs::write(
+            root.join("2.exr"),
+            b"not an EXR; definitely nonempty and more than 32 bytes",
+        )
+        .expect("corrupt EXR");
+        std::fs::write(root.join("3.exr"), &valid[..48]).expect("cut off mid-header");
+        let resolver_root = root.clone();
+        let resolver = FramePathResolver(Arc::new(move |_, time| {
+            resolver_root.join(format!("{time}.exr"))
+        }));
+        let exports_root = root.clone();
+        let exporter = FrameExporter(Arc::new(move |_, _, time| {
+            let path = exports_root.join(format!("{time}.exr"));
+            std::fs::write(&path, resume_exr_fixture())
+                .map_err(|error| NodeError::Other(error.to_string()))?;
+            Ok(path)
+        }));
+        let (kernel, evaluations, _release) = write_probe(None, Some(resolver), exporter);
+        start_write(&kernel, 3, 1, true);
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteStarted { .. }
+        ));
+        for (expected, should_skip) in [(1, true), (2, false), (3, false)] {
+            assert!(
+                matches!(write_event(&kernel), KernelEvent::WriteProgress { frame, skipped, .. }
+                if frame == expected && skipped == should_skip)
+            );
+            assert!(matches!(
+                write_event(&kernel),
+                KernelEvent::WriteFrameRendered { .. }
+            ));
+        }
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteCompleted {
+                frames_written: 2,
+                ..
+            }
+        ));
+        assert_eq!(evaluations.try_iter().collect::<Vec<_>>(), [2, 3]);
+        kernel.shutdown();
+        for frame in 1..=3 {
+            assert_eq!(
+                std::fs::read(root.join(format!("{frame}.exr"))).expect("frame"),
+                valid
+            );
+        }
+        std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
     #[test]
     fn write_resume_skips_only_nonempty_files_without_pulling() {
         let root = std::env::temp_dir().join(format!("tanova-resume-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("fixture directory");
-        std::fs::write(root.join("1.exr"), b"existing").expect("completed file");
+        std::fs::write(root.join("1.exr"), resume_exr_fixture()).expect("completed file");
         std::fs::write(root.join("2.exr"), b"").expect("empty file");
         let resolver_root = root.clone();
         let resolver = FramePathResolver(Arc::new(move |_, time| {
@@ -4314,6 +4641,113 @@ mod tests {
         );
         assert!(exports.is_empty());
         assert!(evaluations.is_empty());
+    }
+
+    #[test]
+    fn save_as_rebases_media_paths_before_export_and_notifies_the_ui() {
+        let root = std::env::temp_dir().join(format!("tanova-save-rebase-{}", std::process::id()));
+        let old = root.join("original");
+        let new = root.join("relocated");
+        let absolute = root.join("absolute.exr").to_string_lossy().into_owned();
+        let fixtures = [
+            (
+                NodeId(1),
+                "Read",
+                "plates/shot.%04d.exr",
+                "../original/plates/shot.%04d.exr",
+            ),
+            (
+                NodeId(2),
+                "Write",
+                "output/shot.####.exr",
+                "../original/output/shot.####.exr",
+            ),
+            (
+                NodeId(3),
+                "CubeLUT",
+                "./look/../grade.cube",
+                "../original/grade.cube",
+            ),
+            (NodeId(4), "Read", absolute.as_str(), absolute.as_str()),
+        ];
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let mut dag = Dag::new();
+        for (id, kind, input, _) in fixtures {
+            dag.add_node(id, kind).expect("media node");
+            dag.set_knob(id, "file", KnobValue::Text(input.into()))
+                .expect("path knob");
+        }
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: None,
+            })
+            .expect("graph");
+        kernel
+            .send(KernelMessage::SetProjectDir(Some(old.clone())))
+            .expect("project");
+        let blocker = root.join("file_parent");
+        std::fs::create_dir_all(&root).expect("fixture directory");
+        std::fs::write(&blocker, "regular file").expect("block the save directory");
+        kernel
+            .send(KernelMessage::SaveScript {
+                path: blocker.join("project.tnv"),
+            })
+            .expect("failed Save As requested");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = kernel
+                .events()
+                .recv_deadline(deadline)
+                .expect("save failure");
+            assert!(!matches!(event, KernelEvent::MediaPathsRebased(_)));
+            if matches!(event, KernelEvent::ScriptError { .. }) {
+                break;
+            }
+        }
+        let path = new.join("project.tnv");
+        kernel
+            .send(KernelMessage::SaveScript { path: path.clone() })
+            .expect("Save As");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut paths = Vec::new();
+        loop {
+            match kernel.events().recv_deadline(deadline).expect("save event") {
+                KernelEvent::MediaPathsRebased(changes) => paths = changes,
+                KernelEvent::ScriptSaved { path: saved } if saved == path => break,
+                KernelEvent::ScriptError { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            paths,
+            fixtures[..3]
+                .iter()
+                .map(|(id, _, _, expected)| (*id, (*expected).to_string()))
+                .collect::<Vec<_>>()
+        );
+        let saved = std::fs::read_to_string(&path).expect("project TCL");
+        for (_, _, _, value) in fixtures {
+            let escaped = value.replace('\\', "\\\\");
+            assert!(saved.contains(&format!(" file \"{escaped}\"")), "{saved}");
+        }
+        kernel
+            .send(KernelMessage::SaveScript { path: path.clone() })
+            .expect("save in place");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = kernel
+                .events()
+                .recv_deadline(deadline)
+                .expect("same-directory save");
+            assert!(!matches!(event, KernelEvent::MediaPathsRebased(_)));
+            if matches!(event, KernelEvent::ScriptSaved { .. }) {
+                break;
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("project TCL"), saved);
+        kernel.shutdown();
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]

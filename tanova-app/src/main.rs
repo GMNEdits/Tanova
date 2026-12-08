@@ -680,6 +680,9 @@ impl TanovaApp {
         context.insert(tanova_kernel::ContextFramePathResolver(Arc::new(
             tanova_nodes::resolve_write_output_path_in_context,
         )));
+        context.insert(tanova_kernel::bus::ExrHeaderValidator(Arc::new(
+            tanova_io::is_resumable_exr,
+        )));
         self.graph
             .set_project_format(ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32));
 

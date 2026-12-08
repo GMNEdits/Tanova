@@ -9,7 +9,7 @@
 //! `depth.Z`) and arbitrary AOV channels (`specular.R`, `diffuse.B`, …) so a
 //! file written with `write_exr_to_path(..., "all")` round-trips losslessly.
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,46 @@ use tanova_render::{
     BBox, Channel, ChannelPlane, EdgeMode, Format, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer,
     world_to_tile,
 };
+
+/// Checks the OpenEXR signature and complete header without decoding pixels.
+pub fn is_valid_exr_header(path: &Path) -> bool {
+    exr::meta::MetaData::read_from_file(path, false).is_ok()
+}
+
+/// Checks the header, chunk offsets, and final stored chunk before skipping a frame.
+pub fn is_resumable_exr(path: &Path) -> bool {
+    let has_complete_tail = || -> Option<bool> {
+        let file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let mut reader = BufReader::new(file);
+        let metadata = exr::meta::MetaData::read_from_buffered(&mut reader, false).ok()?;
+        let count = metadata.headers.iter().try_fold(0_u64, |count, header| {
+            count.checked_add(u64::try_from(header.chunk_count).ok()?)
+        })?;
+        let table_end = reader
+            .stream_position()
+            .ok()?
+            .checked_add(count.checked_mul(8)?)?;
+        if count == 0 || table_end >= len {
+            return Some(false);
+        }
+        let mut last = table_end;
+        for _ in 0..count {
+            let mut bytes = [0; 8];
+            reader.read_exact(&mut bytes).ok()?;
+            let offset = u64::from_le_bytes(bytes);
+            if !(table_end..len).contains(&offset) {
+                return Some(false);
+            }
+            last = last.max(offset);
+        }
+        // The greatest file offset also works for decreasing scanlines and
+        // unordered tiles. Read only this compressed chunk to detect EOF.
+        reader.seek(SeekFrom::Start(last)).ok()?;
+        Some(exr::block::chunk::Chunk::read(&mut reader, &metadata).is_ok())
+    };
+    has_complete_tail().unwrap_or(false)
+}
 
 /// Loads the first flat layer of an EXR file into a governed [`Raster2D`].
 ///
@@ -553,6 +593,24 @@ mod tests {
     fn temp_exr(tag: &str) -> PathBuf {
         let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("tanova-exr-{}-{tag}-{id}.exr", std::process::id()))
+    }
+
+    #[test]
+    fn resume_header_accepts_a_real_exr_and_rejects_incomplete_headers() {
+        let path = temp_exr("resume-header");
+        write_rgb_file(&path, 2, 2, |_, _| (0.25_f32, 0.5_f32, 0.75_f32)).expect("write valid EXR");
+        assert!(is_valid_exr_header(&path));
+        assert!(is_resumable_exr(&path));
+        let bytes = std::fs::read(&path).expect("EXR bytes");
+        for invalid in [&[][..], b"nonempty garbage", &bytes[..24]] {
+            std::fs::write(&path, invalid).expect("write invalid fixture");
+            assert!(!is_valid_exr_header(&path));
+            assert!(!is_resumable_exr(&path));
+        }
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).expect("truncate after header");
+        assert!(is_valid_exr_header(&path));
+        assert!(!is_resumable_exr(&path));
+        std::fs::remove_file(path).expect("remove fixture");
     }
 
     #[test]
