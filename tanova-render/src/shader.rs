@@ -5,7 +5,7 @@
 //! `16x16` workgroup kernel, and read back into planar `f32` data.
 //!
 //! The engine knows nothing about the DAG. Cartridges find it through
-//! [`EvalContextGpu::gpu`] (or `ctx.get::<GpuComputeEngine>()`) and fall back to
+//! [`EvalContextGpu::gpu`] and fall back to
 //! the identical Rust math in [`crate::ops`] when no GPU is available.
 
 use std::sync::{Arc, Mutex};
@@ -180,11 +180,20 @@ struct EngineInner {
     dispatch_lock: Mutex<GpuScratchBuffers>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    passes: Option<EnginePasses>,
+}
+
+struct EnginePasses {
     grade: ComputePass,
-    merge: ComputePass,
+    merge: MergePasses,
     blur_h: ComputePass,
     blur_v: ComputePass,
     transform: ComputePass,
+}
+
+struct MergePasses {
+    layout: wgpu::BindGroupLayout,
+    pipelines: [wgpu::ComputePipeline; 4],
 }
 
 /// A cached `wgpu` compute engine for `Grade` and `Merge2`.
@@ -202,10 +211,30 @@ impl std::fmt::Debug for GpuComputeEngine {
 }
 
 impl GpuComputeEngine {
-    /// Compiles both kernels once and caches their pipelines.
+    /// Compiles and caches the passes. Context lookup uses CPU fallback if compilation fails.
     pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
+        let passes = Self::build_passes(&device);
+        Self {
+            inner: Arc::new(EngineInner {
+                dispatch_lock: Mutex::new(GpuScratchBuffers::default()),
+                device,
+                queue,
+                passes,
+            }),
+        }
+    }
+
+    /// Compiles the passes and returns `None` if the device rejects any of them.
+    pub fn try_new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Option<Self> {
+        let engine = Self::new(device, queue);
+        engine.inner.passes.is_some().then_some(engine)
+    }
+
+    fn build_passes(device: &wgpu::Device) -> Option<EnginePasses> {
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let grade = build_pass(
-            &device,
+            device,
             "tanova-grade",
             GRADE_WGSL,
             &[
@@ -219,10 +248,9 @@ impl GpuComputeEngine {
                 storage_read_write(),
             ],
         );
-        let merge = build_pass(
-            &device,
+        let merge_bgl = build_bind_group_layout(
+            device,
             "tanova-merge2",
-            MERGE_WGSL,
             &[
                 storage_read(),
                 storage_read(),
@@ -235,8 +263,23 @@ impl GpuComputeEngine {
                 storage_read_write(),
             ],
         );
+        let merge_layout = build_pipeline_layout(device, "tanova-merge2", &merge_bgl);
+        let pipelines = [
+            ("tanova-merge2-porter", MERGE_PORTER_WGSL),
+            ("tanova-merge2-porter2", MERGE_PORTER2_WGSL),
+            ("tanova-merge2-arith", MERGE_ARITH_WGSL),
+            ("tanova-merge2-blend", MERGE_BLEND_WGSL),
+        ]
+        .map(|(label, operation)| {
+            let source = [MERGE_BINDINGS_WGSL, operation, MERGE_MAIN_WGSL].concat();
+            build_pipeline(device, label, &source, &merge_layout)
+        });
+        let merge = MergePasses {
+            layout: merge_bgl,
+            pipelines,
+        };
         let blur_h = build_pass(
-            &device,
+            device,
             "tanova-blur-h",
             BLUR_H_WGSL,
             &[
@@ -250,7 +293,7 @@ impl GpuComputeEngine {
             ],
         );
         let blur_v = build_pass(
-            &device,
+            device,
             "tanova-blur-v",
             BLUR_V_WGSL,
             &[
@@ -264,7 +307,7 @@ impl GpuComputeEngine {
             ],
         );
         let transform = build_pass(
-            &device,
+            device,
             "tanova-transform",
             TRANSFORM_WGSL,
             &[
@@ -278,23 +321,28 @@ impl GpuComputeEngine {
             ],
         );
 
-        Self {
-            inner: Arc::new(EngineInner {
-                dispatch_lock: Mutex::new(GpuScratchBuffers::default()),
-                device,
-                queue,
-                grade,
-                merge,
-                blur_h,
-                blur_v,
-                transform,
-            }),
-        }
+        let internal_ok = no_pipeline_error(internal.pop());
+        let validation_ok = no_pipeline_error(validation.pop());
+        (internal_ok && validation_ok).then_some(EnginePasses {
+            grade,
+            merge,
+            blur_h,
+            blur_v,
+            transform,
+        })
     }
 
-    /// Borrows the engine carried by an evaluation context, if any.
+    /// Borrows a usable engine carried by an evaluation context, if any.
     pub fn from_context(ctx: &EvalContext) -> Option<&Self> {
         ctx.get::<Self>()
+            .filter(|engine| engine.inner.passes.is_some())
+    }
+
+    fn passes(&self) -> Result<&EnginePasses, NodeError> {
+        self.inner
+            .passes
+            .as_ref()
+            .ok_or_else(|| NodeError::Other("GPU pipelines are unavailable".into()))
     }
 
     /// The device this engine dispatches on.
@@ -322,6 +370,7 @@ impl GpuComputeEngine {
             )));
         }
 
+        let passes = self.passes()?;
         let mut scratch = self
             .inner
             .dispatch_lock
@@ -366,7 +415,7 @@ impl GpuComputeEngine {
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tanova-grade-bind-group"),
-            layout: &self.inner.grade.layout,
+            layout: &passes.grade.layout,
             entries: &[
                 binding(0, &input),
                 binding(1, &mask_buffer),
@@ -375,7 +424,12 @@ impl GpuComputeEngine {
             ],
         });
 
-        Self::encode_dispatch(&mut encoder, &self.inner.grade, &bind_group, DISPATCH_SIZE);
+        Self::encode_dispatch(
+            &mut encoder,
+            &passes.grade.pipeline,
+            &bind_group,
+            DISPATCH_SIZE,
+        );
         self.readback(encoder, &output, &mut scratch.staging)
     }
 
@@ -402,6 +456,7 @@ impl GpuComputeEngine {
             )));
         }
 
+        let passes = self.passes()?;
         let mut scratch = self
             .inner
             .dispatch_lock
@@ -454,7 +509,7 @@ impl GpuComputeEngine {
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tanova-merge-bind-group"),
-            layout: &self.inner.merge.layout,
+            layout: &passes.merge.layout,
             entries: &[
                 binding(0, &background_buffer),
                 binding(1, &foreground_buffer),
@@ -464,7 +519,18 @@ impl GpuComputeEngine {
             ],
         });
 
-        Self::encode_dispatch(&mut encoder, &self.inner.merge, &bind_group, DISPATCH_SIZE);
+        let shard = match params.operation[0] {
+            7..=13 => 1,
+            14..=20 => 2,
+            21..=27 => 3,
+            _ => 0,
+        };
+        Self::encode_dispatch(
+            &mut encoder,
+            &passes.merge.pipelines[shard],
+            &bind_group,
+            DISPATCH_SIZE,
+        );
         self.readback(encoder, &output, &mut scratch.staging)
     }
 
@@ -488,6 +554,7 @@ impl GpuComputeEngine {
             )));
         }
 
+        let passes = self.passes()?;
         let mut scratch = self
             .inner
             .dispatch_lock
@@ -538,7 +605,7 @@ impl GpuComputeEngine {
         // Pass 1: horizontal 1D convolution -> intermediate (padded_height x TILE_SIZE).
         let h_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tanova-blur-h-bind-group"),
-            layout: &self.inner.blur_h.layout,
+            layout: &passes.blur_h.layout,
             entries: &[
                 binding(0, &input),
                 binding(1, &uniform),
@@ -548,7 +615,7 @@ impl GpuComputeEngine {
         let h_dispatch_y = (padded_height as u32).div_ceil(WORKGROUP_SIZE);
         Self::encode_dispatch(
             &mut encoder,
-            &self.inner.blur_h,
+            &passes.blur_h.pipeline,
             &h_bind_group,
             h_dispatch_y,
         );
@@ -556,7 +623,7 @@ impl GpuComputeEngine {
         // Pass 2: vertical 1D convolution -> dense output (TILE_SIZE x TILE_SIZE).
         let v_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tanova-blur-v-bind-group"),
-            layout: &self.inner.blur_v.layout,
+            layout: &passes.blur_v.layout,
             entries: &[
                 binding(0, &intermediate),
                 binding(1, &uniform),
@@ -565,7 +632,7 @@ impl GpuComputeEngine {
         });
         Self::encode_dispatch(
             &mut encoder,
-            &self.inner.blur_v,
+            &passes.blur_v.pipeline,
             &v_bind_group,
             DISPATCH_SIZE,
         );
@@ -594,6 +661,7 @@ impl GpuComputeEngine {
             )));
         }
 
+        let passes = self.passes()?;
         let mut scratch = self
             .inner
             .dispatch_lock
@@ -630,7 +698,7 @@ impl GpuComputeEngine {
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tanova-transform-bind-group"),
-            layout: &self.inner.transform.layout,
+            layout: &passes.transform.layout,
             entries: &[
                 binding(0, &input),
                 binding(1, &uniform),
@@ -640,7 +708,7 @@ impl GpuComputeEngine {
 
         Self::encode_dispatch(
             &mut encoder,
-            &self.inner.transform,
+            &passes.transform.pipeline,
             &bind_group,
             DISPATCH_SIZE,
         );
@@ -649,7 +717,7 @@ impl GpuComputeEngine {
 
     fn encode_dispatch(
         encoder: &mut wgpu::CommandEncoder,
-        pass: &ComputePass,
+        pipeline: &wgpu::ComputePipeline,
         bind_group: &wgpu::BindGroup,
         dispatch_y: u32,
     ) {
@@ -657,7 +725,7 @@ impl GpuComputeEngine {
             label: Some("tanova-compute-pass"),
             timestamp_writes: None,
         });
-        compute.set_pipeline(&pass.pipeline);
+        compute.set_pipeline(pipeline);
         compute.set_bind_group(0, bind_group, &[]);
         compute.dispatch_workgroups(DISPATCH_SIZE, dispatch_y, 1);
     }
@@ -734,17 +802,38 @@ fn storage_read_write() -> wgpu::BindingType {
     }
 }
 
+// Native wgpu resolves scope pops synchronously. Deferred results leave the
+// engine unavailable.
+fn no_pipeline_error(result: impl std::future::Future<Output = Option<wgpu::Error>>) -> bool {
+    let mut result = std::pin::pin!(result);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match result.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(None) => true,
+        std::task::Poll::Ready(Some(error)) => {
+            eprintln!("GPU compute pipelines unavailable: {error}");
+            false
+        }
+        std::task::Poll::Pending => false,
+    }
+}
+
 fn build_pass(
     device: &wgpu::Device,
     label: &str,
     source: &str,
     bindings: &[wgpu::BindingType],
 ) -> ComputePass {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
+    let layout = build_bind_group_layout(device, label, bindings);
+    let pipeline_layout = build_pipeline_layout(device, label, &layout);
+    let pipeline = build_pipeline(device, label, source, &pipeline_layout);
+    ComputePass { layout, pipeline }
+}
 
+fn build_bind_group_layout(
+    device: &wgpu::Device,
+    label: &str,
+    bindings: &[wgpu::BindingType],
+) -> wgpu::BindGroupLayout {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
         .iter()
         .enumerate()
@@ -756,25 +845,43 @@ fn build_pass(
         })
         .collect();
 
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
         entries: &entries,
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    })
+}
+
+fn build_pipeline_layout(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[Some(&layout)],
+        bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    })
+}
+
+fn build_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::ComputePipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        layout: Some(&pipeline_layout),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
         module: &shader,
         entry_point: Some("main"),
         compilation_options: wgpu::PipelineCompilationOptions::default(),
         cache: None,
-    });
-
-    ComputePass { layout, pipeline }
+    })
 }
 
 #[derive(Default)]
@@ -939,7 +1046,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-const MERGE_WGSL: &str = r#"
+const MERGE_BINDINGS_WGSL: &str = r#"
 struct MergeParams {
     operation: vec4<u32>,
     mix: vec4<f32>,
@@ -950,207 +1057,165 @@ struct MergeParams {
 @group(0) @binding(2) var<storage, read> mask_values: array<f32>;
 @group(0) @binding(3) var<uniform> params: MergeParams;
 @group(0) @binding(4) var<storage, read_write> output_pixels: array<vec4<f32>>;
+"#;
 
-fn merge_union_alpha(a: vec4<f32>, b: vec4<f32>) -> f32 {
-    return a.a + b.a * (1.0 - a.a);
-}
-
-fn soft_light_channel(source: f32, backdrop: f32) -> f32 {
-    if (source <= 0.5) {
-        return backdrop - (1.0 - 2.0 * source) * backdrop * (1.0 - backdrop);
+// Compile each operation range as its own module to bound FXC's optimizer work.
+const MERGE_PORTER_WGSL: &str = r#"
+fn apply(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    var result = a + b * (1.0 - a.a);
+    if (op == 1u) {
+        result = a * (1.0 - b.a) + b;
+    } else if (op == 2u) {
+        result = a + b;
+    } else if (op == 3u) {
+        result = b - a;
+    } else if (op == 4u) {
+        result = a - b;
+    } else if (op == 5u) {
+        // Keep two super-blacks negative, per component.
+        result = a * b;
+        if (a.x < 0.0 && b.x < 0.0) { result.x = a.x; }
+        if (a.y < 0.0 && b.y < 0.0) { result.y = a.y; }
+        if (a.z < 0.0 && b.z < 0.0) { result.z = a.z; }
+        if (a.w < 0.0 && b.w < 0.0) { result.w = a.w; }
+    } else if (op == 6u) {
+        result = b * (1.0 - a.a);
     }
-    var d = sqrt(max(backdrop, 0.0));
-    if (backdrop <= 0.25) {
-        d = ((16.0 * backdrop - 12.0) * backdrop + 4.0) * backdrop;
-    }
-    return backdrop + (2.0 * source - 1.0) * (d - backdrop);
+    return result;
 }
+"#;
 
-fn blend_separable(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
-    let aa = clamp(a.a, 0.0, 1.0);
-    let ba = clamp(b.a, 0.0, 1.0);
-    let overlap = aa * ba;
-    var rgb = a.rgb * (1.0 - ba) + b.rgb * (1.0 - aa);
-    if (overlap > 0.0) {
-        var source = vec3<f32>(0.0);
-        var backdrop = vec3<f32>(0.0);
-        if (aa > 1e-6) { source = a.rgb / aa; }
-        if (ba > 1e-6) { backdrop = b.rgb / ba; }
-        for (var i = 0; i < 3; i++) {
-            let sa = source[i];
-            let sb = backdrop[i];
-            var blended = 0.0;
-            if (op == 21u) {
-                blended = soft_light_channel(sa, sb);
-            } else {
-                let control = select(sb, sa, op == 20u);
-                if (2.0 * control < 1.0) {
-                    blended = 2.0 * sa * sb;
-                } else {
-                    blended = 1.0 - 2.0 * (1.0 - sa) * (1.0 - sb);
-                }
-            }
-            rgb[i] += overlap * blended;
-        }
+const MERGE_PORTER2_WGSL: &str = r#"
+fn apply(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    var result = vec4<f32>(0.0);
+    if (op == 7u) {
+        result = b * a.a;
+    } else if (op == 8u) {
+        let unit = vec4<f32>(1.0);
+        let in_range = select(vec4<bool>(false), b <= unit, a <= unit);
+        result = select(max(a, b), a + b - a * b, in_range);
+    } else if (op == 9u) {
+        let skip = select(abs(b) < vec4<f32>(1e-6), vec4<bool>(true), b <= vec4<f32>(0.0));
+        result = select(a / select(b, vec4<f32>(1.0), skip), vec4<f32>(0.0), skip);
+    } else if (op == 10u) {
+        result = max(a, b);
+    } else if (op == 11u) {
+        result = min(a, b);
+    } else if (op == 12u) {
+        result = a * b.a;
+    } else if (op == 13u) {
+        result = a * (1.0 - b.a);
     }
-    return vec4<f32>(rgb, a.a + b.a * (1.0 - aa));
+    return result;
 }
+"#;
 
+const MERGE_ARITH_WGSL: &str = r#"
 fn apply(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
     let aa = a.a;
     let ba = b.a;
-    let union_alpha = merge_union_alpha(a, b);
-    switch op {
-        case 1u: {
-            return a * (1.0 - ba) + b;
+    var result = vec4<f32>(0.0);
+    if (op == 14u) {
+        result = a * ba + b * (1.0 - aa);
+    } else if (op == 15u) {
+        result = a * (1.0 - ba) + b * (1.0 - aa);
+    } else if (op == 16u) {
+        result = a;
+    } else if (op == 17u) {
+        result = abs(a - b);
+    } else if (op == 18u) {
+        result = a + b - 2.0 * a * b;
+        result.a = aa + ba * (1.0 - aa);
+    } else if (op == 19u || op == 20u) {
+        let sa = clamp(aa, 0.0, 1.0);
+        let sb = clamp(ba, 0.0, 1.0);
+        let overlap = sa * sb;
+        var rgb = a.rgb * (1.0 - sb) + b.rgb * (1.0 - sa);
+        if (overlap > 0.0) {
+            var source = vec3<f32>(0.0);
+            var backdrop = vec3<f32>(0.0);
+            if (sa > 1e-6) { source = a.rgb / sa; }
+            if (sb > 1e-6) { backdrop = b.rgb / sb; }
+            let control = select(backdrop, source, op == 20u);
+            let one = vec3<f32>(1.0);
+            let blended = select(
+                one - 2.0 * (one - source) * (one - backdrop),
+                2.0 * source * backdrop,
+                2.0 * control < vec3<f32>(1.0)
+            );
+            rgb += overlap * blended;
         }
-        case 2u: {
-            return a + b;
-        }
-        case 3u: {
-            return b - a;
-        }
-        case 4u: {
-            return a - b;
-        }
-        case 5u: {
-            // Nuke's `multiply`: two super-blacks stay negative instead of
-            // flipping positive, per component.
-            var product = a * b;
-            if (a.x < 0.0 && b.x < 0.0) { product.x = a.x; }
-            if (a.y < 0.0 && b.y < 0.0) { product.y = a.y; }
-            if (a.z < 0.0 && b.z < 0.0) { product.z = a.z; }
-            if (a.w < 0.0 && b.w < 0.0) { product.w = a.w; }
-            return product;
-        }
-        case 6u: {
-            return b * (1.0 - aa);
-        }
-        case 7u: {
-            return b * aa;
-        }
-        case 8u: {
-            var out = vec4<f32>(0.0);
-            for (var i: i32 = 0; i < 4; i = i + 1) {
-                let av = a[i];
-                let bv = b[i];
-                if (av <= 1.0 && bv <= 1.0) {
-                    out[i] = av + bv - av * bv;
-                } else {
-                    out[i] = max(av, bv);
-                }
-            }
-            return out;
-        }
-        case 9u: {
-            var out = vec4<f32>(0.0);
-            for (var i: i32 = 0; i < 4; i = i + 1) {
-                let av = a[i];
-                let bv = b[i];
-                if (bv <= 0.0 || abs(bv) < 1e-6) {
-                    out[i] = 0.0;
-                } else {
-                    out[i] = av / bv;
-                }
-            }
-            return out;
-        }
-        case 10u: {
-            return max(a, b);
-        }
-        case 11u: {
-            return min(a, b);
-        }
-        case 12u: {
-            return a * ba;
-        }
-        case 13u: {
-            return a * (1.0 - ba);
-        }
-        case 14u: {
-            return a * ba + b * (1.0 - aa);
-        }
-        case 15u: {
-            return a * (1.0 - ba) + b * (1.0 - aa);
-        }
-        case 16u: {
-            return a;
-        }
-        case 17u: {
-            return abs(a - b);
-        }
-        case 18u: {
-            var out = a + b - 2.0 * a * b;
-            out.a = union_alpha;
-            return out;
-        }
-        case 19u, 20u, 21u: {
-            return blend_separable(op, a, b);
-        }
-        case 22u: {
-            return a * aa + b * (1.0 - aa);
-        }
-        case 23u: {
-            var factor = 1.0;
-            if (aa + ba >= 1.0) {
-                factor = (1.0 - aa) / max(ba, 1e-6);
-            }
-            return a + b * factor;
-        }
-        case 24u: {
-            if (aa > ba) {
-                return a;
-            }
-            let factor = 1.0 - aa / max(ba, 1e-6);
-            return a + b * factor;
-        }
-        case 25u: {
-            return (a + b) * 0.5;
-        }
-        case 26u: {
-            var out = vec4<f32>(0.0);
-            for (var i: i32 = 0; i < 4; i = i + 1) {
-                let s = a[i] + b[i];
-                if (abs(s) < 1e-6) {
-                    out[i] = 0.0;
-                } else {
-                    out[i] = (2.0 * a[i] * b[i]) / s;
-                }
-            }
-            return out;
-        }
-        case 27u: {
-            var out = vec4<f32>(0.0);
-            for (var i: i32 = 0; i < 4; i = i + 1) {
-                out[i] = sqrt(a[i] * a[i] + b[i] * b[i]);
-            }
-            return out;
-        }
-        default: {
-            return a + b * (1.0 - aa);
-        }
+        result = vec4<f32>(rgb, aa + ba * (1.0 - sa));
     }
+    return result;
 }
+"#;
 
+const MERGE_BLEND_WGSL: &str = r#"
+fn apply(op: u32, a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    let aa = a.a;
+    let ba = b.a;
+    var result = vec4<f32>(0.0);
+    if (op == 21u) {
+        let sa = clamp(aa, 0.0, 1.0);
+        let sb = clamp(ba, 0.0, 1.0);
+        let overlap = sa * sb;
+        var rgb = a.rgb * (1.0 - sb) + b.rgb * (1.0 - sa);
+        if (overlap > 0.0) {
+            var source = vec3<f32>(0.0);
+            var backdrop = vec3<f32>(0.0);
+            if (sa > 1e-6) { source = a.rgb / sa; }
+            if (sb > 1e-6) { backdrop = b.rgb / sb; }
+            let one = vec3<f32>(1.0);
+            let d = select(
+                sqrt(max(backdrop, vec3<f32>(0.0))),
+                ((16.0 * backdrop - vec3<f32>(12.0)) * backdrop + vec3<f32>(4.0)) * backdrop,
+                backdrop <= vec3<f32>(0.25)
+            );
+            let blended = select(
+                backdrop + (2.0 * source - one) * (d - backdrop),
+                backdrop - (one - 2.0 * source) * backdrop * (one - backdrop),
+                source <= vec3<f32>(0.5)
+            );
+            rgb += overlap * blended;
+        }
+        result = vec4<f32>(rgb, aa + ba * (1.0 - sa));
+    } else if (op == 22u) {
+        result = a * aa + b * (1.0 - aa);
+    } else if (op == 23u) {
+        let factor = select(1.0, (1.0 - aa) / max(ba, 1e-6), aa + ba >= 1.0);
+        result = a + b * factor;
+    } else if (op == 24u) {
+        let factor = 1.0 - aa / max(ba, 1e-6);
+        result = select(a + b * factor, a, aa > ba);
+    } else if (op == 25u) {
+        result = (a + b) * 0.5;
+    } else if (op == 26u) {
+        let sum = a + b;
+        let skip = abs(sum) < vec4<f32>(1e-6);
+        result = select((2.0 * a * b) / select(sum, vec4<f32>(1.0), skip), vec4<f32>(0.0), skip);
+    } else if (op == 27u) {
+        result = sqrt(a * a + b * b);
+    }
+    return result;
+}
+"#;
+
+const MERGE_MAIN_WGSL: &str = r#"
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= 256u || id.y >= 256u) {
-        return;
+    if (id.x < 256u && id.y < 256u) {
+        let index = id.y * 256u + id.x;
+        let a = foreground_pixels[index];
+        let b = background_pixels[index];
+        let effective_mix = clamp(params.mix.x * mask_values[index], 0.0, 1.0);
+        var output = b;
+        if (!(effective_mix <= 0.0)) {
+            let result = apply(params.operation.x, a, b);
+            output = select(b + (result - b) * effective_mix, result, effective_mix >= 1.0);
+        }
+        output_pixels[index] = output;
     }
-    let index = id.y * 256u + id.x;
-    let a = foreground_pixels[index];
-    let b = background_pixels[index];
-    let effective_mix = clamp(params.mix.x * mask_values[index], 0.0, 1.0);
-    if (effective_mix <= 0.0) {
-        output_pixels[index] = b;
-        return;
-    }
-    let result = apply(params.operation.x, a, b);
-    if (effective_mix >= 1.0) {
-        output_pixels[index] = result;
-        return;
-    }
-    output_pixels[index] = b + (result - b) * effective_mix;
 }
 "#;
 
@@ -1343,7 +1408,10 @@ fn create_test_engine() -> Option<GpuComputeEngine> {
         ..Default::default()
     }))
     .ok()?;
-    Some(GpuComputeEngine::new(Arc::new(device), Arc::new(queue)))
+    Some(
+        GpuComputeEngine::try_new(Arc::new(device), Arc::new(queue))
+            .expect("GPU shaders compile on the test adapter"),
+    )
 }
 
 #[cfg(test)]

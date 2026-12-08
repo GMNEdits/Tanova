@@ -257,17 +257,23 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tanova-rebase-io-{}", std::process::id()));
         let old = root.join("source");
         let sibling = root.join("destination");
-        for pattern in ["plates/shot.%04d.exr", "renders/shot.####.exr"] {
+        for (subdir, filename) in [("plates", "shot.%04d.exr"), ("renders", "shot.####.exr")] {
+            let pattern = format!("{subdir}/{filename}");
             assert_eq!(
                 rebase_relative_media_path(&format!("./unused/../{pattern}"), &old, &sibling),
                 Some(format!("../source/{pattern}"))
             );
             let deep = sibling.join("one").join("two");
             assert_eq!(
-                rebase_relative_media_path(pattern, &old, &deep),
-                Some(format_portable_path(&old.join(pattern)))
+                rebase_relative_media_path(&pattern, &old, &deep),
+                Some(
+                    old.join(subdir)
+                        .join(filename)
+                        .to_string_lossy()
+                        .into_owned()
+                )
             );
-            assert_eq!(rebase_relative_media_path(pattern, &old, &old), None);
+            assert_eq!(rebase_relative_media_path(&pattern, &old, &old), None);
         }
         let abs = old.join("already.exr");
         assert_eq!(
