@@ -221,6 +221,30 @@ fn animated_curves_for_node(graph: &GraphMirror, node_id: NodeId) -> Vec<CurveEn
     out
 }
 
+fn reference_curves(
+    graph: &GraphMirror,
+    node: NodeId,
+    knob: &str,
+    channel: usize,
+) -> Vec<CurveEntry> {
+    animated_curves_for_node(graph, node)
+        .into_iter()
+        .filter(|entry| entry.knob != knob || entry.channel_index != channel)
+        .collect()
+}
+
+fn curve_hit_distance_sq(pointer: Pos2, samples: &[Pos2]) -> f32 {
+    samples
+        .windows(2)
+        .map(|pair| {
+            let delta = pair[1] - pair[0];
+            let t = ((pointer - pair[0]).dot(delta) / delta.length_sq().max(f32::EPSILON))
+                .clamp(0.0, 1.0);
+            pointer.distance_sq(pair[0] + delta * t)
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
 /// Pick a nice grid step so that adjacent gridlines are at least
 /// `TARGET_GRID_SPACING` px apart across `screen_span` px showing `data_span`.
 fn nice_step(data_span: f64, screen_span: f32, candidates: &[f64]) -> f64 {
@@ -626,33 +650,60 @@ impl CurveEditorPanel {
                 {
                     self.selected_keys.retain(|index| *index < curve.keys.len());
                     let painter = painter.with_clip_rect(plot_rect);
-                    let mut frames: Vec<_> = (0..=256)
-                        .map(|i| {
-                            self.view_frame_min
-                                + (self.view_frame_max - self.view_frame_min) * f64::from(i) / 256.0
-                        })
-                        .collect();
-                    frames.extend(curve.keys.iter().map(|key| key.frame).filter(|frame| {
-                        (self.view_frame_min..=self.view_frame_max).contains(frame)
-                    }));
-                    frames.sort_by(f64::total_cmp);
-                    let color = ChannelColor::of(&name, channel).color();
-                    let mut samples = Vec::with_capacity(frames.len());
-                    for frame in frames {
-                        // A constant segment reaches the next key with a vertical step.
-                        if let Some(index) = curve.keys.iter().position(|key| key.frame == frame)
-                            && index > 0
-                            && curve.keys[index - 1].interp == InterpMode::Constant
-                        {
-                            samples.push(self.plot_point(
-                                &plot_rect,
-                                frame,
-                                curve.keys[index - 1].value,
-                            ));
+                    let reference_click = plot_ui.input(|input| {
+                        (input.pointer.primary_released() && input.modifiers.is_none())
+                            .then(|| input.pointer.interact_pos())
+                            .flatten()
+                            .filter(|pointer| plot_rect.contains(*pointer))
+                    });
+                    let mut reference_hit = None;
+                    let mut closest = 7.0_f32.powi(2);
+                    if let Some(selected_node) = graph.node(node) {
+                        for entry in reference_curves(graph, node, &name, channel) {
+                            let Some(channels) = selected_node.curves.get(&entry.knob) else {
+                                continue;
+                            };
+                            let Some(reference) = channels.get(entry.channel_index) else {
+                                continue;
+                            };
+                            let samples = self.curve_samples(&plot_rect, reference);
+                            if let Some(pointer) = reference_click {
+                                let distance = curve_hit_distance_sq(pointer, &samples);
+                                if distance < closest {
+                                    closest = distance;
+                                    reference_hit =
+                                        Some((entry.node_id, entry.knob, entry.channel_index));
+                                }
+                            }
+                            let palette = [
+                                ChannelColor::Red,
+                                ChannelColor::Green,
+                                ChannelColor::Blue,
+                                ChannelColor::Alpha,
+                            ];
+                            let tint = if channels.len() > 1 {
+                                palette
+                                    .get(entry.channel_index)
+                                    .copied()
+                                    .unwrap_or(ChannelColor::Scalar)
+                            } else {
+                                entry.channel
+                            };
+                            let base = if tint == ChannelColor::Scalar {
+                                Color32::from_rgb(130, 150, 175)
+                            } else {
+                                tint.color()
+                            };
+                            let muted =
+                                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 104);
+                            painter.add(egui::Shape::line(samples, Stroke::new(1.5, muted)));
                         }
-                        samples.push(self.plot_point(&plot_rect, frame, curve.evaluate(frame)));
                     }
-                    painter.add(egui::Shape::line(samples, Stroke::new(2.0, color)));
+                    let color = ChannelColor::of(&name, channel).color();
+                    painter.add(egui::Shape::line(
+                        self.curve_samples(&plot_rect, curve),
+                        Stroke::new(2.0, color),
+                    ));
                     let positions: Vec<_> = curve
                         .keys
                         .iter()
@@ -660,16 +711,23 @@ impl CurveEditorPanel {
                         .collect();
                     let handles = self.paint_handles(&painter, &plot_rect, curve, &positions);
                     for (index, &center) in positions.iter().enumerate() {
-                        painter.circle_filled(
-                            center,
-                            6.0,
-                            if self.selected_keys.contains(&index) {
-                                Color32::WHITE
-                            } else {
-                                color
-                            },
-                        );
-                        painter.circle_stroke(center, 6.0, Stroke::new(1.0, Color32::WHITE));
+                        let fill = if self.selected_keys.contains(&index) {
+                            Color32::WHITE
+                        } else {
+                            color
+                        };
+                        painter.add(egui::Shape::convex_polygon(
+                            [
+                                Vec2::new(0.0, -6.0),
+                                Vec2::new(6.0, 0.0),
+                                Vec2::new(0.0, 6.0),
+                                Vec2::new(-6.0, 0.0),
+                            ]
+                            .map(|offset| center + offset)
+                            .to_vec(),
+                            fill,
+                            Stroke::new(1.0, Color32::WHITE),
+                        ));
                     }
                     let response = plot_ui.interact(
                         plot_rect,
@@ -805,7 +863,14 @@ impl CurveEditorPanel {
                                 StrokeKind::Inside,
                             );
                         } else if released {
-                            if (response.double_clicked()
+                            if response.clicked()
+                                && let Some(target) = reference_hit
+                            {
+                                self.selected_curve = Some(target);
+                                self.selection_target.clone_from(&self.selected_curve);
+                                self.selected_keys.clear();
+                                plot_ui.ctx().request_repaint();
+                            } else if (response.double_clicked()
                                 || (response.clicked() && (modifiers.ctrl || modifiers.command)))
                                 && let Some(pointer) = pointer
                             {
@@ -859,6 +924,37 @@ impl CurveEditorPanel {
             *channel,
             graph.node(*node)?.curves.get(name)?.as_slice(),
         ))
+    }
+
+    fn curve_samples(&self, plot_rect: &Rect, curve: &AnimationCurve) -> Vec<Pos2> {
+        let mut frames: Vec<_> = (0..=256)
+            .map(|i| {
+                self.view_frame_min
+                    + (self.view_frame_max - self.view_frame_min) * f64::from(i) / 256.0
+            })
+            .collect();
+        frames.extend(
+            curve
+                .keys
+                .iter()
+                .map(|key| key.frame)
+                .filter(|frame| (self.view_frame_min..=self.view_frame_max).contains(frame)),
+        );
+        frames.sort_by(f64::total_cmp);
+        frames.dedup();
+        let mut samples = Vec::with_capacity(frames.len());
+        for frame in frames {
+            // A constant segment reaches the next key with a vertical step.
+            let index = curve.keys.partition_point(|key| key.frame < frame);
+            if index > 0
+                && curve.keys.get(index).is_some_and(|key| key.frame == frame)
+                && curve.keys[index - 1].interp == InterpMode::Constant
+            {
+                samples.push(self.plot_point(plot_rect, frame, curve.keys[index - 1].value));
+            }
+            samples.push(self.plot_point(plot_rect, frame, curve.evaluate(frame)));
+        }
+        samples
     }
 
     fn plot_point(&self, rect: &Rect, frame: f64, value: f64) -> Pos2 {
@@ -1215,6 +1311,123 @@ mod tests {
     }
 
     #[test]
+    fn reference_curves_include_every_other_animated_channel_on_the_active_node() {
+        let mut graph = make_graph_with_curves();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(2),
+            kind: "Grade".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let keyed = AnimationCurve {
+            keys: vec![Keyframe::new(1.0, 1.0, InterpMode::Linear)],
+        };
+        for (node, curves) in [
+            (
+                NodeId(1),
+                vec![keyed.clone(), AnimationCurve::new(), keyed.clone()],
+            ),
+            (NodeId(2), vec![keyed]),
+        ] {
+            graph.apply_command(&UndoableCommand::SetKnobCurve {
+                node,
+                name: "multiply".into(),
+                curves,
+                previous: Vec::new(),
+            });
+        }
+        let mut panel = CurveEditorPanel {
+            selected_curve: Some((NodeId(1), "mix".into(), 0)),
+            ..Default::default()
+        };
+        let entries = reference_curves(&graph, NodeId(1), "mix", 0);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.node_id, entry.knob.as_str(), entry.channel_index))
+                .collect::<Vec<_>>(),
+            [(NodeId(1), "multiply", 0), (NodeId(1), "multiply", 2)]
+        );
+        panel.selected_curve = Some((NodeId(1), "multiply".into(), 2));
+        let entries = reference_curves(&graph, NodeId(1), "multiply", 2);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.knob.as_str(), entry.channel_index))
+                .collect::<Vec<_>>(),
+            [("mix", 0), ("multiply", 0)]
+        );
+        assert_eq!(
+            panel
+                .curve_snapshot(&graph)
+                .map(|(_, _, channel, _)| channel),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn clicking_a_reference_curve_switches_the_active_curve_without_an_edit() {
+        let mut graph = make_graph_with_curves();
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "multiply".into(),
+            curves: vec![AnimationCurve {
+                keys: vec![Keyframe::new(1.0, 1.25, InterpMode::Linear)],
+            }],
+            previous: Vec::new(),
+        });
+        let mut panel = CurveEditorPanel {
+            selected_curve: Some((NodeId(1), "mix".into(), 0)),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let pass = |panel: &mut CurveEditorPanel, events| {
+            ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 480.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| assert!(panel.show(ui, &graph, true).is_empty())),
+            )
+        };
+        pass(&mut panel, vec![]).drop_without_applying_deltas();
+        let frame = pass(&mut panel, vec![]);
+        let point = frame
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                if let egui::Shape::Path(path) = &clipped.shape
+                    && !path.closed
+                    && path.stroke.width == 1.5
+                    && path.points.len() > 128
+                {
+                    return Some(path.points[path.points.len() / 2]);
+                }
+                None
+            })
+            .expect("plotted reference");
+        frame.drop_without_applying_deltas();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pass(
+            &mut panel,
+            vec![egui::Event::PointerMoved(point), button(true)],
+        )
+        .drop_without_applying_deltas();
+        pass(&mut panel, vec![button(false)]).drop_without_applying_deltas();
+        assert_eq!(
+            panel.selected_curve,
+            Some((NodeId(1), "multiply".into(), 0))
+        );
+        assert!(panel.selected_keys.is_empty());
+    }
+
+    #[test]
     fn vertical_handle_drag_respects_screen_angle_cap() {
         let delta = Vec2::new(0.0, 500.0);
         assert!((screen_tangent_slope(delta, TangentSide::Out, 0.1, 0.02) + 1.6).abs() < 1e-9);
@@ -1337,10 +1550,15 @@ mod tests {
         ) -> (Vec<KernelMessage>, Vec<Pos2>) {
             fn keys(shape: &egui::Shape, points: &mut Vec<Pos2>) {
                 match shape {
-                    egui::Shape::Circle(circle)
-                        if circle.radius == 6.0 && circle.fill != Color32::TRANSPARENT =>
+                    egui::Shape::Path(path)
+                        if path.closed
+                            && path.points.len() == 4
+                            && path.fill != Color32::TRANSPARENT =>
                     {
-                        points.push(circle.center)
+                        let bounds = Rect::from_points(&path.points);
+                        if (bounds.size() - Vec2::splat(12.0)).length_sq() < 1e-6 {
+                            points.push(bounds.center());
+                        }
                     }
                     egui::Shape::Vec(shapes) => {
                         for shape in shapes {

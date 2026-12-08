@@ -2672,10 +2672,11 @@ pub fn spawn_node_message(
                 bounds = Some(bounds.map_or(card, |current| current.union(card)));
             }
             if let Some(bounds) = bounds {
-                let x = bounds.min.x - 36.0;
-                let y = bounds.min.y - 44.0;
-                let bdwidth = (bounds.width() + 72.0).max(200.0);
-                let bdheight = (bounds.height() + 76.0).max(140.0);
+                let padded = padded_backdrop_bounds(bounds);
+                let x = padded.min.x;
+                let y = padded.min.y;
+                let bdwidth = padded.width().max(200.0);
+                let bdheight = padded.height().max(140.0);
                 state.next_node_id = state.next_node_id.saturating_add(1);
                 state.selected_nodes.clear();
                 state.selected_nodes.insert(new_id);
@@ -3346,6 +3347,74 @@ pub fn node_world_size(node: &CanvasNode) -> Vec2 {
         return Vec2::new(width, height);
     }
     NODE_SIZE
+}
+
+const BACKDROP_PADDING_START: Vec2 = Vec2::new(36.0, 44.0);
+const BACKDROP_PADDING_END: Vec2 = Vec2::new(36.0, 32.0);
+
+fn padded_backdrop_bounds(cards: Rect) -> Rect {
+    Rect::from_min_max(
+        cards.min - BACKDROP_PADDING_START,
+        cards.max + BACKDROP_PADDING_END,
+    )
+}
+
+/// Builds layout edits for the smallest backdrop that owns the source or starts the paste.
+pub fn backdrop_paste_expansion(
+    graph: &GraphMirror,
+    source: Rect,
+    offset: Vec2,
+) -> Vec<UndoableCommand> {
+    let pasted = source.translate(offset);
+    let Some((node, bounds)) = graph
+        .nodes()
+        .iter()
+        .filter(|node| is_backdrop_node(&node.kind))
+        .map(|node| {
+            (
+                node,
+                Rect::from_min_size(Pos2::new(node.x, node.y), node_world_size(node)),
+            )
+        })
+        .filter(|(_, bounds)| bounds.contains(pasted.min) || bounds.contains_rect(source))
+        .min_by(|(a, ra), (b, rb)| {
+            ra.area()
+                .total_cmp(&rb.area())
+                .then_with(|| a.id.cmp(&b.id))
+        })
+    else {
+        return Vec::new();
+    };
+
+    let expanded = bounds.union(padded_backdrop_bounds(pasted));
+    let mut commands = Vec::new();
+    if expanded.min != bounds.min {
+        commands.push(UndoableCommand::MoveNode {
+            id: node.id,
+            from_x: node.x,
+            from_y: node.y,
+            to_x: expanded.min.x,
+            to_y: expanded.min.y,
+        });
+    }
+    for (knob, old_size, new_size, default) in [
+        ("bdwidth", bounds.width(), expanded.width(), 320.0),
+        ("bdheight", bounds.height(), expanded.height(), 200.0),
+    ] {
+        if new_size > old_size {
+            commands.push(UndoableCommand::SetKnob {
+                node: node.id,
+                knob: knob.to_owned(),
+                value: KnobValue::Float(f64::from(new_size)),
+                previous: node
+                    .knobs
+                    .get(knob)
+                    .cloned()
+                    .unwrap_or(KnobValue::Float(default)),
+            });
+        }
+    }
+    commands
 }
 
 /// Places a pasted group without changing the spacing between its members.

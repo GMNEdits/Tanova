@@ -238,6 +238,8 @@ pub struct TimelineState {
     pub current: f64,
     /// Whether playback advances `current` automatically.
     pub playing: bool,
+    /// Target playback frames per second.
+    pub fps: f64,
 }
 
 impl Default for TimelineState {
@@ -247,6 +249,7 @@ impl Default for TimelineState {
             end: 100,
             current: 1.0,
             playing: false,
+            fps: 24.0,
         }
     }
 }
@@ -497,6 +500,8 @@ struct TanovaApp {
     /// Which viewer paradigm the UI presents (Nuke node vs Fusion target).
     workflow: ViewerWorkflow,
     timeline: TimelineState,
+    playback_last_tick: Option<Instant>,
+    playback_accumulator_secs: f64,
     epoch: u64,
     last_frame: Option<FrameNotification>,
     failure: Option<String>,
@@ -591,6 +596,8 @@ impl TanovaApp {
             viewer: ViewerPanel::new(),
             workflow: ViewerWorkflow::default(),
             timeline: TimelineState::default(),
+            playback_last_tick: None,
+            playback_accumulator_secs: 0.0,
             epoch: 0,
             last_frame: None,
             failure: None,
@@ -1040,9 +1047,11 @@ impl TanovaApp {
         });
         if play {
             self.timeline.playing = !self.timeline.playing;
+            self.reset_playback_clock();
         }
         if step != 0 {
             self.timeline.playing = false;
+            self.reset_playback_clock();
             let start = self.timeline.start.min(self.timeline.end) as f64;
             let end = self.timeline.start.max(self.timeline.end) as f64;
             let frame = (self.timeline.current.round() + f64::from(step)).clamp(start, end);
@@ -1340,19 +1349,49 @@ impl TanovaApp {
         }
     }
 
-    /// Advances playback and asks the kernel for the new frame.
-    fn advance_timeline(&mut self) {
+    fn reset_playback_clock(&mut self) {
+        self.playback_last_tick = None;
+        self.playback_accumulator_secs = 0.0;
+    }
+
+    /// Advances playback from elapsed wall time, independently of UI redraws.
+    fn advance_timeline(&mut self, ctx: &egui::Context, now: Instant) {
         if !self.timeline.playing {
+            self.reset_playback_clock();
             return;
         }
-
-        self.timeline.current += 1.0;
-        if self.timeline.current > self.timeline.end as f64 {
-            self.timeline.current = self.timeline.start as f64;
+        let interval = 1.0 / self.timeline.fps;
+        let interval = if interval.is_finite() && interval > 0.0 {
+            interval
+        } else {
+            1.0 / TimelineState::default().fps
+        };
+        let Some(last) = self.playback_last_tick.replace(now) else {
+            ctx.request_repaint_after(
+                Duration::try_from_secs_f64(interval).unwrap_or(Duration::from_millis(42)),
+            );
+            return;
+        };
+        self.playback_accumulator_secs +=
+            now.saturating_duration_since(last).as_secs_f64().min(0.25);
+        let mut frames = 0;
+        while self.playback_accumulator_secs >= interval && frames < 2 {
+            self.playback_accumulator_secs -= interval;
+            frames += 1;
+            self.timeline.current += 1.0;
+            if self.timeline.current > self.timeline.end as f64 {
+                self.timeline.current = self.timeline.start as f64;
+            }
         }
-
-        // Routed through `dispatch` so duplicate frames are dropped.
-        self.dispatch(vec![KernelMessage::SetTime(self.timeline.current)]);
+        if frames != 0 {
+            // Drop excess whole-frame backlog, preserving the phase of the clock.
+            self.playback_accumulator_secs %= interval;
+            self.dispatch(vec![KernelMessage::SetTime(self.timeline.current)]);
+        }
+        let until_next = (interval - self.playback_accumulator_secs).max(0.002);
+        ctx.request_repaint_after(
+            Duration::try_from_secs_f64(until_next).unwrap_or(Duration::from_millis(42)),
+        );
     }
 
     fn shutdown(self) {
@@ -1753,7 +1792,6 @@ impl TanovaApp {
         if !render_modal_open {
             self.handle_file_shortcuts(ui.ctx());
             self.handle_shortcuts(ui.ctx());
-            self.advance_timeline();
         }
 
         // Top status bar: app name, File menu, script name with dirty marker,
@@ -1897,15 +1935,39 @@ impl TanovaApp {
                 let mut messages = self
                     .viewer
                     .show(ui, &self.graph, self.canvas.primary_selected);
-                messages.extend(self.viewer.show_timeline(
-                    ui,
-                    self.timeline.start,
-                    self.timeline.end,
-                    &mut self.timeline.current,
-                    &mut self.timeline.playing,
-                    &keyframes,
-                ));
+                let previous_frame = self.timeline.current;
+                let was_playing = self.timeline.playing;
+                let timeline = ui.scope(|ui| {
+                    self.viewer.show_timeline(
+                        ui,
+                        self.timeline.start,
+                        self.timeline.end,
+                        &mut self.timeline.current,
+                        &mut self.timeline.playing,
+                        &keyframes,
+                    )
+                });
+                let timeline_pointer = ui.input(|input| {
+                    let pointer = &input.pointer;
+                    (pointer.primary_down() || pointer.primary_released())
+                        && pointer
+                            .press_origin()
+                            .or_else(|| pointer.interact_pos())
+                            .is_some_and(|origin| timeline.response.rect.contains(origin))
+                });
+                if timeline_pointer
+                    || self.timeline.current != previous_frame
+                    || self.timeline.playing != was_playing
+                {
+                    self.reset_playback_clock();
+                }
+                messages.extend(timeline.inner);
                 self.dispatch(messages);
+                if render_modal_open {
+                    self.reset_playback_clock();
+                } else {
+                    self.advance_timeline(ui.ctx(), Instant::now());
+                }
 
                 if self.viewer.overlay.take_chromakey_exit_request() {
                     self.exit_chromakey_pick();
@@ -2136,14 +2198,12 @@ impl TanovaApp {
         let is_dragging = self.properties.is_dragging_knob()
             || self.curve_editor.is_dragging_key()
             || self.viewer.is_dragging_overlay();
-        if self.awaiting_kernel || is_dragging {
+        if is_dragging || (self.awaiting_kernel && !self.timeline.playing) {
             ui.ctx().request_repaint();
         }
-        // Playback must tick even while the pointer is motionless.
-        if self.timeline.playing {
-            ui.ctx().request_repaint();
+        if !self.timeline.playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
 
     fn draw_ram_controls(&mut self, ui: &mut egui::Ui) {
@@ -3867,18 +3927,7 @@ impl TanovaApp {
     ) -> Result<Vec<NodeId>, String> {
         let mut dag = Dag::new();
         load_nk_into_dag(tcl, &mut dag).map_err(|error| error.to_string())?;
-        let rects: Vec<_> = dag
-            .nodes()
-            .filter(|node| !matches!(node.kind.as_str(), "Viewer" | "Root" | "BackdropNode"))
-            .map(|node| {
-                let size = if node.kind == "Dot" {
-                    tanova_ui::DOT_SIZE
-                } else {
-                    tanova_ui::NODE_SIZE
-                };
-                egui::Rect::from_min_size(egui::pos2(node.x, node.y), size)
-            })
-            .collect();
+        let rects: Vec<_> = dag.nodes().filter_map(paste_card_rect).collect();
         let offset = compute_smart_paste_offset(&self.graph, &rects, preferred_anchor_world);
         self.paste_tcl_snippet(tcl, offset)
     }
@@ -3916,6 +3965,10 @@ impl TanovaApp {
             .unwrap_or(0);
         self.canvas.sync_next_node_id(mirror_max + 1);
 
+        let source_bounds = clip_nodes
+            .iter()
+            .filter_map(|node| paste_card_rect(node))
+            .reduce(egui::Rect::union);
         let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
         let mut cmds: Vec<UndoableCommand> = Vec::new();
         let mut new_ids: Vec<NodeId> = Vec::new();
@@ -3972,6 +4025,14 @@ impl TanovaApp {
             });
         }
 
+        if let Some(bounds) = source_bounds {
+            cmds.extend(tanova_ui::canvas::backdrop_paste_expansion(
+                &self.graph,
+                bounds,
+                egui::vec2(offset.0, offset.1),
+            ));
+        }
+
         if let Some(batch_cmd) = UndoableCommand::from_vec(cmds) {
             self.dispatch(vec![KernelMessage::Execute(batch_cmd)]);
         }
@@ -3981,6 +4042,15 @@ impl TanovaApp {
 
         Ok(new_ids)
     }
+}
+
+fn paste_card_rect(node: &tanova_kernel::DagNode) -> Option<egui::Rect> {
+    let size = match node.kind.as_str() {
+        "Viewer" | "Root" | "BackdropNode" => return None,
+        "Dot" => tanova_ui::DOT_SIZE,
+        _ => tanova_ui::NODE_SIZE,
+    };
+    Some(egui::Rect::from_min_size(egui::pos2(node.x, node.y), size))
 }
 
 fn kernel_error(error: std::io::Error) -> AppError {
@@ -5719,6 +5789,97 @@ mod tests {
         } else {
             panic!("file modal should still be open");
         }
+    }
+
+    #[test]
+    fn playback_advances_according_to_target_fps_not_redraw_rate() {
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        app.timeline = TimelineState {
+            start: 10,
+            end: 11,
+            current: 10.0,
+            playing: true,
+            fps: 24.0,
+        };
+        for ms in [0, 8, 16, 24, 32, 40, 41] {
+            app.advance_timeline(&ctx, start + Duration::from_millis(ms));
+            assert_eq!(app.timeline.current, 10.0);
+        }
+        app.advance_timeline(&ctx, start + Duration::from_millis(42));
+        assert_eq!(app.timeline.current, 11.0);
+        app.advance_timeline(&ctx, start + Duration::from_millis(84));
+        assert_eq!(app.timeline.current, 10.0, "wrap to the inclusive start");
+
+        app.timeline.playing = false;
+        app.advance_timeline(&ctx, start + Duration::from_secs(1));
+        assert_eq!(app.playback_last_tick, None);
+        assert_eq!(app.playback_accumulator_secs, 0.0);
+        app.timeline.playing = true;
+        app.advance_timeline(&ctx, start + Duration::from_secs(5));
+        assert_eq!(
+            app.timeline.current, 10.0,
+            "remain on the first tick after resuming"
+        );
+        app.timeline.end = 100;
+        app.advance_timeline(&ctx, start + Duration::from_secs(10));
+        assert_eq!(
+            app.timeline.current, 12.0,
+            "a stall advances at most two frames"
+        );
+        app.kernel.shutdown();
+    }
+
+    #[test]
+    fn paste_expands_smallest_enclosing_backdrop_and_undo_restores_both() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        fn wait_for(app: &mut TanovaApp, ready: impl Fn(&TanovaApp) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.pump();
+                if ready(app) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for the graph");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        wait_for(&mut app, |app| app.graph.node_count() == 3);
+        let backdrops = app.paste_tcl_snippet(
+            "BackdropNode {\n inputs 0\n xpos 950\n ypos 950\n bdwidth 500\n bdheight 500\n}\nBackdropNode {\n inputs 0\n xpos 1000\n ypos 1000\n bdwidth 200\n bdheight 140\n}\n",
+            (0.0, 0.0),
+        ).expect("nested backdrops");
+        let [outer, inner] = backdrops.as_slice() else {
+            panic!("expected two backdrops")
+        };
+        wait_for(&mut app, |app| app.graph.node(*inner).is_some());
+        let size = |app: &TanovaApp, id| node_world_size(app.graph.node(id).expect("backdrop"));
+        assert_eq!(size(&app, *inner), Vec2::new(200.0, 140.0));
+
+        let cards = app
+            .paste_tcl_snippet("Constant {\n inputs 0\n}\n", (1180.0, 1120.0))
+            .expect("paste inside the smaller backdrop");
+        let card = cards[0];
+        wait_for(&mut app, |app| app.graph.node(card).is_some());
+        assert_eq!(
+            size(&app, *inner),
+            Vec2::new(
+                180.0 + tanova_ui::NODE_SIZE.x + 36.0,
+                120.0 + tanova_ui::NODE_SIZE.y + 32.0
+            )
+        );
+        assert_eq!(size(&app, *outer), Vec2::splat(500.0));
+
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for(&mut app, |app| {
+            app.graph.node(card).is_none() && size(app, *inner) == Vec2::new(200.0, 140.0)
+        });
+        assert_eq!(size(&app, *outer), Vec2::splat(500.0));
+        app.kernel.shutdown();
     }
 
     /// Copy a sub-graph (Constant #1 + disabled Grade #2) to TCL, paste it at

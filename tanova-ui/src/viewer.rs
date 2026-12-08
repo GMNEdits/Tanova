@@ -799,7 +799,7 @@ impl ViewerPanel {
 
                 // Scrubbing and playback must redraw even when the pointer is
                 // still, so the playhead and properties readouts stay live.
-                if *playing || track_resp.dragged() {
+                if track_resp.dragged() {
                     ui.ctx().request_repaint();
                 }
 
