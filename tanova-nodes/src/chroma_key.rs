@@ -306,4 +306,43 @@ mod tests {
         assert!((pixel[2] - 0.75).abs() < 1e-4);
         assert!((pixel[3] - 1.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn chromakey_node_preserves_non_rgba_aovs_by_arc() {
+        let tile = TileCoord::new(0, 0);
+        let mut input = solid_raster([0.05, 0.70, 0.15, 1.0]);
+        let depth = Arc::new(TileBuffer::new_uniform(12.5));
+        let crypto = Arc::new(TileBuffer::new_uniform(0.7));
+
+        let mut depth_plane = ChannelPlane::new();
+        depth_plane.insert(tile, Arc::clone(&depth));
+        let mut crypto_plane = ChannelPlane::new();
+        crypto_plane.insert(tile, Arc::clone(&crypto));
+        input.insert_channel(Channel::DepthZ, depth_plane);
+        input.insert_channel(Channel::Custom("crypto.R".into()), crypto_plane);
+
+        let mut packet = Packet::new();
+        packet.insert(input);
+        let output = ChromaKeyNode::new()
+            .evaluate(&context_with_knobs(), &[packet])
+            .expect("chroma key should evaluate");
+        let raster = output.get::<Raster2D>().expect("raster");
+
+        let output_depth = raster
+            .channel(&Channel::DepthZ)
+            .and_then(|plane| plane.get(&tile))
+            .expect("DepthZ plane");
+        let output_crypto = raster
+            .channel(&Channel::Custom("crypto.R".into()))
+            .and_then(|plane| plane.get(&tile))
+            .expect("crypto.R plane");
+        assert!(
+            Arc::ptr_eq(output_depth, &depth),
+            "DepthZ must pass through by Arc, not be copied"
+        );
+        assert!(
+            Arc::ptr_eq(output_crypto, &crypto),
+            "Custom AOV must pass through by Arc, not be copied"
+        );
+    }
 }
