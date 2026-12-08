@@ -338,11 +338,16 @@ fn raster_from_image(
     let nuke_max_y = display_max_y.saturating_sub(min_y);
     let bbox = BBox::new(nuke_min_x, nuke_min_y, nuke_max_x, nuke_max_y);
 
-    let red = find_channel(&layer, "R");
-    let green = find_channel(&layer, "G");
-    let blue = find_channel(&layer, "B");
-    let luma = find_channel(&layer, "Y");
-    let alpha = find_channel(&layer, "A");
+    let [red, green, blue, alpha] = ["R", "G", "B", "A"].map(|name| find_channel(&layer, name));
+    let luma = if [red, green, blue].iter().any(Option::is_none) {
+        find_channel(&layer, "Y")
+    } else {
+        None
+    };
+    let base_names = [red, green, blue, alpha, luma]
+        .map(|channel| channel.map(|channel| channel.name.as_slice()));
+    let [red, green, blue, alpha, luma] =
+        [red, green, blue, alpha, luma].map(|channel| channel.map(|channel| &channel.sample_data));
 
     let data_width = data.size.width();
 
@@ -400,13 +405,6 @@ fn raster_from_image(
     // appears in the file, so `"all"` writes round-trip through the loader.
     // Base RGBA/luma channels are skipped even when they were selected through
     // a layered name such as `beauty.R`.
-    let base_names = [
-        find_channel_name(&layer, "R"),
-        find_channel_name(&layer, "G"),
-        find_channel_name(&layer, "B"),
-        find_channel_name(&layer, "A"),
-        find_channel_name(&layer, "Y"),
-    ];
     let mut aov_channels: Vec<(Channel, &FlatSamples)> = Vec::new();
     for channel in &layer.channel_data.list {
         let name = channel.name.as_slice();
@@ -463,19 +461,21 @@ fn raster_from_image(
 fn find_channel<'a>(
     layer: &'a Layer<AnyChannels<FlatSamples>>,
     name: &str,
-) -> Option<&'a FlatSamples> {
-    layer.channel_data.list.iter().find_map(|channel| {
-        channel_matches(channel.name.as_slice(), name).then_some(&channel.sample_data)
-    })
-}
-
-fn find_channel_name<'a>(
-    layer: &'a Layer<AnyChannels<FlatSamples>>,
-    name: &str,
-) -> Option<&'a [u8]> {
-    layer.channel_data.list.iter().find_map(|channel| {
-        (channel.name.as_slice() == name.as_bytes()).then_some(channel.name.as_slice())
-    })
+) -> Option<&'a AnyChannel<FlatSamples>> {
+    let channels = &layer.channel_data.list;
+    channels
+        .iter()
+        .find(|channel| channel.name.as_slice() == name.as_bytes())
+        .or_else(|| {
+            channels.iter().find(|channel| {
+                channel.name.as_slice().strip_prefix(b"rgba.") == Some(name.as_bytes())
+            })
+        })
+        .or_else(|| {
+            channels
+                .iter()
+                .find(|channel| channel_matches(channel.name.as_slice(), name))
+        })
 }
 
 /// Maps a non-beauty EXR channel name to its raster plane.
@@ -483,12 +483,8 @@ fn find_channel_name<'a>(
 /// `Z` and `depth.Z` are the depth plane; every other flat channel becomes a
 /// `Custom` plane carrying its exact EXR name.
 fn aov_channel(name: &[u8]) -> Option<Channel> {
-    if name == &b"R"[..]
-        || name == &b"G"[..]
-        || name == &b"B"[..]
-        || name == &b"A"[..]
-        || name == &b"Y"[..]
-    {
+    let beauty_name = name.strip_prefix(b"rgba.").unwrap_or(name);
+    if matches!(beauty_name, b"R" | b"G" | b"B" | b"A" | b"Y") {
         return None;
     }
     if name == &b"Z"[..] || name == &b"depth.Z"[..] {
@@ -777,17 +773,72 @@ mod tests {
     }
 
     #[test]
+    fn layered_beauty_and_aovs_share_the_clipped_inverted_data_window() {
+        let channels = AnyChannels::sort(
+            [
+                ("rgba.R", 10.0),
+                ("rgba.G", 20.0),
+                ("rgba.B", 30.0),
+                ("rgba.A", 40.0),
+                ("rgba.Y", 50.0),
+                ("aux.R", 60.0),
+                ("depth.Z", 70.0),
+                ("motion.Y", 80.0),
+            ]
+            .into_iter()
+            .map(|(name, start)| {
+                AnyChannel::new(
+                    name,
+                    FlatSamples::F32((0..16).map(|index| start + index as f32).collect()),
+                )
+            })
+            .collect(),
+        );
+        let layer = Layer::new(
+            Vec2(4, 4),
+            LayerAttributes::default().with_position(Vec2(9, 21)),
+            Encoding::default(),
+            channels,
+        );
+        let display = IntegerBounds {
+            position: Vec2(10, 20),
+            size: Vec2(4, 4),
+        };
+        let image = Image::new(ImageAttributes::new(display), layer);
+        let raster = raster_from_image(image, None).expect("layered EXR");
+        assert_eq!(raster.bbox, BBox::new(0, 0, 3, 3));
+        assert_eq!(raster.sample_rgba(0, 2), [11.0, 21.0, 31.0, 41.0]);
+        assert_eq!(raster.sample_rgba(2, 0), [21.0, 31.0, 41.0, 51.0]);
+        for (channel, start) in [
+            (Channel::DepthZ, 70.0),
+            (Channel::Custom("aux.R".into()), 60.0),
+            (Channel::Custom("motion.Y".into()), 80.0),
+        ] {
+            assert_eq!(raster.sample(&channel, 0, 2), start + 1.0);
+            assert_eq!(raster.sample(&channel, 2, 0), start + 11.0);
+            assert_eq!(raster.sample(&channel, 3, 0), 0.0);
+            assert_eq!(raster.sample(&channel, 0, 3), 0.0);
+        }
+        assert_eq!(
+            raster.channels.len(),
+            7,
+            "beauty channels must not become AOVs"
+        );
+    }
+
+    #[test]
     fn corrupt_empty_and_truncated_exr_files_return_errors_without_panicking() {
+        let governor = MemoryGovernor::new(8 * 1024 * 1024);
         let empty = temp_exr("empty");
         std::fs::write(&empty, b"").expect("write empty file");
-        let result = load_exr(empty.to_str().expect("utf-8 path"), None);
+        let result = load_exr(empty.to_str().expect("utf-8 path"), Some(&governor));
         assert!(result.is_err(), "empty file must not load");
         let _ = std::fs::remove_file(&empty);
 
         // Header-only garbage, and a truncated valid file.
         let garbage = temp_exr("garbage");
         std::fs::write(&garbage, b"not an exr header at all").expect("write garbage file");
-        assert!(load_exr(garbage.to_str().expect("utf-8 path"), None).is_err());
+        assert!(load_exr(garbage.to_str().expect("utf-8 path"), Some(&governor)).is_err());
         let _ = std::fs::remove_file(&garbage);
 
         let full = temp_exr("truncated");
@@ -798,9 +849,10 @@ mod tests {
         let bytes = std::fs::read(&full).expect("read test EXR");
         let truncated = temp_exr("truncated-cut");
         std::fs::write(&truncated, &bytes[..bytes.len() / 2]).expect("write truncated EXR");
-        assert!(load_exr(truncated.to_str().expect("utf-8 path"), None).is_err());
+        assert!(load_exr(truncated.to_str().expect("utf-8 path"), Some(&governor)).is_err());
         let _ = std::fs::remove_file(&full);
         let _ = std::fs::remove_file(&truncated);
+        assert_eq!(governor.allocated_bytes(), 0);
     }
 
     #[test]
@@ -868,6 +920,18 @@ mod tests {
         let tiny = MemoryGovernor::new(1024 * 1024);
         let denied = load_exr(path.to_str().expect("utf-8 path"), Some(&tiny));
         assert!(matches!(denied, Err(NodeError::MemoryExceeded { .. })));
+        assert_eq!(
+            tiny.allocated_bytes(),
+            0,
+            "failed load releases partial tiles"
+        );
+        assert!(generous.allocated_bytes() > 0);
+        drop(loaded);
+        assert_eq!(
+            generous.allocated_bytes(),
+            0,
+            "raster drop releases all permits"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

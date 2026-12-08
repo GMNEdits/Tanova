@@ -174,11 +174,11 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \### Bucket E — Pre-\`v1.0.0\` Hardening \& Release Readiness
 
-\- \[ \] \*\*Full \`.tnv\` \& \`.nk\` Round-Trip Audit:\*\* Verify every cartridge, animated curve, interpolation mode, Viewer state, and format setting saves and reloads cleanly with zero silent data loss or migration panics.
+\- \[x\] \*\*Full \`.tnv\` \& \`.nk\` Round-Trip Audit:\*\* Verify every cartridge, animated curve, interpolation mode, Viewer state, and format setting saves and reloads cleanly with zero silent data loss or migration panics.
 
 \- \[ \] \*\*Public \`.nk\` Learning Script \& Pixel-Diff Suite:\*\* Test parsing, wiring, rendering, and golden pixel-diff output against publicly available Nuke Non-Commercial learning/sample \`.nk\` scripts (no local Nuke install required).
 
-\- \[ \] \*\*Large-Plate \& Multi-Layer EXR Stress Testing:\*\* Audit \`Read\` + \`DiskCache\` + \`MemoryGovernor\` on 4K plates and multi-layer scanline EXRs so RAM stays capped globally and bounding boxes never explode silently.
+\- \[x\] \*\*Large-Plate \& Multi-Layer EXR Stress Testing:\*\* Audit \`Read\` + \`DiskCache\` + \`MemoryGovernor\` on 4K plates and multi-layer scanline EXRs so RAM stays capped globally and bounding boxes never explode silently.
 
 \- \[ \] \*\*Undo/Redo \& Nuke Keyboard Shortcuts Audit:\*\* Confirm every user action (\`Roto\` points, gizmos, curve keys, knobs, node/wire changes) supports predictable \`Ctrl+Z\` / \`Ctrl+Shift+Z\`, and verify 92–93% Nuke shortcut consistency.
 

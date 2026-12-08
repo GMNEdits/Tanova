@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **HDR Numerical Safety Suite & Roadmap (`tanova-nodes/tests/hdr_safety.rs`, `ROADMAP.md`):**
   - Added workspace HDR stress tests verifying finite zero-`NaN`/zero-`Inf` outputs across cartridges, all 28 `Merge2` ops, all 5 spatial filters, and extreme-gamma `Grade`.
   - Recorded Phase 12 (`v0.8.0`) Milestones 37–40 in `ROADMAP.md`.
+- **Worker-Thread Panic Airbag (`tanova-render/src/{pool.rs,tile.rs}`):** Wrapped sequential and multi-threaded `parallel_map_ordered` workers and scoped display-conversion workers in `std::panic::catch_unwind`, converting worker panics cleanly into `NodeError::Panic` instead of aborting the render or kernel thread.
+- **Multi-Threaded Render CI Gate (`.github/workflows/ci.yml`, `tanova-render/src/shader.rs`):** Added a 4-thread concurrent `GpuComputeEngine` stress test and a dedicated `cargo test -p tanova-render -- --test-threads=4` step in GitHub Actions CI alongside the serial workspace gate.
+- **Multi-Layer EXR AOV Import & Stress Suite (`tanova-io/src/{exr.rs,disk.rs}`):** Extended `load_exr` to import `Z`/`depth.Z` into `Channel::DepthZ` and non-beauty flat channels into `Channel::Custom(name)` with `TileBuffer::from_vec_or_uniform` collapse, Y-inversion, and data-window clipping; added corrupt/empty/truncated EXR tests, `DiskCache` corrupt-file worker recovery tests, and a 4K (`3840×2160`) multi-layer EXR stress test under `MemoryGovernor` caps.
+- **Full 32-Node `.tnv`/`.nk` Round-Trip Suite (`tanova-parse/tests/round_trip_all_nodes.rs`):** Added end-to-end export-and-reload parity tests covering all 32 artist-facing nodes with non-default knobs, wired `Viewer`/`Dot`/`BackdropNode`/`disabled` topology, and multi-channel + broken-tangent animation curves.
 
 ### Changed
 
@@ -32,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Switched `ViewerPanel` `egui::ColorImage` upload from `from_rgba_unmultiplied` to `from_rgba_premultiplied` so zero-alpha non-black RGB outputs (`difference`, `minus`, `from`, additive glows) display visibly over the checkerboard and semi-transparent edges avoid double-premultiplication darkening.
 - **Documentation Sync (`README.md`, `V1_BUCKET.md`, `CHANGELOG.md`):**
   - Removed stale `deny.toml` / `cargo-deny` pending notices (already configured and running in `.github/workflows/ci.yml`).
+- **Serialized `GpuComputeEngine` & Shared Test Engine (`tanova-render/src/{shader.rs,ops.rs}`):** Serialized `wgpu::Device`/queue dispatch and readback behind an internal `Mutex` and shared one `OnceLock` test GPU engine across `tanova-render` tests, eliminating the intermittent Linux parallel `tanova-render` test segfault (verified 5/5 consecutive 4-thread runs).
+- **Zero Production Unwraps/Panics Across All 8 Crates (`tanova-render`, `tanova-parse`, `tanova-nodes`):** Removed every remaining non-test `.unwrap()`, `.expect()`, `panic!()`, `unreachable!()`, and `todo!()` call across all eight workspace crates (`0` remaining in production source code).
 
 ### Fixed
 
@@ -45,12 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed `union` and `intersection` bbox modes to derive from the background's data window while preserving its format.
 - **Deterministic Viewer ROI Test (`tanova-ui/src/viewer.rs`):**
   - Hardened `viewer_sends_tile_aligned_roi_only_until_fit` against environment-dependent viewport/font layout differences.
+- **Layered `rgba.*` EXR Channel Deduplication (`tanova-io/src/exr.rs`):** Fixed layered `rgba.*` beauty channels being imported a second time as `Channel::Custom(...)` and tightened exact channel-name matching so channels like `motion.Y` never collide with luma `Y`.
+- **Outgoing-Only Broken Tangent Serialization (`tanova-kernel/src/types.rs`):** Fixed outgoing-only broken keyframes acquiring an unintended explicit incoming slope during `.tnv`/`.nk` export.
 
 ### Known issues and limitations
 
 - Higher-order spatial filters (`impulse`, `cubic`, `mitchell`, `lanczos4`) on `Transform` and `CornerPin2D` currently evaluate on CPU (only `bilinear` uses `TRANSFORM_WGSL` on GPU) to guarantee exact parity.
 - `Merge2` merges RGBA channels only; non-RGBA AOV planes pass through from `B` via zero-copy `Arc` clone (`also_merge` / multi-layer routing is not yet implemented).
-- Worker-thread panic isolation (`tanova-render/src/pool.rs`) and intermittent Linux parallel `tanova-render` test segfaults remain scheduled for Milestone 38 (`RUST_TEST_THREADS=1 cargo test --workspace --no-fail-fast` passes all 534 tests deterministically).
 - Heavy 1080p filters (`Glow`, `Blur`, `Defocus`, `CornerPin2D`) remain scheduled for Milestone 39's 1080p performance pass.
 
 ## [0.7.5] - 2026-12-04

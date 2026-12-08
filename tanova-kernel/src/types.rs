@@ -562,6 +562,12 @@ impl AnimationCurve {
                     if let Some(s) = key.out_slope {
                         out.push_str(&format!(" s{}", format_curve_scalar(s)));
                     }
+                } else if key.broken
+                    && key.in_slope.is_none()
+                    && let Some(out_slope) = key.out_slope
+                {
+                    // A lone outgoing token keeps the incoming tangent automatic.
+                    out.push_str(&format!(" t{}", format_curve_scalar(out_slope)));
                 } else {
                     let in_s = self.effective_in_slope(i);
                     let out_s = self.effective_out_slope(i);

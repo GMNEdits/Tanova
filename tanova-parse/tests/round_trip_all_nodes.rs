@@ -63,17 +63,17 @@ fn non_default_knob(kind: &str) -> &'static str {
         "Constant" => "color {1 0 0 1}",
         "CheckerBoard2" => "boxsize 32",
         "Grade" => "multiply 0.5",
-        "Colorspace" => r#"in_space "Linear" out_space "sRGB""#,
+        "Colorspace" => r#"out_space "sRGB""#,
         "CubeLUT" => r#"file "/tmp/lut.cube""#,
-        "ColorCorrect" => "r 0.5",
-        "Clamp" => "black 0.1",
-        "Saturation" => "amount 0.5",
-        "Invert" => r#"channels "rgb""#,
-        "Premult" => r#"alpha "rgba.alpha""#,
-        "Unpremult" => r#"alpha "rgba.alpha""#,
-        "Shuffle" => "out \"rgba\"",
+        "ColorCorrect" => "saturation 0.5",
+        "Clamp" => "minimum 0.1",
+        "Saturation" => "saturation 0.5",
+        "Invert" => r#"channels "rgba""#,
+        "Premult" => r#"alpha "depth.Z""#,
+        "Unpremult" => r#"alpha "depth.Z""#,
+        "Shuffle" => r#"red "blue""#,
         "Transform" => "translate {10 5}",
-        "Reformat" => r#"resize "width""#,
+        "Reformat" => r#"resize "fit""#,
         "Crop" => "reformat true",
         "Blur" => "size 8",
         "Merge2" => "mix 0.75",
@@ -86,7 +86,7 @@ fn non_default_knob(kind: &str) -> &'static str {
         "BackdropNode" => r#"label "group""#,
         "Mirror" => "flip true",
         "Ramp" => r#"ramp_type "radial""#,
-        "Roto" => r#"output "rgba""#,
+        "Roto" => "feather 4",
         "CornerPin2D" => "invert true",
         "Defocus" => "defocus 8",
         "Glow" => "tolerance 0.25",
@@ -149,52 +149,51 @@ fn all_32_context_menu_kinds_parse_with_non_default_knobs() {
     let mut dag = Dag::new();
     let parsed = load_nk_into_dag(&script, &mut dag).expect("all 32 kinds must load");
 
-    // Every kind appears exactly once.
-    let mut seen: Vec<&str> = Vec::new();
-    for node in &parsed.nodes {
-        if seen.iter().any(|s| **s == node.class) {
-            panic!("duplicate kind {kind:?}", kind = node.class);
-        }
-        seen.push(node.class.as_str());
-    }
-    assert_eq!(seen.len(), ALL_KINDS.len(), "all 32 kinds must be present");
-
-    // Every node carries its non-default knob.
-    for kind in ALL_KINDS.iter() {
-        let knob = non_default_knob(kind);
-        if knob.is_empty() {
-            continue;
-        }
-        let (knob_name, _) = knob.split_once(char::is_whitespace).unwrap_or((knob, ""));
-        let knob_name = knob_name.trim();
-        let name = format!("{kind}1");
-        let node = parsed
-            .nodes
-            .iter()
-            .find(|n| n.name.as_deref() == Some(name.as_str()))
-            .expect("{kind} node should exist");
-        assert!(
-            node.knobs.contains_key(knob_name),
-            "{kind} missing non-default knob {knob_name}"
-        );
-    }
-
-    // Graph round-trips through export/re-import without losing nodes.
     let exported = dag.export_to_tcl();
-    for kind in ALL_KINDS {
-        assert!(
-            exported.contains(kind),
-            "exported script must contain {kind}"
-        );
-    }
-
     let mut round = Dag::new();
     let reparsed = load_nk_into_dag(&exported, &mut round).expect("export must reparse");
-    assert_eq!(
-        reparsed.nodes.len(),
-        ALL_KINDS.len(),
-        "all nodes survive round-trip"
-    );
+    assert_eq!(parsed.nodes.len(), ALL_KINDS.len());
+    assert_eq!(reparsed.nodes.len(), ALL_KINDS.len());
+
+    for kind in ALL_KINDS {
+        let name = format!("{kind}1");
+        let before = parsed.names[&name];
+        let after = reparsed.names[&name];
+        let original = dag.node(before).expect("original node");
+        let restored = round.node(after).expect("restored node");
+        assert_eq!(original.kind, *kind);
+        assert_eq!(restored.kind, *kind);
+        let knob = non_default_knob(kind);
+        if let Some((key, _)) = knob.split_once(char::is_whitespace) {
+            let descriptor = tanova_kernel::find_cartridge(kind).expect("registered node");
+            let defaults = (descriptor.default_knobs)();
+            let default = defaults
+                .get(key)
+                .expect("fixture uses a real cartridge knob");
+            let value = original.knobs.get(key).expect("fixture knob");
+            assert_ne!(value, default, "{kind}.{key} must differ from its default");
+            assert_eq!(restored.knobs.get(key), Some(value), "{kind}.{key}");
+        }
+        let original_edges: Vec<_> = dag.edges().filter(|edge| edge.to_node == before).collect();
+        let restored_edges: Vec<_> = round.edges().filter(|edge| edge.to_node == after).collect();
+        assert_eq!(
+            restored_edges.len(),
+            original_edges.len(),
+            "{kind} input count"
+        );
+        for edge in original_edges {
+            assert_eq!(edge.from_node, parsed.names["Constant1"]);
+            assert!(
+                restored_edges.iter().any(|candidate| {
+                    candidate.from_node == reparsed.names["Constant1"]
+                        && candidate.from_port == edge.from_port
+                        && candidate.to_port == edge.to_port
+                }),
+                "{kind} input {:?}",
+                edge.to_port
+            );
+        }
+    }
 }
 
 #[test]
@@ -286,6 +285,20 @@ set N5 [stack 0]
     let reparsed = load_nk_into_dag(&exported, &mut round).expect("export must reparse");
     let round_viewer = reparsed.names["Viewer1"];
     assert_eq!(reparsed.viewer_target, Some(round_viewer));
+    for (source, destination) in [
+        ("Constant1", "Dot1"),
+        ("Dot1", "Grade1"),
+        ("Grade1", "Viewer1"),
+    ] {
+        let edge = round
+            .edges()
+            .find(|edge| {
+                edge.to_node == reparsed.names[destination]
+                    && edge.to_port == tanova_kernel::PortId(0)
+            })
+            .expect("round-tripped input");
+        assert_eq!(edge.from_node, reparsed.names[source]);
+    }
     let round_backdrop = reparsed.names["Backdrop1"];
     let round_bd = round.node(round_backdrop).expect("round-tripped backdrop");
     assert!(round_bd.disabled, "disabled state survives round-trip");
@@ -313,7 +326,7 @@ set N1 [stack 0]
 Grade {
  inputs 1
  name Grade1
- multiply {curve x1 0 s0 x10 1 t0}
+ multiply {curve x1 0 s2 t-1 x10 1 t0}
 }
 push $N1
 set N2 [stack 0]
@@ -397,9 +410,10 @@ set N2 [stack 0]
         .get("color")
         .expect("color curves survive round-trip");
     assert_eq!(round_color.len(), 4, "four channels survive round-trip");
-    for (i, curve) in round_color.iter().enumerate() {
-        assert_eq!(curve.len(), 2, "channel {i} keeps two keys");
-    }
+    assert_eq!(
+        round_color, color_curves,
+        "channel curves round-trip exactly"
+    );
     let round_evaluated = round
         .node(round_constant.id)
         .expect("round-tripped constant in dag")
@@ -419,6 +433,8 @@ set N2 [stack 0]
         .curves
         .get("multiply")
         .expect("multiply curve survives round-trip");
-    assert_eq!(round_multiply.len(), 1);
-    assert_eq!(round_multiply[0].len(), 2, "two keys survive round-trip");
+    assert_eq!(
+        round_multiply, multiply_curves,
+        "keys, slopes and break flags round-trip exactly"
+    );
 }

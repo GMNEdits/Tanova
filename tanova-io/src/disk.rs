@@ -302,6 +302,7 @@ mod tests {
         let (kernel_tx, _kernel_rx) = unbounded();
         let cache = DiskCache::new(kernel_tx);
 
+        let governor = MemoryGovernor::new(8 * 1024 * 1024);
         let path = std::env::temp_dir().join(format!(
             "tanova-corrupt-{}-{}.exr",
             std::process::id(),
@@ -310,9 +311,15 @@ mod tests {
         std::fs::write(&path, b"definitely not an OpenEXR file").expect("write corrupt EXR");
         let path = path.to_string_lossy().into_owned();
 
-        assert!(cache.get_or_load(path.clone(), None).is_none());
+        assert!(
+            cache
+                .get_or_load(path.clone(), Some(governor.clone()))
+                .is_none()
+        );
         assert!(wait_until(|| cache.is_failed(&path)));
         assert!(matches!(cache.status(&path), CacheStatus::Failed));
+
+        assert_eq!(governor.allocated_bytes(), 0);
 
         // The worker survives a corrupt file and can still load a valid one.
         let good = std::env::temp_dir().join(format!(
