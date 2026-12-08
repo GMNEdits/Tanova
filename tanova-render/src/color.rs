@@ -618,10 +618,15 @@ fn transform_raster(
         return Ok(input.clone());
     }
 
-    let mut output = input.clone();
-    output
-        .channels
-        .retain(|channel, _| !is_rgba_channel(channel));
+    // Build the output frame without cloning RGBA planes only to drop them
+    // again. Non-RGBA AOVs still pass through by `Arc` clone, so untouched
+    // channels stay shared and zero-copy.
+    let mut output = Raster2D::new(input.format.clone(), input.bbox, input.edge_mode);
+    for (channel, plane) in &input.channels {
+        if !is_rgba_channel(channel) {
+            output.insert_channel(channel.clone(), plane.clone());
+        }
+    }
 
     let mut red = ChannelPlane::new();
     let mut green = ChannelPlane::new();
