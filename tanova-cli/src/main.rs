@@ -523,6 +523,51 @@ fn bench_op_with_clip(
 
 type BenchRow = (&'static str, (u64, usize));
 
+/// Measured `v0.7.5` (`b32b206`) full-resolution audit baseline in milliseconds.
+const BASELINE_V075_FULL: &[(&str, f64)] = &[
+    ("CheckerBoard2", 24.91),
+    ("Display RGBA8 (1920x1080)", 37.85),
+    ("Grade", 42.08),
+    ("Blur (size=12)", 366.26),
+    ("Defocus (8.0)", 216.98),
+    ("CornerPin2D", 177.33),
+    ("Glow (size=12)", 818.36),
+    ("Roto (feather=8)", 22.39),
+    ("ChromaKey (dilate=-1, softness=2)", 22.74),
+    ("Defocus 256 (4.0)", 16.07),
+    ("Defocus 256 Viewer clip", 12.73),
+];
+
+/// Measured `v0.7.5` (`b32b206`) 1:2 proxy audit baseline in milliseconds.
+const BASELINE_V075_PROXY: &[(&str, f64)] = &[
+    ("Grade", 9.27),
+    ("Blur (size=12)", 83.76),
+    ("Defocus (8.0)", 33.87),
+    ("CornerPin2D", 62.93),
+    ("Glow (size=12)", 197.45),
+    ("Roto (feather=8)", 5.33),
+    ("ChromaKey (dilate=-1, softness=2)", 10.28),
+];
+
+/// Looks up a `v0.7.5` baseline row by its stable label.
+fn baseline_ms(table: &[(&str, f64)], name: &str) -> Option<f64> {
+    table
+        .iter()
+        .find(|(label, _)| *label == name)
+        .map(|(_, ms)| *ms)
+}
+
+/// Formats the signed percentage change against a baseline.
+///
+/// Speedups come out negative (current `ms` is lower), regressions positive.
+/// An absent or unusable baseline renders as a dash.
+fn format_delta(base_ms: f64, ms: f64) -> String {
+    if !base_ms.is_finite() || base_ms <= 0.0 || !ms.is_finite() {
+        return "-".to_string();
+    }
+    format!("{:+.1}%", ((ms - base_ms) / base_ms) * 100.0)
+}
+
 fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 7], CliError> {
     let grade = bench_op("Grade", 1920, 1080, scale, |dag, op| {
         dag.set_knob(op, "multiply", KnobValue::Color([1.2; 4]))
@@ -604,6 +649,94 @@ fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 7], CliError> {
         ("Roto (feather=8)", roto),
         ("ChromaKey (dilate=-1, softness=2)", chroma_key),
     ])
+}
+
+/// Builds `CheckerBoard2 -> B` plus `CheckerBoard2 -> Grade -> A` and wires the
+/// pair into `Merge2 -> Viewer`. Returns `(checker, grade, viewer)` so callers
+/// can warm both upstream branches before timing the merge pull.
+fn build_merge_graph(
+    dag: &mut Dag,
+    width: u32,
+    height: u32,
+) -> Result<(NodeId, NodeId, NodeId), CliError> {
+    let checker = NodeId(1);
+    let grade = NodeId(2);
+    let merge = NodeId(3);
+    let viewer = NodeId(4);
+
+    dag.insert_node(
+        DagNode::new(checker, "CheckerBoard2").with_implementation((find_cartridge(
+            "CheckerBoard2",
+        )
+        .ok_or("CheckerBoard2 cartridge not registered")?
+        .factory)()),
+    )?;
+    dag.set_knob(checker, "format_width", KnobValue::Int(width as i64))?;
+    dag.set_knob(checker, "format_height", KnobValue::Int(height as i64))?;
+    dag.set_knob(checker, "boxsize", KnobValue::Int(64))?;
+
+    dag.insert_node(
+        DagNode::new(grade, "Grade").with_implementation((find_cartridge("Grade")
+            .ok_or("Grade cartridge not registered")?
+            .factory)()),
+    )?;
+    dag.set_knob(grade, "gain", KnobValue::Color([1.2, 0.9, 0.8, 1.0]))?;
+
+    dag.insert_node(
+        DagNode::new(merge, "Merge2").with_implementation((find_cartridge("Merge2")
+            .ok_or("Merge2 cartridge not registered")?
+            .factory)()),
+    )?;
+    dag.set_knob(merge, "operation", KnobValue::Text("over".into()))?;
+    dag.set_knob(merge, "mix", KnobValue::Float(0.75))?;
+
+    dag.insert_node(
+        DagNode::new(viewer, "Viewer").with_implementation((find_cartridge("Viewer")
+            .ok_or("Viewer cartridge not registered")?
+            .factory)()),
+    )?;
+
+    dag.connect_edge(Edge::new(checker, PortId(0), merge, PortId(0)))?;
+    dag.connect_edge(Edge::new(checker, PortId(0), grade, PortId(0)))?;
+    dag.connect_edge(Edge::new(grade, PortId(0), merge, PortId(1)))?;
+    dag.connect_edge(Edge::new(merge, PortId(0), viewer, PortId(0)))?;
+
+    Ok((checker, grade, viewer))
+}
+
+/// Times `Merge2 (over, mix=0.75)` on a 1920x1080 two-branch graph so the row
+/// measures the merge itself rather than the checker or grade warm-up.
+fn bench_merge_hd(scale: f32) -> Result<BenchRow, CliError> {
+    let mut dag = Dag::new();
+    let mut ctx = EvalContext::new();
+    ctx.insert(ProxyScale(scale));
+    let governor = MemoryGovernor::new(2 * 1024 * 1024 * 1024);
+    let epoch = RenderEpoch::new();
+
+    let (checker, grade, viewer) = build_merge_graph(&mut dag, 1920, 1080)?;
+
+    // Warm both upstream branches before the timer starts.
+    let _ = dag.evaluate_pull(checker, &ctx, &governor, &epoch, epoch.current())?;
+    let _ = dag.evaluate_pull(grade, &ctx, &governor, &epoch, epoch.current())?;
+
+    let start = Instant::now();
+    let packet = dag.evaluate_pull(viewer, &ctx, &governor, &epoch, epoch.current())?;
+    let elapsed_us = start.elapsed().as_micros() as u64;
+    let raster = packet
+        .get::<Raster2D>()
+        .ok_or("Merge2 benchmark produced no raster")?;
+    let expected = (
+        ProxyScale::scale_dim(1920, scale),
+        ProxyScale::scale_dim(1080, scale),
+    );
+    if (raster.format.width, raster.format.height) != expected {
+        return Err(format!(
+            "Merge2: expected benchmark output {expected:?}, got {}x{}",
+            raster.format.width, raster.format.height
+        )
+        .into());
+    }
+    Ok(("Merge2 (over)", (elapsed_us, governor.allocated_bytes())))
 }
 
 /// Measures the keyer on a warm, scene-linear plate with a one-pixel
@@ -694,13 +827,17 @@ fn run_bench_1080p() -> Result<(), CliError> {
     println!();
 
     println!("1920x1080 @ 1:1");
-    println!("{:<24} {:>8} {:>10}", "OP", "ms", "held MiB");
+    println!(
+        "{:<24} {:>8} {:>9} {:>8} {:>10}",
+        "OP", "ms", "v0.7.5", "delta %", "held MiB"
+    );
     for row in bench_checker_source(1920, 1080)? {
-        print_bench_row(row)?;
+        print_bench_row(row, BASELINE_V075_FULL)?;
     }
     for row in bench_hd_ops(1.0)? {
-        print_bench_row(row)?;
+        print_bench_row(row, BASELINE_V075_FULL)?;
     }
+    print_bench_row(bench_merge_hd(1.0)?, BASELINE_V075_FULL)?;
 
     for (label, clip) in [
         ("Defocus 256 (4.0)", false),
@@ -711,22 +848,35 @@ fn run_bench_1080p() -> Result<(), CliError> {
             dag.set_knob(op, "aspect", KnobValue::Float(1.0))?;
             dag.set_knob(op, "mix", KnobValue::Float(1.0))
         })?;
-        print_bench_row((label, measurement))?;
+        print_bench_row((label, measurement), BASELINE_V075_FULL)?;
     }
 
     println!("\n1920x1080 @ 1:2 Proxy (960x540)");
-    println!("{:<24} {:>8} {:>10}", "OP", "ms", "held MiB");
+    println!(
+        "{:<24} {:>8} {:>9} {:>8} {:>10}",
+        "OP", "ms", "v0.7.5", "delta %", "held MiB"
+    );
     for row in bench_hd_ops(0.5)? {
-        print_bench_row(row)?;
+        print_bench_row(row, BASELINE_V075_PROXY)?;
     }
+    print_bench_row(bench_merge_hd(0.5)?, BASELINE_V075_PROXY)?;
     println!("\nbench-1080p: all ops within 2.0 GiB governor cap - OK");
     Ok(())
 }
 
-fn print_bench_row((name, (us, bytes)): BenchRow) -> Result<(), CliError> {
+fn print_bench_row(row: BenchRow, baseline: &[(&str, f64)]) -> Result<(), CliError> {
+    let (name, (us, bytes)) = row;
     let ms = us as f64 / 1000.0;
     let mib = bytes as f64 / (1024.0 * 1024.0);
-    println!("{name:<24} {ms:8.2} {mib:10.2}");
+    match baseline_ms(baseline, name) {
+        Some(base_ms) => {
+            let delta = format_delta(base_ms, ms);
+            println!("{name:<24} {ms:8.2} {base_ms:9.2} {delta:>8} {mib:10.2}");
+        }
+        None => {
+            println!("{name:<24} {ms:8.2} {:>9} {:>8} {mib:10.2}", "-", "-");
+        }
+    }
     if mib > 2048.0 {
         return Err("bench-1080p: an op exceeded the 2.0 GiB governor cap".into());
     }
@@ -842,6 +992,79 @@ mod tests {
             for (name, value) in &values {
                 assert_eq!(node.knobs.get(name), Some(value), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn bench_baseline_lookup_and_delta_formatting() {
+        assert_eq!(baseline_ms(BASELINE_V075_FULL, "Grade"), Some(42.08));
+        assert_eq!(
+            baseline_ms(BASELINE_V075_PROXY, "Blur (size=12)"),
+            Some(83.76)
+        );
+        assert_eq!(baseline_ms(BASELINE_V075_FULL, "Merge2 (over)"), None);
+
+        // A faster run reports a negative delta with an explicit sign.
+        assert_eq!(format_delta(40.0, 10.0), "-75.0%");
+        // A slower run reports a positive delta.
+        assert_eq!(format_delta(10.0, 12.0), "+20.0%");
+        // Equal timings are neutral.
+        assert_eq!(format_delta(10.0, 10.0), "+0.0%");
+        // Missing or unusable baselines collapse to a dash.
+        assert_eq!(format_delta(0.0, 12.0), "-");
+        assert_eq!(format_delta(f64::NAN, 12.0), "-");
+
+        let header = format!(
+            "{:<24} {:>8} {:>9} {:>8} {:>10}",
+            "OP", "ms", "v0.7.5", "delta %", "held MiB"
+        );
+        assert!(header.is_ascii(), "bench header must stay pure ASCII");
+        assert!(header.len() <= 80, "bench header must fit 80 columns");
+        let delta = format_delta(42.08, 10.0);
+        assert!(delta.is_ascii() && delta.starts_with('-'));
+        assert!(delta.len() <= 8, "delta column must stay narrow");
+    }
+
+    #[test]
+    fn merge_bench_graph_evaluates_cleanly_at_small_resolution() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        let governor = MemoryGovernor::new(512 * 1024 * 1024);
+        let epoch = RenderEpoch::new();
+        let ctx = EvalContext::new();
+        let (checker, grade, viewer) = build_merge_graph(&mut dag, 256, 256).expect("merge graph");
+
+        let _ = dag
+            .evaluate_pull(checker, &ctx, &governor, &epoch, epoch.current())
+            .expect("warm checker");
+        let _ = dag
+            .evaluate_pull(grade, &ctx, &governor, &epoch, epoch.current())
+            .expect("warm grade");
+        let packet = dag
+            .evaluate_pull(viewer, &ctx, &governor, &epoch, epoch.current())
+            .expect("merge pull");
+        let raster = packet.get::<Raster2D>().expect("merge raster");
+        assert_eq!((raster.format.width, raster.format.height), (256, 256));
+
+        // Interior and edge pixels stay finite with in-range alpha.
+        for (x, y) in [
+            (0, 0),
+            (127, 127),
+            (128, 128),
+            (255, 127),
+            (127, 255),
+            (255, 255),
+        ] {
+            let pixel = raster.sample_rgba(x, y);
+            assert!(
+                pixel.iter().all(|value| value.is_finite()),
+                "non-finite at ({x}, {y}): {pixel:?}"
+            );
+            assert!(
+                (0.0..=1.0).contains(&pixel[3]),
+                "alpha out of range at ({x}, {y}): {}",
+                pixel[3]
+            );
         }
     }
 }
