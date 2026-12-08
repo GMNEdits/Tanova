@@ -630,6 +630,7 @@ fn bench_hd_ops(scale: f32) -> Result<[BenchRow; 7], CliError> {
         ];
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe { frame: 1.0, points }],

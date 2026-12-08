@@ -11,10 +11,11 @@ use egui::{
 };
 use tanova_kernel::{KnobValue, NodeId, UndoableCommand};
 use tanova_render::{
-    BBox, Mat3x3, Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, flatten_roto_shape,
+    BBox, Mat3x3, Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, RotoShapeOp,
+    flatten_roto_shape,
 };
 
-use crate::canvas::{CanvasNode, GraphMirror};
+use crate::canvas::{CanvasNode, GraphMirror, consume_exact_key};
 use crate::properties::{effective_knob_value, set_curve_values};
 
 /// Shared overlay wireframe / bounding-box blue.
@@ -205,6 +206,8 @@ pub struct OverlayState {
     pub roto_selected_point: Option<usize>,
     /// The node id the roto drag state belongs to (reset when selection changes).
     pub roto_node_id: Option<NodeId>,
+    pub active_shape_index: usize,
+    start_roto_data: Option<String>,
     pub roto_drag_target: Option<RotoDragTarget>,
     /// In-flight roto drag value (logical pixels) for the dragged target.
     pub roto_drag_value: Option<[f32; 2]>,
@@ -287,8 +290,26 @@ impl OverlayState {
 
     /// Drops only the roto interaction drag.
     pub fn reset_roto(&mut self) {
-        self.roto_selected_point = None;
+        self.active_shape_index = 0;
+        self.clear_roto_gesture();
         self.roto_node_id = None;
+    }
+
+    pub fn sync_roto_node(&mut self, node: Option<NodeId>) {
+        if self.roto_node_id != node {
+            self.reset_roto();
+            self.roto_node_id = node;
+        }
+    }
+
+    pub fn select_roto_shape(&mut self, index: usize) {
+        self.clear_roto_gesture();
+        self.active_shape_index = index;
+    }
+
+    fn clear_roto_gesture(&mut self) {
+        self.roto_selected_point = None;
+        self.start_roto_data = None;
         self.roto_drag_target = None;
         self.roto_drag_value = None;
         self.roto_drag_origin = None;
@@ -330,9 +351,7 @@ impl OverlayState {
             }
             "Roto" => {
                 // Reset roto drag state if the selected node changed.
-                if self.roto_node_id.is_some_and(|id| id != node.id) {
-                    self.reset_roto();
-                }
+                self.sync_roto_node(Some(node.id));
                 self.reset_jack();
                 self.reset_corner();
                 self.reset_ramp();
@@ -836,24 +855,52 @@ impl OverlayState {
             KnobValue::Text(text) => RotoDocument::decode(text),
             _ => RotoDocument::default(),
         };
-        let shape = doc.shapes.first().cloned().unwrap_or_default();
-        let points = shape.evaluate_at(viewport.current_frame);
-        let closed = shape.closed;
-
+        self.roto_node_id = Some(node_id);
+        let clamped = self
+            .active_shape_index
+            .min(doc.shapes.len().saturating_sub(1));
+        if clamped != self.active_shape_index {
+            self.select_roto_shape(clamped);
+        }
         let mut out = OverlayResponse::default();
-
-        // ---- Pointer input ----
         let pointer_pressed = ui.input(|input| input.pointer.primary_pressed());
         let pointer_down = ui.input(|input| input.pointer.primary_down());
         let hover_pos = ui.input(|input| input.pointer.hover_pos());
         let pointer_over_viewport = hover_pos.is_some_and(|p| response.rect.contains(p));
-
-        // Guard stale drag state: if the selected point index is no longer valid
-        // for the current shape, drop the drag.
-        if let Some(idx) = self.roto_selected_point {
-            if idx >= points.len() {
-                self.reset_roto();
+        if pointer_pressed
+            && let Some(press) = ui.input(|input| input.pointer.press_origin()).or(hover_pos)
+            && response.rect.contains(press)
+        {
+            let mut nearest = None;
+            for (index, shape) in doc.shapes.iter().enumerate() {
+                for point in shape.evaluate_at(viewport.current_frame) {
+                    let distance = press.distance(viewport.image_to_screen(point.x, point.y));
+                    if distance <= ROTO_VERTEX_HIT_RADIUS
+                        && nearest.is_none_or(|(best, _)| distance < best)
+                    {
+                        nearest = Some((distance, index));
+                    }
+                }
             }
+            if let Some((_, index)) = nearest
+                && index != self.active_shape_index
+            {
+                self.select_roto_shape(index);
+            }
+        }
+
+        let shape = doc
+            .shapes
+            .get(self.active_shape_index)
+            .cloned()
+            .unwrap_or_default();
+        let points = shape.evaluate_at(viewport.current_frame);
+        let closed = shape.closed;
+        if self
+            .roto_selected_point
+            .is_some_and(|idx| idx >= points.len())
+        {
+            self.clear_roto_gesture();
         }
 
         roto_handle_pointer(
@@ -873,6 +920,13 @@ impl OverlayState {
             pointer_over_viewport,
             &mut out,
         );
+
+        if pointer_pressed && self.roto_drag_target.is_some() {
+            self.start_roto_data = match &roto_data {
+                KnobValue::Text(text) => Some(text.clone()),
+                _ => Some(String::new()),
+            };
+        }
 
         // ---- Active drag (only during primary_down && !primary_pressed && drag.is_some()) ----
         if pointer_down && !pointer_pressed {
@@ -898,13 +952,33 @@ impl OverlayState {
             &mut out,
         );
 
-        // ---- Paint ----
-        let points = doc
-            .shapes
-            .first()
+        for (index, shape) in doc.shapes.iter().enumerate() {
+            if index == self.active_shape_index {
+                continue;
+            }
+            let points = shape.evaluate_at(viewport.current_frame);
+            let color = match shape.op {
+                RotoShapeOp::Add => Color32::from_rgb(73, 141, 153),
+                RotoShapeOp::Subtract => Color32::from_rgb(190, 121, 97),
+            };
+            for [a, b] in flatten_roto_shape(&points, shape.closed) {
+                painter.line_segment(
+                    [
+                        viewport.image_to_screen(a[0], a[1]),
+                        viewport.image_to_screen(b[0], b[1]),
+                    ],
+                    Stroke::new(1.0, color),
+                );
+            }
+            for point in points {
+                painter.circle_filled(viewport.image_to_screen(point.x, point.y), 2.0, color);
+            }
+        }
+        let shape = doc.shapes.get(self.active_shape_index);
+        let points = shape
             .map(|s| s.evaluate_at(viewport.current_frame))
             .unwrap_or_default();
-        let closed = doc.shapes.first().map(|s| s.closed).unwrap_or(false);
+        let closed = shape.is_some_and(|s| s.closed);
         let ctrl_held = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
         roto_paint(
             self, painter, &viewport, &points, closed, hover_pos, response, ctrl_held,
@@ -1093,6 +1167,7 @@ fn roto_handle_pointer(
     if !pointer_down {
         state.roto_drag_target = None;
         state.roto_drag_origin = None;
+        state.start_roto_data = None;
         return;
     }
 
@@ -1117,7 +1192,7 @@ fn roto_handle_pointer(
     ) {
         RotoHit::CloseStart => {
             let mut new_doc = doc.clone();
-            if let Some(s) = new_doc.shapes.first_mut() {
+            if let Some(s) = new_doc.shapes.get_mut(state.active_shape_index) {
                 s.closed = true;
             }
             state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
@@ -1222,60 +1297,10 @@ fn roto_handle_pointer(
                 new_points[p1_new_idx].in_dx = c.0 - new_points[p1_new_idx].x;
                 new_points[p1_new_idx].in_dy = c.1 - new_points[p1_new_idx].y;
             }
-            if doc.shapes.len() > 1 {
-                let all_same_len = doc.shapes.iter().all(|s| {
-                    s.keyframes
-                        .first()
-                        .map(|kf| kf.points.len() == points.len())
-                        .unwrap_or(false)
-                });
-                if all_same_len {
-                    for s in doc.shapes.iter_mut().skip(1) {
-                        let mut kf_points = s.keyframes[0].points.clone();
-                        let kp0 = kf_points[seg];
-                        let kp1_old_idx = (seg + 1) % kf_points.len();
-                        let kp1 = kf_points[kp1_old_idx];
-                        let kc0 = (kp0.x + kp0.out_dx, kp0.y + kp0.out_dy);
-                        let kc1 = (kp1.x + kp1.in_dx, kp1.y + kp1.in_dy);
-                        let ka = ((kp0.x + (kc0.0 - kp0.x) * t), (kp0.y + (kc0.1 - kp0.y) * t));
-                        let kb = ((kc0.0 + (kc1.0 - kc0.0) * t), (kc0.1 + (kc1.1 - kc0.1) * t));
-                        let kc = (
-                            (kc1.0 + ((kp1.x + kp1.in_dx) - kc1.0) * t),
-                            (kc1.1 + ((kp1.y + kp1.in_dy) - kc1.1) * t),
-                        );
-                        let kd = ((ka.0 + (kb.0 - ka.0) * t), (ka.1 + (kb.1 - ka.1) * t));
-                        let ke = ((kb.0 + (kc.0 - kb.0) * t), (kb.1 + (kc.1 - kb.1) * t));
-                        let km = ((kd.0 + (ke.0 - kd.0) * t), (kd.1 + (ke.1 - kd.1) * t));
-
-                        // kp0.out -> ka (first-level control point of first sub-curve)
-                        kf_points[seg].out_dx = ka.0 - kp0.x;
-                        kf_points[seg].out_dy = ka.1 - kp0.y;
-
-                        // Insert new point M
-                        kf_points.insert(
-                            insert_idx,
-                            RotoPoint {
-                                x: km.0,
-                                y: km.1,
-                                in_dx: kd.0 - km.0,
-                                in_dy: kd.1 - km.1,
-                                out_dx: ke.0 - km.0,
-                                out_dy: ke.1 - km.1,
-                            },
-                        );
-
-                        // kp1.in -> kc (first-level control point of second sub-curve).
-                        let new_kf_len = kf_points.len();
-                        let kp1_new_idx = (seg + 2) % new_kf_len;
-                        kf_points[kp1_new_idx].in_dx = kc.0 - kf_points[kp1_new_idx].x;
-                        kf_points[kp1_new_idx].in_dy = kc.1 - kf_points[kp1_new_idx].y;
-
-                        s.keyframes[0].points = kf_points;
-                    }
-                }
-            }
             let mut new_doc = doc.clone();
-            new_doc.shapes[0].keyframes[0].points = new_points;
+            if let Some(shape) = new_doc.shapes.get_mut(state.active_shape_index) {
+                shape.edit_points(viewport.current_frame, new_points);
+            }
             state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
             state.roto_node_id = Some(node_id);
             state.roto_selected_point = Some(seg + 1);
@@ -1294,6 +1319,7 @@ fn roto_handle_pointer(
                 let mut new_doc = doc.clone();
                 if new_doc.shapes.is_empty() {
                     new_doc.shapes.push(RotoShape {
+                        op: Default::default(),
                         closed: false,
                         animated: false,
                         keyframes: vec![RotoKeyframe {
@@ -1302,7 +1328,7 @@ fn roto_handle_pointer(
                         }],
                     });
                 }
-                if let Some(s) = new_doc.shapes.first_mut() {
+                if let Some(s) = new_doc.shapes.get_mut(state.active_shape_index) {
                     let idx = s.evaluate_at(viewport.current_frame).len();
                     s.edit_points(viewport.current_frame, {
                         let mut pts = s.evaluate_at(viewport.current_frame);
@@ -1366,6 +1392,7 @@ fn roto_handle_drag(
     let mut new_doc = doc.clone();
     if new_doc.shapes.is_empty() {
         new_doc.shapes.push(RotoShape {
+            op: Default::default(),
             closed: false,
             animated: false,
             keyframes: vec![RotoKeyframe {
@@ -1374,7 +1401,7 @@ fn roto_handle_drag(
             }],
         });
     }
-    if let Some(s) = new_doc.shapes.first_mut() {
+    if let Some(s) = new_doc.shapes.get_mut(state.active_shape_index) {
         let mut pts = shape.evaluate_at(viewport.current_frame);
         let idx = state.roto_selected_point.unwrap_or(0);
         if idx < pts.len() {
@@ -1465,7 +1492,12 @@ fn roto_handle_drag(
                 _ => String::new(),
             };
             if new_encoded != current_text {
-                state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+                let previous = state
+                    .start_roto_data
+                    .clone()
+                    .map(KnobValue::Text)
+                    .unwrap_or_else(|| roto_data.clone());
+                state.emit_roto_doc(node_id, previous, &new_doc, out);
                 state.roto_selected_point = Some(idx);
                 ui.ctx().request_repaint();
             }
@@ -1492,90 +1524,83 @@ fn roto_handle_keyboard(
     if ui.ctx().egui_wants_keyboard_input() {
         return;
     }
-    let mods = ui.input(|input| input.modifiers);
-    let is_shift = mods.shift && !mods.ctrl && !mods.command && !mods.alt;
-    let is_plain = !mods.shift && !mods.ctrl && !mods.command && !mods.alt;
+    let pressed = |modifiers, key| ui.input_mut(|input| consume_exact_key(input, modifiers, key));
 
-    if let Some(idx) = state.roto_selected_point {
-        if idx < points.len() {
-            if ui.input(|input| input.key_pressed(egui::Key::Z)) && is_shift {
-                let mut new_doc = doc.clone();
-                if let Some(s) = new_doc.shapes.first_mut() {
-                    let mut pts = s.evaluate_at(viewport.current_frame);
-                    pts[idx].in_dx = 0.0;
-                    pts[idx].in_dy = 0.0;
-                    pts[idx].out_dx = 0.0;
-                    pts[idx].out_dy = 0.0;
+    if let Some(idx) = state.roto_selected_point
+        && idx < points.len()
+    {
+        if pressed(Modifiers::SHIFT, Key::Z) {
+            let mut new_doc = doc.clone();
+            if let Some(s) = new_doc.shapes.get_mut(state.active_shape_index) {
+                let mut pts = s.evaluate_at(viewport.current_frame);
+                pts[idx].in_dx = 0.0;
+                pts[idx].in_dy = 0.0;
+                pts[idx].out_dx = 0.0;
+                pts[idx].out_dy = 0.0;
+                s.edit_points(viewport.current_frame, pts);
+                state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+            }
+        } else if points.len() >= 3 && pressed(Modifiers::NONE, Key::Z) {
+            let mut new_doc = doc.clone();
+            if let Some(s) = new_doc.shapes.get_mut(state.active_shape_index) {
+                let mut pts = s.evaluate_at(viewport.current_frame);
+                let p = pts[idx];
+                // Cyclic prev/next for closed shapes, clamped for open.
+                let prev = if idx == 0 && closed {
+                    pts[pts.len() - 1]
+                } else if idx > 0 {
+                    pts[idx - 1]
+                } else {
+                    pts[0]
+                };
+                let next = if idx == pts.len() - 1 && closed {
+                    pts[0]
+                } else if idx < pts.len() - 1 {
+                    pts[idx + 1]
+                } else {
+                    pts[pts.len() - 1]
+                };
+                // Catmull-Rom / Nuke smooth: tangents along neighbor chord,
+                // length proportional to distance to each neighbor.
+                let dx = next.x - prev.x;
+                let dy = next.y - prev.y;
+                let dir_len = dx.hypot(dy);
+                if dir_len > 1e-4 {
+                    let ux = dx / dir_len;
+                    let uy = dy / dir_len;
+                    let dist_prev = (p.x - prev.x).hypot(p.y - prev.y);
+                    let dist_next = (next.x - p.x).hypot(next.y - p.y);
+                    let in_len = (dist_prev * 0.28).clamp(6.0, 120.0);
+                    let out_len = (dist_next * 0.28).clamp(6.0, 120.0);
+                    // Both handles point along the chord, opposite directions.
+                    pts[idx].in_dx = -ux * in_len;
+                    pts[idx].in_dy = -uy * in_len;
+                    pts[idx].out_dx = ux * out_len;
+                    pts[idx].out_dy = uy * out_len;
                     s.edit_points(viewport.current_frame, pts);
                     state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
                 }
-                ui.ctx()
-                    .input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Z));
-            } else if ui.input(|input| input.key_pressed(egui::Key::Z)) && is_plain {
-                if points.len() >= 3 {
-                    let mut new_doc = doc.clone();
-                    if let Some(s) = new_doc.shapes.first_mut() {
-                        let mut pts = s.evaluate_at(viewport.current_frame);
-                        let p = pts[idx];
-                        // Cyclic prev/next for closed shapes, clamped for open.
-                        let prev = if idx == 0 && closed {
-                            pts[pts.len() - 1]
-                        } else if idx > 0 {
-                            pts[idx - 1]
-                        } else {
-                            pts[0]
-                        };
-                        let next = if idx == pts.len() - 1 && closed {
-                            pts[0]
-                        } else if idx < pts.len() - 1 {
-                            pts[idx + 1]
-                        } else {
-                            pts[pts.len() - 1]
-                        };
-                        // Catmull-Rom / Nuke smooth: tangents along neighbor chord,
-                        // length proportional to distance to each neighbor.
-                        let dx = next.x - prev.x;
-                        let dy = next.y - prev.y;
-                        let dir_len = dx.hypot(dy);
-                        if dir_len > 1e-4 {
-                            let ux = dx / dir_len;
-                            let uy = dy / dir_len;
-                            let dist_prev = (p.x - prev.x).hypot(p.y - prev.y);
-                            let dist_next = (next.x - p.x).hypot(next.y - p.y);
-                            let in_len = (dist_prev * 0.28).clamp(6.0, 120.0);
-                            let out_len = (dist_next * 0.28).clamp(6.0, 120.0);
-                            // Both handles point along the chord, opposite directions.
-                            pts[idx].in_dx = -ux * in_len;
-                            pts[idx].in_dy = -uy * in_len;
-                            pts[idx].out_dx = ux * out_len;
-                            pts[idx].out_dy = uy * out_len;
-                            s.edit_points(viewport.current_frame, pts);
-                            state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
-                        }
-                    }
-                }
-                ui.ctx()
-                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Z));
             }
         }
     }
 
     // Enter closes an open shape with >= 3 points.
-    if ui.input(|input| input.key_pressed(egui::Key::Enter)) && !closed && points.len() >= 3 {
+    if (pointer_over_viewport || state.roto_selected_point.is_some())
+        && !closed
+        && points.len() >= 3
+        && pressed(Modifiers::NONE, Key::Enter)
+    {
         let mut new_doc = doc.clone();
-        if let Some(s) = new_doc.shapes.first_mut() {
+        if let Some(s) = new_doc.shapes.get_mut(state.active_shape_index) {
             s.closed = true;
         }
         state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
         state.roto_selected_point = Some(0);
-        ui.ctx()
-            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }
 
     // Backspace/Delete removes the selected vertex (pointer must be over viewport).
     if pointer_over_viewport
-        && (ui.input(|input| input.key_pressed(egui::Key::Backspace))
-            || ui.input(|input| input.key_pressed(egui::Key::Delete)))
+        && (pressed(Modifiers::NONE, Key::Backspace) | pressed(Modifiers::NONE, Key::Delete))
     {
         let mut delete_idx: Option<usize> = state.roto_selected_point;
         if delete_idx.is_none() && !closed && !points.is_empty() {
@@ -1584,7 +1609,7 @@ fn roto_handle_keyboard(
         if let Some(idx) = delete_idx {
             if idx < points.len() {
                 let mut new_doc = doc.clone();
-                if let Some(s) = new_doc.shapes.first_mut() {
+                if let Some(s) = new_doc.shapes.get_mut(state.active_shape_index) {
                     let mut pts = s.evaluate_at(viewport.current_frame);
                     pts.remove(idx);
                     if !pts.is_empty() {
@@ -1599,15 +1624,15 @@ fn roto_handle_keyboard(
                             Some(idx.saturating_sub(1))
                         };
                     } else {
+                        s.closed = false;
+                        s.animated = false;
+                        s.keyframes.clear();
+                        state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
                         state.roto_selected_point = None;
                     }
                 }
             }
         }
-        ui.ctx()
-            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace));
-        ui.ctx()
-            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
     }
 }
 
@@ -2044,6 +2069,7 @@ mod tests {
     fn roto_viewer_z_smooths_and_shift_z_cusps_selected_vertex() {
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {
@@ -2182,6 +2208,7 @@ mod tests {
     fn roto_ctrl_click_on_closed_edge_inserts_vertex_preserving_curve_and_keyframe_topology() {
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {
@@ -2273,6 +2300,7 @@ mod tests {
     fn roto_z_smooth_generates_two_opposite_visible_handles_on_selected_vertex() {
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {
@@ -2383,6 +2411,7 @@ mod tests {
         // p0.out = (0, -30), p1.in = (0, -30) → curve midpoint at ~(100, 15)
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {
@@ -2470,6 +2499,7 @@ mod tests {
         // out_dx = 40, out_dy = 30, in_dx = -40, in_dy = -30
         let doc_drag = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: false,
                 animated: false,
                 keyframes: vec![RotoKeyframe {
@@ -2524,6 +2554,7 @@ mod tests {
         // dist_next = 160, out_len = 44.8 → out = (31.7, 31.7)
         let doc_smooth = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {

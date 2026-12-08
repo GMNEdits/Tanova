@@ -12,11 +12,11 @@ use tanova_kernel::{
 };
 use tanova_render::{
     Channel, ChannelPlane, Format, Raster2D, RotoDocument, RotoRenderParams, TileBuffer,
-    rasterize_roto_matte,
+    rasterize_roto_matte_motion_blur,
 };
 
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(7);
+    let mut knobs = KnobTable::with_capacity(10);
     knobs.insert("roto_data", KnobValue::Text(String::new()));
     knobs.insert("output", KnobValue::Text("rgba".into()));
     knobs.insert("feather", KnobValue::Float(0.0));
@@ -24,6 +24,9 @@ pub fn default_knobs() -> KnobTable {
     knobs.insert("invert", KnobValue::Bool(false));
     knobs.insert("format_width", KnobValue::Int(1920));
     knobs.insert("format_height", KnobValue::Int(1080));
+    knobs.insert("motion_blur", KnobValue::Bool(false));
+    knobs.insert("shutter", KnobValue::Float(0.5));
+    knobs.insert("shutter_samples", KnobValue::Int(5));
     knobs
 }
 
@@ -53,6 +56,9 @@ impl RotoNode {
 }
 
 struct RotoOp {
+    motion_blur: bool,
+    shutter: f32,
+    shutter_samples: i64,
     roto_data: String,
     output: String,
     feather: f32,
@@ -65,6 +71,9 @@ struct RotoOp {
 impl RotoOp {
     fn from_knobs(knobs: &KnobTable) -> Self {
         Self {
+            motion_blur: bool_knob(knobs, "motion_blur", false),
+            shutter: float_knob(knobs, "shutter", 0.5),
+            shutter_samples: int_knob(knobs, "shutter_samples", 5),
             roto_data: text_knob(knobs, "roto_data", ""),
             output: text_knob(knobs, "output", "rgba"),
             feather: float_knob(knobs, "feather", 0.0),
@@ -111,7 +120,14 @@ impl NodeTrait for RotoNode {
                 opacity: op.opacity,
                 invert: op.invert,
             };
-            let matte_plane = rasterize_roto_matte(&doc, &matte_params, governor)?;
+            let matte_plane = rasterize_roto_matte_motion_blur(
+                &doc,
+                &matte_params,
+                op.motion_blur,
+                op.shutter.clamp(0.0, 2.0),
+                op.shutter_samples.clamp(1, 16) as u32,
+                governor,
+            )?;
 
             let mut output =
                 Raster2D::new(upstream.format.clone(), upstream.bbox, upstream.edge_mode);
@@ -175,7 +191,14 @@ impl NodeTrait for RotoNode {
                 opacity: op.opacity,
                 invert: op.invert,
             };
-            let matte_plane = rasterize_roto_matte(&doc, &matte_params, governor)?;
+            let matte_plane = rasterize_roto_matte_motion_blur(
+                &doc,
+                &matte_params,
+                op.motion_blur,
+                op.shutter.clamp(0.0, 2.0),
+                op.shutter_samples.clamp(1, 16) as u32,
+                governor,
+            )?;
 
             let mut output = Raster2D::new(format, bbox, Default::default());
 
@@ -227,8 +250,18 @@ impl NodeTrait for RotoNode {
 
     fn serialize_to_tcl(&self) -> String {
         let op = RotoOp::from_knobs(&self.knobs);
+        let mut motion = String::new();
+        if op.motion_blur {
+            motion.push_str(" motion_blur true\n");
+        }
+        if op.shutter != 0.5 {
+            motion.push_str(&format!(" shutter {}\n", format_float(op.shutter)));
+        }
+        if op.shutter_samples != 5 {
+            motion.push_str(&format!(" shutter_samples {}\n", op.shutter_samples));
+        }
         format!(
-            "Roto {{\n inputs 0\n roto_data {{{}}}\n output {}\n feather {}\n opacity {}\n invert {}\n format_width {}\n format_height {}\n}}",
+            "Roto {{\n inputs 0\n roto_data {{{}}}\n output {}\n feather {}\n opacity {}\n invert {}\n format_width {}\n format_height {}\n{motion}}}",
             op.roto_data,
             op.output,
             format_float(op.feather),
@@ -243,5 +276,23 @@ impl NodeTrait for RotoNode {
 inventory::submit! {
     NodeCartridgeDescriptor {
         kind: "Roto", default_knobs, factory: || Arc::new(RotoNode::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutter_knobs_serialize_only_authored_non_defaults() {
+        let mut node = RotoNode::new();
+        let default = node.serialize_to_tcl();
+        assert!(!default.contains("shutter"));
+        assert!(!default.contains("motion_blur"));
+        node.knobs.insert("motion_blur", KnobValue::Bool(true));
+        node.knobs.insert("shutter", KnobValue::Float(1.0));
+        node.knobs.insert("shutter_samples", KnobValue::Int(8));
+        let authored = node.serialize_to_tcl();
+        assert!(authored.contains(" motion_blur true\n shutter 1.0\n shutter_samples 8\n"));
     }
 }

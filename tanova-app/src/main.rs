@@ -1018,6 +1018,38 @@ impl TanovaApp {
             return;
         }
 
+        let (play, step) = ctx.input_mut(|input| {
+            if !input.modifiers.is_none() {
+                return (false, 0);
+            }
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Space,
+                        pressed: true,
+                        repeat: true,
+                        ..
+                    }
+                )
+            });
+            let play = input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            let left = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            let right = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+            (play, i32::from(right) - i32::from(left))
+        });
+        if play {
+            self.timeline.playing = !self.timeline.playing;
+        }
+        if step != 0 {
+            self.timeline.playing = false;
+            let start = self.timeline.start.min(self.timeline.end) as f64;
+            let end = self.timeline.start.max(self.timeline.end) as f64;
+            let frame = (self.timeline.current.round() + f64::from(step)).clamp(start, end);
+            self.timeline.current = frame;
+            self.dispatch(vec![KernelMessage::SetTime(frame)]);
+        }
+
         let mut messages = Vec::new();
         let mut do_copy = false;
         let mut do_paste = false;
@@ -1852,6 +1884,16 @@ impl TanovaApp {
                 keyframes.sort_unstable();
                 keyframes.dedup();
                 self.viewer.current_frame = self.timeline.current;
+                let roto_node = self
+                    .canvas
+                    .primary_selected
+                    .filter(|id| self.graph.node(*id).is_some_and(|node| node.kind == "Roto"));
+                self.viewer.overlay.sync_roto_node(roto_node);
+                self.viewer.keyboard_shortcuts_blocked = render_modal_open
+                    || self.file_modal.is_some()
+                    || self.pending_unsaved.is_some()
+                    || self.pending_recovery.is_some()
+                    || self.canvas.is_search_open();
                 let mut messages = self
                     .viewer
                     .show(ui, &self.graph, self.canvas.primary_selected);
@@ -1886,6 +1928,7 @@ impl TanovaApp {
                 self.properties.theme = self.canvas.theme;
                 self.properties.current_frame = self.timeline.current;
                 let selected = self.canvas.primary_selected;
+                self.properties.active_shape_index = self.viewer.overlay.active_shape_index;
                 let defaults = selected
                     .and_then(|id| self.graph.node(id))
                     .and_then(|node| {
@@ -1902,6 +1945,11 @@ impl TanovaApp {
                 let messages =
                     self.properties
                         .show_with_defaults(ui, &self.graph, selected, defaults);
+                if self.properties.take_roto_shape_selection_change() {
+                    self.viewer
+                        .overlay
+                        .select_roto_shape(self.properties.active_shape_index);
+                }
                 self.dispatch(messages);
 
                 if let Some(write_node_id) = self.properties.take_pending_write_render() {
@@ -2020,8 +2068,10 @@ impl TanovaApp {
                         self.curve_editor.selected_curve = None;
                     }
                     let blocked = modal_open || self.pending_recovery.is_some();
-                    let shortcuts_enabled =
-                        !blocked && !viewer_hovered && !ui.ctx().egui_wants_keyboard_input();
+                    let shortcuts_enabled = !blocked
+                        && !viewer_hovered
+                        && ui.rect_contains_pointer(ui.max_rect())
+                        && !ui.ctx().egui_wants_keyboard_input();
                     let messages = ui
                         .add_enabled_ui(!blocked, |ui| {
                             self.curve_editor.show(ui, &self.graph, shortcuts_enabled)
@@ -2031,6 +2081,9 @@ impl TanovaApp {
                         self.dispatch(messages);
                     }
                 } else {
+                    if !modal_open && self.pending_recovery.is_none() {
+                        self.handle_canvas_clipboard_shortcuts(ui);
+                    }
                     let messages = NodeCanvas::show(
                         ui,
                         &mut self.canvas,
@@ -2404,8 +2457,82 @@ impl TanovaApp {
     }
 
     /// Handles Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+Q shortcuts.
+    fn handle_canvas_clipboard_shortcuts(&mut self, ui: &egui::Ui) {
+        if !ui.rect_contains_pointer(ui.max_rect())
+            || ui.ctx().egui_wants_keyboard_input()
+            || self.canvas.is_search_open()
+            || self.canvas.active_wire_drag.is_some()
+            || self.canvas.box_selection.is_some()
+        {
+            return;
+        }
+        let (select_all, cut) = ui.input_mut(|input| {
+            let mut select_all = false;
+            let mut cut = false;
+            input.events.retain(|event| match event {
+                egui::Event::Cut => {
+                    cut = true;
+                    false
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if (modifiers.ctrl || modifiers.command)
+                    && !modifiers.alt
+                    && !modifiers.shift =>
+                {
+                    match key {
+                        egui::Key::A => {
+                            select_all = true;
+                            false
+                        }
+                        egui::Key::X => {
+                            cut = true;
+                            false
+                        }
+                        _ => true,
+                    }
+                }
+                _ => true,
+            });
+            (select_all, cut)
+        });
+        if select_all {
+            self.canvas.selected_nodes = self.graph.nodes().iter().map(|node| node.id).collect();
+            self.canvas.primary_selected = self
+                .canvas
+                .primary_selected
+                .filter(|id| self.canvas.selected_nodes.contains(id))
+                .or_else(|| self.canvas.selected_nodes.iter().min().copied());
+        }
+        if cut && let Some(text) = self.export_selection_to_tcl() {
+            let mut ids: Vec<_> = self.canvas.selected_nodes.iter().copied().collect();
+            ids.sort();
+            let removals = ids
+                .into_iter()
+                .filter(|id| {
+                    self.graph
+                        .node(*id)
+                        .is_some_and(|node| node.kind != "Viewer")
+                })
+                .filter_map(|id| self.graph.removal_command(id))
+                .collect();
+            if let Some(batch) = UndoableCommand::from_vec(removals) {
+                self.write_clipboard_text(ui.ctx(), text);
+                self.canvas.selected_nodes.clear();
+                self.canvas.primary_selected = None;
+                self.dispatch(vec![KernelMessage::Execute(batch)]);
+            }
+        }
+    }
+
     fn handle_file_shortcuts(&mut self, ctx: &egui::Context) {
         if self.curve_editor.is_dragging_key()
+            || ctx.egui_wants_keyboard_input()
+            || self.canvas.is_search_open()
+            || self.pending_recovery.is_some()
             || self.file_modal.is_some()
             || self.pending_unsaved.is_some()
             || self.render_dialog.is_some()
@@ -7235,6 +7362,91 @@ mod tests {
         app.kernel.shutdown();
     }
 
+    #[test]
+    fn canvas_select_all_cut_is_one_undo_and_timeline_keys_clamp() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let mut app = TanovaApp::new(kernel, gpu);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let wait_nodes = |app: &mut TanovaApp, expected| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.pump();
+                if app
+                    .graph
+                    .nodes()
+                    .iter()
+                    .filter(|node| node.kind != "Viewer")
+                    .count()
+                    == expected
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "waiting for {expected} operators"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.graph.node_count() != 3 {
+            app.pump();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let operators = app
+            .graph
+            .nodes()
+            .iter()
+            .filter(|node| node.kind != "Viewer")
+            .count();
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::A, ctrl());
+        assert_eq!(app.canvas.selected_nodes.len(), app.graph.node_count());
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::X, ctrl());
+        wait_nodes(&mut app, 0);
+        assert!(
+            app.internal_clipboard
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+        );
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::Z, ctrl());
+        wait_nodes(&mut app, operators);
+
+        app.timeline.start = 10;
+        app.timeline.end = 12;
+        app.timeline.current = 11.0;
+        let press = |app: &mut TanovaApp, key| {
+            for pressed in [true, false] {
+                run_app_frame(
+                    &ctx,
+                    app,
+                    screen,
+                    vec![egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        press(&mut app, egui::Key::ArrowRight);
+        assert_eq!(app.timeline.current, 12.0);
+        press(&mut app, egui::Key::ArrowRight);
+        assert_eq!(app.timeline.current, 12.0);
+        press(&mut app, egui::Key::ArrowLeft);
+        assert_eq!(app.timeline.current, 11.0);
+        press(&mut app, egui::Key::Space);
+        assert!(app.timeline.playing);
+        press(&mut app, egui::Key::Space);
+        assert!(!app.timeline.playing);
+        app.kernel.shutdown();
+    }
+
     /// Sends one plain key press to the live canvas, with the pointer parked
     /// over the canvas so the single-key spawn guard passes.
     fn press_canvas_key(
@@ -7320,6 +7532,7 @@ mod tests {
         app.canvas.primary_selected = Some(roto_id);
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {
@@ -7546,6 +7759,7 @@ mod tests {
             let mut new_doc = current_doc.clone();
             if new_doc.shapes.is_empty() {
                 new_doc.shapes.push(RotoShape {
+                    op: Default::default(),
                     closed: false,
                     animated: false,
                     keyframes: vec![RotoKeyframe {
@@ -7689,6 +7903,7 @@ mod tests {
         // Points are dispatched as SetKnob("roto_data") edits (simulating overlay clicks).
         let square_doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: false,
                 animated: false,
                 keyframes: vec![RotoKeyframe {
@@ -7910,6 +8125,7 @@ mod tests {
         // Set a closed 4-point square shape with zero tangents.
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {

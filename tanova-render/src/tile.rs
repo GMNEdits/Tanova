@@ -383,6 +383,42 @@ pub enum ViewerChannel {
 }
 
 /// Applies `DisplayTransform` to one linear channel value.
+/// Applies the same RGB view transform used when encoding the Viewer texture.
+pub fn apply_viewer_display_rgb(
+    rgba: [f32; 4],
+    gain: f32,
+    gamma: f32,
+    transform: DisplayTransform,
+) -> [f32; 3] {
+    let [r, g, b, _] = rgba;
+    let inverse_gamma = viewer_inverse_gamma(gamma);
+    [r, g, b].map(|value| viewer_display_channel(value, gain, inverse_gamma, transform))
+}
+
+/// Computes Rec.709 luma using the supplied RGB values.
+pub fn rec709_luma([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn viewer_inverse_gamma(gamma: f32) -> Option<f32> {
+    (gamma > 1e-6 && gamma != 1.0).then(|| 1.0 / gamma)
+}
+
+fn viewer_display_channel(
+    value: f32,
+    gain: f32,
+    inverse_gamma: Option<f32>,
+    transform: DisplayTransform,
+) -> f32 {
+    let mut value = value * gain;
+    if let Some(exponent) = inverse_gamma
+        && value > 0.0
+    {
+        value = value.powf(exponent);
+    }
+    apply_display_transform(value, transform)
+}
+
 fn apply_display_transform(value: f32, transform: DisplayTransform) -> f32 {
     match transform {
         DisplayTransform::Linear => value,
@@ -644,15 +680,14 @@ impl Raster2D {
                 }
             }
         }
-        let inverse_gamma = (gamma > 1e-6 && gamma != 1.0).then(|| 1.0 / gamma);
-        let rgb8 = |value: f32| {
-            let mut value = value * gain;
-            if let Some(exponent) = inverse_gamma
-                && value > 0.0
-            {
-                value = value.powf(exponent);
-            }
-            to_unorm8(apply_display_transform(value, transform))
+        let inverse_gamma = viewer_inverse_gamma(gamma);
+        let rgb8 = |value| {
+            to_unorm8(viewer_display_channel(
+                value,
+                gain,
+                inverse_gamma,
+                transform,
+            ))
         };
         let solo_pixel = |value| [value, value, value, 255];
         let encode = |[r, g, b, a]: [f32; 4]| match channel {

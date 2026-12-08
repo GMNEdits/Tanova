@@ -15,9 +15,11 @@ use tanova_kernel::KnobValue;
 use tanova_kernel::{
     FrameNotification, KernelMessage, NodeErrorInfo, NodeId, Packet, ProxyScale, ViewportRoi,
 };
-use tanova_render::{BBox, DisplayTransform, Raster2D, ViewerChannel};
+use tanova_render::{
+    BBox, DisplayTransform, Raster2D, ViewerChannel, apply_viewer_display_rgb, rec709_luma,
+};
 
-use crate::canvas::{CanvasNode, GraphMirror};
+use crate::canvas::{CanvasNode, GraphMirror, consume_exact_key};
 #[cfg(test)]
 use crate::overlay::jack_hit;
 pub use crate::overlay::{AxisConstraint, JackDragState, forward_transform_matrix};
@@ -92,11 +94,26 @@ pub struct ViewerPanel {
     pub last_viewport_rect: Option<Rect>,
     pub cached_frames: Vec<i64>,
     last_sent_roi: Option<ViewportRoi>,
+    pub show_bbox_overlay: bool,
+    pub show_roi_overlay: bool,
+    pub show_pixel_hud: bool,
+    pub keyboard_shortcuts_blocked: bool,
     reset_roi_pending: bool,
     /// Shared 2D overlay drag state (Transform, CornerPin2D, Ramp).
     pub overlay: OverlayState,
     #[cfg(test)]
     image_rect_for_test: Option<Rect>,
+}
+
+fn logical_roi_bounds(roi: ViewportRoi, proxy_height: u32, scale: f32) -> [f32; 4] {
+    let scale = scale.max(1e-4);
+    let height = proxy_height as f32;
+    [
+        roi.min_x as f32 / scale,
+        (height - roi.max_y as f32) / scale,
+        roi.max_x as f32 / scale,
+        (height - roi.min_y as f32) / scale,
+    ]
 }
 
 impl Default for ViewerPanel {
@@ -122,6 +139,10 @@ impl Default for ViewerPanel {
             last_viewport_rect: None,
             cached_frames: Vec::new(),
             last_sent_roi: None,
+            show_bbox_overlay: true,
+            show_roi_overlay: false,
+            show_pixel_hud: true,
+            keyboard_shortcuts_blocked: false,
             reset_roi_pending: false,
             overlay: OverlayState::default(),
             #[cfg(test)]
@@ -401,9 +422,18 @@ impl ViewerPanel {
         // canvas `R` (Read), `G` (Grade) and `B` (Blur) spawning hotkeys.
         let pointer_pos = ui.input(|input| input.pointer.hover_pos());
         if let Some(pointer) = pointer_pos {
-            if rect.contains(pointer) && !ui.ctx().egui_wants_keyboard_input() {
+            if rect.contains(pointer)
+                && !self.keyboard_shortcuts_blocked
+                && !ui.ctx().egui_wants_keyboard_input()
+            {
+                if ui.is_enabled()
+                    && ui.input_mut(|input| consume_exact_key(input, Modifiers::NONE, Key::F))
+                {
+                    self.zoom = 1.0;
+                    self.pan = Vec2::ZERO;
+                }
                 let mut toggle_channel = |key: Key, channel: ViewerChannel| {
-                    if ui.input_mut(|input| input.consume_key(Modifiers::NONE, key)) {
+                    if ui.input_mut(|input| consume_exact_key(input, Modifiers::NONE, key)) {
                         self.channel = if self.channel == channel {
                             ViewerChannel::Rgba
                         } else {
@@ -498,7 +528,7 @@ impl ViewerPanel {
             .and_then(|id| graph.node(id))
             .is_some_and(|node| node.kind == "Transform");
         let pixel_format = raster.format.to_bbox();
-        if !transform_selected && raster.bbox != pixel_format {
+        if self.show_bbox_overlay && !transform_selected && raster.bbox != pixel_format {
             let bbox_rect = self.world_to_screen(image_rect, pixel_format, raster.bbox);
             draw_dashed_rect(
                 &painter,
@@ -507,7 +537,28 @@ impl ViewerPanel {
             );
         }
 
-        self.draw_hud(ui, &painter, rect, image_rect, format, raster);
+        if self.show_roi_overlay
+            && let Some(roi) = self.last_sent_roi
+        {
+            let [left, bottom, right, top] =
+                logical_roi_bounds(roi, raster.format.height, self.frame_proxy_scale);
+            let roi_rect = Rect::from_two_pos(
+                self.world_to_screen_point(image_rect, format, left, top),
+                self.world_to_screen_point(image_rect, format, right, bottom),
+            );
+            let color = Color32::from_rgb(70, 210, 235);
+            draw_dashed_rect(&painter, roi_rect, Stroke::new(1.0, color));
+            painter.text(
+                roi_rect.left_top() + Vec2::splat(4.0),
+                Align2::LEFT_TOP,
+                "ROI",
+                FontId::monospace(10.0),
+                color,
+            );
+        }
+        if self.show_pixel_hud {
+            self.draw_hud(ui, &painter, rect, image_rect, format, raster);
+        }
 
         // Every 2D handle shares one input pass. It must run before the
         // pan/zoom navigation so a live handle owns the pointer.
@@ -517,6 +568,11 @@ impl ViewerPanel {
             format.height() as f32,
             self.current_frame,
         );
+        if self.keyboard_shortcuts_blocked {
+            self.update_viewport_roi(desired_roi, &mut messages);
+            self.draw_error_banner(ui, &painter, rect);
+            return messages;
+        }
         if let Some(pick) = &self.overlay.chromakey_pick {
             let frame = (self.viewer_node == Some(pick.upstream_node_id)).then_some((
                 raster,
@@ -849,6 +905,11 @@ impl ViewerPanel {
                     messages.push(KernelMessage::SetProxyScale(scale));
                 }
             }
+            ui.menu_button("Overlays", |ui| {
+                ui.checkbox(&mut self.show_bbox_overlay, "Show BBox");
+                ui.checkbox(&mut self.show_roi_overlay, "Show ROI");
+                ui.checkbox(&mut self.show_pixel_hud, "Show Pixel HUD");
+            });
             // Don't drop the warning while proxy pixels are still displayed
             // after selecting 1:1.
             let badge_scale = if self.proxy_scale < 0.999 {
@@ -1031,30 +1092,57 @@ impl ViewerPanel {
         format: BBox,
         raster: &Raster2D,
     ) {
-        let pointer = ui.input(|input| input.pointer.hover_pos());
-        let mut text = String::from("XY: -- | RGBA: --");
-
-        if let Some(pointer) = pointer {
-            if image_rect.contains(pointer) {
-                let [x, y] = self.screen_to_image(image_rect, format, pointer);
-                let x = (x.floor() as i32).clamp(0, format.width() - 1);
-                let y = (y.floor() as i32).clamp(0, format.height() - 1);
-                let [px, py] =
-                    logical_to_raster_pixel(raster, [x as f32, y as f32], self.frame_proxy_scale);
-                let [r, g, b, a] = raster.sample_rgba(px, py);
-                text = format!("XY: ({x}, {y}) | RGBA: ({r:.4}, {g:.4}, {b:.4}, {a:.4})");
-            }
-        }
-
-        let font = FontId::monospace(11.0);
-        let galley = painter.layout_no_wrap(text, font, Color32::from_rgb(220, 220, 225));
-        let padding = Vec2::new(6.0, 3.0);
+        let Some(pointer) = ui
+            .input(|input| input.pointer.hover_pos())
+            .filter(|pointer| image_rect.contains(*pointer))
+        else {
+            return;
+        };
+        let [x, y] = self.screen_to_image(image_rect, format, pointer);
+        let x = (x.floor() as i32).clamp(0, format.width() - 1);
+        let y = (y.floor() as i32).clamp(0, format.height() - 1);
+        let [px, py] =
+            logical_to_raster_pixel(raster, [x as f32, y as f32], self.frame_proxy_scale);
+        let rgba = raster.sample_rgba(px, py);
+        let [r, g, b, a] = rgba;
+        let rgb = apply_viewer_display_rgb(rgba, self.gain, self.gamma, self.display_transform);
+        let [dr, dg, db] = rgb;
+        let name = match self.display_transform {
+            DisplayTransform::Linear => "Linear",
+            DisplayTransform::Srgb => "sRGB",
+            DisplayTransform::Rec709 => "Rec.709",
+            DisplayTransform::AcesTonemap => "ACES",
+        };
+        let luma = rec709_luma(rgb);
+        let color = Color32::from_rgb(220, 220, 225);
+        let linear = painter.layout_no_wrap(
+            format!("XY: ({x}, {y}) | Lin: R {r:.3} G {g:.3} B {b:.3} A {a:.3}"),
+            FontId::monospace(11.0),
+            color,
+        );
+        let display = painter.layout_no_wrap(
+            format!("Disp ({name}): R {dr:.3} G {dg:.3} B {db:.3} | Y(709): {luma:.3}"),
+            FontId::monospace(11.0),
+            color,
+        );
+        let width = linear.size().x.max(display.size().x + 16.0) + 12.0;
+        let height = linear.size().y + display.size().y + 6.0;
         let hud = Rect::from_min_size(
-            rect.left_bottom() + Vec2::new(6.0, -galley.size().y - 6.0),
-            galley.size() + padding * 2.0,
+            rect.left_bottom() + Vec2::new(6.0, -height - 6.0),
+            Vec2::new(width, height),
         );
         painter.rect_filled(hud, 3, HUD_BG);
-        painter.galley(hud.min + padding, galley, Color32::WHITE);
+        let first = hud.min + Vec2::new(6.0, 3.0);
+        let second = first + Vec2::new(0.0, linear.size().y);
+        let swatch = second + Vec2::new(display.size().x + 6.0, (display.size().y - 10.0) * 0.5);
+        painter.galley(first, linear, color);
+        painter.galley(second, display, color);
+        let [r, g, b] = rgb.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+        painter.rect_filled(
+            Rect::from_min_size(swatch, Vec2::splat(10.0)),
+            0,
+            Color32::from_rgb(r, g, b),
+        );
     }
 
     /// Paints the non-blocking error banner pinned to the top interior edge of
@@ -1141,6 +1229,26 @@ fn draw_checkerboard(painter: &egui::Painter, rect: Rect) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn viewer_hud_display_readout_and_roi_overlay_conversion_are_accurate() {
+        let rgb =
+            apply_viewer_display_rgb([0.18, 0.35, 0.65, 1.0], 1.0, 1.0, DisplayTransform::Srgb);
+        for (actual, expected) in rgb.into_iter().zip([0.46136, 0.62621, 0.82666]) {
+            assert!((actual - expected).abs() < 0.0001);
+        }
+        assert!((rec709_luma([1.0, 0.0, 0.0]) - 0.2126).abs() < 1e-6);
+        let roi = ViewportRoi {
+            min_x: 128,
+            min_y: 128,
+            max_x: 384,
+            max_y: 256,
+        };
+        assert_eq!(
+            logical_roi_bounds(roi, 540, 0.5),
+            [256.0, 568.0, 768.0, 824.0]
+        );
+    }
+
     use super::*;
     use tanova_render::{EdgeMode, Format};
 

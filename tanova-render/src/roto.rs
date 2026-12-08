@@ -34,6 +34,14 @@ pub struct RotoKeyframe {
     pub points: Vec<RotoPoint>,
 }
 
+/// How a shape contributes to the accumulated matte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RotoShapeOp {
+    #[default]
+    Add,
+    Subtract,
+}
+
 /// One closed or open Bezier shape with animated keyframes.
 ///
 /// `animated` is `false` for freshly drawn shapes that have not been explicitly
@@ -42,6 +50,7 @@ pub struct RotoKeyframe {
 /// (gold ticks, `[Del Shape Key]` button, etc.).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RotoShape {
+    pub op: RotoShapeOp,
     pub closed: bool,
     pub animated: bool,
     /// Always sorted ascending by `frame` (at least 1 keyframe when non-empty).
@@ -51,7 +60,7 @@ pub struct RotoShape {
 /// Forward-compatible document of shapes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RotoDocument {
-    /// Forward-compatible list of shapes (Milestone 29 edits `shapes[0]` interactively).
+    /// Ordered shapes in the matte.
     pub shapes: Vec<RotoShape>,
 }
 
@@ -128,10 +137,10 @@ impl RotoShape {
     pub fn edit_points(&mut self, frame: f64, points: Vec<RotoPoint>) {
         if self.animated {
             self.set_key(frame, points);
-        } else {
-            if let Some(kf) = self.keyframes.first_mut() {
-                kf.points = points;
-            }
+        } else if let Some(kf) = self.keyframes.first_mut() {
+            kf.points = points;
+        } else if !points.is_empty() {
+            self.keyframes.push(RotoKeyframe { frame, points });
         }
     }
 
@@ -227,6 +236,7 @@ impl RotoDocument {
     /// Format:
     ///   empty -> `""`
     ///   non-empty -> `v1|<shape>|<shape>|...`
+    ///   documents with subtraction use `v2` and shape prefixes `s+` / `s-`.
     ///   `<shape>` -> `s:<closed 0|1>a:<keyframe>/<keyframe>/...` (animated shapes)
     ///   `<shape>` -> `s:<closed 0|1>:<keyframe>` (static shapes with 1 keyframe)
     ///   `<keyframe>` -> `<frame>@<point>;<point>;...`
@@ -235,10 +245,20 @@ impl RotoDocument {
         if self.shapes.is_empty() {
             return String::new();
         }
-        let mut out = String::from("v1");
+        let explicit_ops = self
+            .shapes
+            .iter()
+            .any(|shape| shape.op == RotoShapeOp::Subtract);
+        let mut out = String::from(if explicit_ops { "v2" } else { "v1" });
         for shape in &self.shapes {
             out.push('|');
             out.push('s');
+            if explicit_ops {
+                out.push(match shape.op {
+                    RotoShapeOp::Add => '+',
+                    RotoShapeOp::Subtract => '-',
+                });
+            }
             out.push(':');
             out.push(if shape.closed { '1' } else { '0' });
             // Emit the `a` flag when the shape is animated or has >= 2 keyframes.
@@ -282,16 +302,29 @@ impl RotoDocument {
     /// sanitized to `0.0`.
     pub fn decode(input: &str) -> Self {
         let input = input.trim();
-        if input.is_empty() || !input.starts_with("v1") {
+        let (body, explicit_ops) = if let Some(body) = input.strip_prefix("v1") {
+            (body, false)
+        } else if let Some(body) = input.strip_prefix("v2|") {
+            (body, true)
+        } else {
             return Self::default();
-        }
+        };
         let mut shapes = Vec::new();
-        for shape_part in input[2..].split('|') {
+        for shape_part in body.split('|') {
             if shape_part.is_empty() {
                 continue;
             }
             let mut chars = shape_part.chars();
             let closed_marker = chars.next();
+            let op = if explicit_ops {
+                match chars.next() {
+                    Some('+') => RotoShapeOp::Add,
+                    Some('-') => RotoShapeOp::Subtract,
+                    _ => continue,
+                }
+            } else {
+                RotoShapeOp::Add
+            };
             let colon1 = chars.next();
             let closed_flag = chars.next();
             let animated_flag = chars.next();
@@ -349,13 +382,14 @@ impl RotoDocument {
                     keyframes.push(RotoKeyframe { frame, points });
                 }
             }
-            if !keyframes.is_empty() {
+            if !keyframes.is_empty() || rest.is_empty() {
                 keyframes.sort_by(|a, b| {
                     a.frame
                         .partial_cmp(&b.frame)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
                 shapes.push(RotoShape {
+                    op,
                     closed,
                     animated,
                     keyframes,
@@ -466,52 +500,99 @@ pub fn rasterize_roto_matte(
     params: &RotoRenderParams,
     governor: Option<&MemoryGovernor>,
 ) -> Result<ChannelPlane, NodeError> {
+    rasterize_roto_frames(doc, params, &[params.frame], governor)
+}
+
+/// Averages raw matte coverage over the shutter, then applies the node's finish settings.
+pub fn rasterize_roto_matte_motion_blur(
+    doc: &RotoDocument,
+    params: &RotoRenderParams,
+    motion_blur: bool,
+    shutter: f32,
+    shutter_samples: u32,
+    governor: Option<&MemoryGovernor>,
+) -> Result<ChannelPlane, NodeError> {
+    if !motion_blur
+        || !shutter.is_finite()
+        || shutter <= 1e-4
+        || shutter_samples <= 1
+        || !doc
+            .shapes
+            .iter()
+            .any(|shape| shape.closed && shape.keyframes.len() >= 2)
+    {
+        return rasterize_roto_matte(doc, params, governor);
+    }
+    let n = shutter_samples.clamp(2, 16) as usize;
+    let mut frames = [params.frame; 16];
+    for (i, frame) in frames[..n].iter_mut().enumerate() {
+        *frame += f64::from(shutter) * (i as f64 / (n - 1) as f64 - 0.5);
+    }
+    rasterize_roto_frames(doc, params, &frames[..n], governor)
+}
+
+fn rasterize_roto_frames(
+    doc: &RotoDocument,
+    params: &RotoRenderParams,
+    frames: &[f64],
+    governor: Option<&MemoryGovernor>,
+) -> Result<ChannelPlane, NodeError> {
     let scale = params.proxy_scale.max(1e-6);
     let opacity = params.opacity.clamp(0.0, 1.0);
     let scaled_feather = params.feather.clamp(0.0, 64.0) * scale;
-
-    // Evaluate all shapes at the frame, scaled into proxy space.
-    let mut shapes: Vec<Vec<RotoPoint>> = Vec::new();
-    for shape in &doc.shapes {
-        let points = shape.evaluate_at(params.frame);
-        if shape.closed && points.len() >= 3 {
-            let scaled: Vec<RotoPoint> = points
-                .into_iter()
-                .map(|p| RotoPoint {
-                    x: p.x * scale,
-                    y: p.y * scale,
-                    in_dx: p.in_dx * scale,
-                    in_dy: p.in_dy * scale,
-                    out_dx: p.out_dx * scale,
-                    out_dy: p.out_dy * scale,
-                })
-                .collect();
-            shapes.push(scaled);
+    let explicit_ops = doc
+        .shapes
+        .iter()
+        .any(|shape| shape.op == RotoShapeOp::Subtract);
+    let mut segments = Vec::with_capacity(frames.len());
+    for &frame in frames {
+        let mut groups = Vec::new();
+        let mut parity = Vec::new();
+        for shape in doc.shapes.iter().filter(|shape| shape.closed) {
+            let mut points = shape.evaluate_at(frame);
+            if points.len() < 3 {
+                continue;
+            }
+            for point in &mut points {
+                point.x *= scale;
+                point.y *= scale;
+                point.in_dx *= scale;
+                point.in_dy *= scale;
+                point.out_dx *= scale;
+                point.out_dy *= scale;
+            }
+            let flattened = flatten_roto_shape(&points, true);
+            if explicit_ops {
+                groups.push((shape.op, flattened));
+            } else {
+                parity.extend(flattened);
+            }
         }
+        if !explicit_ops {
+            groups.push((RotoShapeOp::Add, parity));
+        }
+        segments.push(groups);
     }
 
-    // No closed shapes: uniform plane across the output bbox.
-    if shapes.is_empty() {
-        let uniform_value = if params.invert { opacity } else { 0.0 };
+    if segments
+        .iter()
+        .flatten()
+        .all(|(_, segments)| segments.is_empty())
+    {
+        let value = if params.invert { opacity } else { 0.0 };
         let mut plane = ChannelPlane::new();
         for tile in params.bbox.tile_coords() {
-            plane.insert(tile, Arc::new(TileBuffer::new_uniform(uniform_value)));
+            plane.insert(tile, Arc::new(TileBuffer::new_uniform(value)));
         }
         return Ok(plane);
     }
-
-    // Flatten every closed shape's cubic Bezier edges into line segments.
-    let segments: Vec<[[f32; 2]; 2]> = shapes
-        .iter()
-        .flat_map(|points| flatten_roto_shape(points, true).into_iter())
-        .collect();
 
     // Compute raw_bbox from flattened polyline points (padded by 2).
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    for [a, b] in &segments {
+    for [a, b] in segments.iter().flatten().flat_map(|(_, segments)| segments) {
         min_x = min_x.min(a[0]).min(b[0]);
         min_y = min_y.min(a[1]).min(b[1]);
         max_x = max_x.max(a[0]).max(b[0]);
@@ -544,46 +625,58 @@ pub fn rasterize_roto_matte(
         max_y.ceil() as i32 + feather_pad,
     );
 
-    // Precompute fast segment records once per call (skipping horizontal edges).
-    let mut edges: Vec<ScanEdge> = Vec::new();
-    for [a, b] in &segments {
-        let y0 = a[1];
-        let y1 = b[1];
-        if (y1 - y0).abs() <= 1e-7 {
-            continue; // horizontal edge, no crossings
-        }
-        let inv_slope = (a[0] - b[0]) / (y0 - y1);
-        edges.push(ScanEdge {
-            y_min: y0.min(y1),
-            y_max: y0.max(y1),
-            x0: a[0],
-            y0,
-            inv_slope,
-        });
-    }
+    let frame_edges: Vec<Vec<_>> = segments
+        .into_iter()
+        .map(|groups| {
+            groups
+                .into_iter()
+                .map(|(op, segments)| {
+                    let edges: Vec<_> = segments
+                        .into_iter()
+                        .filter_map(|[a, b]| {
+                            let y0 = a[1];
+                            let y1 = b[1];
+                            if (y1 - y0).abs() <= 1e-7 {
+                                return None;
+                            }
+                            Some(ScanEdge {
+                                y_min: y0.min(y1),
+                                y_max: y0.max(y1),
+                                x0: a[0],
+                                y0,
+                                inv_slope: (a[0] - b[0]) / (y0 - y1),
+                            })
+                        })
+                        .collect();
+                    (op, edges)
+                })
+                .collect()
+        })
+        .collect();
 
     const SUBSAMPLES: usize = 8;
 
     // Rasterize one tile of raw analytical coverage [0..=1] into tile_cov.
-    fn rasterize_tile_cov(tile: TileCoord, tile_bbox: BBox, edges: &[ScanEdge]) -> Vec<f32> {
-        let mut tile_cov = vec![0.0f32; TILE_PIXELS];
+    fn rasterize_tile_cov(tile_bbox: BBox, edges: &[ScanEdge], tile_cov: &mut [f32]) {
         let mut row_cov = vec![0.0f32; TILE_SIZE as usize];
-        let (_ox, _oy) = tile.origin_world();
+        let mut row_edges: Vec<&ScanEdge> = Vec::new();
+        let mut xs = Vec::new();
         for ly in 0..TILE_SIZE as i32 {
             let wy = tile_bbox.min_y + ly;
             let wy_f = wy as f32;
-            let row_edges: Vec<ScanEdge> = edges
-                .iter()
-                .filter(|e| e.y_max >= wy_f && e.y_min < wy_f + 1.0)
-                .cloned()
-                .collect();
+            row_edges.clear();
+            row_edges.extend(
+                edges
+                    .iter()
+                    .filter(|e| e.y_max >= wy_f && e.y_min < wy_f + 1.0),
+            );
             for v in row_cov.iter_mut() {
                 *v = 0.0;
             }
             for s in 0..SUBSAMPLES {
                 let sy = wy_f + (s as f32 + 0.5) / SUBSAMPLES as f32;
                 let weight = 1.0 / SUBSAMPLES as f32;
-                let mut xs: Vec<f32> = Vec::new();
+                xs.clear();
                 for edge in &row_edges {
                     if edge.y_min <= sy && sy < edge.y_max {
                         xs.push(edge.x0 + (sy - edge.y0) * edge.inv_slope);
@@ -628,7 +721,6 @@ pub fn rasterize_roto_matte(
             let row_start = (ly as usize) * TILE_SIZE as usize;
             tile_cov[row_start..row_start + TILE_SIZE as usize].copy_from_slice(&row_cov);
         }
-        tile_cov
     }
 
     // ---- Step 1: Raw unfeathered analytical matte [0..=1] ----
@@ -640,59 +732,44 @@ pub fn rasterize_roto_matte(
             raw_plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.0)));
             continue;
         }
-        let tile_cov = rasterize_tile_cov(tile, tile_bbox, &edges);
-        // Check uniform [0..=1].
-        let mut first: Option<f32> = None;
-        let mut uniform = true;
-        let (ox, _oy) = tile.origin_world();
-        for ly in 0..TILE_SIZE as i32 {
-            let wy = tile_bbox.min_y + ly;
-            for lx in 0..TILE_SIZE as i32 {
-                let wx = ox + lx;
-                let cov = if raw_bbox.contains(wx, wy) {
-                    tile_cov[(ly as usize) * TILE_SIZE as usize + lx as usize]
-                } else {
-                    0.0
-                };
-                let v = cov.clamp(0.0, 1.0);
-                match first {
-                    None => first = Some(v),
-                    Some(f) if (v - f).abs() > 1e-6 => {
-                        uniform = false;
-                        break;
+        let mut coverage = vec![0.0; TILE_PIXELS];
+        if let [groups] = frame_edges.as_slice()
+            && let [(RotoShapeOp::Add, edges)] = groups.as_slice()
+        {
+            rasterize_tile_cov(tile_bbox, edges, &mut coverage);
+        } else {
+            let mut sample = vec![0.0_f32; TILE_PIXELS];
+            let mut shape_cov = vec![0.0; TILE_PIXELS];
+            for groups in &frame_edges {
+                sample.fill(0.0);
+                for (op, edges) in groups {
+                    if edges.is_empty() {
+                        continue;
                     }
-                    _ => {}
-                }
-            }
-            if !uniform {
-                break;
-            }
-        }
-        match first {
-            None => {
-                raw_plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.0)));
-            }
-            Some(v) if uniform => {
-                raw_plane.insert(tile, Arc::new(TileBuffer::new_uniform(v)));
-            }
-            Some(_) => {
-                let mut values = Vec::with_capacity(TILE_PIXELS);
-                let (ox, _oy) = tile.origin_world();
-                for ly in 0..TILE_SIZE as i32 {
-                    let wy = _oy + ly;
-                    for lx in 0..TILE_SIZE as i32 {
-                        let wx = ox + lx;
-                        let cov = if raw_bbox.contains(wx, wy) {
-                            tile_cov[(ly as usize) * TILE_SIZE as usize + lx as usize]
-                        } else {
-                            0.0
-                        };
-                        values.push(cov.clamp(0.0, 1.0));
+                    rasterize_tile_cov(tile_bbox, edges, &mut shape_cov);
+                    for (value, &shape_value) in sample.iter_mut().zip(&shape_cov) {
+                        match op {
+                            RotoShapeOp::Add => *value = value.max(shape_value),
+                            RotoShapeOp::Subtract => *value *= 1.0 - shape_value,
+                        }
                     }
                 }
-                raw_plane.insert(tile, Arc::new(TileBuffer::from_vec(values, governor)?));
+                for (sum, &value) in coverage.iter_mut().zip(&sample) {
+                    *sum += value;
+                }
+            }
+            let inv_samples = (frame_edges.len() as f32).recip();
+            for value in &mut coverage {
+                *value *= inv_samples;
             }
         }
+        let first = coverage[0];
+        let buffer = if coverage.iter().all(|value| (*value - first).abs() <= 1e-6) {
+            TileBuffer::new_uniform(first)
+        } else {
+            TileBuffer::from_vec(coverage, governor)?
+        };
+        raw_plane.insert(tile, Arc::new(buffer));
     }
 
     // ---- Step 2 & 3: Feather (when on) then invert + opacity ----
@@ -861,6 +938,7 @@ mod tests {
 
     fn rect_shape(closed: bool, points: &[RotoPoint], frame: f64) -> RotoShape {
         RotoShape {
+            op: Default::default(),
             closed,
             animated: false,
             keyframes: vec![RotoKeyframe {
@@ -870,10 +948,113 @@ mod tests {
         }
     }
 
+    fn square(left: f32, bottom: f32, size: f32, frame: f64) -> RotoShape {
+        let points = [
+            (left, bottom),
+            (left + size, bottom),
+            (left + size, bottom + size),
+            (left, bottom + size),
+        ]
+        .map(|(x, y)| RotoPoint {
+            x,
+            y,
+            in_dx: 0.0,
+            in_dy: 0.0,
+            out_dx: 0.0,
+            out_dy: 0.0,
+        });
+        rect_shape(true, &points, frame)
+    }
+
+    fn small_matte_params(frame: f64) -> RotoRenderParams {
+        let format = Format::new("Roto test", 64, 64, 1.0);
+        let bbox = format.to_bbox();
+        RotoRenderParams {
+            format,
+            bbox,
+            frame,
+            proxy_scale: 1.0,
+            feather: 0.0,
+            opacity: 1.0,
+            invert: false,
+        }
+    }
+
+    #[test]
+    fn roto_subtract_hole_cuts_clean_interior_and_round_trips_v2_encoding() {
+        let outer = square(8.0, 8.0, 40.0, 1.0);
+        let mut inner = square(20.0, 20.0, 12.0, 1.0);
+        assert!(
+            RotoDocument {
+                shapes: vec![outer.clone()]
+            }
+            .encode()
+            .starts_with("v1|s:1:")
+        );
+        let legacy = RotoDocument {
+            shapes: vec![outer.clone(), inner.clone()],
+        };
+        inner.op = RotoShapeOp::Subtract;
+        let doc = RotoDocument {
+            shapes: vec![outer, inner, RotoShape::default()],
+        };
+        let encoded = doc.encode();
+        assert!(encoded.starts_with("v2|s+:1:"));
+        assert!(encoded.contains("|s-:1:"));
+        assert!(encoded.bytes().all(|byte| byte.is_ascii_graphic()));
+        assert_eq!(RotoDocument::decode(&encoded), doc);
+        let params = small_matte_params(1.0);
+        let plane = rasterize_roto_matte(&doc, &params, None).expect("hole matte");
+        let tile = plane.get(&TileCoord::new(0, 0)).expect("tile");
+        assert_eq!(tile.get(12, 12), 1.0);
+        assert_eq!(tile.get(24, 24), 0.0);
+        assert_eq!(tile.get(3, 3), 0.0);
+        let parity = rasterize_roto_matte(&legacy, &params, None).expect("legacy parity");
+        assert_eq!(
+            parity.get(&TileCoord::new(0, 0)).expect("tile").get(24, 24),
+            0.0
+        );
+    }
+
+    #[test]
+    fn roto_motion_blur_averages_subframe_positions_and_preserves_zero_overhead_when_off() {
+        let mut shape = square(8.0, 16.0, 16.0, 1.0);
+        shape.animated = true;
+        shape
+            .keyframes
+            .extend(square(20.0, 16.0, 16.0, 2.0).keyframes);
+        let doc = RotoDocument {
+            shapes: vec![shape],
+        };
+        let params = small_matte_params(1.5);
+        let sharp = rasterize_roto_matte(&doc, &params, None).expect("sharp matte");
+        let disabled =
+            rasterize_roto_matte_motion_blur(&doc, &params, false, 1.0, 5, None).expect("disabled");
+        let blurred =
+            rasterize_roto_matte_motion_blur(&doc, &params, true, 1.0, 5, None).expect("blurred");
+        let coord = TileCoord::new(0, 0);
+        let sharp = sharp.get(&coord).expect("sharp tile");
+        assert_eq!(
+            sharp.as_dense_slice(),
+            disabled
+                .get(&coord)
+                .expect("disabled tile")
+                .as_dense_slice()
+        );
+        let blurred = blurred.get(&coord).expect("blurred tile");
+        for x in [10, 32] {
+            assert_eq!(sharp.get(x, 20), 0.0);
+            let coverage = blurred.get(x, 20);
+            assert!(coverage > 0.0 && coverage < 1.0, "{coverage}");
+        }
+        assert_eq!(blurred.get(22, 20), 1.0);
+    }
+
     #[test]
     fn encode_decode_round_trip_is_lossless_and_tcl_safe() {
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: true,
                 keyframes: vec![
@@ -1042,6 +1223,7 @@ mod tests {
         assert_eq!(shape2.evaluate_at(100.0)[0].x, 5.0);
         // Empty keyframes.
         let empty = RotoShape {
+            op: Default::default(),
             closed: true,
             animated: false,
             keyframes: Vec::new(),
@@ -1052,6 +1234,7 @@ mod tests {
     #[test]
     fn differing_point_counts_hold_earlier_keyframe_without_panic() {
         let mut shape = RotoShape {
+            op: Default::default(),
             closed: false,
             animated: true,
             keyframes: vec![
@@ -1268,6 +1451,7 @@ mod tests {
         // Off-center closed rectangle [40..120, 60..160] on a 256x256 format.
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {
@@ -1466,6 +1650,7 @@ mod tests {
         // Closed triangle covering [20..60, 20..60] on a 128x128 format.
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {

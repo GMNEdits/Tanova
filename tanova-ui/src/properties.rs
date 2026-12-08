@@ -232,6 +232,8 @@ pub struct PropertiesPanel {
     ///
     /// Drives the `[Key]` controls: a key is added or removed at this frame.
     pub current_frame: f64,
+    pub active_shape_index: usize,
+    roto_shape_selection_changed: bool,
     /// A `Write` node waiting to render its sequence to disk, set when the
     /// artist clicks `[Render Sequence to Disk]` and consumed by the app.
     pub pending_write_render: Option<NodeId>,
@@ -267,6 +269,8 @@ impl PropertiesPanel {
         Self {
             theme: StudioTheme::default(),
             current_frame: 1.0,
+            active_shape_index: 0,
+            roto_shape_selection_changed: false,
             pending_write_render: None,
             render_in_progress: false,
             pending_file_browse: None,
@@ -275,6 +279,10 @@ impl PropertiesPanel {
             active_chromakey_pick: None,
         }
     }
+    pub fn take_roto_shape_selection_change(&mut self) -> bool {
+        std::mem::take(&mut self.roto_shape_selection_changed)
+    }
+
     pub fn set_render_in_progress(&mut self, active: bool) {
         self.render_in_progress = active;
     }
@@ -708,6 +716,12 @@ impl PropertiesPanel {
                                                 .speed(0.01)
                                                 .range(0.25..=4.0),
                                         )
+                                    } else if node.kind == "Roto" && name == "shutter" {
+                                        ui.add(
+                                            DragValue::new(&mut number)
+                                                .speed(0.01)
+                                                .range(0.0..=2.0),
+                                        )
                                     } else if node.kind == "Roto" && name == "feather" {
                                         // Roto feather is clamped to 0..=64 pixels.
                                         ui.add(
@@ -726,7 +740,13 @@ impl PropertiesPanel {
                                 }
                                 KnobValue::Int(value) => {
                                     let mut integer = *value;
-                                    let response = ui.add(DragValue::new(&mut integer).speed(1.0));
+                                    let editor = DragValue::new(&mut integer).speed(1.0);
+                                    let response =
+                                        if node.kind == "Roto" && name == "shutter_samples" {
+                                            ui.add(editor.range(1..=16))
+                                        } else {
+                                            ui.add(editor)
+                                        };
                                     note(&response);
                                     if response.changed() && integer != *value {
                                         next = KnobValue::Int(integer);
@@ -1058,7 +1078,95 @@ impl PropertiesPanel {
                         KnobValue::Text(text) => RotoDocument::decode(text),
                         _ => RotoDocument::default(),
                     };
-                    let shape = doc.shapes.first().cloned().unwrap_or_default();
+                    use tanova_render::{RotoShape, RotoShapeOp};
+                    let count = doc.shapes.len();
+                    self.active_shape_index = self.active_shape_index.min(count.saturating_sub(1));
+                    let mut changed_doc = None;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(self.active_shape_index > 0, egui::Button::new("<"))
+                            .clicked()
+                        {
+                            self.active_shape_index -= 1;
+                            self.roto_shape_selection_changed = true;
+                        }
+                        ui.label(format!(
+                            "Shape {}/{}",
+                            if count == 0 {
+                                0
+                            } else {
+                                self.active_shape_index + 1
+                            },
+                            count
+                        ));
+                        if ui
+                            .add_enabled(
+                                self.active_shape_index + 1 < count,
+                                egui::Button::new(">"),
+                            )
+                            .clicked()
+                        {
+                            self.active_shape_index += 1;
+                            self.roto_shape_selection_changed = true;
+                        }
+                        for (label, op) in [
+                            ("+ Shape", RotoShapeOp::Add),
+                            ("+ Hole", RotoShapeOp::Subtract),
+                        ] {
+                            if ui.small_button(label).clicked() {
+                                let mut next = doc.clone();
+                                next.shapes.push(RotoShape {
+                                    op,
+                                    ..RotoShape::default()
+                                });
+                                self.active_shape_index = count;
+                                self.roto_shape_selection_changed = true;
+                                changed_doc = Some(next);
+                            }
+                        }
+                    });
+                    if let Some(active) = doc.shapes.get(self.active_shape_index) {
+                        ui.horizontal(|ui| {
+                            let label = match active.op {
+                                RotoShapeOp::Add => "Op: Add",
+                                RotoShapeOp::Subtract => "Op: Hole",
+                            };
+                            if ui
+                                .small_button(label)
+                                .on_hover_text("Toggle Add / Hole")
+                                .clicked()
+                            {
+                                let mut next = doc.clone();
+                                next.shapes[self.active_shape_index].op = match active.op {
+                                    RotoShapeOp::Add => RotoShapeOp::Subtract,
+                                    RotoShapeOp::Subtract => RotoShapeOp::Add,
+                                };
+                                changed_doc = Some(next);
+                            }
+                            if ui.small_button("Del Shape").clicked() {
+                                let mut next = doc.clone();
+                                next.shapes.remove(self.active_shape_index);
+                                self.active_shape_index = self
+                                    .active_shape_index
+                                    .min(next.shapes.len().saturating_sub(1));
+                                self.roto_shape_selection_changed = true;
+                                changed_doc = Some(next);
+                            }
+                        });
+                    }
+                    if let Some(next) = changed_doc {
+                        messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                            node: node_id,
+                            knob: "roto_data".to_string(),
+                            value: KnobValue::Text(next.encode()),
+                            previous: roto_data.clone(),
+                        }));
+                    }
+                    let shape = doc
+                        .shapes
+                        .get(self.active_shape_index)
+                        .cloned()
+                        .unwrap_or_default();
                     let points = shape.evaluate_at(self.current_frame);
                     let key_count = shape.keyframe_times().len();
                     let status = if points.is_empty() {
@@ -1094,7 +1202,7 @@ impl PropertiesPanel {
                         });
                         if close_resp.clicked() {
                             let mut new_doc = doc.clone();
-                            if let Some(s) = new_doc.shapes.first_mut() {
+                            if let Some(s) = new_doc.shapes.get_mut(self.active_shape_index) {
                                 s.closed = !s.closed;
                             }
                             messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
@@ -1128,7 +1236,7 @@ impl PropertiesPanel {
                         });
                         if key_resp.clicked() {
                             let mut new_doc = doc.clone();
-                            if let Some(s) = new_doc.shapes.first_mut() {
+                            if let Some(s) = new_doc.shapes.get_mut(self.active_shape_index) {
                                 let pts = s.evaluate_at(self.current_frame);
                                 if s.has_key_at(self.current_frame) {
                                     s.remove_key(self.current_frame);
@@ -1143,10 +1251,8 @@ impl PropertiesPanel {
                                 previous: roto_data.clone(),
                             }));
                         }
-                        let clear_resp = ui.add_enabled(
-                            !doc.shapes.is_empty(),
-                            egui::Button::new("[Clear Shape]"),
-                        );
+                        let clear_resp = ui
+                            .add_enabled(!doc.shapes.is_empty(), egui::Button::new("[Clear All]"));
                         #[cfg(test)]
                         SHAPE_CONTROL_RECTS.with(|rects| {
                             rects
@@ -1154,6 +1260,8 @@ impl PropertiesPanel {
                                 .insert((node_id, "[Clear Shape]".to_string()), clear_resp.rect);
                         });
                         if clear_resp.clicked() {
+                            self.active_shape_index = 0;
+                            self.roto_shape_selection_changed = true;
                             messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
                                 node: node_id,
                                 knob: "roto_data".to_string(),
@@ -1516,6 +1624,7 @@ mod tests {
         dag.add_node(NODE, "Roto").unwrap();
         let doc = RotoDocument {
             shapes: vec![RotoShape {
+                op: Default::default(),
                 closed: true,
                 animated: false,
                 keyframes: vec![RotoKeyframe {

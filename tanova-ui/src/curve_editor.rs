@@ -415,13 +415,20 @@ impl CurveEditorPanel {
                     || (available_to_edit
                         && shortcuts_enabled
                         && ui.input_mut(|input| {
-                            input.modifiers.is_none()
-                                && (input.consume_key(egui::Modifiers::NONE, key)
-                                    || (key == egui::Key::Delete
-                                        && input.consume_key(
-                                            egui::Modifiers::NONE,
-                                            egui::Key::Backspace,
-                                        )))
+                            use crate::canvas::consume_exact_key;
+                            consume_exact_key(input, egui::Modifiers::NONE, key)
+                                || (key == egui::Key::Delete
+                                    && consume_exact_key(
+                                        input,
+                                        egui::Modifiers::NONE,
+                                        egui::Key::Backspace,
+                                    ))
+                                || (key == egui::Key::Plus
+                                    && consume_exact_key(
+                                        input,
+                                        egui::Modifiers::SHIFT,
+                                        egui::Key::Plus,
+                                    ))
                         }))
                 {
                     action = Some(edit);

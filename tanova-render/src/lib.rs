@@ -32,8 +32,8 @@ pub use ops::{
     transform_gathered_rgba_with_filter, transform_gathered_tile,
 };
 pub use roto::{
-    RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape, flatten_roto_shape,
-    rasterize_roto_matte,
+    RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape, RotoShapeOp,
+    flatten_roto_shape, rasterize_roto_matte, rasterize_roto_matte_motion_blur,
 };
 pub use shader::{
     BlurParams, DISPATCH_SIZE, EvalContextGpu, GpuComputeEngine, GradeParams, MergeParams,
@@ -41,7 +41,7 @@ pub use shader::{
 };
 pub use tile::{
     Channel, ChannelPlane, DisplayTransform, Raster2D, TILE_BYTES, TileBuffer, ViewerChannel,
-    extract_padded_tile,
+    apply_viewer_display_rgb, extract_padded_tile, rec709_luma,
 };
 
 pub use pool::parallel_map_ordered;

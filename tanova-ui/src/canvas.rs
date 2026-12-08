@@ -1200,11 +1200,20 @@ impl NodeCanvas {
         // Physical `Tab` opens (or toggles) the quick search. `consume_key`
         // alone is not enough: egui's focus pass may have already eaten the
         // event, so the rising edge of `keys_down` is the reliable signal.
-        let tab_event = ui
-            .ctx()
-            .input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab));
-        let tab_down = ui.ctx().input(|input| input.key_down(Key::Tab));
-        let tab_just_pressed = tab_event || (tab_down && !state.was_tab_down);
+        let (tab_event, tab_down, tab_allowed) = ui.ctx().input_mut(|input| {
+            let mods = input.modifiers;
+            let modified_tab = input.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
+                    if modifiers.ctrl || modifiers.command || modifiers.alt)
+            });
+            let allowed = !mods.ctrl && !mods.command && !mods.alt && !modified_tab;
+            (
+                allowed && input.consume_key(Modifiers::NONE, Key::Tab),
+                input.key_down(Key::Tab),
+                allowed,
+            )
+        });
+        let tab_just_pressed = tab_allowed && (tab_event || (tab_down && !state.was_tab_down));
         state.was_tab_down = tab_down;
 
         let over_canvas =
@@ -1714,14 +1723,15 @@ impl NodeCanvas {
             }
         }
 
-        let delete_pressed =
-            ui.input(|input| input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace));
-        if delete_pressed
-            && !keyboard_busy
+        if !keyboard_busy
             && !search_open
             && !modal_open
             && state.active_wire_drag.is_none()
             && state.box_selection.is_none()
+            && ui.input_mut(|input| {
+                consume_exact_key(input, Modifiers::NONE, Key::Delete)
+                    | consume_exact_key(input, Modifiers::NONE, Key::Backspace)
+            })
         {
             let mut removals: Vec<UndoableCommand> = Vec::new();
             let mut ids: Vec<NodeId> = state.selected_nodes.iter().copied().collect();
@@ -1775,9 +1785,10 @@ impl NodeCanvas {
 
             // `F` frames the selection, or the whole graph when nothing is
             // selected.
-            let frame_pressed = ui
-                .ctx()
-                .input_mut(|input| input.consume_key(Modifiers::NONE, Key::F));
+            let frame_pressed = over_canvas
+                && ui
+                    .ctx()
+                    .input_mut(|input| consume_exact_key(input, Modifiers::NONE, Key::F));
             if frame_pressed {
                 state.frame_nodes(graph, rect);
             }
@@ -2285,6 +2296,21 @@ impl NodeCanvas {
 ///
 /// Deletion and the `1` hotkey must be inert while the artist is typing in a
 /// knob field, otherwise `Backspace` would silently delete the selection.
+pub(crate) fn consume_exact_key(
+    input: &mut egui::InputState,
+    expected: Modifiers,
+    wanted: Key,
+) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        let matches = matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. }
+            if *key == wanted && *modifiers == expected);
+        pressed |= matches;
+        !matches
+    });
+    pressed
+}
+
 fn keyboard_is_busy(ui: &Ui) -> bool {
     let ctx = ui.ctx();
     ctx.egui_wants_keyboard_input()
