@@ -124,6 +124,8 @@ Extensible per-node data model; interactive `Roto` shape drawing with Viewer ove
 
 ## Release History
 
+- **[v0.8.0] - 2026-12-08:** Phase 12 core completeness, stability, 1080p performance, and artist tooling (Milestones 37–40). See `CHANGELOG.md`.
+
 - **[v0.6.0] - 2026-11-22:** Phase 7 Studio Compositing, Spatial Warping & Curve Editor (Milestones 23–24). See `CHANGELOG.md`.
 - **[v0.5.0] - 2026-11-19:** Phase 6 Production Compositing Engine (Milestones 20–22).
 
@@ -137,7 +139,11 @@ Extensible per-node data model; interactive `Roto` shape drawing with Viewer ove
 
 # Phase 12 (v0.8.0): Core Completeness, Stability, 1080p Performance & Artist Tooling Depth
 
-- **Milestone 37 — Core correctness:** CLI and desktop EXR colorspace parity, tetrahedral 3D LUT interpolation, and HDR finite-output regressions.
-- **Milestone 38 — Stability:** Harden project round-trips, undo/redo, missing-media recovery, and render error handling.
-- **Milestone 39 — 1080p performance:** Profile representative compositing graphs and improve render latency and memory use.
-- **Milestone 40 — Artist tooling depth:** Refine node, Viewer, and animation workflows and verify them with production-style projects.
+**Complete (Milestones 37–40).**
+
+- [x] **Milestone 37 (Core correctness).** Shipped 28 Merge2 operations, five spatial filters, CLI and desktop EXR color and channel parity, tetrahedral 3D LUT interpolation, and HDR regressions.
+- [x] **Milestone 38 (Stability).** Added worker panic isolation, serialized GPU tests, 4K multi-layer EXR stress coverage, and round trips for all 32 artist-facing nodes.
+- [x] **Milestone 39 (1080p performance).** Accelerated Blur, Glow, and CornerPin2D, added reusable GPU scratch and Viewer upload buffers, and recorded baseline deltas in the 1080p benchmark.
+- [x] **Milestone 40 (Artist tooling).** Shipped Roto holes and motion blur, Viewer pixel and ROI overlays, shortcut isolation, ChromaKey calibration, and golden `.nk` tests.
+
+Release polish adds FPS-paced playback, clickable reference curves, undoable backdrop expansion, Save As media rebasing, external LUT invalidation, and EXR resume validation.

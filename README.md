@@ -1,18 +1,18 @@
 # Tanova
 
-**v0.7.5 · Node-based compositing in Rust**
+**v0.8.0 · Node-based compositing in Rust**
 
 Tanova is a lightweight, open-source, node-based 2D VFX compositor built in Rust, made for Windows and Linux. It runs on everyday laptops—not just high-end studio workstations—so solo artists, freelancers, and hobbyists can build compositing graphs, preview them live, and render to disk without a heavy studio stack. Everything is built in plain Rust with no bundled Python, Qt, or browser engine, so the binary stays small and startup stays fast.
 
-Tanova is in active pre-1.0 development (`v0.7.5`). Pre-built installers and portable bundles are available for Windows and Linux on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest), or you can build it once with Rust from source.
+Tanova is in active pre-1.0 development (`v0.8.0`). Pre-built installers and portable bundles are available for Windows and Linux on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest), or you can build it once with Rust from source.
 
-[Highlights](#highlights) · [Available nodes](#available-nodes-32) · [Download & install](#download--install-v075) · [Build from source](#build-from-source) · [Command-line render & benchmark](#command-line-render--benchmark) · [Current limitations](#current-limitations-v075) · [License](#license--trademark-notice) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
+[Highlights](#highlights) · [Available nodes](#available-nodes-32) · [Download & install](#download--install-v080) · [Build from source](#build-from-source) · [Command-line render & benchmark](#command-line-render--benchmark) · [Current limitations](#current-limitations-v080) · [License](#license--trademark-notice) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 ## Highlights
 
 - **Familiar node workflow:** Spawn nodes with single keys (`R`, `W`, `C`, `G`, `B`, `T`, `M`, `O`, `K`, `.`, `Z`), search with `Tab`, view two points at once with `1`/`2` comparison slots, bypass nodes with `D`, frame a selection with `F`, swap inputs with `Shift+X`, wrap a selection in a `BackdropNode` with `Shift+B`, and drop a node onto an existing wire to splice it in.
 - **Dual viewer modes & studio themes:** Toggle between `Viewer Node` mode and wire-free `Direct Target` mode, and choose from three themes: `Classic`, `Slate`, or `Midnight`. Viewer Node mode connects a `Viewer` node into your graph; Direct Target mode previews any node directly without wiring.
-- **Roto & ChromaKey:** Draw closed Bezier masks directly in the Viewer with `Roto` (drag points and tangents, close on vertex 0, add points on empty space, feather and opacity controls). Pull green/blue screens with `ChromaKey` (interactive source-plate eyedropper with `K`, screen color/gain/balance, clip black/white, edge softness, despill, and five diagnostic views).
+- **Roto & ChromaKey:** Draw and edit Bezier masks in the Viewer with `Roto`, including multiple shapes, subtractive holes, feather, and shutter-sampled motion blur. Pull green/blue screens with `ChromaKey` (interactive source-plate eyedropper with `K`, screen color/gain/balance, clip black/white, edge softness, despill, and five diagnostic views).
 - **Color pipeline & `.cube` LUTs:** Pure-Rust `ColorSpace` transforms (`Linear`, `sRGB`, `Rec.709`, `Cineon`, `LogC3`, `ACEScg`), Adobe `.cube` 1D/3D LUT support via `CubeLUT`, and `colorspace` tags on `Read` and `Write`. Viewer display transforms (`Linear`, `sRGB`, `Rec.709`, `ACES`) with `R`/`G`/`B`/`A` channel soloing for quick channel checks.
 - **Animation & Curve Editor:** Live keyframe animation with `[+K]`/`[K]` indicators, an interactive Curve Editor tab for dragging keyframes and switching `Smooth`/`Linear`/`Constant` interpolation with Bezier tangent handles, atomic drag undo, per-knob and universal Properties `Reset`, and a Node Graph Minimap (`[Map]` toggle) for panning large graphs.
 - **Built for modest laptops:** Viewer Proxy at `1:1`, `1:2`, or `1:4` resolution (`Ctrl+P`) keeps playback smooth on HD footage, safe `N - 2` multi-threading leaves CPU threads free for your OS and browser, an automatic 1–2 GiB RAM cap with one-click `Purge` prevents runaway memory use, byte-aware GreedyDual-Size mid-graph `OpHash` caching (`512 MiB` default cap) reuses upstream nodes, and per-node render timing bars let you spot slow nodes at a glance.
@@ -31,7 +31,7 @@ Tanova is in active pre-1.0 development (`v0.7.5`). Pre-built installers and por
 | Time & Organization | `TimeOffset`, `FrameHold`, `BackdropNode` |
 | Keying & Masking | `Roto`, `ChromaKey` |
 
-That's 5 + 10 + 4 + 5 + 3 + 3 + 2 = 32 artist-facing nodes. Each one lives in its own isolated file, so adding or tweaking an effect never risks breaking the core engine.
+Tanova registers 33 cartridges, including 32 artist-facing nodes and the internal `Dummy` cartridge.
 
 Single-key spawn shortcuts: `R` Read, `W` Write, `C` Constant, `G` Grade, `B` Blur, `T` Transform, `M` Merge2, `O` Roto, `K` ChromaKey, `.` Dot, `Z` BackdropNode (also `Shift+B` to wrap a selection).
 
@@ -49,7 +49,7 @@ Tanova is an 8-crate workspace:
 |---|---|
 | `tanova-kernel/` | Node graph, undo/redo, cache, memory cap, and crash isolation |
 | `tanova-render/` | Tiled 32-bit image math, GPU compute shaders (`wgpu`), multi-threading, display transforms, and pure-Rust ColorSpace / `.cube` LUT engine |
-| `tanova-nodes/` | All 32 self-contained compositing nodes (1 file per node) |
+| `tanova-nodes/` | 33 registered cartridges, including 32 artist-facing nodes |
 | `tanova-io/` | OpenEXR image sequence reading/writing and background disk cache |
 | `tanova-parse/` | `.tnv` and `.nk` script parser, expressions, and animation curves |
 | `tanova-ui/` | Node Graph, Viewer, Curve Editor, Properties panel, and themes (`egui`) |
@@ -58,32 +58,30 @@ Tanova is an 8-crate workspace:
 
 For deep technical rules, see [`ARCHITECTURE.md`](ARCHITECTURE.md). For the rolling feature plan, see [`V1_BUCKET.md`](V1_BUCKET.md) and [`ROADMAP.md`](ROADMAP.md). For release notes, see [`CHANGELOG.md`](CHANGELOG.md).
 
-## What's New in v0.7.5
+## What's New in v0.8.0
 
-- **Cross-platform release packages:** Linux `.AppImage` and `.tar.gz`, Windows `-setup.exe` installer and portable `.zip`, plus `SHA256SUMS.txt` for verification.
-- **Byte-aware GreedyDual-Size mid-graph `OpHash` cache** (`512 MiB` default cap) with pointer-deduplicated `Raster2D` byte accounting and oversized-packet bypass.
-- **Pure-Rust ColorSpace pipeline** (`Linear`, `sRGB`, `Rec.709`, `Cineon`, `LogC3`, `ACEScg`), Adobe `.cube` 1D/3D LUT engine, and `colorspace` tags on `Read` and `Write`.
-- **Curve Editor depth** with Bezier tangent handles, atomic drag undo, and Properties reset/resize.
-- **Roto** Bezier masking and **ChromaKey** with interactive linear screen-color eyedropper.
-- **Live Write render dialog** with progress, ETA, cancel, and resume.
-- **Recent Projects** list and portable project-relative media paths.
-- **Windows path, atomic-save, and CI stability hardening** across all 8 crates.
+- **Compositing controls.** `Merge2` offers 28 blend and Porter-Duff operations, mask inversion, and bounds modes. `Transform` and `CornerPin2D` offer five spatial filters from Impulse through Lanczos4.
+- **Roto and Viewer.** Draw multiple splines and subtract holes, render shutter-sampled motion blur, and inspect linear and displayed pixels with the new pixel HUD and BBox/ROI overlays.
+- **Playback and animation.** The timeline follows a wall-clock frame rate with capped catch-up. The Curve Editor overlays the selected node's animated curves and lets you click a curve to activate it.
+- **Faster 1080p rendering.** In the reference benchmark, full-resolution Blur and Glow fell from about 366 and 818 ms to 62 and 147 ms. CornerPin2D fell from about 177 to 110 ms. GPU dispatches reuse scratch buffers, and the Viewer reuses its upload scratch storage.
+- **Project and export polish.** Pasting into a backdrop expands it in the same Undo step. Save As rebases media paths, edited CubeLUT files reload on the next frame evaluation, and Write resume validates EXR files before skipping them.
+- **Regression coverage.** The workspace suite has 573 tests, including golden `.nk` pixel comparisons, all 32 artist-facing node round trips, and parallel GPU dispatch coverage.
 
-## Download & Install (v0.7.5)
+## Download & Install (v0.8.0)
 
 Pre-built packages are available on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest):
 
 **Windows**
-- `tanova-v0.7.5-windows-x86_64-setup.exe` — Guided installer (Start Menu/Desktop shortcuts, `.tnv` file association, uninstaller).
-- `tanova-v0.7.5-windows-x86_64.zip` — Portable archive (extract and run `tanova-app.exe` or `tanova-cli.exe`).
+- `tanova-v0.8.0-windows-x86_64-setup.exe` — Guided installer (Start Menu/Desktop shortcuts, `.tnv` file association, uninstaller).
+- `tanova-v0.8.0-windows-x86_64.zip` — Portable archive (extract and run `tanova-app.exe` or `tanova-cli.exe`).
 
 **Linux**
-- `tanova-v0.7.5-linux-x86_64.AppImage` — Single-file portable app:
+- `tanova-v0.8.0-linux-x86_64.AppImage` — Single-file portable app:
   ```bash
-  chmod +x tanova-v0.7.5-linux-x86_64.AppImage
-  ./tanova-v0.7.5-linux-x86_64.AppImage
+  chmod +x tanova-v0.8.0-linux-x86_64.AppImage
+  ./tanova-v0.8.0-linux-x86_64.AppImage
   ```
-- `tanova-v0.7.5-linux-x86_64.tar.gz` — Portable tarball including `install.sh` / `uninstall.sh`, `.desktop` entry, and `.tnv` MIME registration.
+- `tanova-v0.8.0-linux-x86_64.tar.gz` — Portable tarball including `install.sh` / `uninstall.sh`, `.desktop` entry, and `.tnv` MIME registration.
 
 **Verification**
 - `SHA256SUMS.txt` is published with every release. Verify with `sha256sum -c SHA256SUMS.txt` on Linux or `Get-FileHash -Algorithm SHA256` on Windows.
@@ -92,7 +90,7 @@ Windows binaries are currently unsigned, so Windows SmartScreen may show a one-t
 
 ## Build from Source
 
-Pre-built packages are the easiest way to run Tanova, but you can also build from source with Rust (`1.85` or newer).
+Pre-built packages are the easiest way to run Tanova, but you can also build from source with the current stable Rust toolchain.
 
 ### Windows (Step-by-Step)
 
@@ -164,12 +162,12 @@ Pre-built packages are the easiest way to run Tanova, but you can also build fro
   RUST_TEST_THREADS=1 cargo test --workspace
   ```
 
-## Current Limitations (v0.7.5)
+## Current Limitations (v0.8.0)
 
 - **Unsigned Windows binaries:** Windows SmartScreen may show an unknown-publisher warning on first launch (click "More info → Run anyway").
 - **OpenEXR image sequences only:** No MP4, MOV, or ProRes video import/export yet.
 - **No OpenColorIO (`.ocio`) or OpenFX (`.ofx`) plugins yet:** Built-in pure-Rust ColorSpace transforms and `.cube` 1D/3D LUTs are included; optional `.ocio` and sandboxed `.ofx` support are planned before `v1.0`.
-- **Curve Editor:** No dedicated Dope Sheet yet (multi-node re-timing is planned).
+- **Curve Editor:** Numeric curves have slope-driven Hermite tangents. Roto shape keys are edited in the Viewer and Properties. A dedicated Dope Sheet is planned.
 - **Partial `.nk` compatibility:** Unsupported proprietary nodes are preserved safely as pass-through nodes, while `Group` sub-graphs and live Python/TCL scripting expressions are not yet active.
 
 ## License & Trademark Notice

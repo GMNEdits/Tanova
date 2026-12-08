@@ -1,4 +1,6 @@
-# # Tanova — Living V1 Bucket \& Architecture Plan
+# Tanova V1 Feature and Architecture Plan
+
+Current release: `v0.8.0`. Phase 12 (Milestones 37–40) is complete. See [the roadmap](ROADMAP.md#phase-12-v080-core-completeness-stability-1080p-performance--artist-tooling-depth) and [release notes](CHANGELOG.md#080---2026-12-08).
 
 \> \*\*Purpose:\*\* A flexible master checklist of features, architectural upgrades, performance budgets, and known traps between \*\*\`v0.6.0\`\*\* and a rock-solid \*\*\`v1.0.0\`\*\*.
 

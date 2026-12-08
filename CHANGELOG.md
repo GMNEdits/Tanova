@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
 ### Added
 
 - **Complete 28-Op `Merge2` (`tanova-render/src/{ops.rs,shader.rs}`, `tanova-nodes/src/merge.rs`, `tanova-ui/src/properties.rs`):**
@@ -38,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ChromaKey Calibration Suite & Golden `.nk` Pixel-Diff Regression Suite (`tanova-render/src/chroma_key_raster.rs`, `tanova-nodes/src/chroma_key.rs`, `tanova-parse/tests/nk_golden_pixel_diff.rs`):**
   - Added 5 ChromaKey plate calibration and AOV `Arc::ptr_eq` tests (monotonic green/blue/red ramps, `screen_gain`/`screen_balance`/`clip_black`/`clip_white`, neutral-grey & skin-tone despill preservation, `Status`/`Alpha`/`Despilled` views, saturated HDR foregrounds) and 6 golden `.nk` end-to-end pixel-diff tests (`<= 1e-3` golden tolerance, `<= 1e-5` export-reload parity across premult/Merge2, spatial filters, LogC3/ACEScg, ChromaKey + Roto garbage matte, temporal/Bezier curves, and `v2` Roto holes + motion blur).
 
+- **Curve Editor reference curves.** The plot shows all other animated curves on the selected node as semi-transparent references. Click a reference curve to activate its keys and tangent handles.
+- **Backdrop expansion on paste and duplicate.** The smallest enclosing `BackdropNode` expands with standard padding when needed. One Undo restores the pasted nodes and the previous backdrop bounds.
+
 ### Changed
 
 - **Zoomed-Out Node Card Clipping & Readability LOD (`tanova-ui/src/canvas.rs`):**
@@ -54,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Reusable Single-Submit GPU Scratch Buffers (`tanova-render/src/shader.rs`):** Replaced per-tile `wgpu::Buffer` allocations and multi-submit readbacks with grow-only reusable `GpuScratchBuffers` inside `EngineInner`'s serialized lock, encoding compute passes and staging copy in one `CommandEncoder` / `queue.submit`.
 - **Zero-Double-Copy Viewer Display Conversion (`tanova-render/src/{tile.rs,lib.rs}`, `tanova-ui/src/viewer.rs`):** Added `Raster2D::write_top_left_rgba8_with_view_into` and reused Viewer scratch storage to eliminate the redundant `7.91 MiB` intermediate `1080p` buffer allocation on every scrubbed frame.
 - **Shortcut Scope & Modifier Isolation (`tanova-ui/src/{canvas.rs,overlay.rs,curve_editor.rs}`, `tanova-app/src/main.rs`):** Tightened modifier, hover, panel-focus, and modal guards across Canvas (`Delete`/`Backspace`, `Tab`), Roto (`Z`/`Shift+Z`/`Enter`/`Delete`), Curve Editor, and App file shortcuts so panels never steal keys from each other or text widgets.
+
+- **Wall-clock playback pacing.** Playback follows `timeline.fps` (24 fps by default). Catch-up is capped at two frames per tick, and pausing, scrubbing, or stepping resets the playback clock immediately.
 
 ### Fixed
 
@@ -73,6 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`CornerPin2D` Tile-Grid Ordering (`tanova-render/src/ops.rs`):** Fixed tile-grid indexing order during multi-tile parallel perspective warps.
 - **Braced Text-Knob Parsing in `.nk` Loader (`tanova-parse/src/nk_stack.rs`):** Fixed the `.nk` parser treating braced string knob payloads such as `v2` `roto_data` as numeric lists instead of preserving text for declared string knobs.
 
+- **Save As media paths.** Moving an existing project to a new folder rebases relative `Read`, `Write`, and `CubeLUT` paths while preserving sequence tokens such as `%04d` and `####`.
+- **External CubeLUT edits.** The DAG cache key includes LUT file length and modification time so a modified `.cube` reloads on the next pull of the same frame without a manual `Purge`.
+- **OpenEXR sequence resume.** `skip_existing` checks the header, chunk offsets, and final compressed chunk before skipping a frame. Empty, corrupt, or truncated frames are re-rendered.
+
 ### Known issues and limitations
 
 - Higher-order spatial filters (`impulse`, `cubic`, `mitchell`, `lanczos4`) on `Transform` and `CornerPin2D` currently evaluate on CPU (only `bilinear` runs on `TRANSFORM_WGSL`) to guarantee exact numerical parity.
@@ -80,6 +91,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Defocus (8.0)` currently runs on CPU (`~39 ms` at `1:2` Proxy on 1080p); GPU acceleration is deferred past `v0.8.0`.
 - Roto `[+Key Shape]` vertex keyframes are stored inside `roto_data` and are edited in the Viewer/Properties rather than displayed as numeric F-curves in the Curve Editor (numeric knob `K` curves load and edit normally in the Curve Editor).
 - `tanova-nodes/tests/perf_parity.rs` takes ~13 s in unoptimized debug builds due to 5-filter multi-tile `CornerPin2D` sweeps (fast in release).
+- Unsaved (`Untitled.tnv`) projects store absolute media paths. Media more than two parent directories above the project or on another Windows drive remains absolute.
+- Windows `.exe` installers and binaries are unsigned. SmartScreen may show an unknown-publisher warning on first launch.
+- Curve Editor tangent handles use slope-driven Hermite interpolation. Horizontal handle length cannot be edited independently.
+- External OpenColorIO (`.ocio`) config loading is pending. Built-in pure-Rust `ColorSpace` and `.cube` LUTs provide the color pipeline.
+- Clicking `Fit` after editing `Blur` or `Defocus` at tight zoom on a 1920×1080 frame at `1:1` re-evaluates previously ROI-skipped tiles (about 0.5–0.8 s on the reference machine). `1:2` Proxy cuts this by about 5×.
+- `PlaybackRamCache` enforces a 128-frame cap and evicts to maintain 70% `MemoryGovernor` headroom. It has no exact per-entry byte budget.
+- Viewport ROI tile culling covers `Blur`, `Defocus`, `Glow`, and `CheckerBoard2`. Other generators and filters evaluate full-format tiles.
+- Write cancellation is checked between frames. An in-flight EXR encode finishes its atomic temporary-file write and rename before the job exits.
+- Free-space preflight uses platform disk-space queries and is best-effort. A filesystem can still fill between the preflight and the write.
+- `Dag::pull` evaluates independent branches serially. Tile work can still run across multiple CPU cores.
 
 ## [0.7.5] - 2026-12-04
 
