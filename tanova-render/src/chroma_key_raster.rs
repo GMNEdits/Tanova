@@ -958,4 +958,271 @@ mod tests {
             }
         }
     }
+
+    const SKIN: [f32; 3] = [0.72, 0.48, 0.36];
+    const BLUE_SCREEN: [f32; 3] = [0.05, 0.15, 0.70];
+    const RED_SCREEN: [f32; 3] = [0.70, 0.10, 0.08];
+
+    fn mix(background: [f32; 3], foreground: [f32; 3], coverage: f32) -> [f32; 4] {
+        let rgb: [f32; 3] = std::array::from_fn(|channel| {
+            background[channel] * (1.0 - coverage) + foreground[channel] * coverage
+        });
+        [rgb[0], rgb[1], rgb[2], 1.0]
+    }
+
+    #[test]
+    fn chromakey_calibrated_green_blue_and_red_gradient_ramps_are_monotonic() {
+        // Warm skin is intrinsically red-dominant, so it cannot reach a full
+        // matte against a red screen (its excess stays positive). The red
+        // calibration uses the channel-swapped cool tone to exercise the red
+        // primary's full 0 -> 1 ramp instead.
+        let screens = [
+            (SCREEN, SKIN),
+            (BLUE_SCREEN, SKIN),
+            (RED_SCREEN, [0.36, 0.48, 0.72]),
+        ];
+        for (screen, foreground) in screens {
+            let bounds = BBox::new(0, 0, 5, 1);
+            let mut plate = raster(bounds, [0.0; 4]);
+            for (x, coverage) in [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
+                set_rgba(&mut plate, x as i32, 0, mix(screen, foreground, coverage));
+            }
+            let params = ChromaKeyParams {
+                screen_color: screen,
+                ..ChromaKeyParams::default()
+            };
+            let output = keyed(&plate, None, &params);
+            let mut previous = -1.0_f32;
+            for x in 0..5 {
+                let rgba = output.sample_rgba(x, 0);
+                assert!(
+                    rgba.iter().all(|value| value.is_finite()),
+                    "non-finite ramp pixel on {screen:?} at x={x}: {rgba:?}"
+                );
+                assert!(
+                    rgba[3] + 1e-6 >= previous,
+                    "alpha must not decrease on {screen:?}: x={x}, {rgba:?}"
+                );
+                previous = rgba[3];
+            }
+            assert!(
+                output.sample_rgba(0, 0)[3] <= 1e-6,
+                "pure screen must key to zero alpha on {screen:?}"
+            );
+            assert!(
+                output.sample_rgba(4, 0)[3] >= 1.0 - 1e-6,
+                "pure foreground must key to full alpha on {screen:?}"
+            );
+        }
+
+        // Premultiplied feathered green edge: the despilled, screen-subtracted
+        // RGB must carry no residual green halo.
+        let bounds = BBox::new(0, 0, 1, 1);
+        let plate = raster(bounds, mix(SCREEN, SKIN, 0.5));
+        let output = keyed(&plate, None, &ChromaKeyParams::default());
+        let [red, green, blue, alpha] = output.sample_rgba(0, 0);
+        assert!(
+            (0.05..0.95).contains(&alpha),
+            "expected a feathered matte at 0.5 coverage, got {alpha}"
+        );
+        assert!(
+            green <= red.max(blue) + 0.02,
+            "green screen halo survived at half coverage: {red} {green} {blue}"
+        );
+    }
+
+    #[test]
+    fn chromakey_screen_gain_balance_and_clip_black_white_calibration() {
+        let bounds = BBox::new(0, 0, 1, 1);
+        let half = mix(SCREEN, SKIN, 0.5);
+        let plate = raster(bounds, half);
+        let alpha = |params: ChromaKeyParams| keyed(&plate, None, &params).sample_rgba(0, 0)[3];
+
+        // Raising the gain multiplies the positive screen excess and tightens
+        // the matte.
+        let loose = alpha(ChromaKeyParams {
+            screen_gain: 0.5,
+            ..ChromaKeyParams::default()
+        });
+        let neutral = alpha(ChromaKeyParams::default());
+        let tight = alpha(ChromaKeyParams {
+            screen_gain: 2.0,
+            ..ChromaKeyParams::default()
+        });
+        assert!(
+            loose > neutral + 1e-3 && neutral > tight + 1e-3,
+            "screen_gain must tighten the matte: {loose} {neutral} {tight}"
+        );
+
+        // Screen balance weights the two secondary channels. With more red
+        // than blue in the pixel, raising the balance lowers the green excess
+        // and keeps more of the foreground.
+        let asymmetric = raster(bounds, [0.30, 0.55, 0.20, 1.0]);
+        let balanced = |balance: f32| {
+            keyed(
+                &asymmetric,
+                None,
+                &ChromaKeyParams {
+                    screen_balance: balance,
+                    ..ChromaKeyParams::default()
+                },
+            )
+            .sample_rgba(0, 0)[3]
+        };
+        let red_side = balanced(1.0);
+        let midpoint = balanced(0.5);
+        let blue_side = balanced(0.0);
+        assert!(
+            red_side > midpoint && midpoint > blue_side,
+            "screen_balance must shift red/blue sensitivity: {red_side} {midpoint} {blue_side}"
+        );
+
+        // clip_black / clip_white are a linear levels remap of the raw matte,
+        // clamping exactly at the endpoints.
+        let raw_keyer = Keyer::new(&ChromaKeyParams::default());
+        let clipped_keyer = Keyer::new(&ChromaKeyParams {
+            clip_black: 0.2,
+            clip_white: 0.8,
+            ..ChromaKeyParams::default()
+        });
+        let mut saw_low = false;
+        let mut saw_high = false;
+        for step in 0..=20 {
+            let pixel = mix(SCREEN, SKIN, step as f32 / 20.0);
+            let raw = raw_keyer.coverage(pixel);
+            let expected = ((raw - 0.2) / 0.6).clamp(0.0, 1.0);
+            let actual = clipped_keyer.coverage(pixel);
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "clip ramp at step {step}: raw={raw}, expected={expected}, actual={actual}"
+            );
+            if raw <= 0.2 {
+                assert_eq!(actual, 0.0, "below clip_black must clamp to zero");
+                saw_low = true;
+            }
+            if raw >= 0.8 {
+                assert_eq!(actual, 1.0, "above clip_white must clamp to one");
+                saw_high = true;
+            }
+        }
+        assert!(saw_low && saw_high, "ramp must cross both clip endpoints");
+    }
+
+    #[test]
+    fn chromakey_despill_preserves_neutral_greys_and_warm_skin_tones() {
+        let bounds = BBox::new(0, 0, 4, 1);
+        let neutral = [0.18, 0.18, 0.18, 1.0];
+        let skin = [SKIN[0], SKIN[1], SKIN[2], 1.0];
+        let spill = [0.18, 0.42, 0.18, 1.0];
+        let asymmetric = [0.30, 0.42, 0.18, 1.0];
+        let mut plate = raster(bounds, [0.0; 4]);
+        for (x, rgba) in [neutral, skin, spill, asymmetric].into_iter().enumerate() {
+            set_rgba(&mut plate, x as i32, 0, rgba);
+        }
+        let params = ChromaKeyParams {
+            view: ChromaKeyView::Despilled,
+            ..ChromaKeyParams::default()
+        };
+        let output = keyed(&plate, None, &params);
+
+        // Neutral greys and warm skin never exceed the green ceiling, so they
+        // must pass through bit-for-bit.
+        close(output.sample_rgba(0, 0), neutral, 1e-6);
+        close(output.sample_rgba(1, 0), skin, 1e-6);
+        // Full despill removes the green spill down to the red/blue ceiling.
+        close(output.sample_rgba(2, 0), [0.18, 0.18, 0.18, 1.0], 1e-6);
+
+        // The bias selects which secondary channel forms the ceiling.
+        let bias_red = keyed(
+            &plate,
+            None,
+            &ChromaKeyParams {
+                view: ChromaKeyView::Despilled,
+                despill_bias: 1.0,
+                ..params.clone()
+            },
+        )
+        .sample_rgba(3, 0);
+        let bias_blue = keyed(
+            &plate,
+            None,
+            &ChromaKeyParams {
+                view: ChromaKeyView::Despilled,
+                despill_bias: 0.0,
+                ..params.clone()
+            },
+        )
+        .sample_rgba(3, 0);
+        assert!(
+            (bias_red[1] - 0.30).abs() <= 1e-6,
+            "bias 1.0 must clip green to red: {bias_red:?}"
+        );
+        assert!(
+            (bias_blue[1] - 0.18).abs() <= 1e-6,
+            "bias 0.0 must clip green to blue: {bias_blue:?}"
+        );
+
+        // Despill switched off leaves the contaminated pixel untouched.
+        let off = keyed(
+            &plate,
+            None,
+            &ChromaKeyParams {
+                view: ChromaKeyView::Despilled,
+                despill: 0.0,
+                ..params
+            },
+        );
+        close(off.sample_rgba(2, 0), spill, 1e-6);
+    }
+
+    #[test]
+    fn chromakey_status_alpha_and_despilled_views_plus_saturated_hdr_foreground() {
+        let bounds = BBox::new(0, 0, 4, 1);
+        let mut plate = raster(bounds, [0.0; 4]);
+        set_rgba(&mut plate, 0, 0, [SCREEN[0], SCREEN[1], SCREEN[2], 1.0]);
+        set_rgba(&mut plate, 1, 0, mix(SCREEN, SKIN, 0.5));
+        set_rgba(&mut plate, 2, 0, [SKIN[0], SKIN[1], SKIN[2], 1.0]);
+        let hdr = [4.5, 1.2, 0.4, 1.0];
+        set_rgba(&mut plate, 3, 0, hdr);
+
+        let status = keyed(
+            &plate,
+            None,
+            &ChromaKeyParams {
+                view: ChromaKeyView::Status,
+                ..ChromaKeyParams::default()
+            },
+        );
+        assert_eq!(status.sample_rgba(0, 0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(status.sample_rgba(1, 0), [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(status.sample_rgba(2, 0), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(status.sample_rgba(3, 0), [1.0, 1.0, 1.0, 1.0]);
+
+        let alpha_view = keyed(
+            &plate,
+            None,
+            &ChromaKeyParams {
+                view: ChromaKeyView::Alpha,
+                ..ChromaKeyParams::default()
+            },
+        );
+        for x in 0..4 {
+            let [red, green, blue, alpha] = alpha_view.sample_rgba(x, 0);
+            assert_eq!([red, green, blue, alpha], [alpha; 4], "alpha view x={x}");
+        }
+        assert!(alpha_view.sample_rgba(0, 0)[3] <= 1e-6);
+        assert!((0.05..0.95).contains(&alpha_view.sample_rgba(1, 0)[3]));
+
+        let final_view = keyed(&plate, None, &ChromaKeyParams::default());
+        let keyed_hdr = final_view.sample_rgba(3, 0);
+        assert!(
+            keyed_hdr.iter().all(|value| value.is_finite()),
+            "saturated HDR foreground must stay finite: {keyed_hdr:?}"
+        );
+        close(keyed_hdr, hdr, 1e-5);
+        assert!(
+            keyed_hdr[1] <= keyed_hdr[0].max(keyed_hdr[2]) + 0.02,
+            "HDR foreground picked up a screen halo: {keyed_hdr:?}"
+        );
+    }
 }
