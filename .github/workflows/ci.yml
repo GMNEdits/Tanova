@@ -27,6 +27,17 @@ jobs:
       - run: cargo run -p tanova-cli -- --check-headless
       - run: cargo run -p tanova-app -- --check-headless
 
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace
+        run: cargo test --locked --workspace --no-fail-fast
+        env:
+          RUST_TEST_THREADS: "1"
+
   cargo-deny:
     runs-on: ubuntu-latest
     continue-on-error: ${{ matrix.continue-on-error }}

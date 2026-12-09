@@ -10217,7 +10217,7 @@ mod tests {
             unreachable!("pointer release")
         }
         fn wait(app: &mut TanovaApp, ready: impl Fn(&TanovaApp) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 app.pump();
                 if ready(app) {
@@ -10225,11 +10225,33 @@ mod tests {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "kernel did not settle: {:?}",
+                    "kernel did not settle: binding {:?}, last frame {:?}, failure {:?}",
+                    app.viewer.viewer_node(),
+                    app.last_frame.as_ref().map(|frame| (
+                        frame.node,
+                        frame.proxy_scale,
+                        frame.is_cleared()
+                    )),
                     app.failure
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        fn shows_frame(app: &TanovaApp, target: NodeId, scale: f32) -> bool {
+            app.viewer.viewer_node() == Some(target)
+                && app.viewer.has_frame()
+                && app.viewer.frame_proxy_scale == scale
+                && app.last_frame.as_ref().is_some_and(|frame| {
+                    frame.node == Some(target) && !frame.is_cleared() && frame.proxy_scale == scale
+                })
+        }
+        fn viewer_is_cleared(app: &TanovaApp) -> bool {
+            app.viewer.viewer_node().is_none()
+                && !app.viewer.has_frame()
+                && app
+                    .last_frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.node.is_none() && frame.is_cleared())
         }
         fn color(app: &TanovaApp, chroma: NodeId) -> &KnobValue {
             app.graph
@@ -10254,7 +10276,7 @@ mod tests {
         ] {
             let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu.clone());
             let ctx = egui::Context::default();
-            wait(&mut app, |app| app.viewer.raster().is_some());
+            wait(&mut app, |app| shows_frame(app, VIEWER, 1.0));
             app.set_workflow(workflow);
             let mut setup = Vec::new();
             for (id, kind, x) in [
@@ -10297,10 +10319,7 @@ mod tests {
             app.canvas.selected_nodes = [chroma].into_iter().collect();
             app.canvas.primary_selected = Some(chroma);
             wait(&mut app, |app| {
-                !app.is_dirty
-                    && app.viewer.viewer_node() == Some(target)
-                    && app.viewer.has_frame()
-                    && app.graph.node(chroma).is_some()
+                !app.is_dirty && shows_frame(app, target, 1.0) && app.graph.node(chroma).is_some()
             });
             assert_eq!(color(&app, chroma), &blue);
             for _ in 0..3 {
@@ -10309,9 +10328,7 @@ mod tests {
 
             for scale in [1.0, 0.5] {
                 app.dispatch(vec![KernelMessage::SetProxyScale(scale)]);
-                wait(&mut app, |app| {
-                    app.viewer.has_frame() && app.viewer.frame_proxy_scale == scale
-                });
+                wait(&mut app, |app| shows_frame(app, target, scale));
                 let start = button(&draw(&ctx, &mut app, screen, vec![]), "[Pick Screen]");
                 click(&ctx, &mut app, screen, start);
                 assert_eq!(
@@ -10332,14 +10349,17 @@ mod tests {
                 if scale == 1.0 {
                     // Hold the real kernel notification for one UI frame to
                     // exercise loading deterministically even on fast machines.
-                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let deadline = Instant::now() + Duration::from_secs(60);
                     let upstream = loop {
                         let frame = app
                             .kernel
                             .frames()
                             .recv_deadline(deadline)
                             .expect("source frame");
-                        if frame.node == Some(plate) && !frame.is_cleared() {
+                        if frame.node == Some(plate)
+                            && !frame.is_cleared()
+                            && frame.proxy_scale == scale
+                        {
                             break frame;
                         }
                     };
@@ -10358,11 +10378,7 @@ mod tests {
                     app.viewer.set_frame(&upstream);
                     app.last_frame = Some(upstream);
                 }
-                wait(&mut app, |app| {
-                    app.viewer.viewer_node() == Some(plate)
-                        && app.viewer.has_frame()
-                        && app.viewer.frame_proxy_scale == scale
-                });
+                wait(&mut app, |app| shows_frame(app, plate, scale));
                 let raster = app.viewer.raster().expect("plate");
                 assert_eq!(raster.format.width, (256.0 * scale) as u32);
                 assert_green(&KnobValue::Color(raster.sample_rgba(16, 16)));
@@ -10386,12 +10402,16 @@ mod tests {
                 let completed = click(&ctx, &mut app, screen, image.center());
                 button(&completed, "[Pick Screen]");
                 assert_eq!(app.viewer.overlay.active_chromakey_pick_node(), None);
+                // The optimistic bind can be followed by a queued plate
+                // notification. Wait for the kernel's restored target frame.
+                wait(&mut app, |app| shows_frame(app, target, scale));
                 assert_eq!(app.viewer.viewer_node(), Some(target));
                 assert_green(color(&app, chroma));
                 assert!(app.is_dirty);
-                wait(&mut app, |app| app.viewer.has_frame());
                 press_canvas_key(&mut app, &ctx, screen, egui::Key::Z, ctrl());
-                wait(&mut app, |app| !app.is_dirty && color(app, chroma) == &blue);
+                wait(&mut app, |app| {
+                    shows_frame(app, target, scale) && !app.is_dirty && color(app, chroma) == &blue
+                });
                 assert_eq!(
                     app.graph
                         .incoming_edge(viewer, PortId(0))
@@ -10405,6 +10425,7 @@ mod tests {
             click(&ctx, &mut app, screen, start);
             press_canvas_key(&mut app, &ctx, screen, egui::Key::Escape, Modifiers::NONE);
             assert_eq!(app.viewer.overlay.active_chromakey_pick_node(), None);
+            wait(&mut app, |app| shows_frame(app, target, 0.5));
             assert_eq!(app.viewer.viewer_node(), Some(target));
             assert_eq!(color(&app, chroma), &blue);
             assert!(!app.is_dirty);
@@ -10421,6 +10442,7 @@ mod tests {
             click(&ctx, &mut app, screen, roto_center);
             assert_eq!(app.canvas.primary_selected, Some(roto));
             assert_eq!(app.viewer.overlay.active_chromakey_pick_node(), None);
+            wait(&mut app, |app| shows_frame(app, target, 0.5));
             assert_eq!(app.viewer.viewer_node(), Some(target));
             assert_eq!(color(&app, chroma), &blue);
             assert!(!app.is_dirty);
@@ -10435,23 +10457,29 @@ mod tests {
             click(&ctx, &mut app, screen, chroma_center);
             assert_eq!(app.canvas.primary_selected, Some(chroma));
             app.dispatch(vec![KernelMessage::SetViewerNode(None)]);
+            wait(&mut app, viewer_is_cleared);
             let output = draw(&ctx, &mut app, screen, vec![]);
             click(&ctx, &mut app, screen, button(&output, "[Pick Screen]"));
-            wait(&mut app, |app| app.viewer.has_frame());
+            wait(&mut app, |app| shows_frame(app, plate, 0.5));
             let output = draw(&ctx, &mut app, screen, vec![]);
             click(&ctx, &mut app, screen, button(&output, "[Green]"));
             assert_eq!(color(&app, chroma), &green);
             let image = app.viewer.last_viewport_rect.expect("source image");
             click(&ctx, &mut app, screen, image.center());
+            wait(&mut app, viewer_is_cleared);
             assert_eq!(app.viewer.viewer_node(), None);
             assert_eq!(app.viewer.overlay.active_chromakey_pick_node(), None);
             press_canvas_key(&mut app, &ctx, screen, egui::Key::Z, ctrl());
             // Both edits are green, so await the kernel's explicit Undo echo.
-            wait(&mut app, |app| !app.awaiting_kernel);
+            wait(&mut app, |app| {
+                viewer_is_cleared(app) && !app.awaiting_kernel
+            });
             assert_eq!(color(&app, chroma), &green);
             assert!(app.is_dirty, "the preset remains after undoing the pick");
             press_canvas_key(&mut app, &ctx, screen, egui::Key::Z, ctrl());
-            wait(&mut app, |app| !app.is_dirty && color(app, chroma) == &blue);
+            wait(&mut app, |app| {
+                viewer_is_cleared(app) && !app.is_dirty && color(app, chroma) == &blue
+            });
             app.kernel.shutdown();
         }
     }
