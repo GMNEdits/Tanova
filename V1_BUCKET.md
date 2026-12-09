@@ -1,6 +1,6 @@
 # Tanova V1 Feature and Architecture Plan
 
-Current release: `v0.8.0`. Phase 12 (Milestones 37–40) is complete. See [the roadmap](ROADMAP.md#phase-12-v080-core-completeness-stability-1080p-performance--artist-tooling-depth) and [release notes](CHANGELOG.md#080---2026-12-08).
+Current release: `v0.8.0` (tag `v0.8.0` → `5f56e0f`, Milestones 37–40), shipped 2026-12-08. Post-release branding and theme-aware README work is on `main` and ships in `v0.8.5` (Phase 13). See [the roadmap](ROADMAP.md#phase-12-v080-core-completeness-stability-1080p-performance--artist-tooling-depth) and [release notes](CHANGELOG.md#080---2026-12-08).
 
 \> \*\*Purpose:\*\* A flexible master checklist of features, architectural upgrades, performance budgets, and known traps between \*\*\`v0.6.0\`\*\* and a rock-solid \*\*\`v1.0.0\`\*\*.
 
@@ -150,7 +150,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*Alpha \& Premultiplication Audit (Milestone 28):\*\* Verify \`Merge\`, \`Grade\`, \`Blur\`, \`Defocus\`, \`Premult\`, and \`Unpremult\` against standard linear compositing rules before shipping \`Roto\` / \`ChromaKey\` (eliminate dark fringes and white edge halos).
 
-\- \[ \] \*\*Extensible Node Data Model:\*\* Extend knob/parameter storage beyond fixed primitives to cleanly hold animated Bezier shapes (\`Roto\`) and dynamic runtime parameters (\`OpenFX\`).
+\- \[ \] \*\*Extensible Node Data Model (open — Phase 15):\*\* Extend knob/parameter storage beyond fixed primitives to cleanly hold animated Bezier shapes (\`Roto\`) and dynamic runtime parameters (\`OpenFX\`), so plugin knobs can be created/destroyed at runtime without touching the static \`Knob\` enum.
 
 \- \[x\] \*\*Interactive \`Roto\` Node (Milestone 29, commit `09a41b3`):\*\* Draw closed Bezier/polygon masks directly in the Viewer, drag points \& tangents, animate over time, feather/opacity/invert, and wire into any node's \`M\` mask port.
 
@@ -158,7 +158,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*Curve Editor Depth \*(Optional for V1)\*:\*\* Draggable Bezier tangent handles, multi-key box selection, and Dope Sheet multi-node re-timing.
 
-\- \[ \] \*\*2D \`Tracker\` / Knob Linking \*(Optional / Stretch)\*:\*\* Basic 2D patch tracking or expression links driving \`Transform\` / \`CornerPin2D\`.
+\- \[ \] \*\*2D \`Tracker\` / Knob Linking (optional / stretch — Phase 15):\*\* Basic 2D patch tracking or expression links driving \`Transform\` / \`CornerPin2D\`. Stickiness is the must-have; full corner-pin solving is stretch.
 
 \### Bucket C — Lightweight Color Management \& Optional OCIO
 
@@ -166,7 +166,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*Pure-Rust \`LUT\` Node (\`.cube\`):\*\* Full 1D (\`LUT\_1D\_SIZE\`) and 3D (\`LUT\_3D\_SIZE\`, e.g., 33³ / 65³) \`.cube\` parser \& tetrahedral/trilinear interpolator supporting \`DOMAIN\_MIN\`, \`DOMAIN\_MAX\`, and \`TITLE\`.
 
-\- \[ \] \*\*Optional External OpenColorIO (\`.ocio\`):\*\* Opt-in external \`.ocio\` config loading (\`OCIOColorSpace\` / \`OCIODisplay\`) without bundling multi-GB studio LUTs or forcing heavy C++ builds on every contributor.
+\- \[ \] \*\*Optional External OpenColorIO (\`.ocio\`) (open — Phase 15):\*\* Opt-in external \`.ocio\` config loading (\`OCIOColorSpace\` / \`OCIODisplay\`) without bundling multi-GB studio LUTs or forcing heavy C++ builds on every contributor. **Blocker to plan around:** the crates.io \`opencolorio\` crate is a \`0.1.0\` placeholder, while upstream OCIO is v2.5+/v2.6+; a real implementation needs custom C-ABI/C++ bindings behind a default-off feature flag, keeping the core pure-Rust build intact.
 
 \### Bucket D — Safe OpenFX (OFX) Plugins \& Presets
 
@@ -184,7 +184,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \[x\] \*\*Undo/Redo \& Nuke Keyboard Shortcuts Audit:\*\* Confirm every user action (\`Roto\` points, gizmos, curve keys, knobs, node/wire changes) supports predictable \`Ctrl+Z\` / \`Ctrl+Shift+Z\`, and verify 92–93% Nuke shortcut consistency.
 
-\- \[ \] \*\*CLI / Headless Render Parity \& Packaging:\*\* Verify batch CLI rendering matches GUI output identically, set up GitHub Actions CI + \`deny.toml\`, and package lean, clean release binaries. (release binaries, Linux .tar.gz/.AppImage, Windows .exe/.zip & release.yml shipped in v0.7.5; cargo-deny active in CI; Write colorspace and channel parity covered in M37)
+\- \[ \] \*\*CLI / Headless Render Parity \& Packaging (open — Windows signing in Phase 16):\*\* Finish a \*\*full CLI/headless command parity audit\*\* against GUI rendering (every node, knob, colorspace, channel set, proxy/range option — beyond the \`Write\` colorspace/channel parity shipped in M37) and \*\*code-sign the Windows installer/binaries\*\*. \*Already active, not pending:\* \`.github/workflows/ci.yml\`, \`.github/workflows/release.yml\`, \`deny.toml\`, and Windows \`.exe\`/\`.zip\` + Linux \`.tar.gz\`/\`.AppImage\` installers.
 
 \---
 
@@ -224,7 +224,7 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 
 \- \*(2026-11-22; resolved in Milestone 27)\* Annotate stale \`v0.4.0\` Known Limitations in \`CHANGELOG.md\` and align \`README.md\` limitations.
 
-\- \*(2026-11-22)\* Watch disk space across the 3 git worktrees (\`tanova\`, \`tanova-codex\`, \`tanova-kilo\`); purge unused \`target/\` caches if disk gets tight.
+\- \*(2026-11-22; standing reminder through \`v1.0.0\`)\* Watch disk space across the 3 git worktrees (\`tanova\`, \`tanova-codex\`, \`tanova-kilo\`); each \`target/\` can reach ~22 GiB. Purge unused \`target/\` caches when disk gets tight — a full disk is the most common cause of phantom "corrupt EXR" and clippy failures.
 
 \- \*(2026-11-26)* Optimize small-format Defocus/Blur border-tile spill (expanding 0..256 to -4..260 currently allocates 9 tiles / ~9.75 MiB instead of clipping or sparse-skipping empty border regions).
 
@@ -269,4 +269,116 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Non-undoable source-plate Viewer eyedropper:** `[Pick Screen]` switches the Viewer to the ChromaKey's upstream `"in"` plate via `KernelMessage::SetViewerNode` (zero `UndoStack` entries, no dirty flag), live `3×3` scene-linear averaging at `1:1`/`1:2`/`1:4` Proxy with `frame_proxy_scale`-aware sampling, an sRGB preview swatch pill near the cursor, single-step `SetKnob` undo on click, and clean `Esc`/selection-change restoration of the prior Viewer target.
 - [x] **Fixed `PropertiesPanel` `KnobValue::Color` swatch cross-knob bleed** and **RGB reset-to-zero on `A = 0.0` knobs** (e.g., `Grade` `offset`/`lift`/`blackpoint`) using per-node/knob widget IDs and 3-channel RGB color editing that preserves alpha and HDR values.
 - [x] **Docs:** `CHANGELOG.md` Milestone 30 entry; this `V1_BUCKET.md` section.
+
+---
+
+## 8. Current Shipped Baseline (`v0.8.0` + Post-Release Branding on `main`)
+
+**`v0.8.0` — SHIPPED 2026-12-08** (tag `v0.8.0` → commit `5f56e0f`, Milestones 37–40):
+
+- **Tests:** `573` workspace tests green, including the 4-thread concurrent `GpuComputeEngine` stress gate and the full 32-node `.tnv`/`.nk` round-trip suite.
+- **Safety:** `0` production `.unwrap()` / `.expect()` / `panic!()` / `unreachable!()` / `todo!()` calls across all eight workspace crates; the worker-thread panic airbag converts render panics into `NodeError::Panic` instead of aborting the kernel.
+- **Nodes:** `32` artist-facing nodes with CPU/GPU parity, HDR numerical-safety coverage, and golden `.nk` pixel-diff regression tests.
+- **Packaging:** cross-platform Windows (`.exe` installer + `.zip`) and Linux (`.tar.gz` + `.AppImage`) installers; `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `deny.toml` are all active.
+- **Depth:** 28-op `Merge2`, 5 spatial filters, multi-layer EXR AOV import, `Roto` holes + shutter motion blur, Viewer linear/display pixel HUD with `BBox`/`ROI` overlays, and the expanded Nuke shortcut pass.
+
+**Post-`v0.8.0` work already on `main` — queued to ship in `v0.8.5` (Phase 13):**
+
+- [x] **Branding Refresh (`785f87a`):** Updated the Tanova app icon and added light/dark README wordmarks.
+- [x] **Theme-Aware README (`3122738`):** GitHub theme fragments (`<picture>` + `prefers-color-scheme`) so the wordmark follows the reader's GitHub theme.
+- [x] **CI Determinism (`dc72789`):** Deterministic ChromaKey screen-picker test plus a dedicated Windows CI job.
+
+### 4K / 8K Readiness Status
+
+- **Formats:** `3840x2160` (4K) and up to `8192x8192` (8K) are already supported — every format knob clamps to `1..=8192` and all imaging is `256x256` tile-based, so no code path assumes 1080p.
+- **Verified:** `stress_4k_multi_layer_exr_round_trip_and_governor_cap` passes (Milestone 38) — 4K multi-layer EXR import, render, and `MemoryGovernor` capping.
+- **Interactive:** `1:2` / `1:4` Proxy keeps 4K scrubbing usable on the 16 GiB reference laptop.
+- **Remaining 4K gaps:** `DiskCache` byte-budget eviction (§9) and batched GPU tile dispatch with `TileStorage::GpuResident` (§9). Both must land before we can claim 4K/8K readiness at `v1.0.0`.
+
+### Pre-`v0.8.0` Polish Verification (audited from `git log 5399840..HEAD`)
+
+All six pre-`v0.8.0` polish items landed before the tag; **none** carry over as open work.
+
+- [x] **Wall-clock FPS-paced playback (`timeline.fps`)** — `c0e4ab0`: playback follows `timeline.fps` (24 fps default), catch-up capped at two frames per tick, clock reset on pause/scrub/step.
+- [x] **Curve Editor multi-curve overlay** — `c0e4ab0`: every other animated curve on the selected node draws as a semi-transparent reference; clicking one activates its keys and tangent handles.
+- [x] **Paste/duplicate auto-expanding `BackdropNode`** — `c0e4ab0`: the smallest enclosing backdrop expands with standard padding; one Undo restores the pasted nodes and previous bounds.
+- [x] **`Save As` relative media path rebasing** — `d364eb5`: relative `Read` / `Write` / `CubeLUT` paths rebase to the new folder while preserving `%04d` and `####` tokens.
+- [x] **External `.cube` LUT `(mtime, len)` invalidation** — `d364eb5`: the DAG cache key includes file length and modification time, so an edited LUT reloads on the next pull without `Purge`.
+- [x] **Sequence render resume EXR header validation** — `d364eb5`: `skip_existing` validates header, chunk offsets, and the final compressed chunk; empty, corrupt, or truncated frames re-render.
+
+---
+
+## 9. Pre-v1.0 Stability Issues & Latent Bugs (Must Fix Before `v1.0.0`)
+
+Verified correctness and reliability defects — not feature requests. Every item is `[ ]` and blocks `v1.0.0`.
+
+- [ ] **`DiskCache` 4K Byte-Budget Eviction (`tanova-io/src/disk.rs`):** Replace/augment the fixed 32-frame count cap with byte-budget / `MemoryGovernor`-headroom eviction plus retry-after-evict on `MemoryExceeded`. Scrubbing 16+ dense 4K EXRs (~135 MiB+ each) currently exceeds the 2.0 GiB cap and marks frames permanently `Failed`.
+- [ ] **Transient `DiskCache::Failed` Recovery & `[Reload]` Button (`tanova-io/src/disk.rs`, `tanova-ui/src/properties.rs`, `tanova-nodes/src/{read.rs,cube_lut.rs}`):** Add a Nuke-style `[Reload]` button on `Read` and `CubeLUT` that evicts only that node's cached path(s) and re-pulls, plus mtime/cooldown retry on failed disk/NAS frames so a briefly-unmounted share does not require a restart.
+- [ ] **True Atomic Windows File Replacement (`tanova-kernel/src/bus.rs`, `tanova-io/src/{exr.rs,recent.rs}`):** Replace the two-step Windows `remove_file` + `rename` window (vulnerable to a crash or antivirus lock between the calls) with atomic Windows replacement (`MoveFileExW` / `ReplaceFileW` via the existing `windows-sys` dependency, or a safe `.bak` swap fallback).
+- [ ] **Multi-Part EXR Layers & Overscan Preservation (`tanova-io/src/exr.rs`):** Upgrade `load_exr` from `read_first_flat_layer_from_file` to `read_all_flat_layers_from_file` (importing Parts 1..N as `Channel::Custom("layer.channel")`) and add optional `dataWindow` overscan preservation beyond `displayWindow` so plate margins survive a round trip.
+- [ ] **Batched GPU Tile Dispatches & `TileStorage::GpuResident` (`tanova-render/src/{shader.rs,tile.rs}`, `tanova-kernel/src/bus.rs`):** Batch multiple tiles per `CommandEncoder` / `queue.submit` / readback and introduce `TileStorage::GpuResident(Arc<wgpu::Buffer>)` for chained GPU nodes (`Grade` → `Merge2` → `Blur` → `Transform`) to eliminate per-tile `device.poll` stalls and integrated-GPU queue contention.
+- [ ] **`.nk` Omitted-`inputs` Port Widths & `Group` Preservation (`tanova-parse/src/nk_stack.rs`, `tanova-kernel/src/dag.rs`):** Derive omitted `inputs` defaults from cartridge metadata (fixing multi-input nodes such as `Merge2` and masked filters whose omitted `inputs` resolve to the wrong port width) and preserve opaque raw `Group { ... }` TCL blocks non-destructively until the full sub-graph UI lands.
+
+---
+
+## 10. Remaining Technical Limitations Tracker (Pre-`v1.0.0` Audit List)
+
+Every limitation audited at `v0.8.0`. Each must be either resolved or explicitly signed off before `v1.0.0`.
+
+- [ ] **Windows Code Signing:** Sign the Windows `.exe` installer and shipped binaries to eliminate Windows SmartScreen unknown-publisher warnings.
+- [ ] **GPU Acceleration for `Defocus` & Higher-Order Spatial Filters:** Add `DEFOCUS_WGSL` and GPU paths for `impulse`, `cubic`, `mitchell`, and `lanczos4` on `Transform` / `CornerPin2D` (currently CPU-only for exact numerical parity).
+- [ ] **`Merge2` Multi-Layer Channel Routing (`also_merge`):** Support merging selected non-RGBA AOV layers in `Merge2` (currently RGBA-only, with non-RGBA planes passed through from the `B` pipe).
+- [ ] **Weighted Cubic Bezier Curve Handles & Roto Curve Visibility:** Support independent horizontal Bezier handle weights (beyond slope-driven Hermite tangents) and surface Roto `[+Key Shape]` keyframe timing cleanly in the Dope Sheet / animation view.
+- [ ] **Expanded ROI Culling, Smart `Fit` & Byte-Budgeted `PlaybackRamCache`:** Expand `ViewportRoi` culling beyond `Blur` / `Defocus` / `Glow` / `CheckerBoard2`, minimize full-frame `Fit` recomputes after zoomed `1:1` edits, and give `PlaybackRamCache` an exact per-entry byte budget (beyond the 128-frame cap + 70% headroom rule).
+- [ ] **Multi-Threaded DAG Branch Evaluation (`Dag::pull`):** Evaluate independent upstream branches (e.g. `Merge2` `A` and `B`) concurrently across CPU cores instead of serially.
+- [ ] **Cross-Platform Disk-Space Preflight & Cooperative Mid-Encode Cancel:** Add native Windows free-space preflight (beyond the Unix `df -kP` query) and evaluate cooperative cancellation for large 4K EXR encodes (today a cancel waits for the in-flight frame's atomic write).
+- [ ] **Fast Debug `perf_parity` Suite:** Optimize or split `tanova-nodes/tests/perf_parity.rs` (~13 s unoptimized debug runtime from 5-filter multi-tile `CornerPin2D` sweeps; fast in release).
+
+*Intentional by design, not bugs: unsaved `Untitled.tnv` projects store absolute media paths; media more than two parent directories above the project, or on another Windows drive, remains absolute by design.*
+
+---
+
+## 11. Bucket F — Daily VFX Artist Must-Haves (Required for `v1.0.0`)
+
+Earlier buckets were architecture-first. These are the tools and workspace controls a working Nuke / freelance compositor reaches for every single day. Without them Tanova is a strong renderer, not a daily driver.
+
+### F1 — Still-Image, EXR Options & Review-Video I/O
+
+- [ ] **Standard still image read/write (PNG, 16-bit PNG, JPEG, TIFF)** in `tanova-io` using the existing `image` v0.25 dependency already present in `Cargo.lock` (no new dependency needed).
+- [ ] **`Write` EXR bit-depth & compression knobs:** `f16` half-float vs `f32`, plus ZIP / PIZ / DWAA / RLE compression selection, serialized in TCL.
+- [ ] **Optional review video import/export** (`.mp4`, `.mov`, ProRes) via an optional FFmpeg CLI bridge or an optional `tanova-io` backend, without bloating the core binary or forcing FFmpeg on every build.
+
+### F2 — Essential Daily Compositing Nodes
+
+- [ ] **`Copy`** — 2-input channel copy (e.g. copy `Roto` / keyed alpha from `A` onto RGB `B`).
+- [ ] **Standalone `Erode` / `Dilate`** — Filter / Box / Blur matte choke and expand, independent of `ChromaKey`.
+- [ ] **`Keyer`** — Luminance / Saturation / RGB channel keyer for skies, fire, and luma mattes.
+- [ ] **`EdgeBlur`** — alpha-edge softening and edge extension into live-action plates.
+- [ ] **`Grain` & procedural `Noise`** — film-grain matching and organic mask breakup.
+- [ ] **`HueCorrect` / `HueShift` (or `ColorLookup`)** — selective hue/saturation grading and spill control.
+- [ ] **`STMap`** — 2-input UV warp for lens undistort/redistort workflows.
+- [ ] **`Text`** (review slates & frame burn-in) and **`StickyNote` / `NoOp`** (script annotation & rig controllers).
+- [ ] **Basic `RotoPaint`** — clone / paint strokes for wire, tracking-marker, and rig removal.
+
+### F3 — Daily Workspace, Pipeline & Viewer Controls
+
+- [ ] **Project Settings Panel (`S` key)** persisted in `Root { ... }` (Project Format 1080p/4K/custom, Frame Range, FPS), replacing the hardcoded `256x256` startup defaults.
+- [ ] **Viewer A/B Split-Screen Wipe (`W` key)** between Viewer Slot 1 and Slot 2.
+- [ ] **Node Renaming (`N` key)** and **Node Cloning (`Alt+K`)** with shared parameter links.
+- [ ] **Live Per-Frame Knob Expressions (`=` key)** wiring `tanova-parse/src/expr_tcl.rs` into `Dag::pull` so expressions re-evaluate every frame.
+- [ ] **Multi-Card Pinned Properties Inspector** and **Node Graph Auto-Align (`L` key)**.
+- [ ] **Viewer Scopes** — Histogram, Waveform, and Vectorscope.
+- [ ] **`Group` / Gizmo Sub-Graphs** — create, enter, expose user knobs, and save/load reusable sub-graphs.
+- [ ] **Dope Sheet Tab** — keyframe timing bar alongside the Curve Editor, surfacing both numeric `K` keys and `Roto` shape keys.
+
+---
+
+## 12. Rolling Pre-`v1.0.0` Phase Map (`v0.8.5` → `v1.0.0`)
+
+Flexible by design — re-slice at each phase kickoff — but every `[ ]` item above has a home here so nothing is orphaned.
+
+- **Phase 13 (`v0.8.5` — Stability, 4K Hardening, Daily I/O & Core Workspace):** `DiskCache` 4K byte-budget eviction + `[Reload]` recovery, true atomic Windows file replacement, multi-part EXR + overscan preservation, PNG/JPEG/TIFF still I/O + EXR `f16`/ZIP/PIZ/DWAA knobs, Project Settings (`S` / `Root`), Node Rename (`N`), Viewer A/B Wipe (`W`), and the essential daily nodes (`Copy`, `Erode`/`Dilate`, `Keyer`, `EdgeBlur`).
+- **Phase 14 (`v0.9.0` — Daily FX Depth, Live Expressions & Animation Tools):** `Grain`/`Noise`, `HueCorrect`/`HueShift`, `STMap`, `Text` + `StickyNote`/`NoOp`, basic `RotoPaint`, live per-frame TCL expressions (`=`), Node Cloning (`Alt+K`), Multi-Card Pinned Properties, Auto-Align (`L`), Dope Sheet tab, Viewer Scopes, `Group`/Gizmo sub-graphs, and weighted cubic Bezier handles + Roto curve visibility.
+- **Phase 15 (`v0.9.5` — GPU Residency, Extensibility & Ecosystem):** Batched GPU tile dispatches + `TileStorage::GpuResident` + `DEFOCUS_WGSL` + GPU higher-order filters + `Merge2` `also_merge` + parallel DAG branch evaluation; expanded ROI culling, smart `Fit`, and byte-budgeted `PlaybackRamCache`; Extensible Node Data Model; optional 2D Tracker / knob linking; optional external `.ocio`; out-of-process sandboxed OpenFX (`.ofx`) discovery probe + thin C-ABI host.
+- **Phase 16 (`v1.0.0` — Release Hardening & Polish):** Optional review-video bridge (`.mp4`/`.mov`/ProRes), full CLI/headless parity audit, Windows code signing, cross-platform disk preflight + cooperative mid-encode cancel, `perf_parity` debug-runtime fix, final `.tnv`/`.nk` round-trip and 4K/8K stress sign-off, and the `v1.0.0` launch.
 
