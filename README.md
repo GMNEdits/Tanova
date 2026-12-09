@@ -1,4 +1,7 @@
-# Tanova
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/icons/tanova-logo-dark.svg">
+  <img alt="Tanova" src="assets/icons/tanova-logo-light.svg" width="320">
+</picture>
 
 **v0.8.0 · Node-based compositing in Rust**
 

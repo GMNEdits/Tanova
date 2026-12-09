@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
- <rect x="3" y="3" width="58" height="58" rx="11" fill="#202834"/>
- <path d="M17 21H46M32 21V46" stroke="#f49d44" stroke-width="5"/>
- <path d="M13 17h9v9h-9zM42 17h9v9h-9zM28 42h9v9h-9z" fill="#f49d44"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Tanova app icon">
+  <title>Tanova app icon</title>
+  <rect x="21.7" y="21.7" width="212.6" height="212.6" rx="34.8" fill="#272D2D" stroke="#484E4E" stroke-width="2.4"/>
+  <path fill="#D8C274" transform="translate(131.84 124.16) scale(.638) translate(-412 -359.5)" d="M 350 275 H 468 L 506 314 V 360.5 H 439 L 413 333.5 H 332 V 293 C 332 283 340 275 350 275 Z M 318 358.5 H 403 L 429 384.5 H 506 V 419 C 506 433 495 444 481 444 H 355 L 318 406 Z"/>
 </svg>

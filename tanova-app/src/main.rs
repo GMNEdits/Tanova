@@ -310,42 +310,21 @@ fn main() -> Result<(), AppError> {
     }
 }
 
-fn app_window_icon() -> egui::IconData {
-    let mut rgba = Vec::with_capacity(64 * 64 * 4);
-    for y in 0_i32..64 {
-        for x in 0_i32..64 {
-            let dx = x - x.clamp(14, 49);
-            let dy = y - y.clamp(14, 49);
-            let on_node = [(17, 21), (46, 21), (32, 46)]
-                .iter()
-                .any(|&(nx, ny)| (x - nx).abs() <= 4 && (y - ny).abs() <= 4);
-            let on_wire = ((17..=46).contains(&x) && (19..=23).contains(&y))
-                || ((30..=34).contains(&x) && (21..=46).contains(&y));
-            let pixel = if dx * dx + dy * dy > 121 {
-                [0, 0, 0, 0]
-            } else if on_node || on_wire {
-                [244, 157, 68, 255]
-            } else {
-                [32, 40, 52, 255]
-            };
-            rgba.extend(pixel);
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: 64,
-        height: 64,
-    }
+fn app_window_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icons/tanova-256.png")).ok()
 }
 
 fn desktop_options() -> eframe::NativeOptions {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Tanova")
+        .with_inner_size([1280.0, 720.0])
+        .with_min_inner_size([720.0, 480.0])
+        .with_active(true);
+    if let Some(icon) = app_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Tanova")
-            .with_icon(app_window_icon())
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([720.0, 480.0])
-            .with_active(true),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         // On Linux egui-winit can swallow Ctrl+V when its clipboard has no
         // text. Keep the original shortcut and use Tanova's clipboard reader.
@@ -4129,10 +4108,14 @@ mod tests {
 
     #[test]
     fn window_icon_has_rgba_pixels_and_transparent_corners() {
-        let icon = super::app_window_icon();
-        assert_eq!((icon.width, icon.height), (64, 64));
-        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
-        assert_eq!(icon.rgba[3], 0);
+        let icon = super::app_window_icon().expect("embedded Tanova PNG should decode");
+        let size = 256;
+        assert_eq!((icon.width, icon.height), (size, size));
+        let size = size as usize;
+        assert_eq!(icon.rgba.len(), size * size * 4);
+        for corner in [0, size - 1, size * (size - 1), size * size - 1] {
+            assert_eq!(icon.rgba[corner * 4 + 3], 0);
+        }
         assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
     }
 
