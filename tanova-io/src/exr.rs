@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use exr::prelude::{
     AnyChannel, AnyChannels, Encoding, FlatSamples, Image, ImageAttributes, IntegerBounds, Layer,
-    LayerAttributes, SmallVec, Vec2, WritableImage, read_first_flat_layer_from_file,
+    LayerAttributes, SmallVec, Vec2, WritableImage, read_all_flat_layers_from_file,
 };
 use tanova_kernel::{MemoryGovernor, NodeError};
 use tanova_render::{
@@ -64,23 +64,63 @@ pub fn is_resumable_exr(path: &Path) -> bool {
     has_complete_tail().unwrap_or(false)
 }
 
-/// Loads the first flat layer of an EXR file into a governed [`Raster2D`].
-///
-/// RGB channels are read directly. A missing RGB channel falls back to the
-/// luminance channel `Y`, and then to `0.0`; a missing alpha channel defaults
-/// to `1.0`. Pixels are converted from EXR's Top-Left origin to Tanova's
-/// Bottom-Left origin, and any overscan outside the display window is dropped.
-/// Flat `Z`/`depth.Z` channels become [`Channel::DepthZ`] and every other flat
-/// channel becomes a [`Channel::Custom`] plane named exactly as in the file.
+/// Options controlling how an EXR file is decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExrLoadOptions {
+    /// Keep pixels outside the display window instead of clipping to it.
+    ///
+    /// When `true`, the raster `bbox` follows the file's `dataWindow`
+    /// (which may start at negative coordinates or extend past the display
+    /// size) while `format` stays sized to the `displayWindow`.
+    pub preserve_overscan: bool,
+}
+
+/// Loads an EXR file with the default [`ExrLoadOptions`] (overscan clipped).
 pub fn load_exr(path: &str, governor: Option<&MemoryGovernor>) -> Result<Raster2D, NodeError> {
+    load_exr_with_options(path, ExrLoadOptions::default(), governor)
+}
+
+/// Loads every flat layer of an EXR file into a governed [`Raster2D`].
+///
+/// Layer 0 (the primary beauty part) maps `R`/`G`/`B`/`A` (with `Y` luma
+/// fallback) plus `Z`/`depth.Z` and arbitrary flat AOVs exactly as before.
+/// Additional parts/layers are imported as qualified `Channel::Custom`
+/// planes (see [`secondary_channel_target`]) so multi-part renders from
+/// Maya, Houdini, or Blender keep their AOVs instead of silently dropping
+/// Parts 1..N.
+///
+/// With [`ExrLoadOptions::preserve_overscan`] the file's `dataWindow` is kept
+/// in full and mapped relative to the `displayWindow`, so negative and
+/// extended plate margins survive a round trip.
+pub fn load_exr_with_options(
+    path: &str,
+    options: ExrLoadOptions,
+    governor: Option<&MemoryGovernor>,
+) -> Result<Raster2D, NodeError> {
     if !Path::new(path).exists() {
         return Err(NodeError::Other(format!("EXR file not found: {path}")));
     }
 
-    let image = read_first_flat_layer_from_file(path)
+    let image = read_all_flat_layers_from_file(path)
         .map_err(|error| NodeError::Other(format!("failed to read EXR `{path}`: {error}")))?;
+    if image.layer_data.is_empty() {
+        return Err(NodeError::Other(format!("EXR file has no layers: {path}")));
+    }
 
-    raster_from_image(image, governor)
+    let display = image.attributes.display_window;
+    let Some(primary_layer) = image.layer_data.first() else {
+        return Err(NodeError::Other(format!(
+            "EXR file has no flat layers: {path}"
+        )));
+    };
+
+    let mut raster = raster_from_layer(primary_layer, &image.attributes, options, governor)?;
+
+    for (index, layer) in image.layer_data.iter().enumerate().skip(1) {
+        merge_secondary_layer(&mut raster, layer, display, index, options, governor)?;
+    }
+
+    Ok(raster)
 }
 
 static NEXT_WRITE_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -169,12 +209,9 @@ fn write_atomically(
     });
     drop(writer);
     let result = result.and_then(|()| {
-        // Windows cannot `rename` over an existing file: clear the destination
-        // first so repeated EXR writes to the same path keep working. This only
-        // runs after a successful encode, so a failed write preserves the
-        // destination (and the temp file is cleaned up below on error).
-        #[cfg(windows)]
-        let _ = std::fs::remove_file(path);
+        // Same-directory rename is atomic on Unix and on Windows NTFS, so the
+        // destination is either the old complete file or the new complete
+        // file — never a missing file between a delete and a rename.
         std::fs::rename(&temp, path).map_err(|error| write_io_error(path, "Replace EXR", error))
     });
     if result.is_err() {
@@ -313,40 +350,54 @@ pub fn write_exr_to_path(
     })
 }
 
+#[cfg(test)]
 fn raster_from_image(
     image: Image<Layer<AnyChannels<FlatSamples>>>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<Raster2D, NodeError> {
-    let display = image.attributes.display_window;
-    let display_min_x = display.position.x();
-    let display_min_y = display.position.y();
-    let display_max_x = display_min_x.saturating_add(i32_from_usize(display.size.width()));
-    let display_max_y = display_min_y.saturating_add(i32_from_usize(display.size.height()));
+    raster_from_layer(
+        &image.layer_data,
+        &image.attributes,
+        ExrLoadOptions::default(),
+        governor,
+    )
+}
 
-    let layer = image.layer_data;
-    let data = layer.absolute_bounds();
-    let data_min_x = data.position.x();
-    let data_min_y = data.position.y();
-    let data_max_x = data_min_x.saturating_add(i32_from_usize(data.size.width()));
-    let data_max_y = data_min_y.saturating_add(i32_from_usize(data.size.height()));
+fn raster_from_layer(
+    layer: &Layer<AnyChannels<FlatSamples>>,
+    attributes: &ImageAttributes,
+    options: ExrLoadOptions,
+    governor: Option<&MemoryGovernor>,
+) -> Result<Raster2D, NodeError> {
+    let display = attributes.display_window;
+    let display_min_x = display.position.x();
+    let display_max_y = display
+        .position
+        .y()
+        .saturating_add(i32_from_usize(display.size.height()));
+
+    let geometry = layer_geometry(layer, display, options.preserve_overscan);
+    let bbox = geometry.bbox;
+    let data_min_x = geometry.data_min_x;
+    let data_min_y = geometry.data_min_y;
+    let data_width = geometry.data_width;
 
     let width = if display.size.width() == 0 {
-        data.size.width()
+        geometry.data_width
     } else {
         display.size.width()
     };
     let height = if display.size.height() == 0 {
-        data.size.height()
+        geometry.data_height
     } else {
         display.size.height()
     };
 
-    let pixel_aspect =
-        if image.attributes.pixel_aspect.is_finite() && image.attributes.pixel_aspect > 0.0 {
-            image.attributes.pixel_aspect
-        } else {
-            1.0
-        };
+    let pixel_aspect = if attributes.pixel_aspect.is_finite() && attributes.pixel_aspect > 0.0 {
+        attributes.pixel_aspect
+    } else {
+        1.0
+    };
 
     let format = Format::new(
         "EXR",
@@ -355,14 +406,7 @@ fn raster_from_image(
         pixel_aspect,
     );
 
-    // Only the part of the data window the display window actually shows is
-    // kept; everything else is overscan and would never reach the viewer.
-    let min_x = data_min_x.max(display_min_x);
-    let min_y = data_min_y.max(display_min_y);
-    let max_x = data_max_x.min(display_max_x);
-    let max_y = data_max_y.min(display_max_y);
-
-    if max_x <= min_x || max_y <= min_y {
+    if bbox.is_empty() {
         return Ok(Raster2D::new(
             format,
             BBox::new(0, 0, 0, 0),
@@ -370,17 +414,9 @@ fn raster_from_image(
         ));
     }
 
-    // EXR is Top-Left with +Y down; Tanova is Bottom-Left with +Y up. The
-    // display window anchors the output frame, so both axes become 0-based.
-    let nuke_min_x = min_x.saturating_sub(display_min_x);
-    let nuke_max_x = max_x.saturating_sub(display_min_x);
-    let nuke_min_y = display_max_y.saturating_sub(max_y);
-    let nuke_max_y = display_max_y.saturating_sub(min_y);
-    let bbox = BBox::new(nuke_min_x, nuke_min_y, nuke_max_x, nuke_max_y);
-
-    let [red, green, blue, alpha] = ["R", "G", "B", "A"].map(|name| find_channel(&layer, name));
+    let [red, green, blue, alpha] = ["R", "G", "B", "A"].map(|name| find_channel(layer, name));
     let luma = if [red, green, blue].iter().any(Option::is_none) {
-        find_channel(&layer, "Y")
+        find_channel(layer, "Y")
     } else {
         None
     };
@@ -388,8 +424,6 @@ fn raster_from_image(
         .map(|channel| channel.map(|channel| channel.name.as_slice()));
     let [red, green, blue, alpha, luma] =
         [red, green, blue, alpha, luma].map(|channel| channel.map(|channel| &channel.sample_data));
-
-    let data_width = data.size.width();
 
     let mut raster = Raster2D::new(format, bbox, EdgeMode::BlackOutside);
     let mut red_plane = ChannelPlane::new();
@@ -496,6 +530,199 @@ fn raster_from_image(
     }
 
     Ok(raster)
+}
+
+/// Resolved geometry for one EXR layer, in Bottom-Left Nuke coordinates.
+#[derive(Debug, Clone, Copy)]
+struct LayerGeometry {
+    /// Valid pixel bounds relative to the display window; may be negative.
+    bbox: BBox,
+    data_min_x: i32,
+    data_min_y: i32,
+    data_width: usize,
+    data_height: usize,
+    display_min_x: i32,
+    display_max_y: i32,
+}
+
+/// Maps an EXR layer's `dataWindow` into Bottom-Left coordinates.
+///
+/// With `preserve_overscan == false` the data window is clipped to the
+/// display window (the historical behaviour). With `true` the full data
+/// window is kept and the resulting `bbox` may start at negative coordinates
+/// or extend past the display size.
+fn layer_geometry(
+    layer: &Layer<AnyChannels<FlatSamples>>,
+    display: IntegerBounds,
+    preserve_overscan: bool,
+) -> LayerGeometry {
+    let display_min_x = display.position.x();
+    let display_min_y = display.position.y();
+    let display_max_x = display_min_x.saturating_add(i32_from_usize(display.size.width()));
+    let display_max_y = display_min_y.saturating_add(i32_from_usize(display.size.height()));
+
+    let data = layer.absolute_bounds();
+    let data_min_x = data.position.x();
+    let data_min_y = data.position.y();
+    let data_max_x = data_min_x.saturating_add(i32_from_usize(data.size.width()));
+    let data_max_y = data_min_y.saturating_add(i32_from_usize(data.size.height()));
+
+    let (min_x, min_y, max_x, max_y) = if preserve_overscan {
+        (data_min_x, data_min_y, data_max_x, data_max_y)
+    } else {
+        (
+            data_min_x.max(display_min_x),
+            data_min_y.max(display_min_y),
+            data_max_x.min(display_max_x),
+            data_max_y.min(display_max_y),
+        )
+    };
+
+    let bbox = if max_x <= min_x || max_y <= min_y {
+        BBox::new(0, 0, 0, 0)
+    } else {
+        BBox::new(
+            min_x.saturating_sub(display_min_x),
+            display_max_y.saturating_sub(max_y),
+            max_x.saturating_sub(display_min_x),
+            display_max_y.saturating_sub(min_y),
+        )
+    };
+
+    LayerGeometry {
+        bbox,
+        data_min_x,
+        data_min_y,
+        data_width: data.size.width(),
+        data_height: data.size.height(),
+        display_min_x,
+        display_max_y,
+    }
+}
+
+/// Samples one flat channel of a layer into a tiled [`ChannelPlane`].
+fn build_layer_plane(
+    samples: &FlatSamples,
+    geometry: LayerGeometry,
+    governor: Option<&MemoryGovernor>,
+) -> Result<ChannelPlane, NodeError> {
+    let mut plane = ChannelPlane::new();
+    for tile in geometry.bbox.tile_coords() {
+        let tile_bbox = tile.to_bbox();
+        let x0 = tile_bbox.min_x.max(geometry.bbox.min_x);
+        let y0 = tile_bbox.min_y.max(geometry.bbox.min_y);
+        let x1 = tile_bbox.max_x.min(geometry.bbox.max_x);
+        let y1 = tile_bbox.max_y.min(geometry.bbox.max_y);
+
+        let mut data = vec![0.0f32; TILE_PIXELS];
+        for nuke_y in y0..y1 {
+            for nuke_x in x0..x1 {
+                let exr_x = nuke_x.saturating_add(geometry.display_min_x);
+                let exr_y = geometry
+                    .display_max_y
+                    .saturating_sub(1)
+                    .saturating_sub(nuke_y);
+                let index = flat_index(
+                    exr_x,
+                    exr_y,
+                    geometry.data_min_x,
+                    geometry.data_min_y,
+                    geometry.data_width,
+                );
+                let value = sample_channel(Some(samples), index).unwrap_or(0.0);
+                let (_, lx, ly) = world_to_tile(nuke_x, nuke_y);
+                let local = ly as usize * TILE_SIZE as usize + lx as usize;
+                if let Some(slot) = data.get_mut(local) {
+                    *slot = value;
+                }
+            }
+        }
+
+        // Uniform AOV tiles collapse to a constant buffer and reserve no
+        // governor bytes; varying tiles request one permit each.
+        plane.insert(
+            tile,
+            Arc::new(TileBuffer::from_vec_or_uniform(data, governor)?),
+        );
+    }
+    Ok(plane)
+}
+
+/// Imports one additional multi-part layer into an existing raster.
+fn merge_secondary_layer(
+    raster: &mut Raster2D,
+    layer: &Layer<AnyChannels<FlatSamples>>,
+    display: IntegerBounds,
+    part_index: usize,
+    options: ExrLoadOptions,
+    governor: Option<&MemoryGovernor>,
+) -> Result<(), NodeError> {
+    let geometry = layer_geometry(layer, display, options.preserve_overscan);
+    if geometry.bbox.is_empty() {
+        return Ok(());
+    }
+
+    let layer_prefix = layer
+        .attributes
+        .layer_name
+        .as_ref()
+        .map(|name| name.as_slice())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|text| !text.is_empty());
+
+    for channel in &layer.channel_data.list {
+        let Ok(channel_name) = std::str::from_utf8(channel.name.as_slice()) else {
+            continue;
+        };
+        if channel_name.is_empty() {
+            continue;
+        }
+        let Some(target) = secondary_channel_target(raster, layer_prefix, channel_name, part_index)
+        else {
+            continue;
+        };
+        let plane = build_layer_plane(&channel.sample_data, geometry, governor)?;
+        raster.insert_channel(target, plane);
+        if options.preserve_overscan {
+            raster.bbox = raster.bbox.union(&geometry.bbox);
+        }
+    }
+
+    Ok(())
+}
+
+/// Chooses a non-colliding raster channel for a secondary layer channel.
+fn secondary_channel_target(
+    raster: &Raster2D,
+    layer_prefix: Option<&str>,
+    channel_name: &str,
+    part_index: usize,
+) -> Option<Channel> {
+    if matches!(channel_name, "Z" | "depth.Z") && !raster.channels.contains_key(&Channel::DepthZ) {
+        return Some(Channel::DepthZ);
+    }
+
+    let qualified = match layer_prefix {
+        Some(prefix) if !channel_name.starts_with(&format!("{prefix}.")) => {
+            format!("{prefix}.{channel_name}")
+        }
+        _ if raster
+            .channels
+            .contains_key(&Channel::Custom(channel_name.to_string()))
+            || matches!(channel_name, "R" | "G" | "B" | "A") =>
+        {
+            format!("part{part_index}.{channel_name}")
+        }
+        _ => channel_name.to_string(),
+    };
+
+    let mut target = Channel::Custom(qualified);
+    let mut suffix = 2usize;
+    while raster.channels.contains_key(&target) {
+        target = Channel::Custom(format!("part{part_index}.{suffix}.{channel_name}"));
+        suffix += 1;
+    }
+    Some(target)
 }
 
 fn find_channel<'a>(
@@ -990,6 +1217,185 @@ mod tests {
             0,
             "raster drop releases all permits"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loads_multi_part_exr_layers_into_beauty_depth_and_qualified_custom_aovs() {
+        let display = IntegerBounds {
+            position: Vec2(0, 0),
+            size: Vec2(4, 4),
+        };
+
+        let beauty = Layer::new(
+            Vec2(4, 4),
+            LayerAttributes {
+                layer_name: exr::prelude::attribute::Text::new_or_none("beauty"),
+                ..Default::default()
+            },
+            Encoding::default(),
+            AnyChannels::sort(
+                [("R", 1.0f32), ("G", 101.0f32), ("B", 201.0f32)]
+                    .into_iter()
+                    .map(|(name, start)| {
+                        AnyChannel::new(
+                            name,
+                            FlatSamples::F32((0..16).map(|index| start + index as f32).collect()),
+                        )
+                    })
+                    .chain(std::iter::once(AnyChannel::new(
+                        "A",
+                        FlatSamples::F32(vec![1.0f32; 16]),
+                    )))
+                    .collect(),
+            ),
+        );
+
+        let specular_attributes = LayerAttributes {
+            layer_name: exr::prelude::attribute::Text::new_or_none("specular"),
+            ..Default::default()
+        };
+        let specular = Layer::new(
+            Vec2(4, 4),
+            specular_attributes,
+            Encoding::default(),
+            AnyChannels::sort(
+                [("R", 1000.0f32), ("G", 1100.0f32), ("B", 1200.0f32)]
+                    .into_iter()
+                    .map(|(name, start)| {
+                        AnyChannel::new(
+                            name,
+                            FlatSamples::F32((0..16).map(|index| start + index as f32).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+
+        let depth_attributes = LayerAttributes {
+            layer_name: exr::prelude::attribute::Text::new_or_none("depth"),
+            ..Default::default()
+        };
+        let depth = Layer::new(
+            Vec2(4, 4),
+            depth_attributes,
+            Encoding::default(),
+            AnyChannels::sort(
+                [("Z", 5000.0f32)]
+                    .into_iter()
+                    .map(|(name, start)| {
+                        AnyChannel::new(
+                            name,
+                            FlatSamples::F32((0..16).map(|index| start + index as f32).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+
+        let image =
+            Image::from_layers(ImageAttributes::new(display), vec![beauty, specular, depth]);
+        let path = temp_exr("multi-part");
+        (&image)
+            .write()
+            .to_file(&path)
+            .expect("write multi-part EXR");
+
+        let governor = MemoryGovernor::new(64 * 1024 * 1024);
+        let raster = load_exr(path.to_str().expect("utf-8 path"), Some(&governor))
+            .expect("load multi-part EXR");
+
+        assert_eq!(raster.format.width, 4);
+        assert_eq!(raster.format.height, 4);
+        assert_eq!(raster.bbox, BBox::new(0, 0, 4, 4));
+
+        // EXR row 3 is Bottom-Left row 0, so index 12 is the bottom-left pixel.
+        assert_eq!(raster.sample_rgba(0, 0), [13.0, 113.0, 213.0, 1.0]);
+        assert_eq!(raster.sample_rgba(3, 3), [4.0, 104.0, 204.0, 1.0]);
+
+        assert_eq!(raster.sample(&Channel::DepthZ, 0, 0), 5012.0);
+        assert_eq!(raster.sample(&Channel::DepthZ, 3, 3), 5003.0);
+
+        let specular_r = Channel::Custom("specular.R".to_string());
+        let specular_g = Channel::Custom("specular.G".to_string());
+        let specular_b = Channel::Custom("specular.B".to_string());
+        assert_eq!(raster.sample(&specular_r, 0, 0), 1012.0);
+        assert_eq!(raster.sample(&specular_g, 0, 0), 1112.0);
+        assert_eq!(raster.sample(&specular_b, 0, 0), 1212.0);
+        assert_eq!(raster.sample(&specular_r, 3, 3), 1003.0);
+
+        drop(raster);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            governor.allocated_bytes(),
+            0,
+            "multi-part load must not leak governor permits"
+        );
+    }
+
+    #[test]
+    fn load_exr_with_overscan_preserves_negative_and_extended_data_window_pixels() {
+        const DATA_SIZE: usize = 48;
+        const DISPLAY_SIZE: usize = 32;
+        const DATA_MIN: i32 = -8;
+
+        let mut red_values = Vec::with_capacity(DATA_SIZE * DATA_SIZE);
+        for index in 0..DATA_SIZE * DATA_SIZE {
+            let exr_x = (index % DATA_SIZE) as i32 + DATA_MIN;
+            let exr_y = (index / DATA_SIZE) as i32 + DATA_MIN;
+            red_values.push(exr_x as f32 * 1000.0 + exr_y as f32);
+        }
+
+        let channels = AnyChannels::sort(
+            [
+                AnyChannel::new("R", FlatSamples::F32(red_values)),
+                AnyChannel::new("G", FlatSamples::F32(vec![0.0f32; DATA_SIZE * DATA_SIZE])),
+                AnyChannel::new("B", FlatSamples::F32(vec![0.0f32; DATA_SIZE * DATA_SIZE])),
+                AnyChannel::new("A", FlatSamples::F32(vec![1.0f32; DATA_SIZE * DATA_SIZE])),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let layer = Layer::new(
+            Vec2(DATA_SIZE, DATA_SIZE),
+            LayerAttributes::default().with_position(Vec2(DATA_MIN, DATA_MIN)),
+            Encoding::default(),
+            channels,
+        );
+        let display = IntegerBounds {
+            position: Vec2(0, 0),
+            size: Vec2(DISPLAY_SIZE, DISPLAY_SIZE),
+        };
+        let image = Image::new(ImageAttributes::new(display), layer);
+        let path = temp_exr("overscan");
+        (&image).write().to_file(&path).expect("write overscan EXR");
+
+        let clipped =
+            load_exr(path.to_str().expect("utf-8 path"), None).expect("clip overscan EXR");
+        assert_eq!(clipped.format.width, DISPLAY_SIZE as u32);
+        assert_eq!(clipped.format.height, DISPLAY_SIZE as u32);
+        assert_eq!(
+            clipped.bbox,
+            BBox::new(0, 0, DISPLAY_SIZE as i32, DISPLAY_SIZE as i32)
+        );
+        // Default load clips: Bottom-Left (0,0) is EXR (0, 31).
+        assert_eq!(clipped.sample(&Channel::RgbaRed, 0, 0), 31.0);
+
+        let preserved = load_exr_with_options(
+            path.to_str().expect("utf-8 path"),
+            ExrLoadOptions {
+                preserve_overscan: true,
+            },
+            None,
+        )
+        .expect("preserve overscan EXR");
+        assert_eq!(preserved.format.width, DISPLAY_SIZE as u32);
+        assert_eq!(preserved.format.height, DISPLAY_SIZE as u32);
+        assert_eq!(preserved.bbox, BBox::new(-8, -8, 40, 40));
+        // EXR (-4, 35) -> Nuke (-4, -4); EXR (36, -5) -> Nuke (36, 36).
+        assert_eq!(preserved.sample(&Channel::RgbaRed, -4, -4), -3965.0);
+        assert_eq!(preserved.sample(&Channel::RgbaRed, 36, 36), 35995.0);
+
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -374,3 +374,138 @@ Read {
         Some(&KnobValue::Text("/tmp/plate.%04d.exr".to_string()))
     );
 }
+
+#[test]
+fn group_block_with_nested_nodes_preserves_body_and_passes_pixels_through_on_round_trip() {
+    tanova_nodes::ensure_linked();
+    let script = r#"
+Constant {
+ inputs 0
+ name Constant1
+ color {1 0 0 1}
+ format_width 2
+ format_height 2
+}
+set N1 [stack 0]
+push $N1
+Group {
+ inputs 1
+ name MyGizmo
+}
+ Blur {
+  inputs 1
+  name InnerBlur
+  size 1
+ }
+ Grade {
+  inputs 1
+  name InnerGrade
+  multiply 0.5
+ }
+ Group {
+  inputs 1
+  name NestedGroup
+ }
+  Grade {
+   inputs 1
+   name NestedGrade
+   multiply 2
+  }
+ end_group
+end_group
+Grade {
+ inputs 1
+ name OuterGrade
+ multiply 0.5
+}
+Viewer {
+ inputs 1
+ name Viewer1
+}
+"#;
+
+    let mut dag = Dag::new();
+    let parsed = load_nk_into_dag(script, &mut dag).expect("group script should load");
+
+    let group = parsed.names["MyGizmo"];
+    let body = dag.raw_group_body(group).expect("group body preserved");
+    assert!(body.contains("InnerBlur"), "body: {body}");
+    assert!(body.contains("NestedGroup"), "body: {body}");
+    assert!(body.contains("end_group"), "body: {body}");
+
+    let viewer = parsed.names["Viewer1"];
+    let raster = render(&mut dag, viewer);
+    let pixel = raster.sample_rgba(0, 0);
+    assert!(
+        (pixel[0] - 0.5).abs() < 1e-4,
+        "Group must pass its input through: {pixel:?}"
+    );
+
+    let exported = dag.export_to_tcl();
+    assert!(exported.contains("end_group"), "export: {exported}");
+    assert!(exported.contains("InnerBlur"), "export: {exported}");
+    assert!(exported.contains("NestedGrade"), "export: {exported}");
+
+    let mut round = Dag::new();
+    let reparsed = load_nk_into_dag(&exported, &mut round).expect("export must reparse");
+    assert_eq!(round.node_count(), dag.node_count());
+    assert_eq!(round.edge_count(), dag.edge_count());
+    assert!(reparsed.names.contains_key("MyGizmo"));
+
+    let round_viewer = reparsed.names["Viewer1"];
+    let round_raster = render(&mut round, round_viewer);
+    assert_eq!(round_raster.sample_rgba(0, 0), pixel);
+}
+
+#[test]
+fn merge2_omitted_inputs_wires_two_stack_entries_by_default() {
+    tanova_nodes::ensure_linked();
+    let script = r#"
+Constant {
+ name Constant1
+ color {1 0 0 1}
+ format_width 2
+ format_height 2
+}
+Constant {
+ name Constant2
+ color {0 0 1 1}
+ format_width 2
+ format_height 2
+}
+Merge2 {
+ name Merge1
+ operation plus
+}
+"#;
+
+    let mut dag = Dag::new();
+    let parsed = load_nk_into_dag(script, &mut dag).expect("script should load");
+
+    let merge = parsed.names["Merge1"];
+    let merge_node = parsed
+        .nodes
+        .iter()
+        .find(|node| node.id == merge)
+        .expect("merge parsed");
+    assert_eq!(
+        merge_node.inputs, 2,
+        "Merge2 must default to two image inputs when `inputs` is omitted"
+    );
+
+    let mut incoming: Vec<_> = dag
+        .edges()
+        .filter(|edge| edge.to_node == merge)
+        .map(|edge| (edge.to_port, edge.from_node))
+        .collect();
+    incoming.sort_by_key(|(port, _)| *port);
+
+    assert_eq!(
+        incoming,
+        vec![
+            (PortId(0), parsed.names["Constant2"]),
+            (PortId(1), parsed.names["Constant1"]),
+        ],
+        "both B and A must be wired from the stack"
+    );
+}

@@ -60,6 +60,11 @@ pub struct ParsedNode {
     pub inputs: usize,
     /// Upstream node for each input port; `None` means intentionally empty.
     pub input_nodes: Vec<Option<NodeId>>,
+    /// Opaque inner TCL of a Nuke `Group { ... } ... end_group` block.
+    ///
+    /// Preserved verbatim so gizmos and their internal graphs survive a
+    /// Tanova save/load cycle instead of being flattened into the parent DAG.
+    pub raw_group_body: Option<String>,
 }
 
 /// Everything the parser learned from one script.
@@ -121,7 +126,6 @@ struct Machine<'a> {
     stacks: Vec<Vec<Option<NodeId>>>,
     vars: HashMap<String, Option<NodeId>>,
     next_id: u64,
-    group_stack: Vec<NodeId>,
 }
 
 impl<'a> Machine<'a> {
@@ -132,7 +136,6 @@ impl<'a> Machine<'a> {
             stacks: vec![Vec::new()],
             vars: HashMap::new(),
             next_id: 1,
-            group_stack: Vec::new(),
         }
     }
 
@@ -204,6 +207,17 @@ impl<'a> Machine<'a> {
                 }
                 let body = self.read_block(&lines, &mut index, line_number, class)?;
                 self.handle_block(class, &body)?;
+                if class == "Group" {
+                    let raw = self.capture_group_body(&lines, &mut index, line_number)?;
+                    let group_id = self.script.nodes.last().map(|node| node.id);
+                    if let Some(node) = self.script.nodes.last_mut() {
+                        node.raw_group_body = Some(raw.clone());
+                    }
+                    if let (Some(id), Some(dag)) = (group_id, self.dag.as_deref_mut()) {
+                        dag.set_raw_group_body(id, raw)
+                            .map_err(|error| ParseError::Kernel(error.to_string()))?;
+                    }
+                }
                 continue;
             }
 
@@ -285,15 +299,43 @@ impl<'a> Machine<'a> {
     }
 
     fn end_group(&mut self) {
-        let Some(group) = self.group_stack.pop() else {
-            return;
-        };
+        // Group bodies are captured verbatim by `capture_group_body`, so a
+        // top-level `end_group` is only a stray marker from a malformed
+        // script. Keep the stack balanced defensively.
         if self.stacks.len() > 1 {
             self.stacks.pop();
         }
-        if let Some(stack) = self.stacks.last_mut() {
-            stack.push(Some(group));
+    }
+
+    /// Captures the raw TCL between a `Group { ... }` header and its matching
+    /// `end_group`, counting nested `Group {` / `end_group` pairs.
+    fn capture_group_body(
+        &self,
+        lines: &[&str],
+        index: &mut usize,
+        line_number: usize,
+    ) -> Result<String, ParseError> {
+        let mut depth = 0usize;
+        let mut body = String::new();
+        while *index < lines.len() {
+            let raw = lines[*index];
+            *index += 1;
+            let trimmed = strip_comment(raw).trim();
+            if trimmed == "end_group" {
+                if depth == 0 {
+                    return Ok(body);
+                }
+                depth -= 1;
+            } else if is_group_header(trimmed) {
+                depth += 1;
+            }
+            body.push_str(raw);
+            body.push('\n');
         }
+        Err(self.syntax(
+            line_number,
+            "unterminated `Group` block: missing `end_group`",
+        ))
     }
 
     fn handle_block(&mut self, class: &str, body: &[(usize, String)]) -> Result<(), ParseError> {
@@ -467,6 +509,7 @@ impl<'a> Machine<'a> {
             curves,
             inputs: total_inputs,
             input_nodes: input_nodes.clone(),
+            raw_group_body: None,
         });
         if let Some(name) = name {
             self.script.names.insert(name.clone(), id);
@@ -480,8 +523,12 @@ impl<'a> Machine<'a> {
         }
 
         if class == "Group" {
-            self.group_stack.push(id);
-            self.stacks.push(Vec::new());
+            // The inner graph is captured verbatim by `capture_group_body`;
+            // the `Group` node itself is a one-input passthrough on the
+            // parent stack.
+            if let Some(stack) = self.stacks.last_mut() {
+                stack.push(Some(id));
+            }
         } else if !NON_PUSHING.contains(&class) {
             if let Some(stack) = self.stacks.last_mut() {
                 stack.push(Some(id));
@@ -515,8 +562,18 @@ impl<'a> Machine<'a> {
     }
 }
 
+fn is_group_header(trimmed: &str) -> bool {
+    trimmed.strip_suffix('{').map(str::trim) == Some("Group")
+}
+
 fn default_input_count(class: &str) -> usize {
-    if GENERATORS.contains(&class) { 0 } else { 1 }
+    if GENERATORS.contains(&class) {
+        0
+    } else if matches!(class, "Merge2" | "Merge" | "Copy") {
+        2
+    } else {
+        1
+    }
 }
 
 fn parse_input_count(text: &str) -> Result<usize, String> {
