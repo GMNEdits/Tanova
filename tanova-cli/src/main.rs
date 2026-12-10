@@ -2,18 +2,21 @@
 //!
 //! Loads a Nuke `.nk` script through the TCL stack machine, evaluates the
 //! requested node on the CPU/GPU render core, and optionally writes a
-//! display-transformed PPM. Deliberately independent of `tanova-ui`/`eframe`.
+//! native stills or a display-transformed PPM. Deliberately independent of `tanova-ui`/`eframe`.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use tanova_io::exr::{ExrCompression, ExrDatatype, ExrWriteOptions, write_exr_with_options};
-use tanova_io::resolve_sequence_path;
+use tanova_io::{
+    ExrCompression, ExrDatatype, ExrWriteOptions, MediaFormat, resolve_sequence_path,
+    write_exr_with_options, write_image_to_path,
+};
 use tanova_kernel::{
-    Dag, DagNode, Edge, EvalContext, KnobValue, MemoryGovernor, NodeError, NodeId, Packet, PortId,
-    ProxyScale, RenderEpoch, Time, View, find_cartridge,
+    Dag, DagNode, Edge, EvalContext, KnobTable, KnobValue, MemoryGovernor, NodeError, NodeId,
+    Packet, PortId, ProxyScale, RenderEpoch, Time, View, find_cartridge,
 };
 use tanova_parse::{ParsedScript, load_nk_into_dag};
 use tanova_render::{
@@ -95,7 +98,10 @@ fn main() {
 }
 
 fn run() -> Result<(), CliError> {
-    let args = Args::parse()?;
+    run_with_args(Args::parse()?)
+}
+
+fn run_with_args(args: Args) -> Result<(), CliError> {
     if args.check_headless {
         return run_headless_check();
     }
@@ -269,8 +275,8 @@ fn print_usage() {
            tanova-cli --check-headless\n\
            tanova-cli --bench-1080p\n\
            tanova-cli --version | -V\n\
-         EXR output spaces: Linear, sRGB, Rec.709, Cineon, LogC3, ACEScg.\n\
-         --out routes .ppm/.pnm to PPM and .exr to EXR by file extension.\n\
+         Image output spaces: Linear, sRGB, Rec.709, Cineon, LogC3, ACEScg.\n\
+         --out supports .exr, .png, .jpg/.jpeg, .tif/.tiff, and .ppm/.pnm.\n\
          EXR options default to the target Write node's datatype/compression\n\
          knobs, then to f32 + rle.\n",
         env!("CARGO_PKG_VERSION")
@@ -347,26 +353,16 @@ fn export_exr_with_options(
     override_datatype: Option<ExrDatatype>,
     override_compression: Option<ExrCompression>,
 ) -> Result<(), CliError> {
-    let write = parsed
-        .nodes
-        .iter()
-        .find(|node| node.id == target && node.class == "Write");
-    let text = |key| match write.and_then(|node| node.knobs.get(key)) {
-        Some(KnobValue::Text(value)) => Some(value.as_str()),
-        _ => None,
-    };
-    let space = match override_space {
-        Some(space) => space,
-        None => parse_colorspace(text("colorspace").unwrap_or("Linear"))?,
-    };
-    let channels = text("channels").unwrap_or(if write.is_some() {
+    let write = target_write_knobs(parsed, target);
+    let space = output_colorspace(write, override_space)?;
+    let channels = write_text_knob(write, "channels").unwrap_or(if write.is_some() {
         tanova_nodes::write::DEFAULT_CHANNELS
     } else {
         "all"
     });
     let datatype = match override_datatype {
         Some(datatype) => datatype,
-        None => match text("datatype") {
+        None => match write_text_knob(write, "datatype") {
             Some(raw) => ExrDatatype::from_name(raw)
                 .ok_or_else(|| format!("unknown Write datatype `{raw}` (expected f32 or f16)"))?,
             None => ExrDatatype::F32,
@@ -374,7 +370,7 @@ fn export_exr_with_options(
     };
     let compression = match override_compression {
         Some(compression) => compression,
-        None => match text("compression") {
+        None => match write_text_knob(write, "compression") {
             Some(raw) => ExrCompression::from_name(raw).ok_or_else(|| {
                 format!(
                     "unknown Write compression `{raw}` \
@@ -384,17 +380,10 @@ fn export_exr_with_options(
             None => ExrCompression::Rle,
         },
     };
-    let encoded;
-    let output = if space == ColorSpace::Linear {
-        raster
-    } else {
-        encoded =
-            tanova_render::colorspace_raster(raster, None, ColorSpace::Linear, space, 1.0, None)?;
-        &encoded
-    };
+    let output = encode_output_colorspace(raster, space)?;
     write_exr_with_options(
         path,
-        output,
+        &output,
         channels,
         ExrWriteOptions {
             datatype,
@@ -402,6 +391,43 @@ fn export_exr_with_options(
         },
     )?;
     Ok(())
+}
+
+fn target_write_knobs(parsed: &ParsedScript, target: NodeId) -> Option<&KnobTable> {
+    parsed
+        .nodes
+        .iter()
+        .find(|node| node.id == target && node.class == "Write")
+        .map(|node| &node.knobs)
+}
+
+fn write_text_knob<'a>(knobs: Option<&'a KnobTable>, key: &str) -> Option<&'a str> {
+    match knobs?.get(key) {
+        Some(KnobValue::Text(value)) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn output_colorspace(
+    knobs: Option<&KnobTable>,
+    override_space: Option<ColorSpace>,
+) -> Result<ColorSpace, CliError> {
+    match override_space {
+        Some(space) => Ok(space),
+        None => parse_colorspace(write_text_knob(knobs, "colorspace").unwrap_or("Linear")),
+    }
+}
+
+fn encode_output_colorspace(
+    raster: &Raster2D,
+    space: ColorSpace,
+) -> Result<Cow<'_, Raster2D>, NodeError> {
+    if space == ColorSpace::Linear {
+        Ok(Cow::Borrowed(raster))
+    } else {
+        tanova_render::colorspace_raster(raster, None, ColorSpace::Linear, space, 1.0, None)
+            .map(Cow::Owned)
+    }
 }
 
 /// Optional output settings shared by `--out` and `--out-exr`.
@@ -412,8 +438,7 @@ struct OutputOptions {
     compression: Option<ExrCompression>,
 }
 
-/// Writes `--out` by file extension: `.exr` uses the EXR path, `.ppm`/`.pnm`
-/// use the binary PPM path. Unknown extensions are rejected with a clear error.
+/// Writes `--out` in the native format selected by the filename suffix.
 fn write_format_aware(
     path: &Path,
     raster: &Raster2D,
@@ -422,14 +447,12 @@ fn write_format_aware(
     frame: f64,
     options: OutputOptions,
 ) -> Result<PathBuf, CliError> {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
-        Some("exr") => {
-            let resolved = resolve_sequence_path(path.to_str().ok_or("invalid --out path")?, frame);
-            let resolved = PathBuf::from(resolved);
+    if let Some(format) = MediaFormat::from_path(path) {
+        let resolved = PathBuf::from(resolve_sequence_path(
+            path.to_str().ok_or("invalid --out path")?,
+            frame,
+        ));
+        if format == MediaFormat::Exr {
             export_exr_with_options(
                 &resolved,
                 raster,
@@ -439,18 +462,25 @@ fn write_format_aware(
                 options.datatype,
                 options.compression,
             )?;
-            Ok(resolved)
+        } else {
+            let space = output_colorspace(target_write_knobs(parsed, target), options.colorspace)?;
+            let output = encode_output_colorspace(raster, space)?;
+            write_image_to_path(&resolved, &output, "rgba")?;
         }
-        Some("ppm") | Some("pnm") => {
-            write_ppm(path, raster)?;
-            Ok(path.to_path_buf())
-        }
-        _ => Err(format!(
-            "unsupported --out extension for `{}` (expected .exr, .ppm, or .pnm)",
-            path.display()
-        )
-        .into()),
+        return Ok(resolved);
     }
+
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ppm") || ext.eq_ignore_ascii_case("pnm"))
+    {
+        write_ppm(path, raster)?;
+        return Ok(path.to_path_buf());
+    }
+    Err(format!(
+        "unsupported --out extension for `{}` (expected .exr, .png, .jpg/.jpeg, .tif/.tiff, or .ppm/.pnm)",
+        path.display()
+    ).into())
 }
 
 /// Writes a binary portable pixmap (P6) from the display-transformed frame.
@@ -1266,7 +1296,7 @@ mod tests {
 
         assert!(
             write_format_aware(
-                &dir.join("alias.png"),
+                &dir.join("alias.bmp"),
                 &raster,
                 &parsed,
                 target,
@@ -1277,6 +1307,60 @@ mod tests {
             "unknown --out extensions must fail cleanly"
         );
 
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn cli_out_writes_native_png_jpeg_and_tiff_with_colorspace() {
+        tanova_nodes::ensure_linked();
+        let dir = std::env::temp_dir().join(format!("tanova-cli-stills-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create fixture directory");
+        let path = dir.join("shot.tnv");
+        let script = concat!(
+            "Constant {\n inputs 0\n color {0.18 0.18 0.18 1}\n",
+            " format_width 8\n format_height 8\n}\n",
+            "Write {\n inputs 1\n name Output\n colorspace sRGB\n compression invalid\n}\n",
+        );
+        let expected = ColorSpace::Srgb.from_linear([0.18; 3])[0];
+        for (extension, magic, override_space) in [
+            ("png", b"\x89PNG".as_slice(), true),
+            ("jpeg", b"\xff\xd8".as_slice(), false),
+            ("TIFF", b"II\x2a\x00".as_slice(), false),
+        ] {
+            let source = if override_space {
+                script.replace("colorspace sRGB", "colorspace Linear")
+            } else {
+                script.to_owned()
+            };
+            std::fs::write(&path, source).expect("write project");
+            let template = dir.join(format!("out.%04d.{extension}"));
+            let mut arguments = vec![
+                "--script".into(),
+                path.to_string_lossy().into_owned(),
+                "--node".into(),
+                "Output".into(),
+                "--frame".into(),
+                "7".into(),
+                "--out".into(),
+                template.to_string_lossy().into_owned(),
+            ];
+            if override_space {
+                arguments.extend(["--colorspace".into(), "sRGB".into()]);
+            }
+            run_with_args(Args::parse_from(arguments).expect("parse still CLI"))
+                .expect("CLI export");
+            let output = dir.join(format!("out.0007.{extension}"));
+            assert!(
+                std::fs::read(&output)
+                    .expect("native image bytes")
+                    .starts_with(magic)
+            );
+            let loaded =
+                tanova_io::load_image(&output.to_string_lossy(), None).expect("decode still");
+            let pixel = loaded.sample_rgba(3, 5);
+            assert!((pixel[0] - expected).abs() < 0.01, "{extension}: {pixel:?}");
+            assert_eq!(pixel[3], 1.0);
+        }
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

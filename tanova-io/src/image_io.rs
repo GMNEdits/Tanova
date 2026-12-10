@@ -11,7 +11,7 @@ use tanova_render::{
     BBox, Channel, ChannelPlane, EdgeMode, Format, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer,
 };
 
-use crate::exr;
+use crate::exr::{self, ExrWriteOptions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFormat {
@@ -145,12 +145,22 @@ pub fn write_image_to_path(
     raster: &Raster2D,
     channels_mode: &str,
 ) -> Result<(), NodeError> {
+    write_image_to_path_with_exr_options(path, raster, channels_mode, ExrWriteOptions::default())
+}
+
+/// Writes a native still or an EXR with the supplied EXR-only options.
+pub fn write_image_to_path_with_exr_options(
+    path: &Path,
+    raster: &Raster2D,
+    channels_mode: &str,
+    exr_options: ExrWriteOptions,
+) -> Result<(), NodeError> {
     let format = match MediaFormat::from_path(path) {
         Some(MediaFormat::Png) => ImageFormat::Png,
         Some(MediaFormat::Jpeg) => ImageFormat::Jpeg,
         Some(MediaFormat::Tiff) => ImageFormat::Tiff,
         Some(MediaFormat::Exr) | None => {
-            return exr::write_exr_to_path(path, raster, channels_mode);
+            return exr::write_exr_with_options(path, raster, channels_mode, exr_options);
         }
     };
 

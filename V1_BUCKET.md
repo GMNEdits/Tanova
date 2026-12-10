@@ -344,8 +344,8 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 
 ### F1 — Still-Image, EXR Options & Review-Video I/O
 
-- [ ] **Standard still image read/write (PNG, 16-bit PNG, JPEG, TIFF)** in `tanova-io` using the existing `image` v0.25 dependency already present in `Cargo.lock` (no new dependency needed).
-- [ ] **`Write` EXR bit-depth & compression knobs:** `f16` half-float vs `f32`, plus ZIP / PIZ / DWAA / RLE compression selection, serialized in TCL.
+- [x] **Standard still image read/write (PNG, 16-bit PNG, JPEG, TIFF)** in `tanova-io` using the existing `image` v0.25 dependency already present in `Cargo.lock` (no new dependency needed).
+- [x] **`Write` EXR bit-depth & compression knobs:** `f16` half-float vs `f32`, plus ZIP / PIZ / DWAA / RLE compression selection, serialized in TCL.
 - [ ] **Optional review video import/export** (`.mp4`, `.mov`, ProRes) via an optional FFmpeg CLI bridge or an optional `tanova-io` backend, without bloating the core binary or forcing FFmpeg on every build.
 
 ### F2 — Essential Daily Compositing Nodes

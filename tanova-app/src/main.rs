@@ -11145,6 +11145,8 @@ mod tests {
         };
         assert_eq!(request.output_path, "new.exr");
         request.channels = "all".into();
+        request.exr_datatype = "f16".into();
+        request.exr_compression = "zip".into();
         app.handle_render_dialog_action(&ctx, RenderDialogAction::StartRender(request));
         wait_for_project_event(&mut app, |app| {
             app.last_render_status
@@ -11160,7 +11162,10 @@ mod tests {
             node.knobs.get("channels"),
             Some(&KnobValue::Text("all".into()))
         );
-        assert!(root.join("new.0001.exr").is_file());
+        for (knob, value) in [("datatype", "f16"), ("compression", "zip")] {
+            assert_eq!(node.knobs.get(knob), Some(&KnobValue::Text(value.into())));
+        }
+        assert!(tanova_io::is_resumable_image(&root.join("new.0001.exr")));
         std::fs::remove_dir_all(root).expect("remove fixture");
     }
 

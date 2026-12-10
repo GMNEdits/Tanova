@@ -34,6 +34,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Read` currently calls `load_exr` with default clipped display-window bounds (`preserve_overscan: false`); exposing an interactive overscan toggle on `Read` is deferred to a later pass.
 - `Group { ... }` blocks are preserved verbatim as passthrough nodes on save/load; entering and editing internal `Group` sub-graphs in the UI is deferred to Phase 14 (`v0.9.0`).
 
+**Milestone 42 — Still-Image I/O & EXR Bit-Depth / Compression**
+
+### Added
+
+- **Still-Image I/O (PNG 8/16-bit, JPEG, 16-bit/Float TIFF) (`tanova-io/src/{image_io.rs,lib.rs,disk.rs}`, `tanova-nodes/src/{read.rs,write.rs}`, `tanova-app/src/main.rs`):** Added `MediaFormat`, `load_image`, `write_image_to_path`, `write_image_to_path_with_exr_options`, and `is_resumable_image` reusing the already-locked `image 0.25.10` (`png`, `jpeg`, `tiff`, zero new fetched crates). Reads preserve 16-bit PNG/TIFF and 32-bit float TIFF precision with Bottom-Left Y-inversion and `MemoryGovernor` permits; atomic writes encode RGBA8 PNG, RGB8 JPEG, and 16-bit RGBA TIFF cleanly.
+- **EXR `f16`/`f32` Datatype & Compression Writer (`tanova-io/src/exr.rs`, `tanova-nodes/src/write.rs`, `tanova-ui/src/{properties.rs,render_dialog.rs}`):** Added `ExrDatatype` (`f32` default, `f16` with `±65504.0` finite clamping) and `ExrCompression` (`rle` default, `zip`, `zip1`, `piz`, `dwaa`, `uncompressed`), `write_exr_with_options`, conditional TCL serialization on `Write` (`datatype`, `compression`), Properties dropdowns, and context-aware Render Sequence controls (hidden automatically for non-EXR still outputs).
+- **Multi-Format Media Browser & Still-Sequence Resume (`tanova-app/src/main.rs`, `tanova-io/src/image_io.rs`):** Extended Read/Write file browsing to `.exr`, `.png`, `.jpg`/`.jpeg`, and `.tif`/`.tiff` with per-format `Type` labels, still-image sequence auto-detection (`seq.%04d.png`), and `is_resumable_image` resume validation so `Resume (skip existing)` preserves existing valid still frames.
+- **CLI Multi-Format & EXR Flag Parity (`tanova-cli/src/main.rs`):** Added format-aware `--out <path>` (`.exr`, `.png`, `.jpg`/`.jpeg`, `.tif`/`.tiff`, `.ppm`/`.pnm`) plus `--exr-datatype` and `--exr-compression` flags honoring target `Write` node knobs and `--colorspace` overrides.
+
+### Changed
+
+- **Unified Multi-Format Loader in `DiskCache` & `Read` (`tanova-io/src/disk.rs`, `tanova-nodes/src/read.rs`):** Switched background `DiskCache` and synchronous `Read` loading from EXR-only `load_exr` to `load_image` so all supported image formats share the same byte-budgeted cache and colorspace pipeline.
+
+### Known issues and limitations
+
+- Still-image resume (`is_resumable_image` for PNG/JPEG/TIFF) validates file presence, non-zero size, and decodable image dimensions rather than full pixel decompression, so mid-file pixel corruption beyond the header is not detected on resume.
+- Non-EXR still exports (PNG/JPEG/TIFF) clamp normalized output to `0.0..=1.0` and omit non-RGBA AOVs (use EXR for unclamped HDR float and multi-layer AOVs).
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

@@ -9,7 +9,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tanova_io::{resolve_sequence_path, write_image_to_path};
+use tanova_io::{
+    ExrCompression, ExrDatatype, ExrWriteOptions, MediaFormat, resolve_sequence_path,
+    write_image_to_path_with_exr_options,
+};
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
@@ -147,6 +150,25 @@ fn export_packet_to_path(
             "Write `file` knob is empty".into(),
         ));
     }
+    let options = if matches!(
+        MediaFormat::from_path(&resolved_path),
+        Some(MediaFormat::Exr) | None
+    ) {
+        let datatype = text_knob(knobs, "datatype", DEFAULT_DATATYPE);
+        let compression = text_knob(knobs, "compression", DEFAULT_COMPRESSION);
+        ExrWriteOptions {
+            datatype: ExrDatatype::from_name(&datatype).ok_or_else(|| NodeError::InvalidKnob {
+                knob: "datatype".into(),
+                reason: format!("unknown EXR datatype {datatype:?} (expected f32 or f16)"),
+            })?,
+            compression: ExrCompression::from_name(&compression).ok_or_else(|| NodeError::InvalidKnob {
+                knob: "compression".into(),
+                reason: format!("unknown EXR compression {compression:?} (expected rle, zip, zip1, piz, dwaa, or uncompressed)"),
+            })?,
+        }
+    } else {
+        ExrWriteOptions::default()
+    };
     let channels = text_knob(knobs, "channels", DEFAULT_CHANNELS);
     let space = crate::colorspace::parse_space(knobs, "colorspace")?;
     let encoded;
@@ -163,7 +185,7 @@ fn export_packet_to_path(
         )?;
         &encoded
     };
-    write_image_to_path(&resolved_path, raster, &channels)?;
+    write_image_to_path_with_exr_options(&resolved_path, raster, &channels, options)?;
     Ok(resolved_path)
 }
 
@@ -403,6 +425,10 @@ mod tests {
             let mut write = default_knobs();
             write.insert("file", KnobValue::Text(format!("test.{extension}")));
             write.insert("colorspace", KnobValue::Text("sRGB".into()));
+            write.insert(
+                "compression",
+                KnobValue::Text("unused-invalid-exr-setting".into()),
+            );
             let path = export_packet_with_write_knobs_in_context(&packet, &write, &ctx, 1.0)
                 .expect("write native still");
             assert!(
@@ -422,6 +448,85 @@ mod tests {
             assert_eq!(rgba[3], 1.0);
         }
         std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
+    #[test]
+    fn write_exr_options_reach_the_header_and_keep_depth() {
+        use exr::prelude::{Compression, SampleType};
+        use tanova_render::{Channel, Format};
+
+        let dir = std::env::temp_dir().join(format!("tanova-desktop-exr-{}", std::process::id()));
+        let mut ctx = EvalContext::new();
+        ctx.insert(tanova_kernel::ProjectDir(dir.clone()));
+        let mut raster = Raster2D::for_format(Format::new("test", 32, 32, 1.0));
+        let expected = [0.25, 0.5, 0.75, 1.0];
+        for y in 0..32 {
+            for x in 0..32 {
+                for (channel, value) in [
+                    (Channel::RgbaRed, expected[0]),
+                    (Channel::RgbaGreen, expected[1]),
+                    (Channel::RgbaBlue, expected[2]),
+                    (Channel::RgbaAlpha, expected[3]),
+                    (Channel::DepthZ, 2.0),
+                ] {
+                    raster
+                        .set_pixel(channel, x, y, value, None)
+                        .expect("fixture pixel");
+                }
+            }
+        }
+        let mut packet = Packet::new();
+        packet.insert(raster);
+        let mut knobs = default_knobs();
+        knobs.insert("file", KnobValue::Text("frame.exr".into()));
+        knobs.insert("datatype", KnobValue::Text("f16".into()));
+        knobs.insert("channels", KnobValue::Text("all".into()));
+        for (name, expected_compression, tolerance) in [
+            ("zip", Compression::ZIP16, 1e-3),
+            ("piz", Compression::PIZ, 1e-3),
+            ("dwaa", Compression::DWAA(None), 2e-2),
+        ] {
+            knobs.insert("compression", KnobValue::Text(name.into()));
+            let path = export_packet_with_write_knobs_in_context(&packet, &knobs, &ctx, 1.0)
+                .expect("export desktop EXR");
+            let metadata = exr::meta::MetaData::read_from_file(&path, false).expect("EXR header");
+            let header = metadata.headers.first().expect("EXR layer");
+            assert_eq!(header.compression, expected_compression);
+            assert_eq!(header.channels.list.len(), 5);
+            assert!(
+                header
+                    .channels
+                    .list
+                    .iter()
+                    .any(|channel| channel.name.as_slice() == b"Z")
+            );
+            assert!(
+                header
+                    .channels
+                    .list
+                    .iter()
+                    .all(|channel| channel.sample_type == SampleType::F16)
+            );
+            assert!(tanova_io::is_resumable_image(&path));
+            let loaded = tanova_io::load_image(&path.to_string_lossy(), None).expect("load EXR");
+            for (actual, expected) in loaded.sample_rgba(12, 24).into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "{name}: {actual} vs {expected}"
+                );
+            }
+            assert!((loaded.sample(&Channel::DepthZ, 12, 24) - 2.0).abs() <= tolerance);
+        }
+        for name in ["compression", "datatype"] {
+            knobs.insert("datatype", KnobValue::Text("f16".into()));
+            knobs.insert("compression", KnobValue::Text("zip".into()));
+            knobs.insert(name, KnobValue::Text("invalid".into()));
+            assert!(matches!(
+                export_packet_with_write_knobs_in_context(&packet, &knobs, &ctx, 1.0),
+                Err(NodeError::InvalidKnob { knob, .. }) if knob == name
+            ));
+        }
+        std::fs::remove_dir_all(dir).expect("remove fixtures");
     }
 
     #[test]

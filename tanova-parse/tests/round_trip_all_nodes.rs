@@ -80,7 +80,7 @@ fn non_default_knob(kind: &str) -> &'static str {
         "Switch" => "which 1",
         "TimeOffset" => "time_offset 5",
         "FrameHold" => "first_frame 10",
-        "Write" => r#"file "/tmp/out.exr""#,
+        "Write" => "file \"/tmp/out.exr\"\n datatype f16\n compression piz",
         "Viewer" => "",
         "Dot" => r#"label "dot""#,
         "BackdropNode" => r#"label "group""#,
@@ -173,6 +173,13 @@ fn all_32_context_menu_kinds_parse_with_non_default_knobs() {
             let value = original.knobs.get(key).expect("fixture knob");
             assert_ne!(value, default, "{kind}.{key} must differ from its default");
             assert_eq!(restored.knobs.get(key), Some(value), "{kind}.{key}");
+        }
+        if *kind == "Write" {
+            for (key, value) in [("datatype", "f16"), ("compression", "piz")] {
+                let expected = KnobValue::Text(value.into());
+                assert_eq!(original.knobs.get(key), Some(&expected));
+                assert_eq!(restored.knobs.get(key), Some(&expected));
+            }
         }
         let original_edges: Vec<_> = dag.edges().filter(|edge| edge.to_node == before).collect();
         let restored_edges: Vec<_> = round.edges().filter(|edge| edge.to_node == after).collect();
