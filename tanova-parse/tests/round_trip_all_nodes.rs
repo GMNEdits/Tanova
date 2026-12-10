@@ -1,4 +1,4 @@
-//! Full 36-node `.nk`/`.tnv` round-trip suite.
+//! Full 38-node `.nk`/`.tnv` round-trip suite.
 //!
 //! Every cartridge in `CONTEXT_MENU_KINDS` must parse with non-default knobs,
 //! survive graph export/re-import, and preserve animation curves (including
@@ -34,6 +34,8 @@ const ALL_KINDS: &[&str] = &[
     "Viewer",
     "Dot",
     "BackdropNode",
+    "StickyNote",
+    "NoOp",
     "Mirror",
     "Ramp",
     "Roto",
@@ -88,6 +90,8 @@ fn non_default_knob(kind: &str) -> &'static str {
         "Viewer" => "",
         "Dot" => r#"label "dot""#,
         "BackdropNode" => r#"label "group""#,
+        "StickyNote" => "label \"Shot note\\nSecond line\"\n color \"teal\"\n note_font_size 18.0",
+        "NoOp" => r#"label "Plate_In""#,
         "Mirror" => "flip true",
         "Ramp" => r#"ramp_type "radial""#,
         "Roto" => "feather 4",
@@ -117,7 +121,7 @@ fn input_count(kind: &str) -> usize {
     }
 }
 
-/// Builds a `.nk` script with all 36 kinds wired in sequence, each carrying a
+/// Builds a `.nk` script with all 38 kinds wired in sequence, each carrying a
 /// non-default knob. Generators get `inputs 0`; everything else pulls the
 /// shared Constant as its input.
 fn build_all_kinds_script() -> String {
@@ -155,11 +159,11 @@ fn kind_hash(kind: &str) -> usize {
 }
 
 #[test]
-fn all_36_context_menu_kinds_parse_with_non_default_knobs() {
+fn all_38_context_menu_kinds_parse_with_non_default_knobs() {
     tanova_nodes::ensure_linked();
     let script = build_all_kinds_script();
     let mut dag = Dag::new();
-    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 36 kinds must load");
+    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 38 kinds must load");
 
     let exported = dag.export_to_tcl();
     let mut round = Dag::new();
@@ -193,7 +197,10 @@ fn all_36_context_menu_kinds_parse_with_non_default_knobs() {
                 assert_eq!(restored.knobs.get(key), Some(&expected));
             }
         }
-        if matches!(*kind, "Copy" | "Erode" | "Keyer" | "EdgeBlur") {
+        if matches!(
+            *kind,
+            "Copy" | "Erode" | "Keyer" | "EdgeBlur" | "StickyNote" | "NoOp"
+        ) {
             assert_eq!(restored.knobs, original.knobs, "{kind} knob table");
         }
         let original_edges: Vec<_> = dag.edges().filter(|edge| edge.to_node == before).collect();
