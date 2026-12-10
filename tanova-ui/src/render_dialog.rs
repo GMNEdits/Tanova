@@ -22,6 +22,8 @@ pub struct RenderDialogConfig {
     pub node_label: String,
     pub output_path: String,
     pub channels: String,
+    pub exr_datatype: String,
+    pub exr_compression: String,
     pub write_range: [i64; 2],
     pub timeline_range: [i64; 2],
     pub current_frame: i64,
@@ -34,6 +36,8 @@ pub struct WriteNodeOption {
     pub label: String,
     pub output_path: String,
     pub channels: String,
+    pub exr_datatype: String,
+    pub exr_compression: String,
     pub write_first: i64,
     pub write_last: i64,
 }
@@ -44,6 +48,8 @@ pub struct RenderRequest {
     pub node_id: NodeId,
     pub output_path: String,
     pub channels: String,
+    pub exr_datatype: String,
+    pub exr_compression: String,
     pub first: i64,
     pub last: i64,
     pub step: i64,
@@ -180,6 +186,8 @@ impl RenderDialogState {
                 label: config.node_label.clone(),
                 output_path: config.output_path.clone(),
                 channels: config.channels.clone(),
+                exr_datatype: config.exr_datatype.clone(),
+                exr_compression: config.exr_compression.clone(),
                 write_first: config.write_range[0],
                 write_last: config.write_range[1],
             });
@@ -190,6 +198,8 @@ impl RenderDialogState {
             node_id: config.node_id,
             output_path: config.output_path.clone(),
             channels: config.channels.clone(),
+            exr_datatype: config.exr_datatype.clone(),
+            exr_compression: config.exr_compression.clone(),
             first,
             last: last.max(first),
             step: 1,
@@ -229,6 +239,10 @@ impl RenderDialogState {
         {
             option.output_path.clone_from(&self.config.output_path);
             option.channels.clone_from(&self.config.channels);
+            option.exr_datatype.clone_from(&self.config.exr_datatype);
+            option
+                .exr_compression
+                .clone_from(&self.config.exr_compression);
         }
     }
 
@@ -243,6 +257,10 @@ impl RenderDialogState {
             self.config.node_label.clone_from(&option.label);
             self.config.output_path.clone_from(&option.output_path);
             self.config.channels.clone_from(&option.channels);
+            self.config.exr_datatype.clone_from(&option.exr_datatype);
+            self.config
+                .exr_compression
+                .clone_from(&option.exr_compression);
             self.config.write_range = [option.write_first, option.write_last];
             self.request.node_id = node_id;
             if self.range_preset == RenderRangePreset::Write {
@@ -655,6 +673,43 @@ fn configure(
                     }
                 });
         });
+        // Match the still suffixes supported by the media writer. Missing
+        // or unknown suffixes use the writer's EXR fallback.
+        let extension = std::path::Path::new(state.config.output_path.trim())
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        if !matches!(
+            extension.as_deref(),
+            Some("png" | "jpg" | "jpeg" | "tif" | "tiff")
+        ) {
+            for (label, id, value, options) in [
+                (
+                    "Datatype:",
+                    "render_datatype",
+                    &mut state.config.exr_datatype,
+                    &["f32", "f16"][..],
+                ),
+                (
+                    "Compression:",
+                    "render_compression",
+                    &mut state.config.exr_compression,
+                    &["rle", "zip", "zip1", "piz", "dwaa", "uncompressed"][..],
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    form_label(ui, style, label);
+                    egui::ComboBox::from_id_salt(id)
+                        .width(ui.available_width())
+                        .selected_text(value.escape_default().to_string())
+                        .show_ui(ui, |ui| {
+                            for &option in options {
+                                ui.selectable_value(value, option.to_owned(), option);
+                            }
+                        });
+                });
+            }
+        }
     });
     let has_path = !state.config.output_path.trim().is_empty();
     let config = &state.config;
@@ -759,6 +814,8 @@ fn configure(
         let mut request = request.clone();
         request.output_path.clone_from(&config.output_path);
         request.channels.clone_from(&config.channels);
+        request.exr_datatype.clone_from(&config.exr_datatype);
+        request.exr_compression.clone_from(&config.exr_compression);
         request.last = request.last.max(request.first);
         request.step = request.step.max(1);
         action = Some(RenderDialogAction::StartRender(request));
@@ -853,6 +910,8 @@ mod tests {
             node_label: "Write #3".into(),
             output_path: path.into(),
             channels: "rgba".into(),
+            exr_datatype: "f32".into(),
+            exr_compression: "rle".into(),
             write_range: [3, 9],
             timeline_range: [1, 12],
             current_frame: 7,
@@ -955,6 +1014,8 @@ mod tests {
             label: "Write #8".into(),
             output_path: "eight.exr".into(),
             channels: "all".into(),
+            exr_datatype: "f32".into(),
+            exr_compression: "rle".into(),
             write_first: 10,
             write_last: 14,
         });
@@ -979,6 +1040,10 @@ mod tests {
         pass(&ctx, &mut state, vec![key(Key::Enter, false)]);
         click(&ctx, &mut state, "rgba");
         click(&ctx, &mut state, "all");
+        click(&ctx, &mut state, "f32");
+        click(&ctx, &mut state, "f16");
+        click(&ctx, &mut state, "rle");
+        click(&ctx, &mut state, "piz");
 
         let pos = ctx
             .read_response(egui::Id::unique("tanova_render_browse_output"))
@@ -1007,6 +1072,39 @@ mod tests {
         };
         assert_eq!(request.output_path, "new.exr");
         assert_eq!(request.channels, "all");
+        assert_eq!(request.exr_datatype, "f16");
+        assert_eq!(request.exr_compression, "piz");
+    }
+
+    #[test]
+    fn still_output_hides_exr_controls_without_resetting_them() {
+        let ctx = egui::Context::default();
+        let mut state = open("plate.%04d.TIFF");
+        state.config.exr_datatype = "f16".into();
+        state.config.exr_compression = "zip".into();
+        let (_, shapes) = pass(&ctx, &mut state, vec![]);
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| find_label(&shape.shape, "Datatype:").is_some())
+        );
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| find_label(&shape.shape, "Compression:").is_some())
+        );
+        state.set_output_path("plate.%04d.exr".into());
+        let (_, shapes) = pass(&ctx, &mut state, vec![]);
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| find_label(&shape.shape, "f16").is_some())
+        );
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| find_label(&shape.shape, "zip").is_some())
+        );
     }
 
     #[test]

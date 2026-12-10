@@ -1,4 +1,4 @@
-//! `Read`: an EXR sequence source backed by the disk cache.
+//! `Read`: an image sequence source backed by the disk cache.
 //!
 //! The cartridge never blocks the render thread. A cache miss returns a
 //! neutral gray frame immediately while the single I/O worker loads the file;
@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use tanova_io::{CacheStatus, DiskCache, load_exr, resolve_sequence_path};
+use tanova_io::{CacheStatus, DiskCache, load_image, resolve_sequence_path};
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
     RenderForExport,
@@ -45,7 +45,7 @@ pub fn default_knobs() -> KnobTable {
     knobs
 }
 
-/// An EXR sequence reader.
+/// An image sequence reader.
 #[derive(Debug, Clone)]
 pub struct ReadNode {
     knobs: KnobTable,
@@ -131,7 +131,7 @@ impl NodeTrait for ReadNode {
             if !Path::new(&path).exists() {
                 return missing_packet(&missing, &path, scale, None);
             }
-            return match load_exr(&path, governor.as_ref()) {
+            return match load_image(&path, governor.as_ref()) {
                 Ok(raster) => read_frame(&raster),
                 Err(e @ NodeError::MemoryExceeded { .. }) => Err(e),
                 Err(e) => missing_packet(&missing, &path, scale, Some(e)),

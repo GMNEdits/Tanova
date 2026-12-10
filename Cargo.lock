@@ -1053,6 +1053,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2388,6 +2390,7 @@ version = "0.8.0"
 dependencies = [
  "crossbeam-channel",
  "exr",
+ "image",
  "tanova-kernel",
  "tanova-render",
  "thiserror 2.0.21",

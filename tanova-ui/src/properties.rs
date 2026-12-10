@@ -94,7 +94,7 @@ fn knob_can_reset(
             })
 }
 
-/// A request from the properties panel to open the EXR file browse modal
+/// A request from the properties panel to open the media file browser
 /// for a `Read` or `Write` node's `file` knob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileBrowseRequest {
@@ -246,7 +246,7 @@ pub struct PropertiesPanel {
     /// artist clicks `[Render Sequence to Disk]` and consumed by the app.
     pub pending_write_render: Option<NodeId>,
     render_in_progress: bool,
-    /// A `Read`/`Write` node waiting for an EXR file browse, set when the
+    /// A `Read`/`Write` node waiting for a media file browse, set when the
     /// artist clicks `Browse...` on the `file` knob and consumed by the app.
     pub pending_file_browse: Option<FileBrowseRequest>,
     pub pending_media_reload: Option<MediaReloadRequest>,
@@ -1440,6 +1440,10 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "operation" => Some(OPERATIONS),
         "bbox" => Some(BBOX_MODES),
         "channels" if kind == "Write" => Some(CHANNELS_MODES),
+        "datatype" if kind == "Write" => Some(&["f32", "f16"]),
+        "compression" if kind == "Write" => {
+            Some(&["rle", "zip", "zip1", "piz", "dwaa", "uncompressed"])
+        }
         "channels" if kind == "Invert" => Some(INVERT_CHANNELS),
         "alpha" if kind == "Premult" || kind == "Unpremult" => Some(ALPHA_MODES),
         "mode" if kind == "Saturation" => Some(SATURATION_MODES),

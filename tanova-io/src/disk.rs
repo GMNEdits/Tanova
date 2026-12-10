@@ -1,4 +1,4 @@
-//! Crash-proof EXR disk cache with one background loader.
+//! Crash-proof media disk cache with one background loader.
 //!
 //! A viewer scrub can request the same frame dozens of times while the file is
 //! still on disk. [`DiskCache`] collapses those requests into a single load:
@@ -15,7 +15,7 @@ use crossbeam_channel::{Sender, unbounded};
 use tanova_kernel::{KernelMessage, MemoryGovernor, NodeError};
 use tanova_render::Raster2D;
 
-use crate::exr::load_exr;
+use crate::image_io::load_image;
 
 /// Maximum number of successfully loaded frames kept in memory.
 pub const CACHE_CAPACITY: usize = 32;
@@ -113,12 +113,12 @@ pub struct DiskCache {
 }
 
 impl DiskCache {
-    /// Creates a cache whose worker loads real EXR files.
+    /// Creates a cache whose worker loads supported media files.
     ///
     /// `kernel_tx` receives a [`KernelMessage::TriggerRender`] after every
     /// completed load so the viewer can pick up newly ready pixels.
     pub fn new(kernel_tx: Sender<KernelMessage>) -> Self {
-        Self::with_loader(kernel_tx, load_exr)
+        Self::with_loader(kernel_tx, load_image)
     }
 
     /// Creates a cache with an injectable loader.

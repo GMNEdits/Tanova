@@ -149,7 +149,7 @@ pub enum FileModalState {
         /// and select-all the `File:` text input.
         just_opened: bool,
     },
-    /// Browse for an EXR file to read into a `Read` node.
+    /// Browse for an image file to read into a `Read` node.
     BrowseReadExr {
         node_id: NodeId,
         directory: PathBuf,
@@ -160,7 +160,7 @@ pub enum FileModalState {
         /// and select-all the `File:` text input.
         just_opened: bool,
     },
-    /// Browse for an EXR file to write from a `Write` node.
+    /// Browse for an image file to write from a `Write` node.
     BrowseWriteExr {
         node_id: NodeId,
         directory: PathBuf,
@@ -665,7 +665,7 @@ impl TanovaApp {
             tanova_nodes::resolve_write_output_path_in_context,
         )));
         context.insert(tanova_kernel::bus::ExrHeaderValidator(Arc::new(
-            tanova_io::is_resumable_exr,
+            tanova_io::is_resumable_image,
         )));
         self.graph
             .set_project_format(ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32));
@@ -1620,6 +1620,8 @@ impl TanovaApp {
                     label: format!("Write #{}", node.id.0),
                     output_path: text("file", tanova_nodes::write::DEFAULT_FILE),
                     channels: text("channels", tanova_nodes::write::DEFAULT_CHANNELS),
+                    exr_datatype: text("datatype", tanova_nodes::write::DEFAULT_DATATYPE),
+                    exr_compression: text("compression", tanova_nodes::write::DEFAULT_COMPRESSION),
                     write_first: frame("first", tanova_nodes::write::DEFAULT_FIRST),
                     write_last: frame("last", tanova_nodes::write::DEFAULT_LAST),
                 }
@@ -1637,6 +1639,8 @@ impl TanovaApp {
             node_label: option.label.clone(),
             output_path: option.output_path.clone(),
             channels: option.channels.clone(),
+            exr_datatype: option.exr_datatype.clone(),
+            exr_compression: option.exr_compression.clone(),
             write_range: [option.write_first, option.write_last],
             timeline_range: [self.timeline.start, self.timeline.end],
             current_frame: self.timeline.current.round() as i64,
@@ -1673,6 +1677,16 @@ impl TanovaApp {
                         "channels",
                         request.channels.as_str(),
                         tanova_nodes::write::DEFAULT_CHANNELS,
+                    ),
+                    (
+                        "datatype",
+                        request.exr_datatype.as_str(),
+                        tanova_nodes::write::DEFAULT_DATATYPE,
+                    ),
+                    (
+                        "compression",
+                        request.exr_compression.as_str(),
+                        tanova_nodes::write::DEFAULT_COMPRESSION,
                     ),
                 ]
                 .into_iter()
@@ -2246,7 +2260,12 @@ impl TanovaApp {
         let previous_last = node.knobs.get("last").cloned().unwrap_or(KnobValue::Int(1));
 
         if detect_sequence {
-            if let Some((pattern_path, first, last)) = Self::detect_exr_sequence_in_dir(&path) {
+            let sequence = if is_supported_exr_file(&path) {
+                Self::detect_exr_sequence_in_dir(&path)
+            } else {
+                Self::detect_media_sequence_in_dir(&path, tanova_io::is_supported_media_file)
+            };
+            if let Some((pattern_path, first, last)) = sequence {
                 let cmds: Vec<UndoableCommand> = vec![
                     UndoableCommand::SetKnob {
                         node: node_id,
@@ -2318,8 +2337,10 @@ impl TanovaApp {
     /// Handles `ConfirmWriteExr`: applies `"file"` as a `SetKnob` command on
     /// the node, appending `.exr` if needed.
     fn handle_confirm_write_exr(&mut self, node_id: NodeId, mut path: PathBuf) {
-        if !is_supported_exr_file(&path) {
-            path.set_extension("exr");
+        if !tanova_io::is_supported_media_file(&path) {
+            let mut name = path.into_os_string();
+            name.push(".exr");
+            path = PathBuf::from(name);
         }
         let formatted = self.format_exr_knob_path(&path);
         let Some(node) = self.graph.node(node_id) else {
@@ -2360,21 +2381,28 @@ impl TanovaApp {
     /// does not end with digits (e.g. `shot.exr`), the parent directory is
     /// scanned for `<stem>.<digits>.{ext}` files to detect the sequence.
     pub fn detect_exr_sequence_in_dir(path: &std::path::Path) -> Option<(PathBuf, i32, i32)> {
-        // If `path` is a directory, inspect the first `.exr` file inside.
+        Self::detect_media_sequence_in_dir(path, is_supported_exr_file)
+    }
+
+    fn detect_media_sequence_in_dir(
+        path: &Path,
+        supported: impl Fn(&Path) -> bool,
+    ) -> Option<(PathBuf, i32, i32)> {
+        // If `path` is a directory, inspect the first supported file inside.
         let path = if path.is_dir() {
-            let mut exr_files: Vec<_> = std::fs::read_dir(path)
+            let mut media_files: Vec<_> = std::fs::read_dir(path)
                 .ok()?
                 .filter_map(|e| e.ok())
                 .map(|e| e.path())
-                .filter(|p| is_supported_exr_file(p))
+                .filter(|p| p.is_file() && supported(p))
                 .collect();
-            exr_files.sort();
-            exr_files.into_iter().next()?
+            media_files.sort();
+            media_files.into_iter().next()?
         } else {
             path.to_path_buf()
         };
 
-        if !is_supported_exr_file(&path) {
+        if !supported(&path) {
             return None;
         }
         let parent = path.parent()?;
@@ -2396,19 +2424,21 @@ impl TanovaApp {
             format!("{stem}.")
         };
 
-        // Scan parent directory for matching .exr files.
+        // Match the selected extension exactly so the sequence path also works
+        // on case-sensitive filesystems.
         let mut min_frame: Option<i32> = None;
         let mut max_frame: Option<i32> = None;
         let mut max_digit_len: usize = digit_count;
         for entry in std::fs::read_dir(parent).ok()? {
-            let entry = entry.ok()?;
-            let file_name = entry.file_name();
-            let file_name_str = file_name.to_str()?;
-            if !file_name_str.ends_with(&format!(".{ext}")) {
+            let Ok(entry) = entry else { continue };
+            let entry_path = entry.path();
+            if entry_path.extension().and_then(|s| s.to_str()) != Some(ext) || !entry_path.is_file()
+            {
                 continue;
             }
-            let entry_path = entry.path();
-            let entry_stem = entry_path.file_stem()?.to_str()?;
+            let Some(entry_stem) = entry_path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
             if !entry_stem.starts_with(&prefix) {
                 continue;
             }
@@ -2420,8 +2450,10 @@ impl TanovaApp {
             if !remainder_digits {
                 continue;
             }
+            let Ok(frame) = remainder.parse::<i32>() else {
+                continue;
+            };
             max_digit_len = max_digit_len.max(remainder.len());
-            let frame: i32 = remainder.parse().ok()?;
             min_frame = Some(min_frame.unwrap_or(frame).min(frame));
             max_frame = Some(max_frame.unwrap_or(frame).max(frame));
         }
@@ -2804,9 +2836,9 @@ impl TanovaApp {
         let title = if is_cube {
             "Select Cube LUT (.cube)"
         } else if is_exr_read {
-            "Select Read EXR"
+            "Select Read Media"
         } else if is_exr_write {
-            "Select Write EXR"
+            "Select Write Output"
         } else if is_save_as {
             "Save Project"
         } else {
@@ -2830,7 +2862,7 @@ impl TanovaApp {
                 let subtitle = if is_cube {
                     "Adobe Cube LUT"
                 } else if is_exr_read || is_exr_write {
-                    "OpenEXR (.exr)"
+                    "Images (.exr, .png, .jpg, .tif)"
                 } else {
                     "Tanova (.tnv) / Nuke (.nk)"
                 };
@@ -3218,7 +3250,7 @@ impl TanovaApp {
                                     };
                                     let folder = path.is_dir();
                                     let script = is_supported_script_file(&path);
-                                    let exr = is_supported_exr_file(&path);
+                                    let media = tanova_io::MediaFormat::from_path(&path);
                                     let cube = is_cube_lut_file(&path);
                                     if !folder
                                         && !(if self.file_browser_show_all {
@@ -3226,7 +3258,7 @@ impl TanovaApp {
                                         } else if is_cube {
                                             cube
                                         } else if is_exr {
-                                            exr
+                                            media.is_some()
                                         } else {
                                             script
                                         })
@@ -3237,8 +3269,13 @@ impl TanovaApp {
                                         "Folder"
                                     } else if cube {
                                         "Cube LUT"
-                                    } else if exr {
-                                        "OpenEXR"
+                                    } else if let Some(media) = media {
+                                        match media {
+                                            tanova_io::MediaFormat::Exr => "OpenEXR",
+                                            tanova_io::MediaFormat::Png => "PNG",
+                                            tanova_io::MediaFormat::Jpeg => "JPEG",
+                                            tanova_io::MediaFormat::Tiff => "TIFF",
+                                        }
                                     } else if script {
                                         if path
                                             .extension()
@@ -10523,6 +10560,95 @@ mod tests {
             app.kernel.shutdown();
         }
     }
+    #[test]
+    fn png_resume_skips_existing_frame_and_renders_missing_frame() {
+        tanova_nodes::ensure_linked();
+        let (_guard, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("tanova-png-resume-{serial}"));
+        std::fs::create_dir_all(&root).expect("fixture directory");
+        let script = root.join("project.tnv");
+        std::fs::write(
+            &script,
+            "Constant {\n inputs 0\n format_width 4\n format_height 4\n}\nWrite {\n inputs 1\n file shot.%04d.png\n first 1\n last 2\n}\n",
+        ).expect("project fixture");
+        let first = root.join("shot.0001.png");
+        let second = root.join("shot.0002.png");
+        let raster = Raster2D::for_format(tanova_render::Format::new("prior frame", 1, 1, 1.0));
+        tanova_io::write_image_to_path(&first, &raster, "rgba").expect("prior PNG");
+        let prior = std::fs::read(&first).expect("prior bytes");
+        app.execute_open_path(script).expect("open project");
+        let write = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "Write")
+            .expect("Write")
+            .id;
+        app.kernel
+            .send(KernelMessage::StartWriteRender {
+                node: write,
+                first: 1,
+                last: 2,
+                step: 1,
+                proxy_scale: 1.0,
+                skip_existing: true,
+            })
+            .expect("start PNG resume");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut progress = Vec::new();
+        loop {
+            let event = app
+                .kernel
+                .events()
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("receive write result");
+            match event {
+                KernelEvent::WriteProgress { frame, skipped, .. } => {
+                    progress.push((frame, skipped))
+                }
+                KernelEvent::WriteCompleted {
+                    node,
+                    frames_written,
+                    ..
+                } => {
+                    assert_eq!(node, write);
+                    assert_eq!(frames_written, 1);
+                    assert_eq!(progress, [(1, true), (2, false)]);
+                    break;
+                }
+                KernelEvent::WriteFailed { message, .. } => panic!("PNG render failed: {message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(std::fs::read(&first).expect("existing frame"), prior);
+        assert!(
+            std::fs::read(&second)
+                .expect("new frame")
+                .starts_with(b"\x89PNG")
+        );
+        assert!(tanova_io::is_resumable_image(&second));
+        assert_eq!(
+            TanovaApp::detect_media_sequence_in_dir(&first, tanova_io::is_supported_media_file),
+            Some((root.join("shot.%04d.png"), 1, 2)),
+        );
+
+        app.handle_confirm_write_exr(write, root.join("output.%04d.TIFF"));
+        assert_eq!(
+            app.graph
+                .node(write)
+                .and_then(|node| node.knobs.get("file")),
+            Some(&KnobValue::Text("output.%04d.TIFF".into())),
+        );
+        app.shutdown();
+        std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
     #[test]
     fn write_dialog_renders_cancels_and_resumes_through_egui() {
         use std::sync::atomic::{AtomicBool, Ordering};

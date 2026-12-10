@@ -9,7 +9,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tanova_io::{resolve_sequence_path, write_exr_to_path};
+use tanova_io::{resolve_sequence_path, write_image_to_path};
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
@@ -21,6 +21,8 @@ use crate::util::{int_knob, text_knob};
 pub const DEFAULT_FILE: &str = "render.%04d.exr";
 /// Default `channels` knob.
 pub const DEFAULT_CHANNELS: &str = "rgba";
+pub const DEFAULT_DATATYPE: &str = "f32";
+pub const DEFAULT_COMPRESSION: &str = "rle";
 /// Default first frame.
 pub const DEFAULT_FIRST: i64 = 1;
 /// Default last frame.
@@ -28,10 +30,12 @@ pub const DEFAULT_LAST: i64 = 1;
 
 /// Default knob values for a fresh [`WriteNode`].
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(5);
+    let mut knobs = KnobTable::with_capacity(7);
     knobs.insert("colorspace", KnobValue::Text("Linear".into()));
     knobs.insert("file", KnobValue::Text(DEFAULT_FILE.to_string()));
     knobs.insert("channels", KnobValue::Text(DEFAULT_CHANNELS.to_string()));
+    knobs.insert("datatype", KnobValue::Text(DEFAULT_DATATYPE.into()));
+    knobs.insert("compression", KnobValue::Text(DEFAULT_COMPRESSION.into()));
     knobs.insert("first", KnobValue::Int(DEFAULT_FIRST));
     knobs.insert("last", KnobValue::Int(DEFAULT_LAST));
     knobs
@@ -78,8 +82,20 @@ impl NodeTrait for WriteNode {
     }
 
     fn serialize_to_tcl(&self) -> String {
+        let mut options = String::new();
+        for (name, default) in [
+            ("datatype", DEFAULT_DATATYPE),
+            ("compression", DEFAULT_COMPRESSION),
+        ] {
+            let value = text_knob(&self.knobs, name, default);
+            if value != default {
+                use std::fmt::Write as _;
+                let value = value.replace('\\', "\\\\").replace('"', r#"\""#);
+                let _ = write!(options, "\n {name} \"{value}\"");
+            }
+        }
         format!(
-            "Write {{\n file \"{}\"\n channels \"{}\"\n first {}\n last {}{}\n}}",
+            "Write {{\n file \"{}\"\n channels \"{}\"\n first {}\n last {}{}{options}\n}}",
             text_knob(&self.knobs, "file", DEFAULT_FILE),
             text_knob(&self.knobs, "channels", DEFAULT_CHANNELS),
             int_knob(&self.knobs, "first", DEFAULT_FIRST),
@@ -147,7 +163,7 @@ fn export_packet_to_path(
         )?;
         &encoded
     };
-    write_exr_to_path(&resolved_path, raster, &channels)?;
+    write_image_to_path(&resolved_path, raster, &channels)?;
     Ok(resolved_path)
 }
 
@@ -356,6 +372,70 @@ mod tests {
         );
         assert!(export_packet_with_write_knobs_in_context(&packet, &knobs, &ctx, 1.0).is_err());
         std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
+    #[test]
+    fn write_and_read_stills_use_native_formats_and_colorspace() {
+        use tanova_render::{Channel, Format};
+
+        let root = std::env::temp_dir().join(format!("tanova-still-nodes-{}", std::process::id()));
+        let mut ctx = EvalContext::new();
+        ctx.insert(tanova_kernel::ProjectDir(root.clone()));
+        let mut raster = Raster2D::for_format(Format::new("test", 8, 8, 1.0));
+        for y in 0..8 {
+            for x in 0..8 {
+                for channel in [Channel::RgbaRed, Channel::RgbaGreen, Channel::RgbaBlue] {
+                    raster.set_pixel(channel, x, y, 0.18, None).expect("pixel");
+                }
+                raster
+                    .set_pixel(Channel::RgbaAlpha, x, y, 1.0, None)
+                    .expect("alpha");
+            }
+        }
+        let mut packet = Packet::new();
+        packet.insert(raster);
+
+        for (extension, magic) in [
+            ("png", b"\x89PNG".as_slice()),
+            ("jpg", b"\xff\xd8".as_slice()),
+            ("tif", b"II\x2a\x00".as_slice()),
+        ] {
+            let mut write = default_knobs();
+            write.insert("file", KnobValue::Text(format!("test.{extension}")));
+            write.insert("colorspace", KnobValue::Text("sRGB".into()));
+            let path = export_packet_with_write_knobs_in_context(&packet, &write, &ctx, 1.0)
+                .expect("write native still");
+            assert!(
+                std::fs::read(&path)
+                    .expect("still bytes")
+                    .starts_with(magic)
+            );
+
+            let mut read = crate::read::default_knobs();
+            read.insert("file", KnobValue::Text(format!("test.0001.{extension}")));
+            read.insert("colorspace", KnobValue::Text("sRGB".into()));
+            let decoded = crate::ReadNode::from_knobs(read)
+                .evaluate(&ctx, &[])
+                .expect("read still");
+            let rgba = decoded.get::<Raster2D>().expect("raster").sample_rgba(2, 2);
+            assert!((rgba[0] - 0.18).abs() < 0.01, "{extension}: {rgba:?}");
+            assert_eq!(rgba[3], 1.0);
+        }
+        std::fs::remove_dir_all(root).expect("remove fixtures");
+    }
+
+    #[test]
+    fn write_serializes_only_nondefault_exr_options() {
+        let default = WriteNode::new().serialize_to_tcl();
+        assert!(!default.contains("datatype"));
+        assert!(!default.contains("compression"));
+
+        let mut knobs = default_knobs();
+        knobs.insert("datatype", KnobValue::Text("f16".into()));
+        knobs.insert("compression", KnobValue::Text("piz".into()));
+        let options = WriteNode::from_knobs(knobs).serialize_to_tcl();
+        assert!(options.contains("datatype \"f16\""));
+        assert!(options.contains("compression \"piz\""));
     }
 
     #[test]
