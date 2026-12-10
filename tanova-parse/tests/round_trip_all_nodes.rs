@@ -1,4 +1,4 @@
-//! Full 32-node `.nk`/`.tnv` round-trip suite.
+//! Full 34-node `.nk`/`.tnv` round-trip suite.
 //!
 //! Every cartridge in `CONTEXT_MENU_KINDS` must parse with non-default knobs,
 //! survive graph export/re-import, and preserve animation curves (including
@@ -41,6 +41,8 @@ const ALL_KINDS: &[&str] = &[
     "Defocus",
     "Glow",
     "ChromaKey",
+    "Copy",
+    "Keyer",
 ];
 
 /// Classes that produce pixels without consuming an input.
@@ -91,12 +93,16 @@ fn non_default_knob(kind: &str) -> &'static str {
         "Defocus" => "defocus 8",
         "Glow" => "tolerance 0.25",
         "ChromaKey" => "screen_gain 1.5",
+        "Copy" => "from0 \"red\"\n to0 \"alpha\"\n invert_mask true",
+        "Keyer" => {
+            "operation \"saturation\"\n range_a 0.2\n range_b 0.6\n range_c 0.8\n range_d 0.95\n invert true"
+        }
         _ => "",
     }
 }
 
 fn input_count(kind: &str) -> usize {
-    if kind == "Merge2" {
+    if matches!(kind, "Merge2" | "Copy") {
         3
     } else if GENERATORS.contains(&kind) {
         0
@@ -105,7 +111,7 @@ fn input_count(kind: &str) -> usize {
     }
 }
 
-/// Builds a `.nk` script with all 32 kinds wired in sequence, each carrying a
+/// Builds a `.nk` script with all 34 kinds wired in sequence, each carrying a
 /// non-default knob. Generators get `inputs 0`; everything else pulls the
 /// shared Constant as its input.
 fn build_all_kinds_script() -> String {
@@ -143,11 +149,11 @@ fn kind_hash(kind: &str) -> usize {
 }
 
 #[test]
-fn all_32_context_menu_kinds_parse_with_non_default_knobs() {
+fn all_34_context_menu_kinds_parse_with_non_default_knobs() {
     tanova_nodes::ensure_linked();
     let script = build_all_kinds_script();
     let mut dag = Dag::new();
-    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 32 kinds must load");
+    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 34 kinds must load");
 
     let exported = dag.export_to_tcl();
     let mut round = Dag::new();

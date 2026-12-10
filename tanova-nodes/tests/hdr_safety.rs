@@ -52,6 +52,7 @@ fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
         "Glow",
         "Grade",
         "Invert",
+        "Keyer",
         "Mirror",
         "Premult",
         "Reformat",
@@ -113,6 +114,32 @@ fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
         let mut knobs = tanova_nodes::merge::default_knobs();
         knobs.insert("operation", KnobValue::Text(op.as_str().into()));
         assert_finite("Merge2", &context, knobs, &inputs);
+    }
+    for bbox in ["B", "union", "intersection", "A"] {
+        for mix in [0.0, 0.5, 1.0] {
+            for invert_mask in [false, true] {
+                let mut knobs = tanova_nodes::copy::default_knobs();
+                knobs.insert("from0", KnobValue::Text("red".into()));
+                knobs.insert("to0", KnobValue::Text("alpha".into()));
+                knobs.insert("bbox", KnobValue::Text(bbox.into()));
+                knobs.insert("mix", KnobValue::Float(mix));
+                knobs.insert("invert_mask", KnobValue::Bool(invert_mask));
+                assert_finite("Copy", &context, knobs, &inputs);
+            }
+        }
+    }
+    for operation in [
+        "luminance",
+        "saturation",
+        "red",
+        "green",
+        "blue",
+        "max",
+        "min",
+    ] {
+        let mut knobs = tanova_nodes::keyer::default_knobs();
+        knobs.insert("operation", KnobValue::Text(operation.into()));
+        assert_finite("Keyer", &context, knobs, std::slice::from_ref(&packet));
     }
     for filter in ["impulse", "bilinear", "cubic", "mitchell", "lanczos4"] {
         let mut transform = tanova_nodes::transform::default_knobs();
