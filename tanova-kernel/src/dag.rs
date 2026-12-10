@@ -35,6 +35,51 @@ const DEFAULT_FORMAT_WIDTH: i64 = 1920;
 /// Static cartridge default height for source nodes (`Constant`).
 const DEFAULT_FORMAT_HEIGHT: i64 = 1080;
 
+/// Project-wide settings persisted in a Nuke `Root { ... }` block.
+///
+/// These are the knobs an artist edits once per script — resolution, frame
+/// range, and playback rate — rather than per-node parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectSettings {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// First frame of the project's playback range.
+    pub first_frame: i64,
+    /// Last frame of the project's playback range.
+    pub last_frame: i64,
+    /// Playback rate in frames per second.
+    pub fps: f64,
+}
+
+impl ProjectSettings {
+    /// Builds sanitized project settings.
+    ///
+    /// Dimensions are clamped to `1..=8192`, the frame range is ordered so
+    /// `last_frame >= first_frame`, and `fps` falls back to `24.0` when it is
+    /// non-finite or non-positive and is clamped to `1.0..=240.0` otherwise.
+    pub fn new(width: u32, height: u32, first_frame: i64, last_frame: i64, fps: f64) -> Self {
+        let fps = if fps.is_finite() && fps > 0.0 {
+            fps.clamp(1.0, 240.0)
+        } else {
+            24.0
+        };
+        Self {
+            width: width.clamp(1, 8192),
+            height: height.clamp(1, 8192),
+            first_frame,
+            last_frame: last_frame.max(first_frame),
+            fps,
+        }
+    }
+
+    /// Projects these settings to a [`ProjectFormat`].
+    pub fn format(&self) -> ProjectFormat {
+        ProjectFormat::new(self.width, self.height)
+    }
+}
+
 /// A directed connection from an upstream output to a downstream input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Edge {
@@ -282,6 +327,8 @@ pub struct Dag {
     node_hashes: HashMap<NodeId, OpHash>,
     /// Active project format, stamped onto source cartridges when they spawn.
     project_format: Option<ProjectFormat>,
+    /// Project-wide settings persisted in `Root { ... }`.
+    project_settings: Option<ProjectSettings>,
     /// Maximum number of cached packets (0 disables caching entirely).
     pub max_cache_entries: usize,
     /// Maximum estimated bytes of cached packets (0 disables caching).
@@ -352,6 +399,7 @@ impl Dag {
             cache: HashMap::new(),
             node_hashes: HashMap::new(),
             project_format: None,
+            project_settings: None,
             max_cache_entries: capacity,
             max_cache_bytes: Self::DEFAULT_MAX_CACHE_BYTES,
             cached_bytes: 0,
@@ -367,6 +415,27 @@ impl Dag {
     /// and the panel agree on a Constant's initial `format_width`/`format_height`.
     pub fn set_project_format(&mut self, format: Option<ProjectFormat>) {
         self.project_format = format;
+    }
+
+    /// Returns the active project format, if one is set.
+    pub fn project_format(&self) -> Option<ProjectFormat> {
+        self.project_format
+    }
+
+    /// Returns the project-wide settings persisted in `Root { ... }`, if any.
+    pub fn project_settings(&self) -> Option<ProjectSettings> {
+        self.project_settings
+    }
+
+    /// Sets the project-wide settings and mirrors them into `project_format`.
+    ///
+    /// Keeping the two in sync means newly spawned generators inherit the
+    /// resolution from `Root` without a separate UI round-trip.
+    pub fn set_project_settings(&mut self, settings: Option<ProjectSettings>) {
+        self.project_settings = settings;
+        if let Some(settings) = settings {
+            self.project_format = Some(settings.format());
+        }
     }
 
     /// Borrows a node.
@@ -564,6 +633,29 @@ impl Dag {
         // Tanova's own schema marker. `#` is a TCL comment, so Nuke ignores
         // it while Tanova can version (and safely reject) its own scripts.
         out.push_str(&format!("# tanova_schema {TANOVA_SCHEMA_VERSION}\n"));
+        // Emit a standard Nuke `Root { ... }` block for project-wide settings.
+        // Only when settings exist and the graph has no explicit `Root` node,
+        // so bare `Dag::new()` graphs keep their existing byte-for-byte export.
+        if let Some(settings) = self.project_settings
+            && !self.nodes.values().any(|node| node.kind == "Root")
+        {
+            out.push_str("Root {\n");
+            out.push_str(" inputs 0\n");
+            let _ = writeln!(out, " first_frame {}", settings.first_frame);
+            let _ = writeln!(out, " last_frame {}", settings.last_frame);
+            let _ = writeln!(out, " fps {}", format_fps(settings.fps));
+            let _ = writeln!(
+                out,
+                " format \"{} {} 0 0 {} {} 1 Tanova_{}x{}\"",
+                settings.width,
+                settings.height,
+                settings.width,
+                settings.height,
+                settings.width,
+                settings.height
+            );
+            out.push_str("}\n");
+        }
         for id in &order {
             let Some(node) = self.nodes.get(id) else {
                 continue;
@@ -1733,6 +1825,25 @@ fn format_knob_value(value: &KnobValue) -> String {
             "{{{} {} {} {}}}",
             channels[0], channels[1], channels[2], channels[3]
         ),
+    }
+}
+
+/// Formats an FPS value for a `Root` block: whole rates print as integers and
+/// fractional rates keep their significant digits (`23.976`).
+fn format_fps(fps: f64) -> String {
+    if (fps - fps.round()).abs() < 1e-6 {
+        format!("{}", fps.round() as i64)
+    } else {
+        let mut text = format!("{fps}");
+        if text.contains('.') {
+            while text.ends_with('0') {
+                text.pop();
+            }
+            if text.ends_with('.') {
+                text.pop();
+            }
+        }
+        text
     }
 }
 
