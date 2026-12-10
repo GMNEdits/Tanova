@@ -1926,27 +1926,47 @@ impl ActiveWriteJob {
 type PlaybackKey = (NodeId, i64, u64, Option<OpHash>);
 
 struct PlaybackRamCache {
-    packets: HashMap<PlaybackKey, (Arc<Packet>, u64)>,
+    packets: HashMap<PlaybackKey, (Arc<Packet>, u64, usize)>,
     clock: u64,
     max_frames: usize,
+    max_bytes: usize,
+    cached_bytes: usize,
     graph_generation: u64,
 }
 
 impl PlaybackRamCache {
-    fn new() -> Self {
+    fn new(governor: &MemoryGovernor) -> Self {
+        const DEFAULT_MAX_BYTES: usize = 512 * 1024 * 1024;
+        let cap = governor.max_bytes();
+        let budget = if cap == usize::MAX {
+            DEFAULT_MAX_BYTES
+        } else {
+            (cap / 2).clamp(16 * 1024 * 1024, DEFAULT_MAX_BYTES)
+        };
+        Self::with_limits(128, budget)
+    }
+
+    fn with_limits(max_frames: usize, max_bytes: usize) -> Self {
         Self {
             packets: HashMap::new(),
             clock: 0,
-            max_frames: 128,
+            max_frames,
+            max_bytes,
+            cached_bytes: 0,
             graph_generation: 0,
         }
     }
 
     fn invalidate(&mut self, events: &Sender<KernelEvent>) {
         self.graph_generation = self.graph_generation.saturating_add(1);
+        self.clear();
+        self.publish(events);
+    }
+
+    fn clear(&mut self) {
         self.packets.clear();
         self.clock = 0;
-        self.publish(events);
+        self.cached_bytes = 0;
     }
 
     fn key(&self, dag: &Dag, target: Option<NodeId>, context: &EvalContext) -> Option<PlaybackKey> {
@@ -1967,7 +1987,7 @@ impl PlaybackRamCache {
     }
 
     fn get(&mut self, key: PlaybackKey) -> Option<Arc<Packet>> {
-        let (packet, recency) = self.packets.get_mut(&key)?;
+        let (packet, recency, _) = self.packets.get_mut(&key)?;
         self.clock += 1;
         *recency = self.clock;
         Some(Arc::clone(packet))
@@ -1977,21 +1997,42 @@ impl PlaybackRamCache {
         let Some(key) = self
             .packets
             .iter()
-            .min_by_key(|(_, (_, recency))| *recency)
+            .min_by_key(|(_, (_, recency, _))| *recency)
             .map(|(key, _)| *key)
         else {
             return false;
         };
-        self.packets.remove(&key);
+        self.remove(key);
         true
     }
 
+    fn remove(&mut self, key: PlaybackKey) {
+        if let Some((_, _, bytes)) = self.packets.remove(&key) {
+            self.cached_bytes -= bytes;
+        }
+    }
+
+    fn admits(&self, entry_bytes: usize) -> bool {
+        self.max_frames > 0 && entry_bytes <= self.max_bytes
+    }
+
     fn insert(&mut self, key: PlaybackKey, packet: Arc<Packet>) {
-        if self.packets.len() >= self.max_frames {
-            self.evict_oldest();
+        let entry_bytes = packet.estimated_bytes();
+        if !self.admits(entry_bytes) {
+            return;
+        }
+        self.remove(key);
+        // Compare against the remaining budget to avoid overflowing the sum.
+        while self.packets.len() >= self.max_frames
+            || self.cached_bytes > self.max_bytes - entry_bytes
+        {
+            if !self.evict_oldest() {
+                break;
+            }
         }
         self.clock += 1;
-        self.packets.insert(key, (packet, self.clock));
+        self.packets.insert(key, (packet, self.clock, entry_bytes));
+        self.cached_bytes += entry_bytes;
     }
 
     fn make_headroom(&mut self, governor: &MemoryGovernor) -> bool {
@@ -2049,7 +2090,7 @@ fn kernel_loop(
     let mut render_dirty = false;
     let mut active_write: Option<ActiveWriteJob> = None;
     let mut viewer_preempted = false;
-    let mut playback = PlaybackRamCache::new();
+    let mut playback = PlaybackRamCache::new(&governor);
 
     loop {
         // Idle kernels sleep. Export ticks and Viewer retries first poll all
@@ -2211,7 +2252,9 @@ fn kernel_loop(
                 if let Some(key) = key
                     && !notification.is_cleared()
                 {
-                    if playback.make_headroom(&governor) {
+                    if playback.admits(notification.packet.estimated_bytes())
+                        && playback.make_headroom(&governor)
+                    {
                         playback.insert(key, Arc::clone(&notification.packet));
                     }
                     playback.publish(&events);
@@ -3062,7 +3105,10 @@ fn route_nuke_viewer(
     target_node: NodeId,
     fallback_pos: (f32, f32),
 ) -> Option<NodeId> {
-    if !dag.contains_node(target_node) {
+    if dag
+        .node(target_node)
+        .is_none_or(|node| node.kind == "StickyNote")
+    {
         return None;
     }
 
@@ -3126,6 +3172,48 @@ fn route_nuke_viewer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn playback_cache_enforces_byte_budget_with_lru_eviction() {
+        let mut cache = PlaybackRamCache::with_limits(128, 300);
+        let key = |frame| (NodeId(1), frame, 0, None);
+        let packet = || Arc::new(Packet::new().with_estimated_bytes(100));
+        for frame in 1..=3 {
+            cache.insert(key(frame), packet());
+        }
+        assert!(cache.get(key(1)).is_some());
+        cache.insert(key(4), packet());
+        assert!(!cache.packets.contains_key(&key(2)));
+        for frame in [1, 3, 4] {
+            assert!(cache.packets.contains_key(&key(frame)));
+        }
+        assert_eq!(cache.cached_bytes, 300);
+    }
+
+    #[test]
+    fn playback_cache_skips_single_frame_larger_than_byte_budget_and_tracks_overwrites() {
+        let mut cache = PlaybackRamCache::with_limits(128, 300);
+        let key = |frame| (NodeId(1), frame, 0, None);
+        let packet = |bytes| Arc::new(Packet::new().with_estimated_bytes(bytes));
+        cache.insert(key(1), packet(100));
+        cache.insert(key(2), packet(100));
+        cache.insert(key(3), packet(500));
+        cache.insert(key(1), packet(500));
+        assert_eq!(cache.packets.len(), 2);
+        assert_eq!(cache.cached_bytes, 200);
+        cache.insert(key(1), packet(200));
+        assert_eq!(cache.cached_bytes, 300);
+        cache.insert(key(1), packet(25));
+        assert_eq!(cache.cached_bytes, 125);
+        let (events, received) = unbounded();
+        cache.invalidate(&events);
+        assert!(cache.packets.is_empty());
+        assert_eq!(cache.cached_bytes, 0);
+        assert_eq!(
+            received.try_recv(),
+            Ok(KernelEvent::PlaybackCacheUpdated(Vec::new()))
+        );
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

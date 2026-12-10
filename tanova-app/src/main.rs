@@ -6769,6 +6769,48 @@ mod tests {
     }
 
     #[test]
+    fn smart_paste_round_trips_sticky_note_text_and_noop_bookmark() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        let source = "StickyNote {\n inputs 0\n xpos 20\n ypos 30\n label \"Review this\\nBefore publish\"\n color violet\n note_font_size 18.0\n}\nNoOp {\n inputs 0\n xpos 260\n ypos 30\n label \"Review output\"\n}\n";
+        let original = app
+            .smart_paste_tcl_snippet(source, None)
+            .expect("paste note and bookmark");
+        wait_for_project_event(&mut app, |app| {
+            original.iter().all(|id| app.graph.node(*id).is_some())
+        });
+        let clipboard = app.export_selection_to_tcl().expect("copy both cards");
+        let pasted = app
+            .smart_paste_tcl_snippet(&clipboard, None)
+            .expect("paste clipboard");
+        wait_for_project_event(&mut app, |app| {
+            pasted.iter().all(|id| app.graph.node(*id).is_some())
+        });
+        for (original, pasted) in original.into_iter().zip(pasted) {
+            let before = app.graph.node(original).expect("source card");
+            let after = app.graph.node(pasted).expect("pasted card");
+            assert_eq!(before.kind, after.kind);
+            assert_eq!(before.knobs, after.knobs);
+            assert_ne!((before.x, before.y), (after.x, after.y));
+            assert!(!app.graph.edges().iter().any(|edge| {
+                after.kind == "StickyNote" && (edge.from_node == pasted || edge.to_node == pasted)
+            }));
+        }
+        let note = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "StickyNote")
+            .expect("note");
+        assert_eq!(
+            note.knobs.get("label"),
+            Some(&KnobValue::Text("Review this\nBefore publish".into()))
+        );
+    }
+
+    #[test]
     fn paste_expands_smallest_enclosing_backdrop_and_undo_restores_both() {
         tanova_nodes::ensure_linked();
         let (_gpu_lock, gpu) = test_gpu();

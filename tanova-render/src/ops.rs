@@ -1860,6 +1860,8 @@ pub fn perspective_warp_raster(
     ]
     .map(|channel| input.channel(&channel));
     let alpha_missing = planes[3].is_none();
+    // Resolve the four source planes into a dense tile index once. The
+    // inner tap loop reads tile slices and never searches a channel map.
     let grid: Vec<_> = TileRange::from_bbox(bbox)
         .map(|tile| planes.map(|plane| plane.and_then(|plane| plane.get(&tile)).map(Arc::as_ref)))
         .collect();
@@ -1931,21 +1933,29 @@ pub fn perspective_warp_raster(
                     filtered(source[0] - 0.5, source[1] - 0.5)
                 })
         };
-        let first = pixel(0, 0);
+        let x_start = output_bbox.min_x.saturating_sub(origin_x).max(0);
+        let y_start = output_bbox.min_y.saturating_sub(origin_y).max(0);
+        let x_end = output_bbox.max_x.saturating_sub(origin_x).min(tile_size);
+        let y_end = output_bbox.max_y.saturating_sub(origin_y).min(tile_size);
+
+        let first = pixel(x_start, y_start);
         let mut planes: [Option<Vec<f32>>; 4] = [None, None, None, None];
-        for i in 1..TILE_PIXELS {
-            let rgba = pixel(
-                (i % TILE_SIZE as usize) as i32,
-                (i / TILE_SIZE as usize) as i32,
-            );
-            for (c, plane) in planes.iter_mut().enumerate() {
-                if let Some(values) = plane {
-                    values.push(rgba[c]);
-                } else if rgba[c] != first[c] {
-                    let mut values = Vec::with_capacity(TILE_PIXELS);
-                    values.resize(i, first[c]);
-                    values.push(rgba[c]);
-                    *plane = Some(values);
+        for ly in y_start..y_end {
+            let row = ly as usize * TILE_SIZE as usize;
+            // The first sample seeds all four planes. Padding stays at that
+            // value, and only pixels inside the data window are sampled.
+            let start = if ly == y_start { x_start + 1 } else { x_start };
+            for lx in start..x_end {
+                let rgba = pixel(lx, ly);
+                let i = row + lx as usize;
+                for (c, plane) in planes.iter_mut().enumerate() {
+                    if let Some(values) = plane {
+                        values[i] = rgba[c];
+                    } else if rgba[c].to_bits() != first[c].to_bits() {
+                        let mut values = vec![first[c]; TILE_PIXELS];
+                        values[i] = rgba[c];
+                        *plane = Some(values);
+                    }
                 }
             }
         }
@@ -1967,7 +1977,10 @@ pub fn perspective_warp_raster(
         {
             match dense {
                 Some(values) => {
-                    plane.insert(tile, Arc::new(TileBuffer::from_vec(values, governor)?));
+                    plane.insert(
+                        tile,
+                        Arc::new(TileBuffer::from_vec_or_uniform(values, governor)?),
+                    );
                 }
                 None => insert_uniform(plane, tile, value),
             }

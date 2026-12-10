@@ -732,6 +732,13 @@ impl PropertiesPanel {
                                             )
                                         })
                                         .inner
+                                    } else if node.kind == "StickyNote" && name == "note_font_size"
+                                    {
+                                        ui.add(
+                                            DragValue::new(&mut number)
+                                                .speed(0.25)
+                                                .range(9.0..=36.0),
+                                        )
                                     } else if node.kind == "Defocus" && name == "defocus" {
                                         // Defocus radius is clamped to the
                                         // optical range the renderer supports
@@ -861,10 +868,13 @@ impl PropertiesPanel {
                                             } else {
                                                 150.0
                                             };
-                                            let edit = ui.add(
-                                                TextEdit::singleline(&mut edited)
-                                                    .desired_width(width),
-                                            );
+                                            let editor =
+                                                if node.kind == "StickyNote" && name == "label" {
+                                                    TextEdit::multiline(&mut edited).desired_rows(3)
+                                                } else {
+                                                    TextEdit::singleline(&mut edited)
+                                                };
+                                            let edit = ui.add(editor.desired_width(width));
                                             note(&edit);
                                             changed = edit.changed();
                                             if name == "file"
@@ -1504,6 +1514,9 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "resize" if kind == "Reformat" => Some(REFORMAT_MODES),
         "red" | "green" | "blue" | "alpha" if kind == "Shuffle" => Some(SHUFFLE_SELECTORS),
         "color" if kind == "BackdropNode" => Some(BACKDROP_COLORS),
+        "color" if kind == "StickyNote" => {
+            Some(&["amber", "slate", "teal", "violet", "green", "crimson"])
+        }
         "ramp_type" if kind == "Ramp" => Some(RAMP_MODES),
         "output" if kind == "Roto" => Some(ROTO_OUTPUT_MODES),
         "missing_frames" if kind == "Read" => Some(MISSING_FRAMES_MODES),

@@ -4,7 +4,7 @@
 //! Every graph mutation is returned as a [`KernelMessage`] for the app to send
 //! to the background kernel; no DAG is touched on the UI thread.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Modifiers, Painter, PointerButton, Pos2, Rect,
@@ -67,6 +67,8 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "Viewer",
     "Dot",
     "BackdropNode",
+    "StickyNote",
+    "NoOp",
     "Mirror",
     "Ramp",
     "Roto",
@@ -736,6 +738,7 @@ pub struct NodeCanvasState {
     pub show_minimap: bool,
     /// True while the artist is dragging inside the minimap to pan the canvas.
     dragging_minimap: bool,
+    pending_commands: Vec<UndoableCommand>,
     /// Set when `[Fit]` is clicked; applied after `canvas_rect` is allocated.
     pub fit_requested: bool,
 }
@@ -770,6 +773,7 @@ impl Default for NodeCanvasState {
             show_minimap: false,
             dragging_minimap: false,
             fit_requested: false,
+            pending_commands: Vec::new(),
         }
     }
 }
@@ -805,12 +809,42 @@ impl NodeCanvasState {
         }
     }
 
+    /// Tidy the selected cards in place and queue a single undoable edit.
+    pub fn auto_align_selected(&mut self, mirror: &GraphMirror) {
+        let moves = compute_auto_align_positions(mirror, &self.selected_nodes)
+            .into_iter()
+            .filter_map(|(id, position)| {
+                let node = mirror.node(id)?;
+                if Pos2::new(node.x, node.y) == position {
+                    return None;
+                }
+                self.positions.insert(id, position);
+                Some(UndoableCommand::MoveNode {
+                    id,
+                    from_x: node.x,
+                    from_y: node.y,
+                    to_x: position.x,
+                    to_y: position.y,
+                })
+            })
+            .collect();
+        if let Some(command) = UndoableCommand::from_vec(moves) {
+            // Keep even a single changed card separate from ordinary drags.
+            let batch = match command {
+                UndoableCommand::Batch(_) => command,
+                single => UndoableCommand::Batch(vec![single]),
+            };
+            self.pending_commands.push(batch);
+        }
+    }
+
     /// Resets all transient canvas state for a new or loaded script, clearing
     /// selection, drags, box selection, search, pan/zoom, and rebasing the
     /// node-id allocator on the mirror's highest id.
     pub fn reset_for_script(&mut self, mirror: &GraphMirror) {
         self.selected_nodes.clear();
         self.primary_selected = None;
+        self.pending_commands.clear();
         self.viewer_slots = [None, None];
         self.active_viewer_slot = 0;
         self.active_wire_drag = None;
@@ -1000,6 +1034,119 @@ impl NodeCanvasState {
     }
 }
 
+/// Lay out only the selected subgraph, returning positions in NodeId order.
+pub fn compute_auto_align_positions(
+    mirror: &GraphMirror,
+    selection: &HashSet<NodeId>,
+) -> Vec<(NodeId, Pos2)> {
+    let nodes: BTreeMap<_, _> = selection
+        .iter()
+        .filter_map(|id| {
+            let node = mirror.node(*id)?;
+            (!is_backdrop_node(&node.kind)).then_some((*id, node))
+        })
+        .collect();
+    if nodes.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut parents: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+    let mut children: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+    for edge in mirror.edges() {
+        if nodes.contains_key(&edge.from_node) && nodes.contains_key(&edge.to_node) {
+            parents
+                .entry(edge.to_node)
+                .or_default()
+                .insert(edge.from_node);
+            children
+                .entry(edge.from_node)
+                .or_default()
+                .insert(edge.to_node);
+        }
+    }
+    let mut remaining: BTreeMap<_, _> = nodes
+        .keys()
+        .map(|id| (*id, parents.get(id).map_or(0, BTreeSet::len)))
+        .collect();
+    let mut ready: VecDeque<_> = remaining
+        .iter()
+        .filter_map(|(&id, &count)| (count == 0).then_some((id, 0)))
+        .collect();
+    let mut layers: Vec<Vec<NodeId>> = Vec::new();
+    // FIFO order processes a whole layer before the next. The last parent
+    // visited is therefore the deepest parent of a newly released child.
+    while let Some((id, rank)) = ready.pop_front() {
+        if rank == layers.len() {
+            layers.push(Vec::new());
+        }
+        layers[rank].push(id);
+        if let Some(outputs) = children.get(&id) {
+            for child in outputs {
+                if let Some(count) = remaining.get_mut(child) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.push_back((*child, rank + 1));
+                    }
+                }
+            }
+        }
+    }
+    let unresolved: Vec<_> = remaining
+        .into_iter()
+        .filter_map(|(id, count)| (count > 0).then_some(id))
+        .collect();
+    if !unresolved.is_empty() {
+        layers.push(unresolved);
+    }
+
+    let anchor = nodes
+        .values()
+        .fold(Pos2::new(f32::INFINITY, f32::INFINITY), |min, node| {
+            Pos2::new(min.x.min(node.x), min.y.min(node.y))
+        });
+    let anchor = Pos2::new(
+        (anchor.x / 20.0).round() * 20.0,
+        (anchor.y / 20.0).round() * 20.0,
+    );
+    let mut positions = BTreeMap::<NodeId, Pos2>::new();
+    for (rank, row) in layers.iter_mut().enumerate() {
+        let barycenter = |id: &NodeId| {
+            let (sum, count) = parents
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter_map(|parent| {
+                    positions
+                        .get(parent)
+                        .map(|pos| pos.x + node_world_size(nodes[parent]).x * 0.5)
+                })
+                .fold((0.0, 0), |(sum, count), x| (sum + x, count + 1));
+            if count == 0 {
+                nodes[id].x
+            } else {
+                sum / count as f32
+            }
+        };
+        row.sort_by(|a, b| {
+            barycenter(a)
+                .total_cmp(&barycenter(b))
+                .then_with(|| nodes[a].x.total_cmp(&nodes[b].x))
+                .then_with(|| a.cmp(b))
+        });
+        for (column, id) in row.iter().enumerate() {
+            let inset = (NODE_W - node_world_size(nodes[id]).x) * 0.5;
+            positions.insert(
+                *id,
+                Pos2::new(
+                    anchor.x + column as f32 * (NODE_W + 48.0) + inset,
+                    anchor.y + rank as f32 * (NODE_H + 56.0),
+                ),
+            );
+        }
+    }
+    positions.into_iter().collect()
+}
+
 /// Stateless painter widget for the node graph.
 pub struct NodeCanvas;
 
@@ -1019,6 +1166,7 @@ impl NodeCanvas {
     ) -> Vec<KernelMessage> {
         let mut messages = Vec::new();
 
+        let mut align_requested = false;
         ui.horizontal(|ui| {
             // Nuke-style pane tab: the canvas is a pane, not a toolbar. The
             // tab names the pane; every action lives on the canvas itself, in
@@ -1044,12 +1192,36 @@ impl NodeCanvas {
                     if ui.button("[Fit]").clicked() {
                         state.fit_requested = true;
                     }
+                    let can_align = !modal_open
+                        && !state.is_search_open()
+                        && state
+                            .selected_nodes
+                            .iter()
+                            .filter(|id| {
+                                graph
+                                    .node(**id)
+                                    .is_some_and(|node| !is_backdrop_node(&node.kind))
+                            })
+                            .take(2)
+                            .count()
+                            == 2;
+                    align_requested = ui
+                        .add_enabled(can_align, egui::Button::new("[Align]"))
+                        .on_hover_text("Auto-align selected nodes (L)")
+                        .clicked();
                 });
             ui.separator();
-            if ui.button("View (1)").clicked() {
-                if let Some(selected) = state.primary_selected {
-                    messages.push(viewer_message(graph, workflow, selected));
-                }
+            let target = state.primary_selected.filter(|id| {
+                graph
+                    .node(*id)
+                    .is_some_and(|node| has_output_port(&node.kind))
+            });
+            if ui
+                .add_enabled(target.is_some(), egui::Button::new("View (1)"))
+                .clicked()
+                && let Some(selected) = target
+            {
+                messages.push(viewer_message(graph, workflow, selected));
             }
             if let Some(viewer) = viewer {
                 let slot = if state.active_viewer_slot == 0 { 1 } else { 2 };
@@ -1753,12 +1925,11 @@ impl NodeCanvas {
                 }
             });
             if let Some(slot) = viewer_slot_key {
-                // A `BackdropNode` is a canvas container, never a viewer target.
-                let primary_is_backdrop = state
+                let primary_is_annotation = state
                     .primary_selected
                     .and_then(|id| graph.node(id))
-                    .is_some_and(|node| is_backdrop_node(&node.kind));
-                if !primary_is_backdrop {
+                    .is_some_and(|node| !has_output_port(&node.kind));
+                if !primary_is_annotation {
                     if let Some(target) = state.select_viewer_slot(slot) {
                         messages.push(viewer_message(graph, workflow, target));
                     }
@@ -1835,7 +2006,20 @@ impl NodeCanvas {
             if frame_pressed {
                 state.frame_nodes(graph, rect);
             }
+            align_requested |= over_canvas
+                && ui.input_mut(|input| consume_exact_key(input, Modifiers::NONE, Key::L));
         }
+        if align_requested && !state.dragging_nodes && state.resizing_backdrop.is_none() {
+            state.auto_align_selected(graph);
+        }
+        // Isolate discrete layout edits from the kernel's flat drag-batch
+        // coalescing without changing the normal drag undo behavior.
+        messages.extend(
+            state
+                .pending_commands
+                .drain(..)
+                .map(|command| KernelMessage::Execute(UndoableCommand::Batch(vec![command]))),
+        );
 
         // `Shift+X` swaps the `B` / `A` inputs of every selected multi-input
         // node. Collecting the disconnects and reconnects into one batch means
@@ -2058,9 +2242,13 @@ impl NodeCanvas {
             ) else {
                 continue;
             };
-            let from_size = graph
-                .node(edge.from_node)
-                .map_or(Vec2::new(NODE_W, NODE_H), node_world_size);
+            let Some(from_node) = graph.node(edge.from_node) else {
+                continue;
+            };
+            if !has_output_port(&from_node.kind) || input_port_count(&to_node.kind) == 0 {
+                continue;
+            }
+            let from_size = node_world_size(from_node);
             let to_size = node_world_size(to_node);
             let from_rect = node_screen_rect_at(state, from_position, from_size, rect);
             let to_rect = node_screen_rect_at(state, to_position, to_size, rect);
@@ -2785,7 +2973,7 @@ pub fn spawn_node_message(
             if up_node.kind != "Viewer"
                 && kind != "Viewer"
                 && input_count >= 1
-                && !is_backdrop_node(&up_node.kind)
+                && has_output_port(&up_node.kind)
             {
                 let up_size = node_world_size(up_node);
                 let new_size = if is_dot_node(kind) {
@@ -3197,6 +3385,9 @@ fn edge_screen_geometry(
     let from_rect = node_screen_rect(state, edge.from_node, rect, graph);
     let to_rect = node_screen_rect(state, edge.to_node, rect, graph);
     let to_node = graph.node(edge.to_node)?;
+    if !has_output_port(&graph.node(edge.from_node)?.kind) || input_port_count(&to_node.kind) == 0 {
+        return None;
+    }
     let port_count = input_port_count(&to_node.kind);
     let from = output_port(from_rect, state.zoom);
     let to = input_port(to_rect, &to_node.kind, port_count, edge.to_port);
@@ -3372,12 +3563,16 @@ pub fn input_port_side(kind: &str, input_count: usize, port_index: usize) -> Por
 /// Number of input ports a cartridge exposes to the canvas.
 fn input_port_count(kind: &str) -> usize {
     match kind {
-        "Constant" | "Read" | "BackdropNode" | "CheckerBoard2" | "Ramp" => 0,
+        "Constant" | "Read" | "BackdropNode" | "StickyNote" | "CheckerBoard2" | "Ramp" => 0,
         "Merge2" | "Copy" => 3,
         "Grade" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp" | "Saturation" | "Glow"
         | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" => 2,
         _ => 1,
     }
+}
+
+fn has_output_port(kind: &str) -> bool {
+    !matches!(kind, "BackdropNode" | "StickyNote")
 }
 
 /// `true` when `kind` is the `Dot` routing elbow.
@@ -3872,7 +4067,7 @@ fn hit_output_port(
         .nodes()
         .iter()
         .rev()
-        .filter(|node| !is_backdrop_node(&node.kind))
+        .filter(|node| has_output_port(&node.kind))
         .find(|node| {
             let node_rect = node_screen_rect(state, node.id, rect, graph);
             pointer.distance(output_port(node_rect, state.zoom)) <= radius
@@ -4089,6 +4284,71 @@ fn draw_grid(painter: &Painter, rect: Rect, pan: Vec2, zoom: f32, pal: &ThemePal
     }
 }
 
+fn draw_sticky_note(
+    painter: &Painter,
+    rect: Rect,
+    node: &CanvasNode,
+    selected: bool,
+    zoom: f32,
+    pal: &ThemePalette,
+) {
+    let color = match node.knobs.get("color") {
+        Some(KnobValue::Text(name)) if name == "violet" => "purple",
+        Some(KnobValue::Text(name)) => name,
+        _ => "amber",
+    };
+    let tint = backdrop_tint_color(color);
+    painter.rect_filled(rect, 4, pal.card_body_bg.lerp_to_gamma(tint, 0.35));
+    painter.rect_stroke(
+        rect,
+        4,
+        Stroke::new(1.0, if selected { pal.selected_rim } else { tint }),
+        StrokeKind::Inside,
+    );
+    let accent = Rect::from_min_size(
+        rect.min + Vec2::new(2.0, 4.0),
+        Vec2::new((4.0 * zoom).max(1.0), (rect.height() - 8.0).max(0.0)),
+    );
+    painter.rect_filled(accent, 1, tint);
+    if zoom < 0.28 {
+        return;
+    }
+    let size = match node.knobs.get("note_font_size") {
+        Some(KnobValue::Float(size)) if size.is_finite() => size.clamp(9.0, 36.0) as f32,
+        _ => 13.0,
+    };
+    let label = match node.knobs.get("label") {
+        Some(KnobValue::Text(label)) => label.as_str(),
+        _ => "Note",
+    };
+    let pad = 9.0 * zoom;
+    let body = Rect::from_min_max(
+        rect.min + Vec2::splat(pad),
+        rect.max - Vec2::new(pad, 19.0 * zoom),
+    );
+    let label = label
+        .lines()
+        .map(printable_node_label)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = painter.layout(
+        label,
+        FontId::proportional((size * zoom).max(5.0)),
+        Color32::WHITE,
+        body.width(),
+    );
+    painter
+        .with_clip_rect(body)
+        .galley(body.min, text, Color32::WHITE);
+    painter.with_clip_rect(rect).text(
+        rect.left_bottom() + Vec2::new(pad, -3.0 * zoom),
+        Align2::LEFT_BOTTOM,
+        format!("#{}", node.id.0),
+        FontId::proportional((10.0 * zoom).max(5.0)),
+        Color32::from_gray(210),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_node(
     painter: &Painter,
@@ -4102,6 +4362,10 @@ fn draw_node(
     perf: Option<(u64, bool)>,
     error: Option<&(String, bool)>,
 ) {
+    if node.kind == "StickyNote" {
+        draw_sticky_note(painter, rect, node, selected, zoom, pal);
+        return;
+    }
     let crashed = node.crashed.is_some() || error.is_some_and(|(_, crashed)| *crashed);
     let disabled = node.disabled;
     let cat = node_category(&node.kind);
@@ -4208,11 +4472,12 @@ fn draw_node(
         }
     }
 
-    // Output port at bottom center.
-    let output = output_port(rect, zoom);
-    let stub = Stroke::new((1.5 * zoom).max(0.6), pal.card_border);
-    painter.line_segment([rect.center_bottom(), output], stub);
-    painter.circle_filled(output, (4.0 * zoom).max(2.5), pal.card_border);
+    if has_output_port(&node.kind) {
+        let output = output_port(rect, zoom);
+        let stub = Stroke::new((1.5 * zoom).max(0.6), pal.card_border);
+        painter.line_segment([rect.center_bottom(), output], stub);
+        painter.circle_filled(output, (4.0 * zoom).max(2.5), pal.card_border);
+    }
 
     let interior = painter.with_clip_rect(rect.shrink(1.0));
     if zoom >= 0.28 {
@@ -4222,6 +4487,19 @@ fn draw_node(
             printable_node_label(&node.display_title()),
             FontId::proportional((12.5 * zoom).clamp(6.0, 20.0)),
             Color32::WHITE,
+        );
+    }
+    if zoom >= 0.40
+        && node.kind == "NoOp"
+        && let Some(KnobValue::Text(label)) = node.knobs.get("label")
+        && !label.trim().is_empty()
+    {
+        interior.text(
+            rect.left_center() + Vec2::new(8.0 * zoom, 5.0 * zoom),
+            Align2::LEFT_CENTER,
+            printable_node_label(label.trim()),
+            FontId::proportional((11.0 * zoom).clamp(6.0, 17.0)),
+            Color32::from_gray(210),
         );
     }
     if zoom >= 0.50 {
@@ -4469,6 +4747,107 @@ fn draw_wire(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_align_orders_chain_top_to_bottom_and_emits_single_undo_batch() {
+        let mut graph = GraphMirror::default();
+        for (id, kind, x, y) in [
+            (1, "Constant", 391.0, 500.0),
+            (2, "Grade", 97.0, 360.0),
+            (3, "Blur", 330.0, 93.0),
+            (4, "Merge2", 420.0, 185.0),
+            (5, "Dot", 487.0, 416.0),
+        ] {
+            graph.apply_command(&UndoableCommand::AddNode {
+                id: NodeId(id),
+                kind: kind.into(),
+                x,
+                y,
+            });
+        }
+        for (from, to, port) in [(1, 2, 0), (2, 3, 0), (3, 4, 0), (1, 5, 0), (5, 4, 1)] {
+            graph.apply_command(&UndoableCommand::ConnectEdge {
+                from_node: NodeId(from),
+                from_port: PortId(0),
+                to_node: NodeId(to),
+                to_port: PortId(port),
+            });
+        }
+
+        let mut state = NodeCanvasState {
+            selected_nodes: (1..=5).map(NodeId).collect(),
+            ..Default::default()
+        };
+        state.auto_align_selected(&graph);
+        let pos = |id| state.positions[&NodeId(id)];
+        assert_eq!(pos(1), Pos2::new(100.0, 100.0));
+        for (up, down) in [(1, 2), (2, 3), (3, 4)] {
+            assert_eq!(pos(down).y - pos(up).y, 128.0);
+        }
+        assert_eq!(pos(5).y, pos(2).y);
+        assert_eq!(pos(5).x - pos(2).x, 216.0 + (NODE_W - DOT_SIZE.x) * 0.5);
+        let [UndoableCommand::Batch(moves)] = state.pending_commands.as_slice() else {
+            panic!("expected one alignment batch");
+        };
+        assert_eq!(moves.len(), 5);
+        for (index, cmd) in moves.iter().enumerate() {
+            assert!(
+                matches!(cmd, UndoableCommand::MoveNode { id, .. } if id.0 == index as u64 + 1)
+            );
+        }
+        let command = state.pending_commands[0].clone();
+        graph.apply_command(&command);
+        assert!(
+            compute_auto_align_positions(&graph, &state.selected_nodes)
+                .iter()
+                .all(|(id, position)| state.positions[id] == *position)
+        );
+        graph.apply_command(&command.inverse());
+        let restored = graph.node(NodeId(1)).expect("restored Constant");
+        assert_eq!((restored.x, restored.y), (391.0, 500.0));
+
+        // An Align immediately following a group drag must still be its own
+        // undo entry, even when both edits move the same ordered node IDs.
+        state.pending_commands.clear();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 720.0));
+        run_canvas_pass(&ctx, screen, vec![], &mut state, &graph);
+        let messages = run_canvas_pass(
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(screen.center()),
+                egui::Event::Key {
+                    key: Key::L,
+                    physical_key: Some(Key::L),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut state,
+            &graph,
+        );
+        let [KernelMessage::Execute(alignment)] = messages.as_slice() else {
+            panic!("expected one alignment command, got {messages:?}");
+        };
+        let mut undo = tanova_kernel::UndoStack::new();
+        let drag = command.inverse();
+        undo.push(drag.clone());
+        undo.push(alignment.clone());
+        assert_eq!(undo.undo(), Some(alignment.clone()));
+        assert_eq!(undo.undo(), Some(drag));
+    }
+
+    #[test]
+    fn sticky_note_has_zero_input_and_output_ports_while_noop_has_one_input() {
+        assert_eq!(input_port_count("StickyNote"), 0);
+        assert!(!has_output_port("StickyNote"));
+        assert_eq!(input_port_count("NoOp"), 1);
+        assert!(has_output_port("NoOp"));
+        assert!(spawnable_kinds(ViewerWorkflow::Nuke).contains(&"StickyNote"));
+        assert!(spawnable_kinds(ViewerWorkflow::Nuke).contains(&"NoOp"));
+    }
+
     use super::*;
     use crate::theme::NodeCategory;
 
