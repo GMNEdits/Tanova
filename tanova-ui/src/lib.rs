@@ -32,7 +32,7 @@ pub use modal_style::{
     paint_icon_folder, paint_icon_home, paint_icon_node_glyph, paint_icon_search, styled_button,
 };
 pub use overlay::ChromaKeyPickState;
-pub use properties::{ChromaKeyPickAction, FileBrowseRequest, PropertiesPanel};
+pub use properties::{ChromaKeyPickAction, FileBrowseRequest, MediaReloadRequest, PropertiesPanel};
 pub use render_dialog::{
     RenderDialogAction, RenderDialogConfig, RenderDialogState, RenderRangePreset, RenderRequest,
     WriteNodeOption, show_render_dialog,

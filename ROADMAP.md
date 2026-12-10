@@ -147,3 +147,11 @@ Extensible per-node data model; interactive `Roto` shape drawing with Viewer ove
 - [x] **Milestone 40 (Artist tooling).** Shipped Roto holes and motion blur, Viewer pixel and ROI overlays, shortcut isolation, ChromaKey calibration, and golden `.nk` tests.
 
 Release polish adds FPS-paced playback, clickable reference curves, undoable backdrop expansion, Save As media rebasing, external LUT invalidation, and EXR resume validation.
+
+# Phase 13 (v0.8.5): Stability, 4K Hardening, Daily I/O & Core Workspace
+
+- **Milestone 41 (Stability and 4K hardening).** Byte-budgeted EXR frame cache with cooperative eviction, transient failure recovery, Read/CubeLUT Reload, and atomic Windows saves.
+- **Milestone 42 (EXR fidelity).** Multi-part EXR input and overscan preservation.
+- **Milestone 43 (Daily I/O).** PNG, JPEG, and TIFF still I/O, plus EXR half-float and ZIP/PIZ/DWAA export controls.
+- **Milestone 44 (Core workspace).** Project Settings (`S`), persisted in `Root`, Node Rename (`N`), and Viewer A/B Wipe (`W`).
+- **Milestone 45 (Daily compositing nodes).** Copy, Erode/Dilate, Keyer, and EdgeBlur.

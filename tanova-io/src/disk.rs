@@ -9,6 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, unbounded};
 use tanova_kernel::{KernelMessage, MemoryGovernor, NodeError};
@@ -18,6 +19,8 @@ use crate::exr::load_exr;
 
 /// Maximum number of successfully loaded frames kept in memory.
 pub const CACHE_CAPACITY: usize = 32;
+
+const DEFAULT_MAX_DISK_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
 /// The state of one path in the cache.
 #[derive(Debug, Clone)]
@@ -43,13 +46,60 @@ pub enum CacheStatus {
     Failed,
 }
 
+enum Entry {
+    Loading(u64),
+    Ready { raster: Arc<Raster2D>, bytes: usize },
+    Failed(Instant),
+}
+
 struct DiskCacheState {
-    map: HashMap<String, CacheEntry>,
+    map: HashMap<String, Entry>,
     history: VecDeque<String>,
+    next_token: u64,
+    cached_bytes: usize,
+    max_bytes: usize,
+    retry_cooldown: Duration,
+}
+
+impl DiskCacheState {
+    fn is_current(&self, request: &LoadRequest) -> bool {
+        matches!(self.map.get(&request.path), Some(Entry::Loading(token)) if *token == request.token)
+    }
+
+    fn touch(&mut self, path: &str) {
+        if let Some(index) = self.history.iter().position(|key| key == path)
+            && let Some(key) = self.history.remove(index)
+        {
+            self.history.push_back(key);
+        }
+    }
+
+    fn pop_oldest(&mut self) -> Option<Arc<Raster2D>> {
+        let path = self.history.pop_front()?;
+        let Some(Entry::Ready { raster, bytes }) = self.map.remove(&path) else {
+            return None;
+        };
+        self.cached_bytes -= bytes;
+        Some(raster)
+    }
+
+    fn trim(&mut self) -> Vec<Arc<Raster2D>> {
+        let mut evicted = Vec::new();
+        while self.history.len() > CACHE_CAPACITY
+            || (self.max_bytes > 0 && self.cached_bytes > self.max_bytes && self.history.len() > 1)
+        {
+            let Some(raster) = self.pop_oldest() else {
+                break;
+            };
+            evicted.push(raster);
+        }
+        evicted
+    }
 }
 
 struct LoadRequest {
     path: String,
+    token: u64,
     governor: Option<MemoryGovernor>,
 }
 
@@ -82,6 +132,10 @@ impl DiskCache {
         let state = Arc::new(Mutex::new(DiskCacheState {
             map: HashMap::new(),
             history: VecDeque::new(),
+            next_token: 0,
+            cached_bytes: 0,
+            max_bytes: DEFAULT_MAX_DISK_CACHE_BYTES,
+            retry_cooldown: Duration::from_secs(2),
         }));
 
         let worker_state = Arc::clone(&state);
@@ -91,30 +145,30 @@ impl DiskCache {
             .name("tanova-io".to_string())
             .spawn(move || {
                 while let Ok(request) = receiver.recv() {
-                    // A cartridge bug must not kill the only I/O thread.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        loader(&request.path, request.governor.as_ref())
-                    }));
-
-                    let mut state = lock_state(&worker_state);
-                    match result {
-                        Ok(Ok(raster)) => {
-                            state
-                                .map
-                                .insert(request.path.clone(), CacheEntry::Ready(Arc::new(raster)));
-                            state.history.push_back(request.path.clone());
-                            while state.history.len() > CACHE_CAPACITY {
-                                let Some(oldest) = state.history.pop_front() else {
-                                    break;
-                                };
-                                state.map.remove(&oldest);
+                    let result = load_with_retry(&worker_state, &request, &*loader);
+                    let result = match result {
+                        Ok(raster) => {
+                            let bytes = raster.estimated_bytes();
+                            Entry::Ready {
+                                raster: Arc::new(raster),
+                                bytes,
                             }
                         }
-                        Ok(Err(_)) | Err(_) => {
-                            state.map.insert(request.path.clone(), CacheEntry::Failed);
-                        }
+                        Err(_) => Entry::Failed(Instant::now()),
+                    };
+
+                    let mut state = lock_state(&worker_state);
+                    if !state.is_current(&request) {
+                        continue;
                     }
+                    if let Entry::Ready { bytes, .. } = &result {
+                        state.cached_bytes += bytes;
+                        state.history.push_back(request.path.clone());
+                    }
+                    state.map.insert(request.path, result);
+                    let evicted = state.trim();
                     drop(state);
+                    drop(evicted);
 
                     let _ = kernel_tx.send(KernelMessage::TriggerRender);
                 }
@@ -125,9 +179,7 @@ impl DiskCache {
 
     /// Returns cached pixels, or queues a load and returns `None`.
     ///
-    /// A second request for a path that is already `Loading` or `Failed`
-    /// returns `None` without queuing another load. This is the anti-thundering
-    /// herd guarantee.
+    /// Concurrent requests share a load. Failed requests can retry after the cooldown.
     pub fn get_or_load(
         &self,
         path: String,
@@ -135,36 +187,49 @@ impl DiskCache {
     ) -> Option<Arc<Raster2D>> {
         let mut state = lock_state(&self.state);
         match state.map.get(&path) {
-            Some(CacheEntry::Ready(raster)) => return Some(Arc::clone(raster)),
-            Some(CacheEntry::Loading) | Some(CacheEntry::Failed) => return None,
-            None => {}
+            Some(Entry::Ready { raster, .. }) => {
+                let raster = Arc::clone(raster);
+                state.touch(&path);
+                return Some(raster);
+            }
+            Some(Entry::Loading(_)) => return None,
+            Some(Entry::Failed(at)) if at.elapsed() < state.retry_cooldown => return None,
+            _ => {}
         }
 
-        state.map.insert(path.clone(), CacheEntry::Loading);
+        let token = state.next_token.checked_add(1)?;
+        state.next_token = token;
+        state.map.insert(path.clone(), Entry::Loading(token));
         drop(state);
 
-        if self
-            .requests
-            .send(LoadRequest {
-                path: path.clone(),
-                governor,
-            })
-            .is_err()
-        {
+        if let Err(error) = self.requests.send(LoadRequest {
+            path,
+            token,
+            governor,
+        }) {
             let mut state = lock_state(&self.state);
-            state.map.insert(path, CacheEntry::Failed);
+            if state.is_current(&error.0) {
+                state
+                    .map
+                    .insert(error.0.path, Entry::Failed(Instant::now()));
+            }
         }
 
         None
     }
 
-    /// Snapshots the current state of one path.
+    /// Snapshots the current state of one path and records ready-frame access.
     pub fn status(&self, path: &str) -> CacheStatus {
-        let state = lock_state(&self.state);
+        let mut state = lock_state(&self.state);
         match state.map.get(path) {
-            Some(CacheEntry::Loading) => CacheStatus::Loading,
-            Some(CacheEntry::Ready(raster)) => CacheStatus::Ready(Arc::clone(raster)),
-            Some(CacheEntry::Failed) => CacheStatus::Failed,
+            Some(Entry::Loading(_)) => CacheStatus::Loading,
+            Some(Entry::Ready { raster, .. }) => {
+                let raster = Arc::clone(raster);
+                // Read uses this fast path before requesting a new load.
+                state.touch(path);
+                CacheStatus::Ready(raster)
+            }
+            Some(Entry::Failed(_)) => CacheStatus::Failed,
             None => CacheStatus::Missing,
         }
     }
@@ -189,12 +254,124 @@ impl DiskCache {
         self.len() == 0
     }
 
-    /// Clears the cache: drops every cached `Arc<Raster2D>` (releasing their
-    /// `MemoryPermit`s cleanly) and empties the path history.
+    /// Updates the cache budget and trims older frames. Zero disables the byte limit.
+    pub fn set_max_bytes(&self, bytes: usize) {
+        let mut state = lock_state(&self.state);
+        state.max_bytes = bytes;
+        let evicted = state.trim();
+        drop(state);
+        drop(evicted);
+    }
+
+    /// Estimated dense bytes held by ready cache entries.
+    pub fn cached_bytes(&self) -> usize {
+        lock_state(&self.state).cached_bytes
+    }
+
+    /// Changes the delay before a failed path can be queued again.
+    pub fn set_retry_cooldown(&self, cooldown: Duration) {
+        lock_state(&self.state).retry_cooldown = cooldown;
+    }
+
+    /// Invalidates all entries, including queued and in-flight loads.
     pub fn clear(&self) {
         let mut state = lock_state(&self.state);
-        state.map.clear();
+        let entries = std::mem::take(&mut state.map);
         state.history.clear();
+        state.cached_bytes = 0;
+        drop(state);
+        drop(entries);
+    }
+
+    /// Invalidates one exact cache key.
+    pub fn invalidate_path(&self, path: &str) -> bool {
+        self.invalidate_matching(|key| key == path) != 0
+    }
+
+    /// Invalidates all paths satisfying the predicate, including in-flight loads.
+    pub fn invalidate_matching<F>(&self, predicate: F) -> usize
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut state = lock_state(&self.state);
+        let paths: Vec<_> = state
+            .map
+            .keys()
+            .filter(|path| predicate(path))
+            .cloned()
+            .collect();
+        state.history.retain(|path| !paths.contains(path));
+        let mut evicted = Vec::new();
+        for path in &paths {
+            if let Some(Entry::Ready { raster, bytes }) = state.map.remove(path) {
+                state.cached_bytes -= bytes;
+                evicted.push(raster);
+            }
+        }
+        drop(state);
+        drop(evicted);
+        paths.len()
+    }
+}
+
+fn load_with_retry(
+    cache: &Mutex<DiskCacheState>,
+    request: &LoadRequest,
+    loader: &Loader,
+) -> Result<Raster2D, NodeError> {
+    let governor = request.governor.as_ref();
+    let load = || {
+        // A cartridge bug must not kill the only I/O thread.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loader(&request.path, governor)
+        }))
+        .unwrap_or_else(|_| Err(NodeError::Other("Disk cache loader panicked".into())))
+    };
+
+    if let Some(governor) = governor.filter(|g| g.max_bytes() < usize::MAX) {
+        loop {
+            let evicted = {
+                let mut state = lock_state(cache);
+                if state.is_current(request)
+                    && ((state.max_bytes > 0 && state.cached_bytes > state.max_bytes)
+                        || governor.allocated_bytes() > governor.max_bytes() / 2)
+                {
+                    state.pop_oldest()
+                } else {
+                    None
+                }
+            };
+            if evicted.is_none() {
+                break;
+            }
+            drop(evicted);
+        }
+    }
+
+    loop {
+        if !lock_state(cache).is_current(request) {
+            return Err(NodeError::Other("Disk cache request invalidated".into()));
+        }
+        let result = load();
+        let (Some(governor), Err(NodeError::MemoryExceeded { .. })) = (governor, &result) else {
+            return result;
+        };
+
+        let before = governor.allocated_bytes();
+        let evicted = {
+            let mut state = lock_state(cache);
+            if !state.is_current(request) {
+                return result;
+            }
+            state.pop_oldest()
+        };
+        if evicted.is_none() {
+            return result;
+        }
+        drop(evicted);
+        if governor.allocated_bytes() >= before {
+            return result;
+        }
     }
 }
 
@@ -241,6 +418,86 @@ mod tests {
     }
 
     #[test]
+    fn disk_cache_evicts_and_retries_on_memory_exceeded_for_large_frames() {
+        use tanova_render::{Channel, ChannelPlane, TILE_PIXELS, TileBuffer, TileCoord};
+
+        let tile_bytes = TILE_PIXELS * std::mem::size_of::<f32>();
+        let governor = MemoryGovernor::new(2 * tile_bytes);
+        let (kernel_tx, _) = unbounded();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let cache = DiskCache::with_loader(kernel_tx, move |path, governor| {
+            let tiles = if path == "a.exr" {
+                1
+            } else {
+                counter.fetch_add(1, Ordering::SeqCst);
+                2
+            };
+            let mut raster = empty_raster();
+            let mut plane = ChannelPlane::new();
+            for tx in 0..tiles {
+                let tile = Arc::new(TileBuffer::new_dense(0.5, governor)?);
+                plane.insert(TileCoord::new(tx, 0), tile);
+            }
+            raster.insert_channel(Channel::RgbaRed, plane);
+            Ok(raster)
+        });
+
+        cache.get_or_load("a.exr".into(), Some(governor.clone()));
+        wait_ready(&cache, "a.exr");
+        assert_eq!(cache.cached_bytes(), tile_bytes);
+        cache.get_or_load("b.exr".into(), Some(governor.clone()));
+        wait_ready(&cache, "b.exr");
+        assert!(!cache.contains("a.exr"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.cached_bytes(), 2 * tile_bytes);
+        assert_eq!(governor.allocated_bytes(), governor.max_bytes());
+        cache.clear();
+        assert_eq!(cache.cached_bytes(), 0);
+        assert_eq!(governor.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn disk_cache_invalidate_path_rejects_stale_inflight_load_and_failed_retries_after_cooldown() {
+        let (kernel_tx, kernel_rx) = unbounded();
+        let (started_tx, started_rx) = unbounded();
+        let (resume_tx, resume_rx) = unbounded();
+        let attempts = AtomicUsize::new(0);
+        let cache = DiskCache::with_loader(kernel_tx, move |_, _| {
+            match attempts.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    started_tx.send(()).expect("signal started");
+                    resume_rx.recv().expect("resume stale load");
+                    Ok(empty_raster())
+                }
+                1 => Err(NodeError::Other("file has not arrived".into())),
+                _ => Ok(empty_raster()),
+            }
+        });
+        let path = "late.exr";
+        cache.get_or_load(path.into(), None);
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+        assert!(cache.invalidate_path(path));
+        cache.get_or_load(path.into(), None);
+        resume_tx.send(()).expect("unblock stale load");
+        kernel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fresh failure notification");
+        assert!(cache.is_failed(path));
+        assert!(cache.get_or_load(path.into(), None).is_none());
+        assert!(cache.is_failed(path));
+        assert!(kernel_rx.try_recv().is_err());
+
+        let cooldown = Duration::from_millis(20);
+        cache.set_retry_cooldown(cooldown);
+        thread::sleep(cooldown);
+        cache.get_or_load(path.into(), None);
+        wait_ready(&cache, path);
+    }
+
+    #[test]
     fn thundering_herd_loads_only_once() {
         let (kernel_tx, _kernel_rx) = unbounded();
         let loads = Arc::new(AtomicUsize::new(0));
@@ -262,12 +519,15 @@ mod tests {
     }
 
     #[test]
-    fn evicts_the_oldest_frame_at_capacity() {
+    fn evicts_the_least_recently_used_frame_at_capacity() {
         let (kernel_tx, _kernel_rx) = unbounded();
         let cache = DiskCache::with_loader(kernel_tx, |_path, _governor| Ok(empty_raster()));
 
         let mut paths = Vec::new();
         for index in 0..(CACHE_CAPACITY + 1) {
+            if index == CACHE_CAPACITY {
+                assert!(cache.get_or_load("frame_0000.exr".into(), None).is_some());
+            }
             let path = format!("frame_{index:04}.exr");
             paths.push(path.clone());
             let _ = cache.get_or_load(path.clone(), None);
@@ -275,7 +535,14 @@ mod tests {
         }
 
         assert_eq!(cache.len(), CACHE_CAPACITY);
-        assert!(!cache.contains(&paths[0]), "oldest frame should be evicted");
+        assert!(
+            cache.contains(&paths[0]),
+            "recently used frame should survive"
+        );
+        assert!(
+            !cache.contains(&paths[1]),
+            "coldest frame should be evicted"
+        );
         assert!(cache.contains(&paths[CACHE_CAPACITY]));
     }
 

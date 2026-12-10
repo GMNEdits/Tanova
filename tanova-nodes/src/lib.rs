@@ -14,6 +14,7 @@ pub mod constant;
 pub mod corner_pin;
 pub mod crop;
 pub mod cube_lut;
+pub use cube_lut::{clear_cube_lut_cache, invalidate_cube_lut_path};
 pub mod defocus;
 pub mod dot;
 pub mod dummy;

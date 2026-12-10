@@ -18,6 +18,26 @@ type LutKey = (PathBuf, Option<SystemTime>, u64);
 type LutCache = VecDeque<(LutKey, Arc<CubeLut>)>;
 static LUT_CACHE: OnceLock<Mutex<LutCache>> = OnceLock::new();
 
+/// Removes parsed LUTs for the resolved file path.
+pub fn invalidate_cube_lut_path(path: &Path) {
+    if let Some(cache) = LUT_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _)| key.0 != path);
+    }
+}
+
+/// Drops all cached parsed LUTs.
+pub fn clear_cube_lut_cache() {
+    if let Some(cache) = LUT_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
 fn load_cached(path: &Path) -> Result<Arc<CubeLut>, NodeError> {
     let error = |detail| {
         NodeError::Other(format!(

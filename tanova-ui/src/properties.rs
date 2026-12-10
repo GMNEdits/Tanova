@@ -103,6 +103,14 @@ pub struct FileBrowseRequest {
     pub current_path: String,
 }
 
+/// Request to reload a file-backed node without editing its knobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaReloadRequest {
+    pub node_id: NodeId,
+    pub node_kind: String,
+    pub current_path: String,
+}
+
 /// Action requested by the ChromaKey `[Pick Screen]` toggle in the properties
 /// Quick Controls bar.
 #[derive(Debug, Clone, PartialEq)]
@@ -241,6 +249,7 @@ pub struct PropertiesPanel {
     /// A `Read`/`Write` node waiting for an EXR file browse, set when the
     /// artist clicks `Browse...` on the `file` knob and consumed by the app.
     pub pending_file_browse: Option<FileBrowseRequest>,
+    pub pending_media_reload: Option<MediaReloadRequest>,
     /// `true` while any knob widget owns an active pointer drag.
     ///
     /// The app uses this to keep stale kernel echoes from overwriting the
@@ -274,6 +283,7 @@ impl PropertiesPanel {
             pending_write_render: None,
             render_in_progress: false,
             pending_file_browse: None,
+            pending_media_reload: None,
             knob_drag_active: false,
             pending_chromakey_pick: None,
             active_chromakey_pick: None,
@@ -303,6 +313,10 @@ impl PropertiesPanel {
     /// Consumes and returns the pending file-browse request, if any.
     pub fn take_pending_file_browse(&mut self) -> Option<FileBrowseRequest> {
         self.pending_file_browse.take()
+    }
+
+    pub fn take_pending_media_reload(&mut self) -> Option<MediaReloadRequest> {
+        self.pending_media_reload.take()
     }
 
     /// Mirrors the Viewer-owned picker for the current frame.
@@ -797,25 +811,57 @@ impl PropertiesPanel {
                                             });
                                         note(&combo.response);
                                     } else {
-                                        let edit = ui.add(
-                                            TextEdit::singleline(&mut edited).desired_width(150.0),
-                                        );
-                                        note(&edit);
-                                        changed = edit.changed();
-                                        // Browse... button for the `file` knob on Read/Write nodes.
-                                        if name == "file"
-                                            && matches!(
-                                                node.kind.as_str(),
-                                                "Read" | "Write" | "CubeLUT"
-                                            )
-                                            && ui.button("Browse...").clicked()
-                                        {
-                                            self.pending_file_browse = Some(FileBrowseRequest {
-                                                node_id,
-                                                node_kind: node.kind.clone(),
-                                                current_path: edited.clone(),
-                                            });
-                                        }
+                                        let reloadable = name == "file"
+                                            && matches!(node.kind.as_str(), "Read" | "CubeLUT");
+                                        let layout = if reloadable {
+                                            egui::Layout::top_down(egui::Align::Min)
+                                        } else {
+                                            egui::Layout::left_to_right(egui::Align::Center)
+                                        };
+                                        ui.with_layout(layout, |ui| {
+                                            let width = if reloadable {
+                                                (ui.clip_rect().right() - ui.cursor().left() - 8.0)
+                                                    .clamp(24.0, 150.0)
+                                            } else {
+                                                150.0
+                                            };
+                                            let edit = ui.add(
+                                                TextEdit::singleline(&mut edited)
+                                                    .desired_width(width),
+                                            );
+                                            note(&edit);
+                                            changed = edit.changed();
+                                            if name == "file"
+                                                && (reloadable || node.kind == "Write")
+                                            {
+                                                ui.horizontal(|ui| {
+                                                    if ui.small_button("Browse...").clicked() {
+                                                        self.pending_file_browse =
+                                                            Some(FileBrowseRequest {
+                                                                node_id,
+                                                                node_kind: node.kind.clone(),
+                                                                current_path: edited.clone(),
+                                                            });
+                                                    }
+                                                    if reloadable
+                                                        && ui
+                                                            .add_enabled(
+                                                                !edited.trim().is_empty(),
+                                                                egui::Button::new("Reload").small(),
+                                                            )
+                                                            .on_hover_text("Reload media from disk")
+                                                            .clicked()
+                                                    {
+                                                        self.pending_media_reload =
+                                                            Some(MediaReloadRequest {
+                                                                node_id,
+                                                                node_kind: node.kind.clone(),
+                                                                current_path: edited.clone(),
+                                                            });
+                                                    }
+                                                });
+                                            }
+                                        });
                                     }
                                     if changed {
                                         next = KnobValue::Text(edited);

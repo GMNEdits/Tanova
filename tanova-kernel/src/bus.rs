@@ -112,12 +112,6 @@ pub fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::R
         // Drop the handle before renaming: Windows refuses to rename an open
         // file, and closing first is correct everywhere.
         drop(file);
-        // Windows cannot `rename` over an existing file: clear the destination
-        // first so repeated project saves and autosaves to the same path keep
-        // working. This only runs on the success path, so a failed write still
-        // preserves the destination.
-        #[cfg(windows)]
-        let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp_path, path)
     })();
 
@@ -487,6 +481,11 @@ pub enum KernelMessage {
     RequestRender,
     /// A background worker produced new data; re-render without a graph edit.
     TriggerRender,
+    /// Re-evaluate one media node and its downstream consumers.
+    ReloadNode {
+        /// Node whose external data was invalidated.
+        node: NodeId,
+    },
     /// Change the frame time used by time-dependent cartridges.
     SetTime(f64),
     /// Reset the dirty flag and clear the undo/redo stacks.
@@ -1794,6 +1793,7 @@ fn invalidates_playback(message: &KernelMessage) -> bool {
         | KernelMessage::SetBaseContext(_)
         | KernelMessage::SetProxyScale(_)
         | KernelMessage::TriggerRender
+        | KernelMessage::ReloadNode { .. }
         | KernelMessage::PurgeCache => true,
         _ => false,
     }
@@ -1841,6 +1841,7 @@ fn kernel_loop(
                     check_dir.then(|| base_ctx.project_dir().map(std::path::Path::to_path_buf));
                 let was_writing = active_write.is_some();
                 let invalidate = invalidates_playback(&message);
+                let reloaded = matches!(&message, KernelMessage::ReloadNode { .. });
                 apply_kernel_message(
                     &mut dag,
                     &mut undo,
@@ -1869,6 +1870,12 @@ fn kernel_loop(
                     || (!was_writing && active_write.is_some())
                 {
                     playback.invalidate(&events);
+                }
+                if reloaded {
+                    let _ = events.send(KernelEvent::MemoryStats {
+                        allocated_bytes: governor.allocated_bytes(),
+                        max_bytes: governor.max_bytes(),
+                    });
                 }
                 if shutdown {
                     break;
@@ -2363,6 +2370,14 @@ fn apply_kernel_message(
             dag.cache_mut().clear();
             *render_dirty = true;
         }
+        KernelMessage::ReloadNode { node } => {
+            dag.invalidate_downstream(node);
+            // The downstream helper excludes the source itself. Remove its
+            // cached output at every frame without touching upstream packets.
+            dag.cache_mut().retain(|_, entry| entry.node_id != node);
+            let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
+            *render_dirty = true;
+        }
         KernelMessage::SetTime(frame) => {
             base_ctx.insert(Time(frame));
             let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
@@ -2776,6 +2791,21 @@ mod tests {
     use crate::knobs::{KnobTable, KnobValue};
     use crate::registry::NodeCartridgeDescriptor;
     use crate::types::{AnimationCurve, InterpMode, Keyframe};
+
+    #[test]
+    fn atomic_write_string_replaces_existing_file_without_leaving_temp() {
+        let dir = std::env::temp_dir().join(format!("tanova-atomic-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create fixture directory");
+        let path = dir.join("project.tnv");
+        atomic_write_string(&path, "initial contents").expect("initial save");
+        atomic_write_string(&path, "updated").expect("replace existing save");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read save"),
+            "updated"
+        );
+        assert_eq!(std::fs::read_dir(&dir).expect("list directory").count(), 1);
+        std::fs::remove_dir_all(dir).expect("remove fixture directory");
+    }
 
     struct ConstantProbe;
 

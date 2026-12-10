@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use tanova_io::DiskCache;
+use tanova_io::{DiskCache, resolve_project_path, resolve_sequence_path};
 use tanova_kernel::{
     Dag, Edge, EvalContext, FrameNotification, KernelEvent, KernelHandle, KernelMessage, KnobTable,
     KnobValue, MemoryGovernor, NodeId, Packet, PortId, ProjectFormat, UndoableCommand,
@@ -473,6 +473,7 @@ fn run_headless_check() -> Result<(), AppError> {
 /// kernel.
 struct TanovaApp {
     kernel: KernelHandle,
+    disk_cache: DiskCache,
     graph: GraphMirror,
     canvas: NodeCanvasState,
     viewer: ViewerPanel,
@@ -569,6 +570,7 @@ struct TanovaApp {
 impl TanovaApp {
     fn new(kernel: KernelHandle, gpu: GpuContext) -> Self {
         let mut app = Self {
+            disk_cache: DiskCache::new(kernel.sender()),
             kernel,
             graph: GraphMirror::default(),
             canvas: NodeCanvasState::default(),
@@ -634,12 +636,15 @@ impl TanovaApp {
         ));
         // One shared loader for every Read cartridge; the worker wakes the
         // kernel with TriggerRender when a frame becomes available.
-        let disk_cache = DiskCache::new(self.kernel.sender());
+        let disk_cache = self.disk_cache.clone();
         context.insert(disk_cache.clone());
         // Let the kernel purge the disk cache on `PurgeCache` without knowing
         // about tanova-io (ExternalCachePurger is an injected closure).
         context.insert(tanova_kernel::ExternalCachePurger(std::sync::Arc::new(
-            move || disk_cache.clear(),
+            move || {
+                disk_cache.clear();
+                tanova_nodes::clear_cube_lut_cache();
+            },
         )));
         // Project format: all source cartridges (Constant, Read, ...) produce
         // rasters at this resolution so downstream Transform/Merge2 stay
@@ -2004,6 +2009,10 @@ impl TanovaApp {
                     self.open_exr_browse_modal(req);
                 }
 
+                if let Some(req) = self.properties.take_pending_media_reload() {
+                    self.reload_media(req);
+                }
+
                 if let Some(action) = self.properties.take_pending_chromakey_pick() {
                     match action {
                         ChromaKeyPickAction::Start {
@@ -2664,6 +2673,38 @@ impl TanovaApp {
 
     /// Opens an EXR file browse modal for a `Read` or `Write` node's `file`
     /// knob, seeded with the current path.
+    fn reload_media(&mut self, req: tanova_ui::MediaReloadRequest) {
+        if req.current_path.trim().is_empty() {
+            return;
+        }
+        let path = if req.node_kind == "CubeLUT" {
+            req.current_path.trim()
+        } else {
+            &req.current_path
+        };
+        let resolved = resolve_project_path(path, self.active_project_dir().as_deref());
+        match req.node_kind.as_str() {
+            "Read" => {
+                let template = resolved.to_string_lossy();
+                let current = resolve_sequence_path(&template, self.timeline.current);
+                let token_start = template
+                    .bytes()
+                    .zip(current.bytes())
+                    .position(|(template, expanded)| template != expanded);
+                self.disk_cache.invalidate_matching(|key| {
+                    key == current
+                        || token_start.is_some_and(|start| {
+                            key.starts_with(&template[..start])
+                                && matches_sequence_frame(&template, &key[start..], key)
+                        })
+                });
+            }
+            "CubeLUT" => tanova_nodes::invalidate_cube_lut_path(&resolved),
+            _ => return,
+        }
+        self.dispatch(vec![KernelMessage::ReloadNode { node: req.node_id }]);
+    }
+
     fn open_exr_browse_modal(&mut self, req: tanova_ui::FileBrowseRequest) {
         self.file_browser_show_all = false;
         self.file_browser_store_relative = true;
@@ -4024,6 +4065,21 @@ impl TanovaApp {
 
         Ok(new_ids)
     }
+}
+
+// Use the first expanded token to recover a candidate frame, then verify the
+// entire key against the original pattern, including any directory tokens.
+fn matches_sequence_frame(template: &str, expanded_tail: &str, key: &str) -> bool {
+    let sign = usize::from(expanded_tail.starts_with('-'));
+    let digits = expanded_tail[sign..]
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    (1..=digits).any(|len| {
+        expanded_tail[..sign + len]
+            .parse::<i64>()
+            .is_ok_and(|frame| resolve_sequence_path(template, frame as f64) == key)
+    })
 }
 
 fn paste_card_rect(node: &tanova_kernel::DagNode) -> Option<egui::Rect> {
@@ -11183,6 +11239,146 @@ mod tests {
     }
 
     #[test]
+    fn reload_button_clears_failed_read_and_reloads_updated_cube_lut_without_dirtying_project() {
+        tanova_nodes::ensure_linked();
+        let (_guard, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("tanova-media-reload-{serial}"));
+        std::fs::create_dir_all(&root).expect("create fixture directory");
+        let script = root.join("project.tnv");
+        let plate = root.join("plate.0001.exr");
+        let sibling = root.join("plate.0002.exr");
+        let lut = root.join("look.cube");
+        let initial_lut = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n";
+        let updated_lut = "LUT_1D_SIZE 2\n1 1 1\n1 1 1\n";
+        std::fs::write(&lut, initial_lut).expect("write LUT");
+        std::fs::write(
+            &script,
+            "Read {\n file plate.%04d.exr\n first 1\n last 2\n}\nCubeLUT {\n file look.cube\n}\n",
+        )
+        .expect("write project");
+        let plate_key = plate.to_string_lossy().into_owned();
+        let sibling_key = sibling.to_string_lossy().into_owned();
+        let cache = app.disk_cache.clone();
+        cache.get_or_load(plate_key.clone(), None);
+        cache.get_or_load(sibling_key.clone(), None);
+        wait_for_project_event(&mut app, |_| {
+            cache.is_failed(&plate_key) && cache.is_failed(&sibling_key)
+        });
+        cache.set_retry_cooldown(Duration::from_secs(60));
+
+        app.execute_open_path(script).expect("open project");
+        let find_node = |app: &TanovaApp, kind: &str| {
+            app.graph
+                .nodes()
+                .iter()
+                .find(|node| node.kind == kind)
+                .map(|node| node.id)
+        };
+        wait_for_project_event(&mut app, |app| find_node(app, "CubeLUT").is_some());
+        let read = find_node(&app, "Read").expect("Read");
+        let cube = find_node(&app, "CubeLUT").expect("CubeLUT");
+        app.timeline.current = 1.0;
+        app.dispatch(vec![
+            KernelMessage::SetTime(1.0),
+            KernelMessage::SetViewerNode(Some(cube)),
+        ]);
+        wait_for_project_event(&mut app, |app| app.graph.node_errors.contains_key(&read));
+
+        let mut raster = Raster2D::for_format(tanova_render::Format::new("test", 2, 2, 1.0));
+        for (channel, value) in [
+            (tanova_render::Channel::RgbaRed, 0.25),
+            (tanova_render::Channel::RgbaGreen, 0.25),
+            (tanova_render::Channel::RgbaBlue, 0.25),
+            (tanova_render::Channel::RgbaAlpha, 1.0),
+        ] {
+            raster
+                .set_pixel(channel, 0, 0, value, None)
+                .expect("set pixel");
+        }
+        tanova_io::write_exr_to_path(&plate, &raster, "rgba").expect("write late frame");
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let click_reload = |app: &mut TanovaApp, node| {
+            app.canvas.selected_nodes.clear();
+            app.canvas.selected_nodes.insert(node);
+            app.canvas.primary_selected = Some(node);
+            run_app_frame(&ctx, app, screen, vec![]);
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    shape_text_center(&shape.shape, "Reload")
+                        .filter(|pos| shape.clip_rect.contains(*pos))
+                })
+                .expect("visible Reload button");
+            output.drop_without_applying_deltas();
+            run_app_frame(&ctx, app, screen, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run_app_frame(
+                    &ctx,
+                    app,
+                    screen,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        let has_red = |app: &TanovaApp, value| {
+            app.last_frame.as_ref().is_some_and(|frame| {
+                frame.node == Some(cube)
+                    && frame
+                        .packet
+                        .get::<Raster2D>()
+                        .is_some_and(|raster| raster.sample_rgba(0, 0)[0] == value)
+            })
+        };
+
+        click_reload(&mut app, read);
+        assert!(
+            !cache.contains(&sibling_key),
+            "Read Reload must invalidate sibling frames"
+        );
+        wait_for_project_event(&mut app, |app| has_red(app, 0.25));
+        assert!(!app.is_dirty);
+
+        let metadata = lut.metadata().expect("LUT metadata");
+        let mtime = metadata.modified().expect("LUT mtime");
+        std::fs::write(&lut, updated_lut).expect("replace LUT contents");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lut)
+            .expect("open LUT")
+            .set_modified(mtime)
+            .expect("restore LUT mtime");
+        let rewritten = lut.metadata().expect("rewritten LUT metadata");
+        assert_eq!(metadata.len(), rewritten.len());
+        assert_eq!(mtime, rewritten.modified().expect("rewritten LUT mtime"));
+
+        click_reload(&mut app, cube);
+        wait_for_project_event(&mut app, |app| has_red(app, 1.0));
+        assert!(!app.is_dirty);
+        app.shutdown();
+        std::fs::remove_dir_all(root).expect("remove fixture directory");
+    }
+
+    #[test]
     fn browse_cube_lut_modal_filters_validates_and_updates_cube_lut_file_knob() {
         tanova_nodes::ensure_linked();
         let (_guard, gpu) = test_gpu();
@@ -11295,26 +11491,29 @@ mod tests {
         ctx.run_pass(input, |ctx| app.draw_file_modal(ctx))
     }
 
+    fn shape_text_center(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|shape| shape_text_center(shape, label)),
+            _ => None,
+        }
+    }
+
     fn file_browser_control_position(
         ctx: &egui::Context,
         app: &mut TanovaApp,
         label: &str,
     ) -> Pos2 {
-        fn find_text(shape: &egui::Shape, label: &str) -> Option<Pos2> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos + text.galley.size() * 0.5)
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find_text(shape, label)),
-                _ => None,
-            }
-        }
         file_browser_pass(ctx, app, vec![]).drop_without_applying_deltas();
         let output = file_browser_pass(ctx, app, vec![]);
         let pos = output
             .shapes
             .iter()
-            .find_map(|shape| find_text(&shape.shape, label));
+            .find_map(|shape| shape_text_center(&shape.shape, label));
         output.drop_without_applying_deltas();
         pos.expect(label)
     }

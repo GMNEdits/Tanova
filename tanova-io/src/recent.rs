@@ -152,7 +152,6 @@ impl RecentProjects {
             .write(true)
             .create_new(true)
             .open(&temp)?;
-        let mut writer = BufWriter::new(file);
 
         let mut contents = String::from(RECENT_HEADER);
         contents.push('\n');
@@ -160,23 +159,19 @@ impl RecentProjects {
             contents.push_str(&format_portable_path(entry));
             contents.push('\n');
         }
-        writer.write_all(contents.as_bytes())?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
+        let result = (|| {
+            let mut writer = BufWriter::new(file);
+            writer.write_all(contents.as_bytes())?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            drop(writer);
+            fs::rename(&temp, path)
+        })();
 
-        // Windows cannot `rename` over an existing file: clear the destination
-        // first so the recent-projects store can be rewritten on every save.
-        // This only runs after the temp file was written successfully, so a
-        // write failure still leaves the existing store intact.
-        #[cfg(windows)]
-        let _ = fs::remove_file(path);
-
-        if let Err(e) = fs::rename(&temp, path) {
+        if result.is_err() {
             let _ = fs::remove_file(&temp);
-            return Err(e);
         }
-        Ok(())
+        result
     }
 }
 
@@ -269,13 +264,16 @@ mod tests {
 
     #[test]
     fn save_load_round_trip_no_temp_leftover() {
-        let path = temp_path("roundtrip");
-        let _ = std::fs::remove_file(&path);
+        let dir = temp_path("roundtrip-dir");
+        fs::create_dir_all(&dir).expect("create fixture directory");
+        let path = dir.join("recent.txt");
 
         let mut store = RecentProjects::new();
         store.record(PathBuf::from("/proj/one.tnv"));
         store.record(PathBuf::from("/proj/two.tnv"));
-        assert!(store.save_to_file(&path).is_ok());
+        store.save_to_file(&path).expect("save initial store");
+        store.record(PathBuf::from("/proj/three.tnv"));
+        store.save_to_file(&path).expect("replace existing store");
 
         // No temp file left behind.
         let parent = path.parent().expect("parent");
@@ -293,7 +291,7 @@ mod tests {
         let loaded = RecentProjects::load_from_file(&path);
         assert_eq!(loaded.entries(), store.entries());
 
-        let _ = std::fs::remove_file(&path);
+        fs::remove_dir_all(dir).expect("remove fixture directory");
     }
 
     #[test]
