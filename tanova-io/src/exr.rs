@@ -441,7 +441,7 @@ fn raster_from_layer(
         let mut red_tile = TileBuffer::new_dense(0.0, governor)?;
         let mut green_tile = TileBuffer::new_dense(0.0, governor)?;
         let mut blue_tile = TileBuffer::new_dense(0.0, governor)?;
-        let mut alpha_tile = TileBuffer::new_dense(1.0, governor)?;
+        let mut alpha_tile = TileBuffer::new_dense(0.0, governor)?;
 
         for nuke_y in y0..y1 {
             for nuke_x in x0..x1 {
@@ -683,9 +683,7 @@ fn merge_secondary_layer(
         };
         let plane = build_layer_plane(&channel.sample_data, geometry, governor)?;
         raster.insert_channel(target, plane);
-        if options.preserve_overscan {
-            raster.bbox = raster.bbox.union(&geometry.bbox);
-        }
+        raster.bbox = raster.bbox.union(&geometry.bbox);
     }
 
     Ok(())
@@ -1224,7 +1222,7 @@ mod tests {
     fn loads_multi_part_exr_layers_into_beauty_depth_and_qualified_custom_aovs() {
         let display = IntegerBounds {
             position: Vec2(0, 0),
-            size: Vec2(4, 4),
+            size: Vec2(5, 4),
         };
 
         let beauty = Layer::new(
@@ -1275,7 +1273,8 @@ mod tests {
         let depth_attributes = LayerAttributes {
             layer_name: exr::prelude::attribute::Text::new_or_none("depth"),
             ..Default::default()
-        };
+        }
+        .with_position(Vec2(1, 0));
         let depth = Layer::new(
             Vec2(4, 4),
             depth_attributes,
@@ -1301,20 +1300,37 @@ mod tests {
             .to_file(&path)
             .expect("write multi-part EXR");
 
+        let tile_bytes = TILE_PIXELS * std::mem::size_of::<f32>();
+        for tiles in [4, 6, 7] {
+            let tight = MemoryGovernor::new(tiles * tile_bytes);
+            assert!(matches!(
+                load_exr(path.to_str().expect("utf-8 path"), Some(&tight)),
+                Err(NodeError::MemoryExceeded { .. })
+            ));
+            assert_eq!(
+                tight.allocated_bytes(),
+                0,
+                "part denial must release all permits"
+            );
+        }
+
         let governor = MemoryGovernor::new(64 * 1024 * 1024);
         let raster = load_exr(path.to_str().expect("utf-8 path"), Some(&governor))
             .expect("load multi-part EXR");
 
-        assert_eq!(raster.format.width, 4);
+        assert_eq!(raster.format.width, 5);
         assert_eq!(raster.format.height, 4);
-        assert_eq!(raster.bbox, BBox::new(0, 0, 4, 4));
+        assert_eq!(raster.bbox, BBox::new(0, 0, 5, 4));
 
         // EXR row 3 is Bottom-Left row 0, so index 12 is the bottom-left pixel.
         assert_eq!(raster.sample_rgba(0, 0), [13.0, 113.0, 213.0, 1.0]);
         assert_eq!(raster.sample_rgba(3, 3), [4.0, 104.0, 204.0, 1.0]);
 
-        assert_eq!(raster.sample(&Channel::DepthZ, 0, 0), 5012.0);
-        assert_eq!(raster.sample(&Channel::DepthZ, 3, 3), 5003.0);
+        assert_eq!(raster.sample(&Channel::DepthZ, 1, 0), 5012.0);
+        assert_eq!(raster.sample(&Channel::DepthZ, 4, 3), 5003.0);
+        assert_eq!(raster.sample_rgba(4, 3), [0.0; 4]);
+        assert_eq!(raster.estimated_bytes(), 8 * tile_bytes);
+        assert_eq!(governor.allocated_bytes(), raster.estimated_bytes());
 
         let specular_r = Channel::Custom("specular.R".to_string());
         let specular_g = Channel::Custom("specular.G".to_string());
@@ -1325,12 +1341,21 @@ mod tests {
         assert_eq!(raster.sample(&specular_r, 3, 3), 1003.0);
 
         drop(raster);
+        assert_eq!(governor.allocated_bytes(), 0);
+        let (sender, messages) = crossbeam_channel::unbounded();
+        let cache = crate::DiskCache::new(sender);
+        cache.set_max_bytes(8 * tile_bytes);
+        let key = path.to_string_lossy().into_owned();
+        cache.get_or_load(key.clone(), Some(governor.clone()));
+        messages
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("disk load completes");
+        assert!(matches!(cache.status(&key), crate::CacheStatus::Ready(_)));
+        assert_eq!(cache.cached_bytes(), 8 * tile_bytes);
+        assert_eq!(governor.allocated_bytes(), cache.cached_bytes());
+        cache.clear();
+        assert_eq!(governor.allocated_bytes(), 0);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(
-            governor.allocated_bytes(),
-            0,
-            "multi-part load must not leak governor permits"
-        );
     }
 
     #[test]

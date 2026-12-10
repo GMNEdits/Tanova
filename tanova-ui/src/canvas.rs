@@ -302,6 +302,7 @@ impl GraphMirror {
             y: node.y,
             disabled: node.disabled,
             knobs: Box::new(node.knobs.clone()),
+            group_source: None,
             edges,
         })
     }
@@ -411,6 +412,7 @@ impl GraphMirror {
                 disabled,
                 knobs,
                 edges,
+                ..
             } => {
                 if !self.nodes.iter().any(|node| node.id == *id) {
                     self.nodes.push(CanvasNode {
@@ -6974,6 +6976,7 @@ mod tests {
             y: 200.0,
             disabled: false,
             knobs: Box::default(),
+            group_source: None,
             edges: Vec::new(),
         });
         assert!(!graph.node_perf.contains_key(&NodeId(2)));

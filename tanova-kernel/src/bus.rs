@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 
-use crate::command::EdgeSnapshot;
+use crate::command::{EdgeSnapshot, GroupSource};
 use crate::dag::{Dag, OpHash, TANOVA_SCHEMA_VERSION};
 use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
@@ -186,6 +186,8 @@ pub enum UndoableCommand {
         knobs: Box<KnobTable>,
         /// Every incoming and outgoing edge captured at removal time.
         edges: Vec<EdgeSnapshot>,
+        /// Original Group source, when captured from the graph.
+        group_source: Option<GroupSource>,
     },
     /// Recreate a removed node exactly (the inverse of [`Self::RemoveNode`]).
     RestoreNode {
@@ -203,6 +205,8 @@ pub enum UndoableCommand {
         knobs: Box<KnobTable>,
         /// Edges to reconnect (best effort, since peers may restore later).
         edges: Vec<EdgeSnapshot>,
+        /// Original Group source, when captured from the graph.
+        group_source: Option<GroupSource>,
     },
     /// Connect an upstream output to a downstream input.
     ConnectEdge {
@@ -330,6 +334,7 @@ impl UndoableCommand {
                         .unwrap_or_default(),
                 ),
                 edges: Vec::new(),
+                group_source: None,
             },
             Self::RemoveNode {
                 id,
@@ -339,6 +344,7 @@ impl UndoableCommand {
                 disabled,
                 knobs,
                 edges,
+                group_source,
             } => Self::RestoreNode {
                 id: *id,
                 kind: kind.clone(),
@@ -347,6 +353,7 @@ impl UndoableCommand {
                 disabled: *disabled,
                 knobs: knobs.clone(),
                 edges: edges.clone(),
+                group_source: group_source.clone(),
             },
             Self::RestoreNode {
                 id,
@@ -356,6 +363,7 @@ impl UndoableCommand {
                 disabled,
                 knobs,
                 edges,
+                group_source,
             } => Self::RemoveNode {
                 id: *id,
                 kind: kind.clone(),
@@ -364,6 +372,7 @@ impl UndoableCommand {
                 disabled: *disabled,
                 knobs: knobs.clone(),
                 edges: edges.clone(),
+                group_source: group_source.clone(),
             },
             Self::ConnectEdge {
                 from_node,
@@ -3383,6 +3392,7 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(KnobTable::new()),
+            group_source: None,
             edges: Vec::new(),
         }
     }
@@ -4140,6 +4150,7 @@ mod tests {
                 y: 0.0,
                 disabled: false,
                 knobs: Box::default(),
+                group_source: None,
                 edges: Vec::new(),
             }))
             .expect("send RemoveNode defocus");

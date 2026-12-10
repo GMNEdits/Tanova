@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Milestone 41 — 4K Stability, `[Reload]`, Atomic Windows Safety, Multi-Part EXR & `.nk` Fidelity**
+
+### Added
+
+- **4K Byte-Budgeted `DiskCache` & Cooperative Retry (`tanova-io/src/disk.rs`):** Added a `512 MiB` default byte budget (`DEFAULT_MAX_DISK_CACHE_BYTES`), LRU recency tracking, cooperative oldest-entry eviction + retry on `NodeError::MemoryExceeded` (preventing 4K sequence loads from turning permanently `Failed` under the 2.0 GiB cap), 2-second transient failure retry cooldown, stale in-flight completion rejection via monotonic request tokens, and `invalidate_path` / `invalidate_matching` APIs.
+- **Targeted `[Reload]` Controls for `Read` & `CubeLUT` (`tanova-ui/src/{properties.rs,lib.rs}`, `tanova-nodes/src/{cube_lut.rs,lib.rs}`, `tanova-kernel/src/bus.rs`, `tanova-app/src/main.rs`):** Added a pure-ASCII `Reload` button beside `Browse...` (`MediaReloadRequest`, `KernelMessage::ReloadNode`), `invalidate_cube_lut_path` / `clear_cube_lut_cache`, and targeted downstream invalidation that recovers late/overwritten EXRs and `.cube` LUTs without creating an Undo entry or dirtying the project.
+- **Multi-Part EXR Layer Loading & Optional `dataWindow` Overscan (`tanova-io/src/{exr.rs,lib.rs}`):** Upgraded `load_exr` to `read_all_flat_layers_from_file` (importing Parts `1..N` as `DepthZ` or layer-qualified `Channel::Custom("layer.channel")` with zero leaked permits on OOM) and added `ExrLoadOptions` / `load_exr_with_options` with optional `preserve_overscan` preserving negative and extended `dataWindow` pixels.
+- **Non-Destructive `.nk` `Group { ... } ... end_group` Preservation (`tanova-kernel/src/{dag.rs,command.rs,bus.rs}`, `tanova-parse/src/nk_stack.rs`):** Captured verbatim nested `Group` bodies on `DagNode.raw_group_body`, preserved them across `Delete` / `Ctrl+Z` Undo snapshots and `Dag::export_to_tcl()`, and validated unclosed `Group` blocks and oversized input counts cleanly.
+- **Phase 13 Roadmap (`ROADMAP.md`):** Recorded Phase 13 (`v0.8.5`) Milestones 41–45.
+
+### Changed
+
+- **Direct Atomic File Replacement (`tanova-kernel/src/bus.rs`, `tanova-io/src/{exr.rs,recent.rs}`):** Removed the non-atomic `#[cfg(windows)] remove_file` pre-delete step before `std::fs::rename` across project saves, EXR writes, and recent-project saves so replacement stays single-step atomic on Windows and Unix with zero `unsafe`.
+- **Accurate `.nk` Omitted-`inputs` Defaults (`tanova-parse/src/nk_stack.rs`):** Updated `default_input_count` to default 2-pipe combiners (`Merge2`, `Merge`, `Copy`) to `2` inputs when `inputs` is omitted in `.nk` scripts while keeping single-main-pipe masked filters at `1`.
+
+### Fixed
+
+- **Secondary-Layer EXR Bounds Clipping (`tanova-io/src/exr.rs`):** Fixed clipped multi-part loads hiding secondary-layer pixels outside Layer 0's beauty bounds while retaining transparent beauty alpha.
+- **Recent-Projects Temp-File Cleanup (`tanova-io/src/recent.rs`):** Cleaned up sibling `.tmp` files on write, flush, or `sync_all` errors in addition to rename errors.
+- **Braced `end_group` & Unclosed `Group` Parsing (`tanova-parse/src/nk_stack.rs`):** Fixed `end_group` inside braced knob values and returned clean syntax errors on unclosed `Group` blocks.
+
+### Known issues and limitations
+
+- Direct `std::fs::rename` overwrite behavior on Windows will be verified on `windows-latest` during the `v0.8.5` GitHub Actions release build (verified on Linux locally).
+- `Read` currently calls `load_exr` with default clipped display-window bounds (`preserve_overscan: false`); exposing an interactive overscan toggle on `Read` is deferred to a later pass.
+- `Group { ... }` blocks are preserved verbatim as passthrough nodes on save/load; entering and editing internal `Group` sub-graphs in the UI is deferred to Phase 14 (`v0.9.0`).
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

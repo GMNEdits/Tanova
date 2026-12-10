@@ -509,3 +509,74 @@ Merge2 {
         "both B and A must be wired from the stack"
     );
 }
+
+#[test]
+fn group_two_input_arity_and_opaque_body_survive_remove_and_restore() {
+    let script = r#"
+Constant {
+ inputs 0
+ name Plate
+}
+set Plate [stack 0]
+push 0
+push $Plate
+Group {
+ inputs 2
+ name Gizmo
+}
+ NoOp {
+  label {
+end_group
+literal " quote
+  }
+ }
+end_group
+"#;
+    let mut dag = Dag::new();
+    let parsed = load_nk_into_dag(script, &mut dag).expect("load two-input Group");
+    let group = parsed.names["Gizmo"];
+    let group_node = parsed
+        .nodes
+        .iter()
+        .find(|node| node.id == group)
+        .expect("Group");
+    assert_eq!(group_node.inputs, 2);
+    assert_eq!(group_node.input_nodes, [Some(parsed.names["Plate"]), None]);
+    let body = dag.raw_group_body(group).expect("opaque body").to_owned();
+    assert!(body.contains("end_group\nliteral \" quote\n  }"));
+
+    let remove = dag.removal_command(group).expect("snapshot Group");
+    let remove = dag.apply_command(remove).expect("remove Group");
+    assert!(dag.node(group).is_none());
+    dag.apply_command(remove.inverse())
+        .expect("undo Group removal");
+    assert_eq!(dag.raw_group_body(group), Some(body.as_str()));
+
+    let exported = parse_nk_script(&dag.export_to_tcl()).expect("reparse after undo");
+    let restored = exported
+        .nodes
+        .iter()
+        .find(|node| node.class == "Group")
+        .expect("Group");
+    assert_eq!(restored.inputs, 2);
+    assert_eq!(restored.input_nodes, [Some(exported.names["Plate"]), None]);
+    assert_eq!(restored.raw_group_body.as_deref(), Some(body.as_str()));
+}
+
+#[test]
+fn malformed_group_and_oversized_input_count_return_syntax_errors() {
+    let unclosed = "Group {\n inputs 2\n}\nNoOp {\n inputs 0\n}\n";
+    assert!(
+        parse_nk_script(unclosed)
+            .expect_err("unclosed Group")
+            .to_string()
+            .contains("missing `end_group`")
+    );
+    let too_many = format!("Group {{\n inputs {}+1\n}}\nend_group\n", usize::MAX);
+    assert!(
+        parse_nk_script(&too_many)
+            .expect_err("oversized inputs")
+            .to_string()
+            .contains("supported port range")
+    );
+}

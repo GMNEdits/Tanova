@@ -4549,6 +4549,7 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(KnobTable::new()),
+            group_source: None,
             edges: Vec::new(),
         });
         assert!(!mirror.node_errors.contains_key(&NodeId(1)));

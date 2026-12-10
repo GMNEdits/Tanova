@@ -1994,6 +1994,7 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs.clone()),
+            group_source: None,
             edges: Vec::new(),
         }));
         let mut dag = Dag::new();
@@ -2076,6 +2077,7 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs),
+            group_source: None,
             edges: Vec::new(),
         }));
 
@@ -2147,6 +2149,7 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs.clone()),
+            group_source: None,
             edges: Vec::new(),
         }));
         let mut dag = Dag::new();
@@ -2275,6 +2278,7 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs.clone()),
+            group_source: None,
             edges: Vec::new(),
         }));
         let mut dag = Dag::new();
@@ -2367,6 +2371,7 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs.clone()),
+            group_source: None,
             edges: Vec::new(),
         }));
         let mut dag = Dag::new();

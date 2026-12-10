@@ -13,7 +13,7 @@ use std::time::Instant;
 use indexmap::IndexMap;
 
 use crate::bus::{NodeId, NodePerfSample, PortId, UndoableCommand};
-use crate::command::{EdgeSnapshot, NodeSnapshot};
+use crate::command::{EdgeSnapshot, GroupSource, NodeSnapshot};
 use crate::governor::{MemoryGovernor, RenderEpoch, evaluate_with_airbag};
 use crate::knobs::{KnobTable, KnobValue, canonical_f64};
 use crate::registry::find_cartridge;
@@ -108,6 +108,8 @@ pub struct DagNode {
     /// Opaque inner TCL of a `Group` block, preserved verbatim so `.nk`
     /// gizmos survive a Tanova round trip without being flattened.
     pub raw_group_body: Option<String>,
+    /// Declared Group arity, including disconnected input ports.
+    pub group_input_count: usize,
 }
 
 impl DagNode {
@@ -125,6 +127,7 @@ impl DagNode {
             disabled: false,
             inherits_unset_extent: false,
             raw_group_body: None,
+            group_input_count: 0,
         }
     }
 
@@ -575,7 +578,8 @@ impl Dag {
             incoming.sort_by_key(|edge| edge.to_port.0);
             let total_inputs = incoming
                 .last()
-                .map_or(0, |edge| edge.to_port.0 as usize + 1);
+                .map_or(0, |edge| edge.to_port.0 as usize + 1)
+                .max(node.group_input_count);
 
             // Highest port first: the parser pops the top of the stack for
             // port 0, matching Nuke's reverse push order.
@@ -877,6 +881,13 @@ impl Dag {
             knobs: node.knobs.clone(),
             curves: node.curves.clone(),
             edges,
+            group_source: node
+                .raw_group_body
+                .clone()
+                .map(|raw_group_body| GroupSource {
+                    raw_group_body,
+                    input_count: node.group_input_count,
+                }),
         })
     }
 
@@ -891,6 +902,7 @@ impl Dag {
             disabled: snapshot.disabled,
             knobs: Box::new(snapshot.knobs),
             edges: snapshot.edges,
+            group_source: snapshot.group_source,
         })
     }
 
@@ -1093,8 +1105,15 @@ impl Dag {
                 disabled,
                 knobs,
                 edges,
+                group_source,
             } => {
                 self.restore_node(id, &kind, x, y, disabled, &knobs, &edges)?;
+                if let Some(source) = &group_source
+                    && let Some(node) = self.node_mut(id)
+                {
+                    node.raw_group_body = Some(source.raw_group_body.clone());
+                    node.group_input_count = source.input_count;
+                }
                 Ok(UndoableCommand::RestoreNode {
                     id,
                     kind,
@@ -1103,6 +1122,7 @@ impl Dag {
                     disabled,
                     knobs,
                     edges,
+                    group_source,
                 })
             }
             UndoableCommand::ConnectEdge {
@@ -2636,6 +2656,7 @@ mod tests {
             y: 0.0,
             disabled: true,
             knobs: Box::new(KnobTable::new()),
+            group_source: None,
             edges: Vec::new(),
         });
         dag.apply_command(remove_cmd.clone()).unwrap();

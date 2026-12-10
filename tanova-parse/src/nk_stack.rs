@@ -315,19 +315,49 @@ impl<'a> Machine<'a> {
         index: &mut usize,
         line_number: usize,
     ) -> Result<String, ParseError> {
-        let mut depth = 0usize;
+        let mut group_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut quoted = false;
         let mut body = String::new();
         while *index < lines.len() {
             let raw = lines[*index];
             *index += 1;
-            let trimmed = strip_comment(raw).trim();
-            if trimmed == "end_group" {
-                if depth == 0 {
-                    return Ok(body);
+            let syntax = if quoted {
+                raw
+            } else if raw.trim_start().starts_with('#') {
+                ""
+            } else if brace_depth == 0 {
+                strip_comment(raw)
+            } else {
+                raw
+            };
+            if brace_depth == 0 && !quoted {
+                let trimmed = syntax.trim();
+                if trimmed == "end_group" {
+                    if group_depth == 0 {
+                        return Ok(body);
+                    }
+                    group_depth -= 1;
+                } else if is_group_header(trimmed) {
+                    group_depth += 1;
                 }
-                depth -= 1;
-            } else if is_group_header(trimmed) {
-                depth += 1;
+            }
+
+            // Markers in a node block or a multi-line knob value are raw data.
+            let mut escaped = false;
+            for character in syntax.chars() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                match character {
+                    '\\' => escaped = true,
+                    // Quotes in braced knob values are ordinary characters.
+                    '"' if quoted || brace_depth <= 1 => quoted = !quoted,
+                    '{' if !quoted => brace_depth += 1,
+                    '}' if !quoted => brace_depth = brace_depth.saturating_sub(1),
+                    _ => {}
+                }
             }
             body.push_str(raw);
             body.push('\n');
@@ -484,6 +514,9 @@ impl<'a> Machine<'a> {
             // the node once its knobs exist (the frame-1.0 value was already
             // coerced into the knob type).
             if let Some(node) = dag.node_mut(id) {
+                if class == "Group" {
+                    node.group_input_count = total_inputs;
+                }
                 node.curves = curves
                     .iter()
                     .map(|(name, channel_curves)| (name.clone(), channel_curves.clone()))
@@ -522,14 +555,7 @@ impl<'a> Machine<'a> {
             self.script.viewer_target = Some(id);
         }
 
-        if class == "Group" {
-            // The inner graph is captured verbatim by `capture_group_body`;
-            // the `Group` node itself is a one-input passthrough on the
-            // parent stack.
-            if let Some(stack) = self.stacks.last_mut() {
-                stack.push(Some(id));
-            }
-        } else if !NON_PUSHING.contains(&class) {
+        if !NON_PUSHING.contains(&class) {
             if let Some(stack) = self.stacks.last_mut() {
                 stack.push(Some(id));
             }
@@ -583,7 +609,10 @@ fn parse_input_count(text: &str) -> Result<usize, String> {
             .trim()
             .parse()
             .map_err(|_| format!("`{}` is not a number", part.trim()))?;
-        total += value;
+        total = total
+            .checked_add(value)
+            .filter(|count| *count <= usize::from(u16::MAX) + 1)
+            .ok_or_else(|| "input count exceeds the supported port range".to_string())?;
     }
     Ok(total)
 }

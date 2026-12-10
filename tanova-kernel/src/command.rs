@@ -38,6 +38,15 @@ impl EdgeSnapshot {
     }
 }
 
+/// Opaque TCL and declared input arity of a loaded Nuke Group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSource {
+    /// Inner TCL, excluding the closing marker.
+    pub raw_group_body: String,
+    /// Declared arity, including disconnected inputs.
+    pub input_count: usize,
+}
+
 /// Everything needed to recreate a node exactly as it was.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeSnapshot {
@@ -60,6 +69,8 @@ pub struct NodeSnapshot {
     pub curves: BTreeMap<String, Vec<AnimationCurve>>,
     /// Every incoming and outgoing edge.
     pub edges: Vec<EdgeSnapshot>,
+    /// Original Group source, when loaded from a script.
+    pub group_source: Option<GroupSource>,
 }
 
 #[cfg(test)]
