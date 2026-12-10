@@ -53,9 +53,24 @@ const PLAYHEAD_COLOR: Color32 = Color32::from_rgb(245, 135, 35);
 /// Height reserved at the bottom of the viewer for the timeline strip.
 pub const TIMELINE_HEIGHT: f32 = 32.0;
 
+type ViewSettings = (u32, u32, DisplayTransform, ViewerChannel);
+
 /// Visual-only viewer state plus the last frame the kernel delivered.
 pub struct ViewerPanel {
     viewer_node: Option<NodeId>,
+    pub node_display_label: Option<String>,
+    pub wipe_enabled: bool,
+    pub wipe_position: f32,
+    pub wipe_labels: [String; 2],
+    pub wipe_ready: bool,
+    wipe_dragging: bool,
+    wipe_packet: Option<Arc<Packet>>,
+    wipe_texture: Option<TextureHandle>,
+    wipe_uploaded_view: Option<ViewSettings>,
+    wipe_scratch_rgba8: Vec<u8>,
+    wipe_epoch: Option<u64>,
+    wipe_proxy_scale: f32,
+    frame_epoch: Option<u64>,
     /// Viewer exposure multiplier applied before gamma.
     pub gain: f32,
     /// Viewer display gamma.
@@ -80,7 +95,7 @@ pub struct ViewerPanel {
     texture: Option<TextureHandle>,
     dirty: bool,
     upload_rgba8: Vec<u8>,
-    uploaded_view: Option<(u32, u32, DisplayTransform, ViewerChannel)>,
+    uploaded_view: Option<ViewSettings>,
     /// Last whole frame handed to the kernel as `SetTime`.
     ///
     /// Deduplicates scrub/playback messages so a 60 Hz UI does not queue
@@ -120,6 +135,19 @@ impl Default for ViewerPanel {
     fn default() -> Self {
         Self {
             viewer_node: None,
+            node_display_label: None,
+            wipe_enabled: false,
+            wipe_position: 0.5,
+            wipe_labels: ["A".into(), "B".into()],
+            wipe_ready: false,
+            wipe_dragging: false,
+            wipe_packet: None,
+            wipe_texture: None,
+            wipe_uploaded_view: None,
+            wipe_scratch_rgba8: Vec::new(),
+            wipe_epoch: None,
+            wipe_proxy_scale: 1.0,
+            frame_epoch: None,
             gain: 1.0,
             gamma: 1.0,
             pan: Vec2::ZERO,
@@ -291,6 +319,7 @@ impl ViewerPanel {
             && self.frame_proxy_scale == scale
             && self.texture.is_some()
             && self.uploaded_view == Some(self.view_settings());
+        self.frame_epoch = Some(frame.epoch);
         self.last_packet = Some(Arc::clone(&frame.packet));
         self.frame_proxy_scale = scale;
         self.dirty |= !same_image;
@@ -303,6 +332,7 @@ impl ViewerPanel {
     pub fn clear_frame(&mut self) {
         let had_content = self.last_packet.is_some() || self.texture.is_some();
         self.last_packet = None;
+        self.frame_epoch = None;
         self.frame_proxy_scale = 1.0;
         self.texture = None;
         self.uploaded_view = None;
@@ -313,6 +343,54 @@ impl ViewerPanel {
         if had_content {
             self.dirty = true;
         }
+    }
+
+    pub fn clear_wipe(&mut self) {
+        self.wipe_packet = None;
+        self.wipe_texture = None;
+        self.wipe_uploaded_view = None;
+        self.wipe_epoch = None;
+        self.wipe_ready = false;
+        self.wipe_dragging = false;
+        self.wipe_scratch_rgba8 = Vec::new();
+    }
+
+    pub fn set_wipe_packet(
+        &mut self,
+        node: Option<NodeId>,
+        epoch: u64,
+        packet: Arc<Packet>,
+        proxy_scale: f32,
+    ) {
+        if node.is_none() || packet.get::<Raster2D>().is_none() {
+            self.clear_wipe();
+            return;
+        }
+        if !self
+            .wipe_packet
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &packet))
+        {
+            self.wipe_uploaded_view = None;
+        }
+        self.wipe_packet = Some(packet);
+        self.wipe_epoch = Some(epoch);
+        self.wipe_proxy_scale = ProxyScale::sanitized(proxy_scale);
+        self.wipe_ready = true;
+    }
+
+    fn toggle_wipe(&mut self) {
+        self.wipe_enabled = !self.wipe_enabled;
+        if !self.wipe_enabled {
+            self.clear_wipe();
+        }
+    }
+
+    fn wipe_is_paired(&self) -> bool {
+        self.wipe_enabled
+            && self.wipe_ready
+            && self.wipe_epoch == self.frame_epoch
+            && self.wipe_proxy_scale == self.frame_proxy_scale
     }
 
     pub fn set_cached_frames(&mut self, mut frames: Vec<i64>) {
@@ -432,6 +510,11 @@ impl ViewerPanel {
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
                 }
+                if ui.is_enabled()
+                    && ui.input_mut(|input| consume_exact_key(input, Modifiers::NONE, Key::W))
+                {
+                    self.toggle_wipe();
+                }
                 let mut toggle_channel = |key: Key, channel: ViewerChannel| {
                     if ui.input_mut(|input| consume_exact_key(input, Modifiers::NONE, key)) {
                         self.channel = if self.channel == channel {
@@ -483,6 +566,7 @@ impl ViewerPanel {
             // The banner must paint even when there is no raster: a failed
             // render clears the frame, and this is the only place the reason
             // can reach the artist.
+            self.draw_wipe_hint(&painter, rect);
             self.draw_error_banner(ui, &painter, rect);
             return messages;
         };
@@ -502,8 +586,33 @@ impl ViewerPanel {
         }
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 
+        if self.wipe_is_paired() {
+            self.upload_wipe(ui.ctx());
+        }
+        let wipe_texture = self.wipe_texture.as_ref().filter(|_| self.wipe_is_paired());
+        let split_x = self.wipe_split_x(image_rect);
         if let Some(texture) = &self.texture {
-            painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+            let left = if wipe_texture.is_some() {
+                painter.with_clip_rect(Rect::from_min_max(
+                    image_rect.min,
+                    Pos2::new(split_x, image_rect.max.y),
+                ))
+            } else {
+                painter.clone()
+            };
+            left.image(texture.id(), image_rect, uv, Color32::WHITE);
+        }
+        let show_split = wipe_texture.is_some();
+        if let Some(texture) = wipe_texture {
+            painter
+                .with_clip_rect(Rect::from_min_max(
+                    Pos2::new(split_x, image_rect.min.y),
+                    image_rect.max,
+                ))
+                .image(texture.id(), image_rect, uv, Color32::WHITE);
+            self.draw_wipe_split(&painter, image_rect, rect);
+        } else {
+            self.draw_wipe_hint(&painter, rect);
         }
 
         // Format outline and label.
@@ -569,6 +678,7 @@ impl ViewerPanel {
             self.current_frame,
         );
         if self.keyboard_shortcuts_blocked {
+            self.wipe_dragging = false;
             self.update_viewport_roi(desired_roi, &mut messages);
             self.draw_error_banner(ui, &painter, rect);
             return messages;
@@ -597,7 +707,10 @@ impl ViewerPanel {
             } = self
                 .overlay
                 .show_and_handle(ui, &painter, &response, viewport, graph, selected);
-            if !consumed_pointer {
+            if consumed_pointer || !show_split {
+                self.wipe_dragging = false;
+            }
+            if !consumed_pointer && !(show_split && self.handle_wipe_drag(ui, rect, image_rect)) {
                 self.handle_navigation(ui, &response);
             }
             messages.extend(commands.into_iter().map(KernelMessage::Execute));
@@ -814,9 +927,23 @@ impl ViewerPanel {
         ui.horizontal(|ui| {
             ui.colored_label(VIEWER, "VIEWER 1");
             match self.viewer_node {
-                Some(node) => ui.label(format!("#{}", node.0)),
+                Some(node) => ui.label(
+                    self.node_display_label
+                        .clone()
+                        .unwrap_or_else(|| format!("#{}", node.0)),
+                ),
                 None => ui.weak("(unbound)"),
             };
+            if ui
+                .add_enabled(
+                    !self.keyboard_shortcuts_blocked,
+                    egui::Button::new("Wipe").selected(self.wipe_enabled),
+                )
+                .on_hover_text("Toggle A/B split-screen wipe (W over Viewer)")
+                .clicked()
+            {
+                self.toggle_wipe();
+            }
             ui.separator();
 
             let gain = ui.add(
@@ -935,6 +1062,87 @@ impl ViewerPanel {
         });
     }
 
+    fn wipe_split_x(&self, image_rect: Rect) -> f32 {
+        image_rect.left() + image_rect.width() * self.wipe_position.clamp(0.02, 0.98)
+    }
+
+    fn draw_wipe_hint(&self, painter: &egui::Painter, rect: Rect) {
+        if self.wipe_enabled && !self.wipe_ready {
+            Self::wipe_pill(
+                painter,
+                rect.center_top() + Vec2::new(0.0, 6.0),
+                Align2::CENTER_TOP,
+                "Wipe: bind Slot 1 & 2 with [1] and [2]",
+            );
+        }
+    }
+
+    fn draw_wipe_split(&self, painter: &egui::Painter, image: Rect, viewport: Rect) {
+        let visible = image.intersect(viewport);
+        let x = self.wipe_split_x(image);
+        if !visible.is_positive() || x < visible.left() || x > visible.right() {
+            return;
+        }
+        let stroke = Stroke::new(1.5, Color32::WHITE);
+        painter.line_segment(
+            [Pos2::new(x, visible.top()), Pos2::new(x, visible.bottom())],
+            stroke,
+        );
+        let center = Pos2::new(x, visible.center().y);
+        painter.circle_filled(center, 5.0, HUD_BG);
+        painter.circle_stroke(center, 5.0, stroke);
+        let left = Rect::from_min_max(visible.min, Pos2::new(x, visible.bottom()));
+        let right = Rect::from_min_max(Pos2::new(x, visible.top()), visible.max);
+        Self::wipe_pill(
+            &painter.with_clip_rect(left),
+            left.left_top() + Vec2::new(6.0, 17.0),
+            Align2::LEFT_TOP,
+            &self.wipe_labels[0],
+        );
+        Self::wipe_pill(
+            &painter.with_clip_rect(right),
+            right.right_top() + Vec2::new(-6.0, 17.0),
+            Align2::RIGHT_TOP,
+            &self.wipe_labels[1],
+        );
+    }
+
+    fn wipe_pill(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str) {
+        let galley =
+            painter.layout_no_wrap(text.to_owned(), FontId::monospace(11.0), Color32::WHITE);
+        let bounds = align.anchor_size(pos, galley.size());
+        painter.rect_filled(bounds.expand2(Vec2::new(4.0, 2.0)), 3, HUD_BG);
+        painter.galley(bounds.min, galley, Color32::WHITE);
+    }
+
+    fn handle_wipe_drag(&mut self, ui: &Ui, viewport: Rect, image: Rect) -> bool {
+        let (pointer, pressed, down) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+            )
+        });
+        let near_split = pointer.is_some_and(|p| {
+            viewport.contains(p)
+                && p.y >= image.top()
+                && p.y <= image.bottom()
+                && (p.x - self.wipe_split_x(image)).abs() <= 8.0
+        });
+        let was_dragging = self.wipe_dragging;
+        self.wipe_dragging = down && (was_dragging || (near_split && pressed));
+        if near_split || self.wipe_dragging {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if self.wipe_dragging
+            && let Some(pointer) = pointer
+        {
+            self.wipe_position = ((pointer.x - image.left()) / image.width()).clamp(0.02, 0.98);
+            ui.ctx().request_repaint();
+        }
+        was_dragging || self.wipe_dragging
+    }
+
     fn handle_navigation(&mut self, ui: &Ui, response: &egui::Response) {
         if response.dragged_by(egui::PointerButton::Middle)
             || response.dragged_by(egui::PointerButton::Secondary)
@@ -1043,7 +1251,7 @@ impl ViewerPanel {
             .corner_pin_corners(node, format, self.current_frame)
     }
 
-    fn view_settings(&self) -> (u32, u32, DisplayTransform, ViewerChannel) {
+    fn view_settings(&self) -> ViewSettings {
         (
             self.gain.to_bits(),
             self.gamma.to_bits(),
@@ -1053,20 +1261,52 @@ impl ViewerPanel {
     }
 
     fn display_image(&mut self, raster: &Raster2D) -> ColorImage {
+        Self::image_for_view(raster, self.view_settings(), &mut self.upload_rgba8)
+    }
+
+    fn image_for_view(
+        raster: &Raster2D,
+        settings: ViewSettings,
+        scratch: &mut Vec<u8>,
+    ) -> ColorImage {
+        let (gain, gamma, transform, channel) = settings;
         let width = raster.format.width.max(1) as usize;
         let height = raster.format.height.max(1) as usize;
-        self.upload_rgba8.resize(width * height * 4, 0);
+        scratch.resize(width * height * 4, 0);
         raster.write_top_left_rgba8_with_view_into(
             raster.format.to_bbox(),
-            self.gain,
-            self.gamma,
-            self.display_transform,
-            self.channel,
-            &mut self.upload_rgba8,
+            f32::from_bits(gain),
+            f32::from_bits(gamma),
+            transform,
+            channel,
+            scratch,
         );
         // The compositor already premultiplies RGB. Keep additive RGB even
         // when alpha is zero, and avoid multiplying translucent edges twice.
-        ColorImage::from_rgba_premultiplied([width, height], &self.upload_rgba8)
+        ColorImage::from_rgba_premultiplied([width, height], scratch)
+    }
+
+    fn upload_wipe(&mut self, ctx: &egui::Context) {
+        let settings = self.view_settings();
+        if self.wipe_uploaded_view == Some(settings) {
+            return;
+        }
+        let Some(raster) = self
+            .wipe_packet
+            .as_ref()
+            .and_then(|packet| packet.get::<Raster2D>())
+        else {
+            return;
+        };
+        let image = Self::image_for_view(raster, settings, &mut self.wipe_scratch_rgba8);
+        match &mut self.wipe_texture {
+            Some(texture) => texture.set(image, TextureOptions::NEAREST),
+            None => {
+                self.wipe_texture =
+                    Some(ctx.load_texture("tanova_viewer_wipe", image, TextureOptions::NEAREST));
+            }
+        }
+        self.wipe_uploaded_view = Some(settings);
     }
 
     fn upload(&mut self, ctx: &egui::Context, raster: &Raster2D) {
@@ -1098,11 +1338,32 @@ impl ViewerPanel {
         else {
             return;
         };
+        let (raster, format, scale, tag) = if self.wipe_is_paired() {
+            let right = pointer.x >= self.wipe_split_x(image_rect);
+            if let Some(other) = self
+                .wipe_packet
+                .as_ref()
+                .and_then(|packet| packet.get::<Raster2D>())
+                .filter(|_| right)
+            {
+                let scale = self.wipe_proxy_scale;
+                let (width, height) = other.format.logical_size(scale);
+                (
+                    other,
+                    BBox::new(0, 0, width as i32, height as i32),
+                    scale,
+                    "[B] ",
+                )
+            } else {
+                (raster, format, self.frame_proxy_scale, "[A] ")
+            }
+        } else {
+            (raster, format, self.frame_proxy_scale, "")
+        };
         let [x, y] = self.screen_to_image(image_rect, format, pointer);
         let x = (x.floor() as i32).clamp(0, format.width() - 1);
         let y = (y.floor() as i32).clamp(0, format.height() - 1);
-        let [px, py] =
-            logical_to_raster_pixel(raster, [x as f32, y as f32], self.frame_proxy_scale);
+        let [px, py] = logical_to_raster_pixel(raster, [x as f32, y as f32], scale);
         let rgba = raster.sample_rgba(px, py);
         let [r, g, b, a] = rgba;
         let rgb = apply_viewer_display_rgb(rgba, self.gain, self.gamma, self.display_transform);
@@ -1116,7 +1377,7 @@ impl ViewerPanel {
         let luma = rec709_luma(rgb);
         let color = Color32::from_rgb(220, 220, 225);
         let linear = painter.layout_no_wrap(
-            format!("XY: ({x}, {y}) | Lin: R {r:.3} G {g:.3} B {b:.3} A {a:.3}"),
+            format!("{tag}XY: ({x}, {y}) | Lin: R {r:.3} G {g:.3} B {b:.3} A {a:.3}"),
             FontId::monospace(11.0),
             color,
         );

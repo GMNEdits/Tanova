@@ -471,12 +471,76 @@ fn run_headless_check() -> Result<(), AppError> {
 
 /// The eframe application: visual state on the UI thread, graph state in the
 /// kernel.
+fn draw_edit_window(
+    ctx: &egui::Context,
+    theme: StudioTheme,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> (bool, bool) {
+    use tanova_ui::modal_style::*;
+    let style = ModalStyle::for_theme(theme);
+    let mut apply = false;
+    let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    draw_modal_scrim(ctx, egui::Id::unique((title, "scrim")), &style);
+    egui::Window::new(title)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .title_bar(false)
+        .order(egui::Order::Foreground)
+        .frame(modal_window_frame(&style))
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_width(405.0);
+            cancel |= draw_modal_header(ui, &style, ModalTone::Accent, title, None, true);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, contents);
+            draw_modal_footer(
+                ui,
+                &style,
+                |_| {},
+                |ui| {
+                    apply = styled_button(ui, &style, ButtonTier::Primary, "Apply", true).clicked();
+                    cancel |=
+                        styled_button(ui, &style, ButtonTier::Secondary, "Cancel", true).clicked();
+                },
+            );
+        });
+    (apply, cancel)
+}
+
+fn draw_edit_error(ui: &mut egui::Ui, theme: StudioTheme, error: Option<&str>) {
+    if let Some(error) = error {
+        ui.colored_label(tanova_ui::ModalStyle::for_theme(theme).danger, error);
+    }
+}
+
+struct ProjectSettingsModalState {
+    width: u32,
+    height: u32,
+    first_frame: i64,
+    last_frame: i64,
+    fps: f64,
+    error: Option<String>,
+    just_opened: bool,
+}
+
+struct RenameModalState {
+    node_id: NodeId,
+    input: String,
+    error: Option<String>,
+    just_opened: bool,
+}
+
 struct TanovaApp {
     kernel: KernelHandle,
     disk_cache: DiskCache,
     graph: GraphMirror,
     canvas: NodeCanvasState,
     viewer: ViewerPanel,
+    base_project_format: ProjectFormat,
+    project_settings_modal: Option<ProjectSettingsModalState>,
+    rename_modal: Option<RenameModalState>,
+    last_sent_wipe_node: Option<NodeId>,
     /// Which viewer paradigm the UI presents (Nuke node vs Fusion target).
     workflow: ViewerWorkflow,
     timeline: TimelineState,
@@ -575,6 +639,10 @@ impl TanovaApp {
             graph: GraphMirror::default(),
             canvas: NodeCanvasState::default(),
             viewer: ViewerPanel::new(),
+            base_project_format: ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32),
+            project_settings_modal: None,
+            rename_modal: None,
+            last_sent_wipe_node: None,
             workflow: ViewerWorkflow::default(),
             timeline: TimelineState::default(),
             playback_last_tick: None,
@@ -649,7 +717,7 @@ impl TanovaApp {
         // Project format: all source cartridges (Constant, Read, ...) produce
         // rasters at this resolution so downstream Transform/Merge2 stay
         // aligned with the viewer frame.
-        context.insert(ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32));
+        context.insert(self.base_project_format);
         // The Write cartridge exports frames to disk via this callback;
         // the kernel invokes it on `ExecuteWriteNode`.
         context.insert(tanova_kernel::FrameExporter(std::sync::Arc::new(
@@ -667,8 +735,7 @@ impl TanovaApp {
         context.insert(tanova_kernel::bus::ExrHeaderValidator(Arc::new(
             tanova_io::is_resumable_image,
         )));
-        self.graph
-            .set_project_format(ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32));
+        self.graph.set_project_format(self.base_project_format);
 
         let seed = [
             KernelMessage::SetBaseContext(context),
@@ -914,6 +981,15 @@ impl TanovaApp {
                     }
                 }
             }
+            KernelEvent::WipeFrameReady {
+                node,
+                epoch,
+                proxy_scale,
+                packet,
+            } if self.viewer.wipe_enabled && *node == self.last_sent_wipe_node => {
+                self.viewer
+                    .set_wipe_packet(*node, *epoch, Arc::clone(packet), *proxy_scale);
+            }
             KernelEvent::CommandFailed { message, .. } => {
                 self.failure = Some(format!("command failed: {message}"));
             }
@@ -1004,11 +1080,28 @@ impl TanovaApp {
         if self.curve_editor.is_dragging_key()
             || ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
+            || self.edit_modal_open()
             || self.file_modal.is_some()
             || self.render_dialog.is_some()
             || self.pending_unsaved.is_some()
             || self.pending_recovery.is_some()
         {
+            return;
+        }
+
+        let plain_key = |key| {
+            ctx.input_mut(|input| {
+                tanova_ui::canvas::consume_exact_key(input, egui::Modifiers::NONE, key)
+            })
+        };
+        if plain_key(egui::Key::S) {
+            self.open_project_settings();
+            return;
+        }
+        if self.canvas.selected_nodes.len() == 1 && plain_key(egui::Key::N) {
+            if let Some(&node) = self.canvas.selected_nodes.iter().next() {
+                self.open_rename_node(node);
+            }
             return;
         }
 
@@ -1282,8 +1375,8 @@ impl TanovaApp {
                 let optimistic = command.clone();
                 self.apply_optimistic_mirror_update(&optimistic);
             }
-            let waits_for_kernel =
-                !matches!(&message, KernelMessage::Execute(command) if command.is_layout_only());
+            let waits_for_kernel = !matches!(&message, KernelMessage::SetWipeNode(None))
+                && !matches!(&message, KernelMessage::Execute(command) if command.is_layout_only());
             if let Err(error) = self.kernel.send(message) {
                 let message = format!("kernel send failed: {error}");
                 if matches!(error.0, KernelMessage::StartWriteRender { .. })
@@ -1398,6 +1491,8 @@ impl TanovaApp {
         });
         self.graph.clear();
         self.canvas.reset_for_script(&self.graph);
+        self.last_sent_wipe_node = None;
+        self.viewer.clear_wipe();
         self.viewer.bind(None);
         self.last_frame = None;
         self.script_path = None;
@@ -1432,6 +1527,8 @@ impl TanovaApp {
         self.clear_render_dialog();
         self.graph = GraphMirror::from_dag(&dag, viewer_target, self.graph.project_format());
         self.canvas.reset_for_script(&self.graph);
+        self.last_sent_wipe_node = None;
+        self.viewer.clear_wipe();
         self.viewer.clear_frame();
         self.viewer.active_error = None;
         self.script_path = Some(path.clone());
@@ -1617,7 +1714,12 @@ impl TanovaApp {
                 };
                 WriteNodeOption {
                     node_id: node.id,
-                    label: format!("Write #{}", node.id.0),
+                    label: node.custom_name().map_or_else(
+                        || format!("Write #{}", node.id.0),
+                        |name| {
+                            format!("{} (#{})", tanova_ui::printable_node_label(name), node.id.0)
+                        },
+                    ),
                     output_path: text("file", tanova_nodes::write::DEFAULT_FILE),
                     channels: text("channels", tanova_nodes::write::DEFAULT_CHANNELS),
                     exr_datatype: text("datatype", tanova_nodes::write::DEFAULT_DATATYPE),
@@ -1841,12 +1943,17 @@ impl TanovaApp {
                 ui.separator();
                 ui.label(format!("{} node(s)", self.graph.node_count()));
                 ui.label(format!("{} wire(s)", self.graph.edge_count()));
-                if let Some((width, height)) = self.viewer.logical_frame_size() {
-                    ui.separator();
-                    ui.label(format!("frame {width}x{height}"));
-                } else {
-                    ui.separator();
-                    ui.label("frame --");
+                ui.separator();
+                let frame_label = self.viewer.logical_frame_size().map_or_else(
+                    || "frame --".into(),
+                    |(width, height)| format!("frame {width}x{height}"),
+                );
+                if ui
+                    .button(frame_label)
+                    .on_hover_text("Open Project Settings (S)")
+                    .clicked()
+                {
+                    self.open_project_settings();
                 }
                 ui.separator();
                 ui.label("Viewer Mode:");
@@ -1928,7 +2035,9 @@ impl TanovaApp {
                     .primary_selected
                     .filter(|id| self.graph.node(*id).is_some_and(|node| node.kind == "Roto"));
                 self.viewer.overlay.sync_roto_node(roto_node);
-                self.viewer.keyboard_shortcuts_blocked = render_modal_open
+                self.update_viewer_labels();
+                self.viewer.keyboard_shortcuts_blocked = self.edit_modal_open()
+                    || render_modal_open
                     || self.file_modal.is_some()
                     || self.pending_unsaved.is_some()
                     || self.pending_recovery.is_some()
@@ -1964,7 +2073,7 @@ impl TanovaApp {
                 }
                 messages.extend(timeline.inner);
                 self.dispatch(messages);
-                if render_modal_open {
+                if render_modal_open || self.edit_modal_open() {
                     self.reset_playback_clock();
                 } else {
                     self.advance_timeline(ui.ctx(), Instant::now());
@@ -2019,6 +2128,10 @@ impl TanovaApp {
                     self.open_write_render_dialog(write_node_id);
                 }
 
+                if let Some(node) = self.properties.take_pending_node_rename() {
+                    self.open_rename_node(node);
+                }
+
                 if let Some(req) = self.properties.take_pending_file_browse() {
                     self.open_exr_browse_modal(req);
                 }
@@ -2056,7 +2169,8 @@ impl TanovaApp {
                 }
             });
 
-        let modal_open = self.file_modal.is_some()
+        let modal_open = self.edit_modal_open()
+            || self.file_modal.is_some()
             || self.pending_unsaved.is_some()
             || self.render_dialog.is_some()
             || render_modal_open;
@@ -2169,6 +2283,9 @@ impl TanovaApp {
 
         self.validate_chromakey_pick();
 
+        self.sync_wipe();
+        self.draw_edit_modal(ui.ctx());
+
         // Crash-recovery modal: offered before any file or unsaved-changes
         // modal, so a restored session re-binds to its real project path.
         if self.pending_recovery.is_some() {
@@ -2208,6 +2325,273 @@ impl TanovaApp {
         }
         if !self.timeline.playing {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn edit_modal_open(&self) -> bool {
+        self.project_settings_modal.is_some() || self.rename_modal.is_some()
+    }
+
+    fn can_open_edit_modal(&self) -> bool {
+        !self.edit_modal_open()
+            && !self.canvas.is_search_open()
+            && self.file_modal.is_none()
+            && self.render_dialog.is_none()
+            && self.pending_unsaved.is_none()
+            && self.pending_recovery.is_none()
+    }
+
+    fn open_project_settings(&mut self) {
+        if self.can_open_edit_modal() {
+            let format = self.base_project_format;
+            self.project_settings_modal = Some(ProjectSettingsModalState {
+                width: format.width,
+                height: format.height,
+                first_frame: self.timeline.start,
+                last_frame: self.timeline.end,
+                fps: self.timeline.fps,
+                error: None,
+                just_opened: true,
+            });
+        }
+    }
+
+    fn apply_project_settings(&mut self, state: &ProjectSettingsModalState) -> Result<(), String> {
+        if !(1..=8192).contains(&state.width) || !(1..=8192).contains(&state.height) {
+            return Err("Width and Height must be between 1 and 8192.".into());
+        }
+        if !(-100000..=100000).contains(&state.first_frame)
+            || !(-100000..=100000).contains(&state.last_frame)
+            || state.last_frame < state.first_frame
+        {
+            return Err(
+                "Use frames from -100000 to 100000, with First Frame <= Last Frame.".into(),
+            );
+        }
+        if !(1.0..=240.0).contains(&state.fps) {
+            return Err("FPS must be between 1 and 240.".into());
+        }
+        let format = ProjectFormat::new(state.width, state.height);
+        if self.base_project_format == format
+            && self.timeline.start == state.first_frame
+            && self.timeline.end == state.last_frame
+            && self.timeline.fps == state.fps
+        {
+            return Ok(());
+        }
+        self.base_project_format = format;
+        self.graph.set_project_format(format);
+        self.timeline.start = state.first_frame;
+        self.timeline.end = state.last_frame;
+        self.timeline.fps = state.fps;
+        self.reset_playback_clock();
+        let frame = self
+            .timeline
+            .current
+            .clamp(state.first_frame as f64, state.last_frame as f64);
+        let mut update = EvalContext::new();
+        update.insert(format);
+        update.insert(tanova_kernel::bus::ProjectFormatUpdate);
+        self.kernel.render_epoch().bump();
+        let mut messages = vec![KernelMessage::SetBaseContext(update)];
+        if frame != self.timeline.current {
+            self.timeline.current = frame;
+            messages.push(KernelMessage::SetTime(frame));
+        }
+        self.is_dirty = true;
+        self.autosave_dirty = true;
+        self.last_user_action = Some(Instant::now());
+        self.dispatch(messages);
+        Ok(())
+    }
+
+    fn open_rename_node(&mut self, node_id: NodeId) {
+        if self.can_open_edit_modal()
+            && let Some(node) = self.graph.node(node_id)
+        {
+            self.rename_modal = Some(RenameModalState {
+                node_id,
+                input: node.custom_name().unwrap_or("").to_owned(),
+                error: None,
+                just_opened: true,
+            });
+        }
+    }
+
+    fn apply_node_rename(&mut self, state: &RenameModalState) -> Result<(), String> {
+        let trimmed = state.input.trim();
+        if state.input.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '"' | '\'') || matches!(ch, '\u{2028}' | '\u{2029}')
+        }) {
+            return Err("Names cannot contain quotes, line breaks, or control characters.".into());
+        }
+        if trimmed.starts_with('#') || trimmed.parse::<u64>().is_ok() {
+            return Err("Names cannot start with # or be unsigned integers.".into());
+        }
+        let Some(node) = self.graph.node(state.node_id) else {
+            return Err("This node no longer exists.".into());
+        };
+        let name = (!trimmed.is_empty()).then_some(trimmed);
+        if node.custom_name() == name {
+            return Ok(());
+        }
+        if name.is_some()
+            && self
+                .graph
+                .nodes()
+                .iter()
+                .any(|other| other.id != state.node_id && other.custom_name() == name)
+        {
+            return Err("Another node already uses this name.".into());
+        }
+        let previous = node
+            .knobs
+            .get("name")
+            .cloned()
+            .unwrap_or_else(|| KnobValue::Text(String::new()));
+        self.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: state.node_id,
+            knob: "name".into(),
+            value: KnobValue::Text(trimmed.to_owned()),
+            previous,
+        })]);
+        Ok(())
+    }
+
+    fn draw_edit_modal(&mut self, ctx: &egui::Context) {
+        if let Some(mut state) = self.project_settings_modal.take() {
+            let enter = !state.just_opened && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            state.just_opened = false;
+            let (apply, cancel) =
+                draw_edit_window(ctx, self.canvas.theme, "Project Settings", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, width, height) in [
+                            ("256x256", 256, 256),
+                            ("1280x720 (HD)", 1280, 720),
+                            ("1920x1080 (FHD)", 1920, 1080),
+                            ("2048x1080 (2K)", 2048, 1080),
+                            ("3840x2160 (4K)", 3840, 2160),
+                        ] {
+                            if ui.button(label).clicked() {
+                                state.width = width;
+                                state.height = height;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    egui::Grid::new("project_settings_fields").show(ui, |ui| {
+                        ui.label("Width");
+                        ui.add(egui::DragValue::new(&mut state.width).range(1..=8192));
+                        ui.end_row();
+                        ui.label("Height");
+                        ui.add(egui::DragValue::new(&mut state.height).range(1..=8192));
+                        ui.end_row();
+                        ui.label("First Frame");
+                        ui.add(
+                            egui::DragValue::new(&mut state.first_frame).range(-100000..=100000),
+                        );
+                        ui.end_row();
+                        ui.label("Last Frame");
+                        ui.add(egui::DragValue::new(&mut state.last_frame).range(-100000..=100000));
+                        ui.end_row();
+                        ui.label("FPS");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut state.fps)
+                                    .range(1.0..=240.0)
+                                    .speed(0.1),
+                            );
+                            for (label, fps) in
+                                [("24", 24.0), ("25", 25.0), ("30", 30.0), ("60", 60.0)]
+                            {
+                                if ui.button(label).clicked() {
+                                    state.fps = fps;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    draw_edit_error(ui, self.canvas.theme, state.error.as_deref());
+                });
+            if !cancel {
+                if apply || enter {
+                    state.error = self.apply_project_settings(&state).err();
+                }
+                if !(apply || enter) || state.error.is_some() {
+                    self.project_settings_modal = Some(state);
+                }
+            }
+        } else if let Some(mut state) = self.rename_modal.take() {
+            let enter = !state.just_opened && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            let (apply, cancel) = draw_edit_window(ctx, self.canvas.theme, "Rename Node", |ui| {
+                ui.label("Node name");
+                let response = ui
+                    .add(egui::TextEdit::singleline(&mut state.input).desired_width(f32::INFINITY));
+                if state.just_opened {
+                    response.request_focus();
+                    state.just_opened = false;
+                }
+                draw_edit_error(ui, self.canvas.theme, state.error.as_deref());
+            });
+            if !cancel {
+                if apply || enter {
+                    state.error = self.apply_node_rename(&state).err();
+                }
+                if !(apply || enter) || state.error.is_some() {
+                    self.rename_modal = Some(state);
+                }
+            }
+        }
+    }
+
+    fn update_viewer_labels(&mut self) {
+        let active = self.canvas.viewer_slots[self.canvas.active_viewer_slot];
+        let comparison = self.canvas.viewer_slots[1 - self.canvas.active_viewer_slot];
+        let bound = self.viewer.viewer_node();
+        let primary = if self.workflow == ViewerWorkflow::Nuke {
+            bound.and_then(|viewer| {
+                self.graph
+                    .edges()
+                    .iter()
+                    .find(|edge| edge.to_node == viewer && edge.to_port == PortId(0))
+                    .map(|edge| edge.from_node)
+            })
+        } else {
+            bound
+        };
+        self.viewer.node_display_label = primary
+            .and_then(|node| self.graph.node(node))
+            .and_then(|node| node.custom_name())
+            .or_else(|| {
+                bound
+                    .and_then(|node| self.graph.node(node))
+                    .and_then(|node| node.custom_name())
+            })
+            .map(tanova_ui::printable_node_label);
+        if self.viewer.wipe_enabled {
+            self.viewer.wipe_labels = [("[A]", active), ("[B]", comparison)].map(|(tag, id)| {
+                id.and_then(|node| self.graph.node(node)).map_or_else(
+                    || tag.to_owned(),
+                    |node| {
+                        format!(
+                            "{tag} {}",
+                            tanova_ui::printable_node_label(&node.display_title())
+                        )
+                    },
+                )
+            });
+        }
+    }
+
+    fn sync_wipe(&mut self) {
+        let active = self.canvas.viewer_slots[self.canvas.active_viewer_slot];
+        let desired = self.canvas.viewer_slots[1 - self.canvas.active_viewer_slot]
+            .filter(|other| self.viewer.wipe_enabled && active.is_some() && Some(*other) != active)
+            .filter(|other| self.graph.node(*other).is_some());
+        if desired != self.last_sent_wipe_node {
+            self.last_sent_wipe_node = desired;
+            self.viewer.clear_wipe();
+            self.dispatch(vec![KernelMessage::SetWipeNode(desired)]);
         }
     }
 
@@ -2482,6 +2866,11 @@ impl TanovaApp {
     /// File menu in the top bar.
     fn draw_file_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("File", |ui| {
+            if ui.button("Project Settings...").clicked() {
+                self.open_project_settings();
+                ui.close();
+            }
+            ui.separator();
             if ui.button("New Script (Ctrl+N)").clicked() {
                 self.request_new_script(ui.ctx());
                 ui.close();
@@ -2615,6 +3004,7 @@ impl TanovaApp {
         if self.curve_editor.is_dragging_key()
             || ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
+            || self.edit_modal_open()
             || self.pending_recovery.is_some()
             || self.file_modal.is_some()
             || self.pending_unsaved.is_some()
@@ -7478,6 +7868,219 @@ mod tests {
             },
         )
         .drop_without_applying_deltas();
+    }
+
+    fn edit_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn project_settings_modal_updates_format_timeline_and_newly_spawned_generators() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let plain = egui::Modifiers::NONE;
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::S, plain)]);
+        let state = app
+            .project_settings_modal
+            .as_mut()
+            .expect("S opens Project Settings");
+        assert_eq!((state.width, state.height), (256, 256));
+        state.width = 1920;
+        state.height = 1080;
+        state.first_frame = 10;
+        state.last_frame = 50;
+        state.fps = 30.0;
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Enter, plain)],
+        );
+        assert!(app.project_settings_modal.is_none());
+        let format = ProjectFormat::new(1920, 1080);
+        assert_eq!(app.graph.project_format(), Some(format));
+        assert_eq!(app.base_project_format, format);
+        assert_eq!(
+            (
+                app.timeline.start,
+                app.timeline.end,
+                app.timeline.current,
+                app.timeline.fps
+            ),
+            (10, 50, 10.0, 30.0)
+        );
+        assert_eq!(app.last_sent_time, Some(10.0));
+        assert!(app.is_dirty);
+        let id = NodeId(100);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id,
+            kind: "Constant".into(),
+            x: 350.0,
+            y: 50.0,
+        })]);
+        wait_for_project_event(&mut app, |app| app.graph.node(id).is_some());
+        let node = app.graph.node(id).expect("new Constant");
+        assert_eq!(node.knobs.get("format_width"), Some(&KnobValue::Int(1920)));
+        assert_eq!(node.knobs.get("format_height"), Some(&KnobValue::Int(1080)));
+    }
+
+    #[test]
+    fn node_rename_modal_validates_uniqueness_and_undoes_atomically() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: CONSTANT,
+            knob: "name".into(),
+            value: KnobValue::Text("Source".into()),
+            previous: KnobValue::Text(String::new()),
+        })]);
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        app.canvas.primary_selected = Some(GRADE);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let plain = egui::Modifiers::NONE;
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::N, plain)]);
+        for (name, error) in [("123", "unsigned integers"), (" Source ", "already uses")] {
+            app.rename_modal.as_mut().expect("N opens Rename").input = name.into();
+            run_app_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![edit_key(egui::Key::Enter, plain)],
+            );
+            let modal = app
+                .rename_modal
+                .as_ref()
+                .expect("invalid rename stays open");
+            assert!(
+                modal
+                    .error
+                    .as_deref()
+                    .is_some_and(|message| message.contains(error))
+            );
+            assert_eq!(
+                app.graph.node(GRADE).expect("Grade").display_title(),
+                "Grade"
+            );
+        }
+        app.rename_modal.as_mut().expect("Rename").input = " Grade_Hero ".into();
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Enter, plain)],
+        );
+        assert!(app.rename_modal.is_none());
+        assert_eq!(
+            app.graph.node(GRADE).expect("Grade").display_title(),
+            "Grade_Hero"
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::Z, ctrl())]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph
+                .node(GRADE)
+                .is_some_and(|node| node.display_title() == "Grade")
+        });
+        assert_eq!(
+            app.graph.node(CONSTANT).expect("Constant").custom_name(),
+            Some("Source")
+        );
+    }
+
+    #[test]
+    fn viewer_wipe_shortcut_is_viewer_scoped_and_renders_secondary_slot() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node_count() == 3 && app.viewer.has_frame()
+        });
+        let ctx = egui::Context::default();
+        // Keep the clear event in the receiver for the explicit assertion below.
+        ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let plain = egui::Modifiers::NONE;
+        app.canvas.selected_nodes = HashSet::from([CONSTANT]);
+        app.canvas.primary_selected = Some(CONSTANT);
+        press_key(&mut app, &ctx, screen, egui::Key::Num1);
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        app.canvas.primary_selected = Some(GRADE);
+        press_key(&mut app, &ctx, screen, egui::Key::Num2);
+        assert_eq!(app.canvas.viewer_slots, [Some(CONSTANT), Some(GRADE)]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph
+                .incoming_edge(VIEWER, PortId(0))
+                .is_some_and(|edge| edge.from_node == GRADE)
+        });
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        let viewer_pos = app
+            .viewer
+            .last_viewport_rect
+            .expect("Viewer image rect")
+            .center();
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                egui::Event::PointerMoved(viewer_pos),
+                edit_key(egui::Key::W, plain),
+            ],
+        );
+        assert!(app.viewer.wipe_enabled);
+        assert_eq!(app.last_sent_wipe_node, Some(CONSTANT));
+        wait_for_project_event(&mut app, |app| app.viewer.wipe_ready);
+        assert!(!app.graph.nodes().iter().any(|node| node.kind == "Write"));
+        let canvas_pos = app.canvas.last_canvas_rect.expect("Canvas rect").center();
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                egui::Event::PointerMoved(canvas_pos),
+                edit_key(egui::Key::W, plain),
+            ],
+        );
+        assert!(app.viewer.wipe_enabled);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.nodes().iter().any(|node| node.kind == "Write")
+        });
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                egui::Event::PointerMoved(viewer_pos),
+                edit_key(egui::Key::W, plain),
+            ],
+        );
+        assert!(!app.viewer.wipe_enabled);
+        assert_eq!(app.last_sent_wipe_node, None);
+        assert!(!app.viewer.wipe_ready);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = app
+                .kernel
+                .events()
+                .recv_deadline(deadline)
+                .expect("kernel clears Wipe");
+            if matches!(event, KernelEvent::WipeFrameReady { node: None, .. }) {
+                break;
+            }
+        }
     }
 
     /// `1` and `2` pin the two viewer comparison slots. Pressing the other

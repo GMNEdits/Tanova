@@ -107,6 +107,32 @@ pub struct CanvasNode {
     pub disabled: bool,
 }
 
+impl CanvasNode {
+    pub fn custom_name(&self) -> Option<&str> {
+        match self.knobs.get("name") {
+            Some(KnobValue::Text(name)) if !name.trim().is_empty() => Some(name.trim()),
+            _ => None,
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        self.custom_name().unwrap_or(&self.kind).to_owned()
+    }
+}
+
+/// Escapes characters that cannot be shown as printable ASCII in node labels.
+pub fn printable_node_label(label: &str) -> String {
+    let mut output = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if ch.is_ascii_graphic() || ch == ' ' {
+            output.push(ch);
+        } else {
+            output.extend(ch.escape_default());
+        }
+    }
+    output
+}
+
 /// One connection as the UI knows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanvasEdge {
@@ -337,6 +363,7 @@ impl GraphMirror {
             KernelEvent::CommandFailed { .. }
             | KernelEvent::EpochChanged(_)
             | KernelEvent::ViewerChanged(_)
+            | KernelEvent::WipeFrameReady { .. }
             | KernelEvent::DirtyStateChanged { .. }
             | KernelEvent::ScriptSaved { .. }
             | KernelEvent::ScriptError { .. }
@@ -2312,11 +2339,7 @@ impl NodeCanvas {
 ///
 /// Deletion and the `1` hotkey must be inert while the artist is typing in a
 /// knob field, otherwise `Backspace` would silently delete the selection.
-pub(crate) fn consume_exact_key(
-    input: &mut egui::InputState,
-    expected: Modifiers,
-    wanted: Key,
-) -> bool {
+pub fn consume_exact_key(input: &mut egui::InputState, expected: Modifiers, wanted: Key) -> bool {
     let mut pressed = false;
     input.events.retain(|event| {
         let matches = matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. }
@@ -4196,7 +4219,7 @@ fn draw_node(
         interior.text(
             header_rect.left_center() + Vec2::new(8.0 * zoom, 0.0),
             Align2::LEFT_CENTER,
-            node.kind.as_str(),
+            printable_node_label(&node.display_title()),
             FontId::proportional((12.5 * zoom).clamp(6.0, 20.0)),
             Color32::WHITE,
         );
@@ -4205,7 +4228,11 @@ fn draw_node(
         interior.text(
             rect.left_bottom() + Vec2::new(8.0 * zoom, -6.0 * zoom),
             Align2::LEFT_BOTTOM,
-            format!("#{}", node.id.0),
+            if node.custom_name().is_some() {
+                format!("{} #{}", node.kind, node.id.0)
+            } else {
+                format!("#{}", node.id.0)
+            },
             FontId::proportional((12.0 * zoom).clamp(6.0, 16.0)),
             if disabled {
                 Color32::from_gray(130)

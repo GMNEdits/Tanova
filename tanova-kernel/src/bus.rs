@@ -470,6 +470,8 @@ pub enum KernelMessage {
     BumpEpoch,
     /// Replace the base render context (render state, GPU engine, ...).
     SetBaseContext(EvalContext),
+    /// The optional comparison target, independent of the primary Viewer route.
+    SetWipeNode(Option<NodeId>),
     /// Changes the project directory used to resolve relative media paths.
     SetProjectDir(Option<PathBuf>),
     SetViewportRoi(Option<ViewportRoi>),
@@ -548,8 +550,12 @@ pub enum KernelMessage {
     SetProxyScale(f32),
 }
 
+/// A marker for SetBaseContext requests that only update project format.
+#[derive(Clone, Copy)]
+pub struct ProjectFormatUpdate;
+
 /// Notifications sent from the kernel thread back to the UI.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum KernelEvent {
     PlaybackCacheUpdated(Vec<i64>),
     /// A command was applied and recorded in the undo stack.
@@ -570,6 +576,12 @@ pub enum KernelEvent {
     /// The kernel's viewer target changed (including `None` when it was
     /// cleared because the node was deleted or routed elsewhere).
     ViewerChanged(Option<NodeId>),
+    WipeFrameReady {
+        node: Option<NodeId>,
+        epoch: u64,
+        proxy_scale: f32,
+        packet: Arc<Packet>,
+    },
     /// A cartridge panicked; the kernel survived.
     NodeCrashed {
         /// Node that failed.
@@ -659,6 +671,211 @@ pub enum KernelEvent {
     NodeErrors(Vec<NodeErrorInfo>),
 }
 
+// Packets contain type-erased data. Wipe events compare packet identity.
+impl PartialEq for KernelEvent {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PlaybackCacheUpdated(a), Self::PlaybackCacheUpdated(b)) => a == b,
+            (Self::Applied(a), Self::Applied(b)) => a == b,
+            (Self::Undone(a), Self::Undone(b)) => a == b,
+            (Self::Redone(a), Self::Redone(b)) => a == b,
+            (
+                Self::CommandFailed { command, message },
+                Self::CommandFailed {
+                    command: other_command,
+                    message: other_message,
+                },
+            ) => command == other_command && message == other_message,
+            (Self::EpochChanged(a), Self::EpochChanged(b)) => a == b,
+            (Self::ViewerChanged(a), Self::ViewerChanged(b)) => a == b,
+            (
+                Self::WipeFrameReady {
+                    node,
+                    epoch,
+                    proxy_scale,
+                    packet,
+                },
+                Self::WipeFrameReady {
+                    node: other_node,
+                    epoch: other_epoch,
+                    proxy_scale: other_proxy_scale,
+                    packet: other_packet,
+                },
+            ) => {
+                node == other_node
+                    && epoch == other_epoch
+                    && proxy_scale == other_proxy_scale
+                    && Arc::ptr_eq(packet, other_packet)
+            }
+            (
+                Self::NodeCrashed { node, message },
+                Self::NodeCrashed {
+                    node: other_node,
+                    message: other_message,
+                },
+            ) => node == other_node && message == other_message,
+            (
+                Self::DirtyStateChanged { is_dirty },
+                Self::DirtyStateChanged {
+                    is_dirty: other_is_dirty,
+                },
+            ) => is_dirty == other_is_dirty,
+            (Self::ScriptSaved { path }, Self::ScriptSaved { path: other_path }) => {
+                path == other_path
+            }
+            (Self::MediaPathsRebased(a), Self::MediaPathsRebased(b)) => a == b,
+            (
+                Self::ScriptError { message },
+                Self::ScriptError {
+                    message: other_message,
+                },
+            ) => message == other_message,
+            (
+                Self::WriteStarted {
+                    node,
+                    total_frames,
+                    first,
+                    last,
+                    step,
+                },
+                Self::WriteStarted {
+                    node: other_node,
+                    total_frames: other_total_frames,
+                    first: other_first,
+                    last: other_last,
+                    step: other_step,
+                },
+            ) => {
+                node == other_node
+                    && total_frames == other_total_frames
+                    && first == other_first
+                    && last == other_last
+                    && step == other_step
+            }
+            (
+                Self::WriteProgress {
+                    node,
+                    frame,
+                    completed_frames,
+                    total_frames,
+                    skipped,
+                    path,
+                    frame_ms,
+                },
+                Self::WriteProgress {
+                    node: other_node,
+                    frame: other_frame,
+                    completed_frames: other_completed_frames,
+                    total_frames: other_total_frames,
+                    skipped: other_skipped,
+                    path: other_path,
+                    frame_ms: other_frame_ms,
+                },
+            ) => {
+                node == other_node
+                    && frame == other_frame
+                    && completed_frames == other_completed_frames
+                    && total_frames == other_total_frames
+                    && skipped == other_skipped
+                    && path == other_path
+                    && frame_ms == other_frame_ms
+            }
+            (
+                Self::WriteCancelled {
+                    node,
+                    frames_written,
+                    frames_skipped,
+                    last_path,
+                },
+                Self::WriteCancelled {
+                    node: other_node,
+                    frames_written: other_frames_written,
+                    frames_skipped: other_frames_skipped,
+                    last_path: other_last_path,
+                },
+            ) => {
+                node == other_node
+                    && frames_written == other_frames_written
+                    && frames_skipped == other_frames_skipped
+                    && last_path == other_last_path
+            }
+            (
+                Self::WriteFailed {
+                    node,
+                    frame,
+                    frames_written,
+                    frames_skipped,
+                    message,
+                },
+                Self::WriteFailed {
+                    node: other_node,
+                    frame: other_frame,
+                    frames_written: other_frames_written,
+                    frames_skipped: other_frames_skipped,
+                    message: other_message,
+                },
+            ) => {
+                node == other_node
+                    && frame == other_frame
+                    && frames_written == other_frames_written
+                    && frames_skipped == other_frames_skipped
+                    && message == other_message
+            }
+            (
+                Self::WriteFrameRendered {
+                    node,
+                    frame,
+                    first,
+                    last,
+                    path,
+                },
+                Self::WriteFrameRendered {
+                    node: other_node,
+                    frame: other_frame,
+                    first: other_first,
+                    last: other_last,
+                    path: other_path,
+                },
+            ) => {
+                node == other_node
+                    && frame == other_frame
+                    && first == other_first
+                    && last == other_last
+                    && path == other_path
+            }
+            (
+                Self::WriteCompleted {
+                    node,
+                    frames_written,
+                    last_path,
+                },
+                Self::WriteCompleted {
+                    node: other_node,
+                    frames_written: other_frames_written,
+                    last_path: other_last_path,
+                },
+            ) => {
+                node == other_node
+                    && frames_written == other_frames_written
+                    && last_path == other_last_path
+            }
+            (
+                Self::MemoryStats {
+                    allocated_bytes,
+                    max_bytes,
+                },
+                Self::MemoryStats {
+                    allocated_bytes: other_allocated_bytes,
+                    max_bytes: other_max_bytes,
+                },
+            ) => allocated_bytes == other_allocated_bytes && max_bytes == other_max_bytes,
+            (Self::PerfSnapshot(a), Self::PerfSnapshot(b)) => a == b,
+            (Self::NodeErrors(a), Self::NodeErrors(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// One per-node evaluation timing sample from a single `evaluate_pull`
 /// traversal. `from_cache` is `true` when the node was served from the
 /// DAG cache (no cartridge ran).
@@ -746,6 +963,7 @@ pub struct UndoStack {
     last_push_time: Option<std::time::Instant>,
     /// High-water op_id at the last save; `is_dirty` compares against this.
     saved_op_id: u64,
+    project_settings_dirty: bool,
 }
 
 /// Maximum time between pushes for gestures to be coalesced.
@@ -880,6 +1098,7 @@ impl UndoStack {
             next_op_id: 1,
             last_push_time: None,
             saved_op_id: 0,
+            project_settings_dirty: false,
         }
     }
 
@@ -899,6 +1118,7 @@ impl UndoStack {
     /// Marks the current state as saved, clearing the dirty flag.
     pub fn mark_saved(&mut self) {
         self.saved_op_id = self.current_op_id();
+        self.project_settings_dirty = false;
     }
 
     /// Clears undo and redo, resets the coalescing timer, and marks the stack
@@ -907,12 +1127,12 @@ impl UndoStack {
         self.undo.clear();
         self.redo.clear();
         self.last_push_time = None;
-        self.saved_op_id = self.current_op_id();
+        self.mark_saved();
     }
 
     /// Returns `true` when the graph has unsaved changes since the last save.
     pub fn is_dirty(&self) -> bool {
-        self.current_op_id() != self.saved_op_id
+        self.project_settings_dirty || self.current_op_id() != self.saved_op_id
     }
 
     /// Records a newly applied command and drops any redo branch.
@@ -975,6 +1195,7 @@ impl UndoStack {
                 },
             ) if *last_node == *node
                 && *last_knob == *knob
+                && knob != "name"
                 && knobs_share_session(last_value, last_previous, previous, within_window) =>
             {
                 *last_value = value.clone();
@@ -1326,6 +1547,7 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
                 })),
             ) if last_node == node
                 && last_knob == knob
+                && knob != "name"
                 && knobs_share_session(last_value, last_previous, previous, true) =>
             {
                 *last_value = value.clone();
@@ -1821,6 +2043,7 @@ fn kernel_loop(
     let mut base_ctx = EvalContext::new();
     let mut viewer_node: Option<NodeId> = None;
     let mut displayed_target: Option<NodeId> = None;
+    let mut wipe_node = None;
     let mut render_dirty = false;
     let mut active_write: Option<ActiveWriteJob> = None;
     let mut viewer_preempted = false;
@@ -1840,6 +2063,28 @@ fn kernel_loop(
         let mut shutdown = false;
         while !pending.is_empty() {
             for message in coalesce_batch(std::mem::take(&mut pending)) {
+                if let KernelMessage::SetWipeNode(target) = message {
+                    if wipe_node != target {
+                        wipe_node = target;
+                        if target.is_some() {
+                            render_dirty = true;
+                        } else {
+                            let _ = events.send(KernelEvent::WipeFrameReady {
+                                node: None,
+                                epoch: epoch.current(),
+                                proxy_scale: base_ctx.proxy_scale(),
+                                packet: Arc::new(Packet::new()),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if matches!(
+                    message,
+                    KernelMessage::NewScript | KernelMessage::ReplaceDag { .. }
+                ) {
+                    wipe_node = None;
+                }
                 let old_target = viewer_node;
                 let old_roi = base_ctx.viewport_roi();
                 let check_dir = matches!(
@@ -1929,7 +2174,21 @@ fn kernel_loop(
             displayed_target = Some(key.0);
             viewer_preempted = false;
             let _ = events.send(KernelEvent::NodeErrors(Vec::new()));
-            let _ = frames.send(frame);
+            if let Some(target) = wipe_node {
+                viewer_preempted = !render_wipe(
+                    &mut dag,
+                    target,
+                    &base_ctx,
+                    &governor,
+                    viewer_epoch,
+                    frame.epoch,
+                    &events,
+                );
+                render_dirty |= viewer_preempted;
+            }
+            if !viewer_preempted {
+                let _ = frames.send(frame);
+            }
             continue;
         }
         let previous_len = playback.packets.len();
@@ -1937,7 +2196,7 @@ fn kernel_loop(
         if playback.packets.len() != previous_len {
             playback.publish(&events);
         }
-        match render_viewer(
+        let frame = match render_viewer(
             &mut dag,
             &mut viewer_node,
             &mut displayed_target,
@@ -1955,13 +2214,33 @@ fn kernel_loop(
                     }
                     playback.publish(&events);
                 }
-                let _ = frames.send(notification);
+                Some(notification)
             }
-            RenderOutcome::Unchanged => {}
+            RenderOutcome::Unchanged => None,
             RenderOutcome::Preempted => {
                 viewer_preempted = true;
                 continue;
             }
+        };
+        if let Some(target) = wipe_node
+            && !render_wipe(
+                &mut dag,
+                target,
+                &base_ctx,
+                &governor,
+                viewer_epoch,
+                frame
+                    .as_ref()
+                    .map_or_else(|| viewer_epoch.current(), |frame| frame.epoch),
+                &events,
+            )
+        {
+            viewer_preempted = true;
+            render_dirty = true;
+            continue;
+        }
+        if let Some(frame) = frame {
+            let _ = frames.send(frame);
         }
         viewer_preempted = false;
         let _ = events.send(KernelEvent::MemoryStats {
@@ -1975,6 +2254,38 @@ fn kernel_loop(
                 .max(Duration::from_millis(2)),
         );
     }
+}
+
+fn render_wipe(
+    dag: &mut Dag,
+    node: NodeId,
+    context: &EvalContext,
+    governor: &MemoryGovernor,
+    epoch: &RenderEpoch,
+    frame_epoch: u64,
+    events: &Sender<KernelEvent>,
+) -> bool {
+    if !epoch.is_current(frame_epoch) {
+        return false;
+    }
+    let mut context = context.clone();
+    context.insert(ClipOutputToFormat);
+    let packet = match dag.evaluate_pull_with_origin(node, &context, governor, epoch, frame_epoch) {
+        Ok(packet) => packet,
+        Err((_, NodeError::Preempted)) => return false,
+        Err(_) => Arc::new(Packet::new()),
+    };
+    let _ = events.send(KernelEvent::PerfSnapshot(dag.take_perf_samples()));
+    if !epoch.is_current(frame_epoch) {
+        return false;
+    }
+    let _ = events.send(KernelEvent::WipeFrameReady {
+        node: Some(node),
+        epoch: frame_epoch,
+        proxy_scale: context.proxy_scale(),
+        packet,
+    });
+    true
 }
 
 fn is_media_node(kind: &str) -> bool {
@@ -2347,10 +2658,23 @@ fn apply_kernel_message(
             set_project_dir(dir, base_ctx, dag, epoch, events, render_dirty);
         }
         KernelMessage::SetBaseContext(context) => {
-            dag.set_project_format(context.project_format());
-            *base_ctx = context;
+            if context.get::<ProjectFormatUpdate>().is_some() {
+                if let Some(format) = context.project_format() {
+                    if base_ctx.project_format() != Some(format) {
+                        base_ctx.insert(format);
+                        dag.set_project_format(Some(format));
+                        dag.clear_cache();
+                    }
+                    undo.project_settings_dirty = true;
+                    let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: true });
+                }
+            } else {
+                dag.set_project_format(context.project_format());
+                *base_ctx = context;
+            }
             *render_dirty = true;
         }
+        KernelMessage::SetWipeNode(_) => {}
         KernelMessage::SetViewerNode(node) => {
             base_ctx.remove::<ViewportRoi>();
             *viewer_node = node;

@@ -27,7 +27,7 @@ pub fn knob_matches_default(current: &KnobValue, default: &KnobValue) -> bool {
 fn resettable_knob(kind: &str, name: &str) -> bool {
     !matches!(
         (kind, name),
-        ("Roto", "roto_data") | ("BackdropNode", "label" | "bdwidth" | "bdheight")
+        (_, "name") | ("Roto", "roto_data") | ("BackdropNode", "label" | "bdwidth" | "bdheight")
     )
 }
 
@@ -246,8 +246,9 @@ pub struct PropertiesPanel {
     /// artist clicks `[Render Sequence to Disk]` and consumed by the app.
     pub pending_write_render: Option<NodeId>,
     render_in_progress: bool,
-    /// A `Read`/`Write` node waiting for a media file browse, set when the
-    /// artist clicks `Browse...` on the `file` knob and consumed by the app.
+    /// Node awaiting the Rename dialog.
+    pub pending_node_rename: Option<NodeId>,
+    /// Pending media browse from a `file` knob.
     pub pending_file_browse: Option<FileBrowseRequest>,
     pub pending_media_reload: Option<MediaReloadRequest>,
     /// `true` while any knob widget owns an active pointer drag.
@@ -282,6 +283,7 @@ impl PropertiesPanel {
             roto_shape_selection_changed: false,
             pending_write_render: None,
             render_in_progress: false,
+            pending_node_rename: None,
             pending_file_browse: None,
             pending_media_reload: None,
             knob_drag_active: false,
@@ -308,6 +310,11 @@ impl PropertiesPanel {
     /// snap the slider back while the artist is still holding the mouse.
     pub fn is_dragging_knob(&self) -> bool {
         self.knob_drag_active
+    }
+
+    /// Consumes and returns the pending rename request, if any.
+    pub fn take_pending_node_rename(&mut self) -> Option<NodeId> {
+        self.pending_node_rename.take()
     }
 
     /// Consumes and returns the pending file-browse request, if any.
@@ -424,6 +431,23 @@ impl PropertiesPanel {
                         } else {
                             ui.colored_label(pal.viewer_badge_accent, "VIEWER");
                         }
+                        if ui
+                            .button("Rename")
+                            .on_hover_text("Rename node (N)")
+                            .clicked()
+                        {
+                            self.pending_node_rename = Some(node_id);
+                        }
+                        let title = if let Some(name) = node.custom_name() {
+                            format!(
+                                "{}  ({} #{})",
+                                crate::printable_node_label(name),
+                                node.kind,
+                                node_id.0
+                            )
+                        } else {
+                            format!("{}  #{}", node.kind, node_id.0)
+                        };
                         let reset_enabled = node
                             .knobs
                             .iter()
@@ -442,9 +466,7 @@ impl PropertiesPanel {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(format!("{}  #{}", node.kind, node_id.0))
-                                        .strong()
-                                        .color(Color32::WHITE),
+                                    egui::RichText::new(title).strong().color(Color32::WHITE),
                                 )
                                 .truncate(),
                             );
@@ -553,7 +575,7 @@ impl PropertiesPanel {
                         for (name, value) in node.knobs.iter() {
                             // The `roto_data` knob is edited through the
                             // interactive Viewer shape controls, not a text field.
-                            if node.kind == "Roto" && name == "roto_data" {
+                            if name == "name" || (node.kind == "Roto" && name == "roto_data") {
                                 continue;
                             }
                             // Resolve animation at the current frame so widgets show
