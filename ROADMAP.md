@@ -154,4 +154,7 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 - **Milestone 42 (EXR fidelity).** Multi-part EXR input and overscan preservation.
 - **Milestone 43 (Daily I/O).** PNG, JPEG, and TIFF still I/O, plus EXR half-float and ZIP/PIZ/DWAA export controls.
 - **Milestone 44 (Core workspace).** Project Settings (`S`), persisted in `Root`, Node Rename (`N`), and Viewer A/B Wipe (`W`).
-- **Milestone 45 (Daily compositing nodes).** Copy, Erode/Dilate, Keyer, and EdgeBlur.
+- **Milestone 45 (Daily workspace depth).** `PlaybackRamCache` byte budgeting, Windows disk-space preflight, `Auto-Align (L)`, `StickyNote` and `NoOp`, and the `perf_parity` debug speedup.
+- **Milestone 46 (Dual Viewers and Properties overhaul).** Dual side-by-side Viewer panes (`Viewer 1 | Viewer 2`) with independent channels, zoom/pan, and active slot bindings, plus a Properties panel UI/UX overhaul (compact header, collapsible/stacked multi-node bin, refined knob row ergonomics).
+
+**Release gate:** Tag and ship `v0.8.5` only after Milestone 46 passes the verification gates and live GUI sign-off.

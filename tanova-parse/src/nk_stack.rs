@@ -649,11 +649,15 @@ fn parse_root_project_settings(
     let mut dimensions = None;
     match knobs.get("format") {
         Some(KnobValue::Text(text)) => {
-            let mut integers = text
-                .split_whitespace()
-                .filter_map(|token| token.parse::<u32>().ok())
-                .filter(|value| *value > 0);
-            if let (Some(width), Some(height)) = (integers.next(), integers.next()) {
+            let mut tokens = text.split_whitespace();
+            let mut next_dimension = || {
+                tokens
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| *value > 0)
+            };
+            if let (Some(width), Some(height)) = (next_dimension(), next_dimension()) {
                 dimensions = Some((width, height));
             }
         }
@@ -676,16 +680,13 @@ fn parse_root_project_settings(
         (format.width, format.height)
     });
 
-    let first_frame = knobs
-        .get("first_frame")
-        .and_then(knob_as_f64)
-        .map(|value| value as i64)
-        .unwrap_or(1);
-    let last_frame = knobs
-        .get("last_frame")
-        .and_then(knob_as_f64)
-        .map(|value| value as i64)
-        .unwrap_or(100);
+    let frame = |name, default| match knobs.get(name) {
+        Some(KnobValue::Int(value)) => *value,
+        Some(value) => knob_as_f64(value).map_or(default, |value| value as i64),
+        None => default,
+    };
+    let first_frame = frame("first_frame", 1);
+    let last_frame = frame("last_frame", 100);
     let fps = knobs.get("fps").and_then(knob_as_f64).unwrap_or(24.0);
 
     Some(tanova_kernel::dag::ProjectSettings::new(

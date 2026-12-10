@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 
 use crate::command::{EdgeSnapshot, GroupSource};
-use crate::dag::{Dag, OpHash, TANOVA_SCHEMA_VERSION};
+use crate::dag::{Dag, OpHash, ProjectSettings, TANOVA_SCHEMA_VERSION};
 use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
 use crate::registry::find_cartridge;
@@ -470,6 +470,11 @@ pub enum KernelMessage {
     BumpEpoch,
     /// Replace the base render context (render state, GPU engine, ...).
     SetBaseContext(EvalContext),
+    /// Update persistent Root metadata without replacing the live context.
+    SetProjectSettings {
+        settings: Option<ProjectSettings>,
+        mark_dirty: bool,
+    },
     /// The optional comparison target, independent of the primary Viewer route.
     SetWipeNode(Option<NodeId>),
     /// Changes the project directory used to resolve relative media paths.
@@ -549,10 +554,6 @@ pub enum KernelMessage {
     /// Coalesced with consecutive `SetProxyScale` messages like `SetTime`.
     SetProxyScale(f32),
 }
-
-/// A marker for SetBaseContext requests that only update project format.
-#[derive(Clone, Copy)]
-pub struct ProjectFormatUpdate;
 
 /// Notifications sent from the kernel thread back to the UI.
 #[derive(Debug, Clone)]
@@ -2022,6 +2023,7 @@ fn invalidates_playback(message: &KernelMessage) -> bool {
         | KernelMessage::NewScript
         | KernelMessage::ReplaceDag { .. }
         | KernelMessage::SetBaseContext(_)
+        | KernelMessage::SetProjectSettings { .. }
         | KernelMessage::SetProxyScale(_)
         | KernelMessage::TriggerRender
         | KernelMessage::ReloadNode { .. }
@@ -2523,6 +2525,7 @@ fn apply_kernel_message(
             | KernelMessage::ReplaceDag { .. }
             | KernelMessage::RouteNukeViewer { .. }
             | KernelMessage::SetBaseContext(_)
+            | KernelMessage::SetProjectSettings { .. }
     ) && let Some(job) = active_write.take()
     {
         job.finish(WriteOutcome::Cancelled, dag, events, governor);
@@ -2658,21 +2661,25 @@ fn apply_kernel_message(
             set_project_dir(dir, base_ctx, dag, epoch, events, render_dirty);
         }
         KernelMessage::SetBaseContext(context) => {
-            if context.get::<ProjectFormatUpdate>().is_some() {
-                if let Some(format) = context.project_format() {
-                    if base_ctx.project_format() != Some(format) {
-                        base_ctx.insert(format);
-                        dag.set_project_format(Some(format));
-                        dag.clear_cache();
-                    }
-                    undo.project_settings_dirty = true;
-                    let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: true });
-                }
-            } else {
-                dag.set_project_format(context.project_format());
-                *base_ctx = context;
-            }
+            dag.set_project_format(context.project_format());
+            *base_ctx = context;
             *render_dirty = true;
+        }
+        KernelMessage::SetProjectSettings {
+            settings,
+            mark_dirty,
+        } => {
+            dag.set_project_settings(settings);
+            if let Some(settings) = settings {
+                base_ctx.insert(settings.format());
+            }
+            dag.clear_cache();
+            let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
+            *render_dirty = true;
+            if mark_dirty {
+                undo.project_settings_dirty = true;
+                let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: true });
+            }
         }
         KernelMessage::SetWipeNode(_) => {}
         KernelMessage::SetViewerNode(node) => {
@@ -2747,6 +2754,9 @@ fn apply_kernel_message(
         } => {
             base_ctx.remove::<ViewportRoi>();
             *dag = *new_dag;
+            if let Some(format) = dag.project_format() {
+                base_ctx.insert(format);
+            }
             dag.clear_cache();
             undo.clear_and_mark_clean();
             *viewer_node = viewer_target;

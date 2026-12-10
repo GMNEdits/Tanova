@@ -793,7 +793,7 @@ impl ViewerPanel {
                 let rail_left = track_rect.left() + 8.0;
                 let rail_right = track_rect.right() - 8.0;
                 let rail_w = (rail_right - rail_left).max(1.0);
-                let span = (end - start) as f64;
+                let span = end as f64 - start as f64;
                 let frame_to_x = |f: f64| -> f32 {
                     if span <= 0.0 {
                         rail_left
@@ -825,13 +825,23 @@ impl ViewerPanel {
                     );
                 }
 
-                // 2. Ruler ticks every 5 frames, labels every 20. Minor ticks
-                // hug the bottom half so the gold keys and playhead read first.
-                let first_tick = start.div_euclid(5).saturating_add(1) * 5;
-                let mut tick = first_tick;
-                while tick <= end {
+                // Keep five-frame ticks at normal ranges and space them out
+                // for wider imported timelines so work stays tied to pixels.
+                let mut tick_step = 5_i64;
+                let max_ticks = f64::from((rail_w / 4.0).max(1.0));
+                while span / tick_step as f64 > max_ticks {
+                    let Some(wider_step) = tick_step.checked_mul(10) else {
+                        break;
+                    };
+                    tick_step = wider_step;
+                }
+                let mut next_tick = start
+                    .div_euclid(tick_step)
+                    .checked_add(1)
+                    .and_then(|index| index.checked_mul(tick_step));
+                while let Some(tick) = next_tick.filter(|tick| *tick <= end) {
                     let x = frame_to_x(tick as f64);
-                    let major = tick % 20 == 0;
+                    let major = tick.div_euclid(tick_step).rem_euclid(4) == 0;
                     let height = if major { 6.0 } else { 3.0 };
                     painter.line_segment(
                         [
@@ -852,7 +862,7 @@ impl ViewerPanel {
                             RULER_TICK,
                         );
                     }
-                    tick += 5;
+                    next_tick = tick.checked_add(tick_step);
                 }
                 // Always label the range start, so frame 1 is never ambiguous.
                 painter.text(
@@ -925,6 +935,9 @@ impl ViewerPanel {
 
     fn show_toolbar(&mut self, ui: &mut Ui, messages: &mut Vec<KernelMessage>) {
         ui.horizontal(|ui| {
+            // Tight spacing keeps the whole row inside 1280 px even with the
+            // Wipe button present.
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.colored_label(VIEWER, "VIEWER 1");
             match self.viewer_node {
                 Some(node) => ui.label(
@@ -946,19 +959,30 @@ impl ViewerPanel {
             }
             ui.separator();
 
-            let gain = ui.add(
-                egui::Slider::new(&mut self.gain, 0.0..=4.0)
-                    .text("gain")
-                    .fixed_decimals(2),
-            );
+            // Constrain slider widths so the toolbar row stays inside 1280 px.
+            let gain = ui
+                .scope(|ui| {
+                    ui.set_max_width(100.0);
+                    ui.add(
+                        egui::Slider::new(&mut self.gain, 0.0..=4.0)
+                            .text("gain")
+                            .fixed_decimals(2),
+                    )
+                })
+                .inner;
             if gain.changed() {
                 self.dirty = true;
             }
-            let gamma = ui.add(
-                egui::Slider::new(&mut self.gamma, 0.2..=4.0)
-                    .text("gamma")
-                    .fixed_decimals(2),
-            );
+            let gamma = ui
+                .scope(|ui| {
+                    ui.set_max_width(100.0);
+                    ui.add(
+                        egui::Slider::new(&mut self.gamma, 0.2..=4.0)
+                            .text("gamma")
+                            .fixed_decimals(2),
+                    )
+                })
+                .inner;
             if gamma.changed() {
                 self.dirty = true;
             }
@@ -993,7 +1017,7 @@ impl ViewerPanel {
             // Display transform combo box. `selected_text` keeps the active
             // transform visible in the closed button instead of an empty box.
             let previous_transform = self.display_transform;
-            egui::ComboBox::from_label("Display transform")
+            egui::ComboBox::from_label("View")
                 .selected_text(self.display_transform.label())
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
@@ -1994,6 +2018,109 @@ mod tests {
     }
 
     #[test]
+    fn timeline_draws_imported_ranges_without_tick_overflow() {
+        let mut viewer = ViewerPanel::new();
+        let ctx = egui::Context::default();
+        let mut frame = 1.0;
+        ctx.run_pass(egui::RawInput::default(), |ctx| {
+            ctx.root_ui(|ui| {
+                let messages =
+                    viewer.show_timeline(ui, i64::MIN, i64::MAX, &mut frame, &mut false, &[]);
+                assert!(messages.is_empty());
+            });
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(frame, 1.0);
+    }
+
+    #[test]
+    fn wipe_divider_blocks_pan_and_yields_to_transform_handles() {
+        let (mut viewer, _) = corner_pin_test_scene();
+        let mut graph = GraphMirror::default();
+        let id = NodeId(1);
+        graph.apply_command(&UndoableCommand::AddNode {
+            id,
+            kind: "Transform".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: id,
+            knob: "center".into(),
+            value: KnobValue::Color([128.0, 128.0, 0.0, 0.0]),
+            previous: KnobValue::Color([0.0; 4]),
+        });
+        viewer.frame_epoch = Some(1);
+        viewer.wipe_enabled = true;
+        viewer.set_wipe_packet(
+            Some(id),
+            1,
+            viewer.last_packet.clone().expect("fixture packet"),
+            1.0,
+        );
+        let ctx = egui::Context::default();
+        run_corner_viewer(&ctx, &mut viewer, &graph, vec![]);
+        let image = viewer.image_rect_for_test.expect("image rect");
+        let center = image.center();
+        let divider = center - Vec2::new(0.0, 60.0);
+        run_corner_viewer(
+            &ctx,
+            &mut viewer,
+            &graph,
+            vec![egui::Event::PointerMoved(divider)],
+        );
+        run_corner_viewer(
+            &ctx,
+            &mut viewer,
+            &graph,
+            vec![pointer_button(divider, PointerButton::Primary, true)],
+        );
+        assert!(viewer.wipe_dragging);
+        let end = divider + Vec2::new(60.0, 0.0);
+        let messages = run_corner_viewer(
+            &ctx,
+            &mut viewer,
+            &graph,
+            vec![
+                pointer_button(divider, PointerButton::Middle, true),
+                egui::Event::PointerMoved(end),
+            ],
+        );
+        assert!(messages.is_empty());
+        assert_eq!(viewer.pan, Vec2::ZERO);
+        assert!(viewer.wipe_position > 0.5);
+        run_corner_viewer(
+            &ctx,
+            &mut viewer,
+            &graph,
+            vec![
+                pointer_button(end, PointerButton::Primary, false),
+                pointer_button(end, PointerButton::Middle, false),
+            ],
+        );
+
+        viewer.wipe_position = 0.5;
+        run_corner_viewer(
+            &ctx,
+            &mut viewer,
+            &graph,
+            vec![egui::Event::PointerMoved(center)],
+        );
+        run_corner_viewer(
+            &ctx,
+            &mut viewer,
+            &graph,
+            vec![pointer_button(center, PointerButton::Primary, true)],
+        );
+        assert!(viewer.is_dragging_overlay());
+        assert!(!viewer.wipe_dragging);
+        assert_eq!(viewer.wipe_position, 0.5);
+        assert!(viewer.wipe_texture.is_some());
+        viewer.clear_wipe();
+        assert!(viewer.wipe_texture.is_none());
+    }
+
+    #[test]
     fn viewer_corner_pin_handle_drag_emits_set_knob_without_panning() {
         for (zoom, pan) in [(0.6, Vec2::new(15.0, -12.0)), (0.95, Vec2::new(-8.0, 9.0))] {
             let (mut viewer, graph) = corner_pin_test_scene();
@@ -2225,6 +2352,67 @@ mod tests {
             viewer.pan,
             Vec2::ZERO,
             "panning must not be driven by the overlay drag"
+        );
+    }
+
+    #[test]
+    fn viewer_toolbar_wipe_and_overlays_fit_at_1280x720() {
+        let mut viewer = ViewerPanel::new();
+        let _graph = GraphMirror::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut messages = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        viewer.show_toolbar(ui, &mut messages);
+                    });
+                });
+            },
+        );
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut labels);
+        }
+        output.drop_without_applying_deltas();
+
+        let wipe = labels
+            .iter()
+            .find(|(text, _)| text == "Wipe")
+            .expect("Wipe button must be visible in toolbar");
+        let overlays = labels
+            .iter()
+            .find(|(text, _)| text == "Overlays")
+            .expect("Overlays button must be visible in toolbar");
+
+        assert!(
+            wipe.1.right() <= screen.right(),
+            "Wipe must fit inside 1280 px: {:?}",
+            wipe.1
+        );
+        assert!(
+            overlays.1.right() <= screen.right(),
+            "Overlays must fit inside 1280 px: {:?}",
+            overlays.1
         );
     }
 }

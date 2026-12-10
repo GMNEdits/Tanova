@@ -124,6 +124,19 @@ fn root_project_settings_round_trip_format_range_and_fps_without_spawning_root_n
 }
 
 #[test]
+fn root_round_trip_preserves_precise_metadata_and_uses_fallback_for_invalid_dimensions() {
+    let source = "Root {\n format \"0 1080 0 0 1920 1080 1 Invalid\"\n first_frame -9223372036854775807\n last_frame 9223372036854775806\n fps 24.0000001\n}\n";
+    let mut dag = Dag::new();
+    dag.set_project_format(Some(ProjectFormat::new(256, 256)));
+    let parsed = load_nk_into_dag(source, &mut dag).expect("Root");
+    let expected = ProjectSettings::new(256, 256, i64::MIN + 1, i64::MAX - 1, 24.0000001);
+    assert_eq!(parsed.project_settings, Some(expected));
+    let mut reopened = Dag::new();
+    let parsed = load_nk_into_dag(&dag.export_to_tcl(), &mut reopened).expect("exported Root");
+    assert_eq!(parsed.project_settings, Some(expected));
+}
+
+#[test]
 fn dag_without_project_settings_omits_root_block_for_backwards_compatibility() {
     tanova_nodes::ensure_linked();
 

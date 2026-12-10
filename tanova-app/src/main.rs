@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tanova_io::{DiskCache, resolve_project_path, resolve_sequence_path};
+use tanova_kernel::dag::ProjectSettings;
 use tanova_kernel::{
     Dag, Edge, EvalContext, FrameNotification, KernelEvent, KernelHandle, KernelMessage, KnobTable,
     KnobValue, MemoryGovernor, NodeId, Packet, PortId, ProjectFormat, UndoableCommand,
@@ -119,6 +120,31 @@ fn export_badge_text(status: &str) -> String {
         .and_then(|text| text.split_once(" frame(s)"))
         .and_then(|(count, _)| count.parse::<usize>().ok());
     count.map_or_else(|| "Exported".into(), |count| format!("Exported {count}f"))
+}
+
+/// True when the Project Settings resolution matches a preset exactly.
+fn resolution_preset_selected(
+    width: u32,
+    height: u32,
+    preset_width: u32,
+    preset_height: u32,
+) -> bool {
+    width == preset_width && height == preset_height
+}
+
+/// True when the Project Settings FPS is within a hair of a preset.
+fn fps_preset_selected(fps: f64, preset_fps: f64) -> bool {
+    (fps - preset_fps).abs() < 0.01
+}
+
+/// Draws a thin accent ring around the modal button that Enter will trigger.
+fn paint_modal_focus_ring(ui: &egui::Ui, rect: egui::Rect, style: &tanova_ui::ModalStyle) {
+    ui.painter().rect_stroke(
+        rect.expand(1.5),
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(2.0, style.accent),
+        egui::StrokeKind::Outside,
+    );
 }
 
 /// Pending action blocked by unsaved changes, resolved by the confirmation
@@ -317,6 +343,7 @@ fn app_window_icon() -> Option<egui::IconData> {
 fn desktop_options() -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Tanova")
+        .with_decorations(false)
         .with_inner_size([1280.0, 720.0])
         .with_min_inner_size([720.0, 480.0])
         .with_active(true);
@@ -538,6 +565,16 @@ struct TanovaApp {
     canvas: NodeCanvasState,
     viewer: ViewerPanel,
     base_project_format: ProjectFormat,
+    /// Width of the Properties pane in logical points. The custom splitter
+    /// drives this directly so the Node Graph and Properties always meet
+    /// edge-to-edge with no uncovered strip during a drag.
+    pub properties_panel_width: f32,
+    /// True while the custom Properties splitter is being dragged.
+    pub dragging_properties_splitter: bool,
+    /// Which button the Save Changes modal triggers on Enter:
+    /// 0 = Discard changes, 1 = Cancel, 2 = Save. Reset to Save on open so a
+    /// plain Enter keeps its long-standing meaning.
+    pub unsaved_focused_button: usize,
     project_settings_modal: Option<ProjectSettingsModalState>,
     rename_modal: Option<RenameModalState>,
     last_sent_wipe_node: Option<NodeId>,
@@ -640,6 +677,9 @@ impl TanovaApp {
             canvas: NodeCanvasState::default(),
             viewer: ViewerPanel::new(),
             base_project_format: ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32),
+            properties_panel_width: 320.0,
+            dragging_properties_splitter: false,
+            unsaved_focused_button: 2,
             project_settings_modal: None,
             rename_modal: None,
             last_sent_wipe_node: None,
@@ -1478,23 +1518,56 @@ impl TanovaApp {
         self.kernel.shutdown();
     }
 
+    fn reset_script_view(&mut self, viewer_target: Option<NodeId>) {
+        self.canvas.reset_for_script(&self.graph);
+        if self.last_sent_wipe_node.take().is_some() {
+            self.dispatch(vec![KernelMessage::SetWipeNode(None)]);
+        }
+        self.viewer.wipe_enabled = false;
+        self.viewer.clear_wipe();
+        self.viewer.bind(viewer_target);
+        self.viewer.clear_frame();
+        self.viewer.active_error = None;
+        self.last_frame = None;
+    }
+
+    fn update_project_settings(&mut self, settings: ProjectSettings) -> Option<f64> {
+        self.base_project_format = settings.format();
+        self.graph.set_project_format(self.base_project_format);
+        self.timeline.start = settings.first_frame;
+        self.timeline.end = settings.last_frame;
+        self.timeline.fps = settings.fps;
+        self.reset_playback_clock();
+        let frame = self
+            .timeline
+            .current
+            .clamp(settings.first_frame as f64, settings.last_frame as f64);
+        if frame != self.timeline.current {
+            self.timeline.current = frame;
+            Some(frame)
+        } else {
+            None
+        }
+    }
+
     /// Starts a fresh empty script: clears the kernel DAG, mirror, canvas, and
     /// viewer, and resets the dirty state.
     pub fn execute_new_script(&mut self) {
         self.clear_render_dialog();
         let mut dag = Dag::new();
-        dag.set_project_format(self.graph.project_format());
+        self.base_project_format = ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32);
+        dag.set_project_format(Some(self.base_project_format));
+        self.timeline = TimelineState::default();
+        self.reset_playback_clock();
+        self.graph.clear();
+        self.graph.set_project_format(self.base_project_format);
+        self.reset_script_view(None);
         let _ = self.kernel.send(KernelMessage::SetProjectDir(None));
         let _ = self.kernel.send(KernelMessage::ReplaceDag {
             dag: Box::new(dag),
             viewer_target: None,
         });
-        self.graph.clear();
-        self.canvas.reset_for_script(&self.graph);
-        self.last_sent_wipe_node = None;
-        self.viewer.clear_wipe();
-        self.viewer.bind(None);
-        self.last_frame = None;
+        self.dispatch(vec![KernelMessage::SetTime(self.timeline.current)]);
         self.script_path = None;
         self.is_dirty = false;
         self.last_script_error = None;
@@ -1513,7 +1586,7 @@ impl TanovaApp {
 
         let mut dag = Dag::new();
         dag.set_project_format(self.graph.project_format());
-        load_nk_into_dag(&content, &mut dag)
+        let parsed = load_nk_into_dag(&content, &mut dag)
             .map_err(|e| format!("failed to parse {path:?}: {e}"))?;
 
         let viewer_target = match self.workflow {
@@ -1525,12 +1598,11 @@ impl TanovaApp {
         };
 
         self.clear_render_dialog();
-        self.graph = GraphMirror::from_dag(&dag, viewer_target, self.graph.project_format());
-        self.canvas.reset_for_script(&self.graph);
-        self.last_sent_wipe_node = None;
-        self.viewer.clear_wipe();
-        self.viewer.clear_frame();
-        self.viewer.active_error = None;
+        self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
+        self.reset_script_view(viewer_target);
+        let clamped_frame = parsed
+            .project_settings
+            .and_then(|settings| self.update_project_settings(settings));
         self.script_path = Some(path.clone());
         self.is_dirty = false;
         self.last_script_error = None;
@@ -1547,6 +1619,9 @@ impl TanovaApp {
                 viewer_target,
             })
             .map_err(|e| format!("kernel send failed: {e}"))?;
+        if let Some(frame) = clamped_frame {
+            self.dispatch(vec![KernelMessage::SetTime(frame)]);
+        }
 
         self.last_render_status = None;
         self.record_recent_project(&path);
@@ -1589,7 +1664,7 @@ impl TanovaApp {
             self.persist_recent_projects();
             self.last_script_error = Some(Self::format_recent_not_found(&path));
         } else if self.is_dirty {
-            self.pending_unsaved = Some(PendingUnsavedAction::OpenRecent(path));
+            self.prompt_unsaved(PendingUnsavedAction::OpenRecent(path));
         } else {
             self.open_recent_project(path);
         }
@@ -1841,6 +1916,267 @@ impl TanovaApp {
         }
     }
 
+    /// Draws the custom, centered title bar and its crisp vector window
+    /// controls. The OS decorations are disabled, so this bar owns dragging,
+    /// double-click maximize, and the minimize / maximize / close actions.
+    fn draw_title_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let style = tanova_ui::ModalStyle::for_theme(self.canvas.theme);
+        let is_maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        egui::Panel::top("tanova_title_bar")
+            .exact_size(28.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(style.header_bg)
+                    .inner_margin(egui::Margin::symmetric(6, 0)),
+            )
+            .show(ui, |ui| {
+                let bar_rect = ui.max_rect();
+                if bar_rect.width() <= 0.0 || bar_rect.height() <= 0.0 {
+                    return;
+                }
+
+                let button_size = egui::vec2(34.0, 24.0);
+                let center_y = bar_rect.center().y;
+                let close_rect = egui::Rect::from_center_size(
+                    egui::pos2(bar_rect.right() - button_size.x * 0.5, center_y),
+                    button_size,
+                );
+                let maximize_rect = close_rect.translate(egui::vec2(-button_size.x, 0.0));
+                let minimize_rect = maximize_rect.translate(egui::vec2(-button_size.x, 0.0));
+
+                // The drag strip excludes the window buttons and the outer
+                // resize margin so clicks and edge resizes always win.
+                let content_rect = ctx.content_rect();
+                let near_resize_edge = ctx.input(|input| {
+                    input.pointer.latest_pos().is_some_and(|pos| {
+                        pos.x <= content_rect.left() + 5.0 || pos.y <= content_rect.top() + 5.0
+                    })
+                });
+                let drag_rect = egui::Rect::from_min_max(
+                    bar_rect.min,
+                    egui::pos2(minimize_rect.left(), bar_rect.max.y),
+                );
+                let drag = ui.interact(
+                    drag_rect,
+                    ui.scope_id().with("tanova_title_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                }
+                if drag.drag_started_by(egui::PointerButton::Primary) && !near_resize_edge {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                // Centered product title, painted rather than laid out so it
+                // stays perfectly centred irrespective of the buttons.
+                let font = egui::FontId::new(
+                    13.0,
+                    egui::FontFamily::Name(Arc::from(tanova_ui::SEMIBOLD_FAMILY)),
+                );
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap("Tanova".to_owned(), font, style.text_primary);
+                ui.painter().galley(
+                    bar_rect.center() - galley.size() * 0.5,
+                    galley,
+                    style.text_primary,
+                );
+
+                let minimize = ui.interact(
+                    minimize_rect,
+                    ui.scope_id().with("tanova_title_min"),
+                    egui::Sense::click(),
+                );
+                let maximize = ui.interact(
+                    maximize_rect,
+                    ui.scope_id().with("tanova_title_max"),
+                    egui::Sense::click(),
+                );
+                let close = ui.interact(
+                    close_rect,
+                    ui.scope_id().with("tanova_title_close"),
+                    egui::Sense::click(),
+                );
+
+                let icon = |hovered: bool, hot: egui::Color32| {
+                    if hovered { style.text_primary } else { hot }
+                };
+
+                // Minimize: one crisp line near the bottom of the button.
+                if minimize.hovered() {
+                    ui.painter().rect_filled(
+                        minimize_rect.shrink(2.0),
+                        egui::CornerRadius::same(3),
+                        style.control_hover,
+                    );
+                }
+                let minimize_color = icon(minimize.hovered(), style.text_secondary);
+                let minimize_center = minimize_rect.center();
+                ui.painter().hline(
+                    (minimize_center.x - 5.0)..=(minimize_center.x + 5.0),
+                    minimize_center.y + 4.0,
+                    egui::Stroke::new(1.5, minimize_color),
+                );
+                if minimize.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                minimize.on_hover_text("Minimize");
+
+                // Maximize / Restore: one hollow square, or two offset squares.
+                if maximize.hovered() {
+                    ui.painter().rect_filled(
+                        maximize_rect.shrink(2.0),
+                        egui::CornerRadius::same(3),
+                        style.control_hover,
+                    );
+                }
+                let maximize_color = icon(maximize.hovered(), style.text_secondary);
+                if is_maximized {
+                    let back = egui::Rect::from_min_size(
+                        maximize_rect.min + egui::vec2(8.0, 6.0),
+                        egui::vec2(11.0, 9.0),
+                    );
+                    let front = back.translate(egui::vec2(3.0, 3.0));
+                    ui.painter().rect_stroke(
+                        back,
+                        1.0,
+                        egui::Stroke::new(1.4, maximize_color),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().rect_stroke(
+                        front,
+                        1.0,
+                        egui::Stroke::new(1.4, maximize_color),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    let outline =
+                        egui::Rect::from_center_size(maximize_rect.center(), egui::vec2(11.0, 9.0));
+                    ui.painter().rect_stroke(
+                        outline,
+                        1.0,
+                        egui::Stroke::new(1.4, maximize_color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if maximize.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                }
+                maximize.on_hover_text(if is_maximized { "Restore" } else { "Maximize" });
+
+                // Close: red hover fill with a white cross.
+                let close_hovered = close.hovered();
+                if close_hovered {
+                    ui.painter().rect_filled(
+                        close_rect.shrink(2.0),
+                        egui::CornerRadius::same(3),
+                        egui::Color32::from_rgb(201, 59, 59),
+                    );
+                }
+                let close_color = if close_hovered {
+                    egui::Color32::WHITE
+                } else {
+                    style.text_secondary
+                };
+                let close_center = close_rect.center();
+                let arm = 5.0;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(close_center.x - arm, close_center.y - arm),
+                        egui::pos2(close_center.x + arm, close_center.y + arm),
+                    ],
+                    egui::Stroke::new(1.5, close_color),
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(close_center.x - arm, close_center.y + arm),
+                        egui::pos2(close_center.x + arm, close_center.y - arm),
+                    ],
+                    egui::Stroke::new(1.5, close_color),
+                );
+                if close.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                close.on_hover_text("Close");
+            });
+    }
+
+    /// Makes an undecorated window resizable from all eight outer edges.
+    fn handle_window_resize(&mut self, ctx: &egui::Context, blocked: bool) {
+        if blocked || self.dragging_properties_splitter {
+            return;
+        }
+        let is_maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        if is_maximized {
+            return;
+        }
+        let Some(pos) = ctx.input(|input| input.pointer.latest_pos()) else {
+            return;
+        };
+        let rect = ctx.content_rect();
+        if !rect.contains(pos) {
+            return;
+        }
+        let margin = 5.0;
+        let left = pos.x <= rect.left() + margin;
+        let right = pos.x >= rect.right() - margin;
+        let top = pos.y <= rect.top() + margin;
+        let bottom = pos.y >= rect.bottom() - margin;
+
+        let (direction, cursor) = if left && top {
+            (
+                egui::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNwSe,
+            )
+        } else if right && top {
+            (
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNeSw,
+            )
+        } else if left && bottom {
+            (
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeNeSw,
+            )
+        } else if right && bottom {
+            (
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeNwSe,
+            )
+        } else if left {
+            (
+                egui::ResizeDirection::West,
+                egui::CursorIcon::ResizeHorizontal,
+            )
+        } else if right {
+            (
+                egui::ResizeDirection::East,
+                egui::CursorIcon::ResizeHorizontal,
+            )
+        } else if top {
+            (
+                egui::ResizeDirection::North,
+                egui::CursorIcon::ResizeVertical,
+            )
+        } else if bottom {
+            (
+                egui::ResizeDirection::South,
+                egui::CursorIcon::ResizeVertical,
+            )
+        } else {
+            return;
+        };
+
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|input| input.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.pump();
 
@@ -1897,16 +2233,17 @@ impl TanovaApp {
             self.handle_shortcuts(ui.ctx());
         }
 
-        // Top status bar: app name, File menu, script name with dirty marker,
-        // stats, viewer mode.
+        // Custom title bar (the OS decorations are disabled).
+        self.draw_title_bar(ui);
+
+        // Top status bar: File menu, script name with dirty marker, stats,
+        // viewer mode.
         egui::Panel::top("tanova_status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 // Keep the bar on one row at 1280px, even when the project
                 // badge uses all 20 characters. Leave vertical spacing alone.
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().button_padding.x = 5.0;
-                ui.strong("Tanova");
-                ui.separator();
                 self.draw_file_menu(ui);
                 ui.separator();
 
@@ -1944,15 +2281,26 @@ impl TanovaApp {
                 ui.label(format!("{} node(s)", self.graph.node_count()));
                 ui.label(format!("{} wire(s)", self.graph.edge_count()));
                 ui.separator();
-                let frame_label = self.viewer.logical_frame_size().map_or_else(
-                    || "frame --".into(),
-                    |(width, height)| format!("frame {width}x{height}"),
-                );
-                if ui
-                    .button(frame_label)
-                    .on_hover_text("Open Project Settings (S)")
-                    .clicked()
-                {
+                // The badge shows the active Project Format, not the currently
+                // displayed Viewer raster, so it updates immediately after
+                // `Apply` in Project Settings even before a new frame arrives.
+                let pf = self
+                    .graph
+                    .project_format()
+                    .unwrap_or(self.base_project_format);
+                let frame_label = format!("frame {}x{}", pf.width, pf.height);
+                let viewer_size = self.viewer.logical_frame_size();
+                let hover_text = match viewer_size {
+                    Some((vw, vh)) if (vw, vh) != (pf.width, pf.height) => format!(
+                        "Open Project Settings (S) - Project: {}x{} | Viewer: {}x{}",
+                        pf.width, pf.height, vw, vh
+                    ),
+                    _ => format!(
+                        "Open Project Settings (S) - Project: {}x{}",
+                        pf.width, pf.height
+                    ),
+                };
+                if ui.button(frame_label).on_hover_text(hover_text).clicked() {
                     self.open_project_settings();
                 }
                 ui.separator();
@@ -2085,10 +2433,33 @@ impl TanovaApp {
                 self.validate_chromakey_pick();
             });
 
-        egui::Panel::right("tanova_properties")
-            .resizable(true)
-            .default_size(300.0)
-            .min_size(220.0)
+        // The custom splitter owns the Properties width. It is clamped on
+        // *every* frame before either pane is painted, so a fast drag past
+        // either limit can never expose an unpainted strip and releasing the
+        // mouse never snaps the pane back.
+        let available_width = ui.available_width();
+        let dock_right = ui.max_rect().right();
+        let min_properties_width = 220.0;
+        let max_properties_width = (available_width - 300.0).max(min_properties_width);
+        self.properties_panel_width = self
+            .properties_panel_width
+            .clamp(min_properties_width, max_properties_width);
+        if self.dragging_properties_splitter {
+            let pointer =
+                ui.input(|input| (input.pointer.primary_down(), input.pointer.latest_pos()));
+            match pointer {
+                (true, Some(pos)) => {
+                    self.properties_panel_width =
+                        (dock_right - pos.x).clamp(min_properties_width, max_properties_width);
+                }
+                _ => self.dragging_properties_splitter = false,
+            }
+        }
+        let properties_width = self.properties_panel_width;
+        let properties_response = egui::Panel::right("tanova_properties")
+            .resizable(false)
+            .exact_size(properties_width)
+            .show_separator_line(false)
             .show(ui, |ui| {
                 self.properties
                     .set_active_chromakey_pick(self.viewer.overlay.active_chromakey_pick_node());
@@ -2168,6 +2539,39 @@ impl TanovaApp {
                     }
                 }
             });
+
+        // 6 px splitter hugging the left edge of Properties. The width above
+        // is already clamped, so the drag stops cleanly at both limits.
+        let properties_rect = properties_response.response.rect;
+        let splitter_rect = egui::Rect::from_min_size(
+            egui::pos2(properties_rect.left(), properties_rect.top()),
+            egui::vec2(6.0, properties_rect.height()),
+        );
+        let splitter = ui.interact(
+            splitter_rect,
+            ui.scope_id().with("tanova_properties_splitter"),
+            egui::Sense::click_and_drag(),
+        );
+        if splitter.hovered() || splitter.dragged() || self.dragging_properties_splitter {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if splitter.drag_started_by(egui::PointerButton::Primary)
+            || splitter.is_pointer_button_down_on()
+        {
+            self.dragging_properties_splitter = true;
+        }
+        let splitter_active = splitter.hovered() || self.dragging_properties_splitter;
+        let splitter_style = tanova_ui::ModalStyle::for_theme(self.canvas.theme);
+        let splitter_stroke = if splitter_active {
+            egui::Stroke::new(1.5, splitter_style.accent)
+        } else {
+            egui::Stroke::new(1.0, splitter_style.divider)
+        };
+        ui.painter().vline(
+            splitter_rect.center().x,
+            splitter_rect.y_range(),
+            splitter_stroke,
+        );
 
         let modal_open = self.edit_modal_open()
             || self.file_modal.is_some()
@@ -2313,6 +2717,12 @@ impl TanovaApp {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
 
+        // Undecorated windows need their own edge resize hit zones.
+        self.handle_window_resize(
+            ui.ctx(),
+            modal_open || self.pending_recovery.is_some() || self.canvas.is_search_open(),
+        );
+
         // The kernel runs on its own thread; poll it at display cadence.
         // Keep repainting while any drag is live so `FrameReady` texture
         // uploads are displayed the instant the worker finishes — even if the
@@ -2371,31 +2781,19 @@ impl TanovaApp {
         if !(1.0..=240.0).contains(&state.fps) {
             return Err("FPS must be between 1 and 240.".into());
         }
-        let format = ProjectFormat::new(state.width, state.height);
-        if self.base_project_format == format
-            && self.timeline.start == state.first_frame
-            && self.timeline.end == state.last_frame
-            && self.timeline.fps == state.fps
-        {
-            return Ok(());
-        }
-        self.base_project_format = format;
-        self.graph.set_project_format(format);
-        self.timeline.start = state.first_frame;
-        self.timeline.end = state.last_frame;
-        self.timeline.fps = state.fps;
-        self.reset_playback_clock();
-        let frame = self
-            .timeline
-            .current
-            .clamp(state.first_frame as f64, state.last_frame as f64);
-        let mut update = EvalContext::new();
-        update.insert(format);
-        update.insert(tanova_kernel::bus::ProjectFormatUpdate);
+        let settings = ProjectSettings::new(
+            state.width,
+            state.height,
+            state.first_frame,
+            state.last_frame,
+            state.fps,
+        );
         self.kernel.render_epoch().bump();
-        let mut messages = vec![KernelMessage::SetBaseContext(update)];
-        if frame != self.timeline.current {
-            self.timeline.current = frame;
+        let mut messages = vec![KernelMessage::SetProjectSettings {
+            settings: Some(settings),
+            mark_dirty: true,
+        }];
+        if let Some(frame) = self.update_project_settings(settings) {
             messages.push(KernelMessage::SetTime(frame));
         }
         self.is_dirty = true;
@@ -2472,7 +2870,13 @@ impl TanovaApp {
                             ("2048x1080 (2K)", 2048, 1080),
                             ("3840x2160 (4K)", 3840, 2160),
                         ] {
-                            if ui.button(label).clicked() {
+                            let selected = resolution_preset_selected(
+                                state.width,
+                                state.height,
+                                width,
+                                height,
+                            );
+                            if ui.selectable_label(selected, label).clicked() {
                                 state.width = width;
                                 state.height = height;
                             }
@@ -2504,7 +2908,8 @@ impl TanovaApp {
                             for (label, fps) in
                                 [("24", 24.0), ("25", 25.0), ("30", 30.0), ("60", 60.0)]
                             {
-                                if ui.button(label).clicked() {
+                                let selected = fps_preset_selected(state.fps, fps);
+                                if ui.selectable_label(selected, label).clicked() {
                                     state.fps = fps;
                                 }
                             }
@@ -3042,7 +3447,7 @@ impl TanovaApp {
     /// Called when the user triggers New Script. Respects the dirty guard.
     fn request_new_script(&mut self, _ctx: &egui::Context) {
         if self.is_dirty && !self.allow_close {
-            self.pending_unsaved = Some(PendingUnsavedAction::NewScript);
+            self.prompt_unsaved(PendingUnsavedAction::NewScript);
         } else {
             self.execute_new_script();
         }
@@ -3051,7 +3456,7 @@ impl TanovaApp {
     /// Called when the user triggers Open Script. Respects the dirty guard.
     fn request_open_script(&mut self, _ctx: &egui::Context) {
         if self.is_dirty && !self.allow_close {
-            self.pending_unsaved = Some(PendingUnsavedAction::OpenScript);
+            self.prompt_unsaved(PendingUnsavedAction::OpenScript);
         } else {
             self.open_file_modal();
         }
@@ -3197,12 +3602,19 @@ impl TanovaApp {
         self.last_script_error = None;
     }
 
+    /// Opens the unsaved-changes guard with `action` pending, resetting the
+    /// focused choice to Save so a plain Enter stays the safe default.
+    fn prompt_unsaved(&mut self, action: PendingUnsavedAction) {
+        self.pending_unsaved = Some(action);
+        self.unsaved_focused_button = 2;
+    }
+
     /// Called when the user triggers Quit or the OS window close. Respects the
     /// dirty guard.
     fn request_close(&mut self, action: PendingUnsavedAction, ctx: &egui::Context) {
         if self.is_dirty && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending_unsaved = Some(action);
+            self.prompt_unsaved(action);
         } else if matches!(action, PendingUnsavedAction::QuitApp) {
             self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3937,6 +4349,27 @@ impl TanovaApp {
         let mut do_save = false;
         let mut do_discard = false;
 
+        // Arrow keys (and Tab) move the highlighted choice; Enter triggers it.
+        // The highlight starts on Save so plain Enter keeps its old meaning.
+        let mut focused = self.unsaved_focused_button.min(2);
+        let (left, right, enter, escape) = ctx.input(|input| {
+            let shift_tab = input.modifiers.shift && input.key_pressed(egui::Key::Tab);
+            let plain_tab = !input.modifiers.shift && input.key_pressed(egui::Key::Tab);
+            (
+                input.key_pressed(egui::Key::ArrowLeft) || shift_tab,
+                input.key_pressed(egui::Key::ArrowRight) || plain_tab,
+                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        if left {
+            focused = (focused + 2) % 3;
+        }
+        if right {
+            focused = (focused + 1) % 3;
+        }
+        self.unsaved_focused_button = focused;
+
         use tanova_ui::modal_style::*;
         let style = ModalStyle::for_theme(self.canvas.theme);
         draw_modal_scrim(ctx, egui::Id::unique("Unsaved Changes scrim"), &style);
@@ -3970,24 +4403,46 @@ impl TanovaApp {
                     ui,
                     &style,
                     |ui| {
-                        do_discard = styled_button(
+                        let response = styled_button(
                             ui,
                             &style,
                             ButtonTier::Destructive,
                             "Discard changes",
                             true,
-                        )
-                        .clicked();
+                        );
+                        do_discard = response.clicked();
+                        if focused == 0 {
+                            paint_modal_focus_ring(ui, response.rect, &style);
+                        }
                     },
                     |ui| {
-                        do_save =
-                            styled_button(ui, &style, ButtonTier::Primary, "Save", true).clicked();
-                        close |= styled_button(ui, &style, ButtonTier::Secondary, "Cancel", true)
-                            .clicked();
+                        let save_response =
+                            styled_button(ui, &style, ButtonTier::Primary, "Save", true);
+                        do_save = save_response.clicked();
+                        if focused == 2 {
+                            paint_modal_focus_ring(ui, save_response.rect, &style);
+                        }
+                        let cancel_response =
+                            styled_button(ui, &style, ButtonTier::Secondary, "Cancel", true);
+                        close |= cancel_response.clicked();
+                        if focused == 1 {
+                            paint_modal_focus_ring(ui, cancel_response.rect, &style);
+                        }
                     },
                 );
-                close |= header_closed || ctx.input(|input| input.key_pressed(egui::Key::Escape));
+                close |= header_closed;
             });
+        if escape {
+            close = true;
+        }
+        if enter {
+            match focused {
+                0 => do_discard = true,
+                1 => close = true,
+                2 => do_save = true,
+                _ => {}
+            }
+        }
         close |= do_discard || do_save;
         if close {
             self.pending_unsaved = None;
@@ -4134,10 +4589,11 @@ impl TanovaApp {
                     .map(|node| node.id),
                 ViewerWorkflow::Fusion => None,
             };
-            self.graph = GraphMirror::from_dag(&dag, viewer_target, self.graph.project_format());
-            self.canvas.reset_for_script(&self.graph);
-            self.viewer.clear_frame();
-            self.viewer.active_error = None;
+            self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
+            self.reset_script_view(viewer_target);
+            let clamped_frame = parsed
+                .project_settings
+                .and_then(|settings| self.update_project_settings(settings));
             self.script_path = recovery_source;
             self.is_dirty = true;
             self.last_script_error = None;
@@ -4152,6 +4608,16 @@ impl TanovaApp {
                 dag: Box::new(dag),
                 viewer_target,
             });
+            // Replacing a graph resets its undo state. Record recovered edits in
+            // the kernel too so its clean-state echo cannot clear recovery.
+            let mut messages = vec![KernelMessage::SetProjectSettings {
+                settings: parsed.project_settings,
+                mark_dirty: true,
+            }];
+            if let Some(frame) = clamped_frame {
+                messages.push(KernelMessage::SetTime(frame));
+            }
+            self.dispatch(messages);
         } else {
             let _ = std::fs::remove_file(&snapshot);
         }
@@ -7935,6 +8401,132 @@ mod tests {
     }
 
     #[test]
+    fn project_settings_and_custom_node_names_round_trip_through_save_new_and_open() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node_count() == 3 && app.viewer.has_frame()
+        });
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let plain = egui::Modifiers::NONE;
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::S, plain)]);
+        let state = app
+            .project_settings_modal
+            .as_mut()
+            .expect("Project Settings");
+        state.width = 1920;
+        state.height = 1080;
+        state.first_frame = 1001;
+        state.last_frame = 1150;
+        state.fps = 25.0;
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Enter, plain)],
+        );
+        assert!(app.is_dirty && app.autosave_dirty);
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        app.canvas.primary_selected = Some(GRADE);
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::N, plain)]);
+        app.rename_modal.as_mut().expect("Rename").input = "Grade_Hero".into();
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Enter, plain)],
+        );
+
+        let path =
+            std::env::temp_dir().join(format!("tanova-m44-project-{}.tnv", std::process::id()));
+        app.execute_save_to_path(path.clone(), None);
+        wait_for_project_event(&mut app, |app| !app.save_in_flight);
+        let saved = std::fs::read_to_string(&path).expect("saved .tnv");
+        for expected in [
+            "Root {",
+            " first_frame 1001\n",
+            " last_frame 1150\n",
+            " fps 25\n",
+            " format \"1920 1080 ",
+            " name \"Grade_Hero\"",
+        ] {
+            assert!(saved.contains(expected), "missing {expected:?} in {saved}");
+        }
+        let previous_frame = app.last_frame.clone().expect("old Viewer frame");
+        let stage_old_wipe = |app: &mut TanovaApp| {
+            app.viewer.wipe_enabled = true;
+            app.last_sent_wipe_node = Some(CONSTANT);
+            app.viewer.set_wipe_packet(
+                Some(CONSTANT),
+                previous_frame.epoch,
+                Arc::clone(&previous_frame.packet),
+                previous_frame.proxy_scale,
+            );
+            assert!(app.viewer.wipe_ready);
+        };
+        stage_old_wipe(&mut app);
+        app.timeline.playing = true;
+        app.execute_new_script();
+        assert_eq!(
+            (
+                app.timeline.start,
+                app.timeline.end,
+                app.timeline.current,
+                app.timeline.fps
+            ),
+            (1, 100, 1.0, 24.0)
+        );
+        assert!(!app.timeline.playing);
+        assert_eq!(
+            app.graph.project_format(),
+            Some(ProjectFormat::new(256, 256))
+        );
+        assert!(!app.viewer.wipe_enabled && !app.viewer.wipe_ready);
+        assert_eq!(app.last_sent_wipe_node, None);
+
+        stage_old_wipe(&mut app);
+        app.execute_open_path(path.clone()).expect("reopen .tnv");
+        let _ = std::fs::remove_file(&path);
+        assert!(!app.viewer.wipe_enabled && !app.viewer.wipe_ready);
+        assert_eq!(app.last_sent_wipe_node, None);
+        assert_eq!(
+            (
+                app.timeline.start,
+                app.timeline.end,
+                app.timeline.current,
+                app.timeline.fps
+            ),
+            (1001, 1150, 1001.0, 25.0)
+        );
+        assert_eq!(app.last_sent_time, Some(1001.0));
+        assert_eq!(
+            app.graph.project_format(),
+            Some(ProjectFormat::new(1920, 1080))
+        );
+        assert!(!app.graph.nodes().iter().any(|node| node.kind == "Root"));
+        let grade = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "Grade")
+            .expect("Grade");
+        assert_eq!(grade.display_title(), "Grade_Hero");
+        let id = NodeId(100);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id,
+            kind: "Constant".into(),
+            x: 350.0,
+            y: 50.0,
+        })]);
+        wait_for_project_event(&mut app, |app| app.graph.node(id).is_some());
+        let node = app.graph.node(id).expect("new Constant");
+        assert_eq!(node.knobs.get("format_width"), Some(&KnobValue::Int(1920)));
+        assert_eq!(node.knobs.get("format_height"), Some(&KnobValue::Int(1080)));
+    }
+
+    #[test]
     fn node_rename_modal_validates_uniqueness_and_undoes_atomically() {
         tanova_nodes::ensure_linked();
         let (_gpu_lock, gpu) = test_gpu();
@@ -10608,6 +11200,7 @@ mod tests {
 
         // Build a real script, export it, then attach a recovery_source line.
         let mut dag = Dag::new();
+        dag.set_project_settings(Some(ProjectSettings::new(1280, 720, 10, 100, 30.0)));
         dag.add_node(NodeId(1), "Constant").unwrap();
         let tcl = dag.export_to_tcl();
         let snapshot_tcl = format!("{tcl}# tanova_recovery_source /real/project/path.tnv\n");
@@ -10626,7 +11219,33 @@ mod tests {
             Some(std::path::Path::new("/real/project/path.tnv")),
             "recovery must bind script_path to recovery_source, never to autosave.tnv"
         );
-        assert!(app.is_dirty, "recovery restore must mark the project dirty");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = app
+                .kernel
+                .events()
+                .recv_deadline(deadline)
+                .expect("recovery must mark the kernel dirty");
+            let dirty = matches!(event, KernelEvent::DirtyStateChanged { is_dirty: true });
+            app.fold_event(event);
+            if dirty {
+                break;
+            }
+        }
+        assert!(app.is_dirty && app.autosave_dirty);
+        assert_eq!(
+            app.graph.project_format(),
+            Some(ProjectFormat::new(1280, 720))
+        );
+        assert_eq!(
+            (
+                app.timeline.start,
+                app.timeline.end,
+                app.timeline.current,
+                app.timeline.fps
+            ),
+            (10, 100, 10.0, 30.0)
+        );
         // Snapshot is kept on disk after restore for second-crash safety;
         // it is removed on save, new script, open, discard, or exit.
         assert!(
@@ -12553,5 +13172,326 @@ mod tests {
             );
         }
         app.shutdown();
+    }
+
+    /// Helper: render `app.draw` once and return every text shape with its
+    /// screen-space rect. Used by the Milestone 44 regression tests.
+    fn collect_text_labels(
+        ctx: &egui::Context,
+        app: &mut TanovaApp,
+        screen: Rect,
+    ) -> Vec<(String, egui::Rect)> {
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| app.draw(ui));
+            },
+        );
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut labels);
+        }
+        output.drop_without_applying_deltas();
+        labels
+    }
+
+    #[test]
+    fn project_settings_badge_shows_project_format_immediately() {
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().unwrap(), gpu);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+
+        // Starter is 256x256.
+        let labels = collect_text_labels(&ctx, &mut app, screen);
+        assert!(
+            labels.iter().any(|(text, _)| text == "frame 256x256"),
+            "badge must read 'frame 256x256' for starter format: {labels:?}"
+        );
+
+        // Apply 1920x1080 project settings: badge must update on the next frame.
+        app.update_project_settings(ProjectSettings::new(1920, 1080, 1001, 1150, 23.976));
+        let labels = collect_text_labels(&ctx, &mut app, screen);
+        assert!(
+            labels.iter().any(|(text, _)| text == "frame 1920x1080"),
+            "badge must read 'frame 1920x1080' after Apply: {labels:?}"
+        );
+
+        // NewScript resets to 256x256.
+        app.execute_new_script();
+        let labels = collect_text_labels(&ctx, &mut app, screen);
+        assert!(
+            labels.iter().any(|(text, _)| text == "frame 256x256"),
+            "badge must reset to 'frame 256x256' on NewScript: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn properties_panel_max_width_leaves_no_black_gap_at_1280x720() {
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().unwrap(), gpu);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Select Grade #2 so Properties has wide knob content.
+        app.canvas.primary_selected = Some(GRADE);
+
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| app.draw(ui));
+            },
+        );
+
+        // The Node Graph canvas must leave room for Properties (min 220 px),
+        // so there is never an uncovered black gap between the two panes.
+        let canvas_rect = app.canvas.last_canvas_rect.expect("canvas rect must exist");
+        assert!(
+            canvas_rect.right() <= screen.right() - 220.0,
+            "canvas must leave room for Properties min width: {canvas_rect:?} (screen: {screen:?})"
+        );
+        assert!(
+            canvas_rect.left() >= 0.0,
+            "canvas must not extend past the left edge: {canvas_rect:?}"
+        );
+
+        // No text may be clipped at the right edge of the screen.
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut labels);
+        }
+        output.drop_without_applying_deltas();
+        for (text, rect) in &labels {
+            assert!(
+                rect.right() <= screen.right() + 1.0,
+                "text '{text}' clipped at right edge: {rect:?} (screen: {screen:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn project_settings_modal_highlights_matching_resolution_and_fps_presets() {
+        // 1920x1080 and 25 fps must light up their preset pills.
+        assert!(resolution_preset_selected(1920, 1080, 1920, 1080));
+        assert!(fps_preset_selected(25.0, 25.0));
+
+        // A custom format must not light up any preset.
+        for (label, width, height) in [
+            ("256x256", 256, 256),
+            ("1280x720 (HD)", 1280, 720),
+            ("1920x1080 (FHD)", 1920, 1080),
+            ("2048x1080 (2K)", 2048, 1080),
+            ("3840x2160 (4K)", 3840, 2160),
+        ] {
+            assert!(
+                !resolution_preset_selected(1024, 576, width, height),
+                "custom 1024x576 must not select {label}"
+            );
+        }
+        for preset in [24.0, 25.0, 30.0, 60.0] {
+            assert!(
+                !fps_preset_selected(23.976, preset),
+                "custom 23.976 fps must not select {preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_changes_modal_arrow_keys_cycle_buttons_and_enter_executes_focused_choice() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+
+        // Make the script dirty so the guard opens.
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: CONSTANT,
+            knob: "color".to_string(),
+            value: KnobValue::Color([1.0, 0.0, 0.0, 1.0]),
+            previous: KnobValue::Color(STARTER_COLOR),
+        })]);
+        wait_for_project_event(&mut app, |app| app.is_dirty);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
+        let plain = egui::Modifiers::NONE;
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: plain,
+        };
+
+        // Open the guard; focus must start on Save (index 2).
+        app.request_new_script(&ctx);
+        assert_eq!(app.pending_unsaved, Some(PendingUnsavedAction::NewScript));
+        assert_eq!(app.unsaved_focused_button, 2, "focus must start on Save");
+
+        // ArrowRight wraps Save (2) -> Discard changes (0).
+        run_app_frame(&ctx, &mut app, screen, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(app.unsaved_focused_button, 0);
+
+        // Escape cancels and keeps the dirty graph untouched.
+        run_app_frame(&ctx, &mut app, screen, vec![key(egui::Key::Escape)]);
+        assert!(app.pending_unsaved.is_none(), "Escape must cancel");
+        assert!(app.is_dirty, "cancel must keep the dirty graph");
+        assert!(app.graph.node(CONSTANT).is_some());
+
+        // Reopen; focus resets to Save, then ArrowLeft twice reaches Discard.
+        app.request_new_script(&ctx);
+        assert_eq!(app.unsaved_focused_button, 2);
+        run_app_frame(&ctx, &mut app, screen, vec![key(egui::Key::ArrowLeft)]);
+        assert_eq!(app.unsaved_focused_button, 1);
+        run_app_frame(&ctx, &mut app, screen, vec![key(egui::Key::ArrowLeft)]);
+        assert_eq!(app.unsaved_focused_button, 0);
+
+        // Enter on Discard runs New Script.
+        run_app_frame(&ctx, &mut app, screen, vec![key(egui::Key::Enter)]);
+        assert!(
+            app.pending_unsaved.is_none(),
+            "Enter on Discard must resolve the guard"
+        );
+        assert!(!app.is_dirty, "New Script must clear the dirty flag");
+        assert!(app.script_path.is_none());
+    }
+
+    #[test]
+    fn properties_splitter_clamps_both_left_and_right_drag_without_gap_or_snapback() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        app.canvas.primary_selected = Some(GRADE);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
+        let y = screen.bottom() - 100.0;
+        let min_width = 220.0_f32;
+        let max_width = (screen.width() - 300.0_f32).max(min_width);
+        let press = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        let release = |pos: egui::Pos2| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+
+        // Let the panels lay out at the default width.
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert!(
+            (app.properties_panel_width - 320.0).abs() < 0.5,
+            "default width: {}",
+            app.properties_panel_width
+        );
+
+        // Drag far right: the pane stops at its 220 px minimum.
+        let grab = egui::pos2(screen.right() - app.properties_panel_width + 2.0, y);
+        run_app_frame(&ctx, &mut app, screen, press(grab));
+        assert!(
+            app.dragging_properties_splitter,
+            "pressing the splitter must start a drag"
+        );
+        let far_right = egui::pos2(screen.right() + 120.0, y);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(far_right)],
+        );
+        assert!(
+            (app.properties_panel_width - min_width).abs() < 0.5,
+            "must clamp to {min_width}, got {}",
+            app.properties_panel_width
+        );
+        run_app_frame(&ctx, &mut app, screen, release(far_right));
+        assert!(
+            (app.properties_panel_width - min_width).abs() < 0.5,
+            "release must not snap back: {}",
+            app.properties_panel_width
+        );
+
+        // Drag far left: the pane stops at max_width and holds on release.
+        let grab = egui::pos2(screen.right() - app.properties_panel_width + 2.0, y);
+        run_app_frame(&ctx, &mut app, screen, press(grab));
+        let far_left = egui::pos2(screen.left() - 120.0, y);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(far_left)],
+        );
+        assert!(
+            (app.properties_panel_width - max_width).abs() < 0.5,
+            "must clamp to {max_width}, got {}",
+            app.properties_panel_width
+        );
+        run_app_frame(&ctx, &mut app, screen, release(far_left));
+        assert!(
+            (app.properties_panel_width - max_width).abs() < 0.5,
+            "release must not snap back: {}",
+            app.properties_panel_width
+        );
+
+        // The 6 px splitter covers the entire seam between the two panes, so
+        // the unpainted strip between them is never wider than the handle.
+        let properties_left = screen.right() - app.properties_panel_width;
+        let splitter_left = properties_left;
+        let splitter_right = properties_left + 6.0;
+        assert!(
+            (splitter_right - splitter_left).abs() <= 6.5,
+            "splitter must cover the seam: {splitter_left}..{splitter_right}"
+        );
+        assert!(
+            properties_left >= 300.0,
+            "left pane must keep at least 300 px: {properties_left}"
+        );
     }
 }

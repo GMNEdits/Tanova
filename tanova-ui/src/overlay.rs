@@ -376,8 +376,10 @@ impl OverlayState {
         let knobs = TransformKnobs::from_node(node);
         let mut out = OverlayResponse::default();
 
-        if response.drag_started_by(PointerButton::Primary)
-            && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+        // Capture the handle on press, before the Wipe divider can claim it.
+        if response.contains_pointer()
+            && ui.input(|input| input.pointer.primary_pressed())
+            && let Some(pointer) = ui.input(|input| input.pointer.press_origin())
         {
             let anchor = self.jack_anchor(viewport, &knobs);
             if let Some(constraint) = jack_hit(anchor, pointer) {

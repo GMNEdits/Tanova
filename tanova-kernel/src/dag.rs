@@ -643,7 +643,7 @@ impl Dag {
             out.push_str(" inputs 0\n");
             let _ = writeln!(out, " first_frame {}", settings.first_frame);
             let _ = writeln!(out, " last_frame {}", settings.last_frame);
-            let _ = writeln!(out, " fps {}", format_fps(settings.fps));
+            let _ = writeln!(out, " fps {}", settings.fps);
             let _ = writeln!(
                 out,
                 " format \"{} {} 0 0 {} {} 1 Tanova_{}x{}\"",
@@ -1828,25 +1828,6 @@ fn format_knob_value(value: &KnobValue) -> String {
     }
 }
 
-/// Formats an FPS value for a `Root` block: whole rates print as integers and
-/// fractional rates keep their significant digits (`23.976`).
-fn format_fps(fps: f64) -> String {
-    if (fps - fps.round()).abs() < 1e-6 {
-        format!("{}", fps.round() as i64)
-    } else {
-        let mut text = format!("{fps}");
-        if text.contains('.') {
-            while text.ends_with('0') {
-                text.pop();
-            }
-            if text.ends_with('.') {
-                text.pop();
-            }
-        }
-        text
-    }
-}
-
 /// Escapes text for a double-quoted TCL string.
 fn escape_tcl_text(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
@@ -1879,6 +1860,12 @@ fn feed_eval_context(hasher: &mut blake3::Hasher, ctx: &EvalContext) {
         None => {
             hasher.update(&[0]);
         }
+    }
+
+    if let Some(format) = ctx.project_format() {
+        hasher.update(b"project-format");
+        hasher.update(&format.width.to_le_bytes());
+        hasher.update(&format.height.to_le_bytes());
     }
 
     if ctx.clip_output_to_format() {

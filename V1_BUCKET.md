@@ -362,14 +362,17 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 
 ### F3 — Daily Workspace, Pipeline & Viewer Controls
 
-- [ ] **Project Settings Panel (`S` key)** persisted in `Root { ... }` (Project Format 1080p/4K/custom, Frame Range, FPS), replacing the hardcoded `256x256` startup defaults.
-- [ ] **Viewer A/B Split-Screen Wipe (`W` key)** between Viewer Slot 1 and Slot 2.
-- [ ] **Node Renaming (`N` key)** and **Node Cloning (`Alt+K`)** with shared parameter links.
+- [x] **Project Settings Panel (`S` key)** persisted in `Root { ... }` (Project Format 1080p/4K/custom, Frame Range, FPS), replacing the hardcoded `256x256` startup defaults.
+- [x] **Viewer A/B Split-Screen Wipe (`W` key)** between Viewer Slot 1 and Slot 2.
+- [x] **Node Renaming (`N` key)** plus custom node names across Canvas cards, Properties, Viewer, and Render pickers.
+- [ ] **Node Cloning (`Alt+K`)** with shared parameter links.
 - [ ] **Live Per-Frame Knob Expressions (`=` key)** wiring `tanova-parse/src/expr_tcl.rs` into `Dag::pull` so expressions re-evaluate every frame.
-- [ ] **Multi-Card Pinned Properties Inspector** and **Node Graph Auto-Align (`L` key)**.
+- [ ] **Multi-Card Pinned Properties Inspector** and **Node Graph Auto-Align (`L` key, Milestone 45)**.
 - [ ] **Viewer Scopes** — Histogram, Waveform, and Vectorscope.
 - [ ] **`Group` / Gizmo Sub-Graphs** — create, enter, expose user knobs, and save/load reusable sub-graphs.
 - [ ] **Dope Sheet Tab** — keyframe timing bar alongside the Curve Editor, surfacing both numeric `K` keys and `Roto` shape keys.
+- [ ] **Dual Side-by-Side Viewer Panels (`Viewer 1 | Viewer 2`)** — simultaneous dual Viewer panes (Nuke/Natron workflow) with independent channels (`RGB`/`Alpha`), zoom/pan, and active slot bindings (`Milestone 46`).
+- [ ] **Properties Panel UI/UX Overhaul** — cleaner compact header (no truncated titles at narrow widths), collapsible/stacked multi-node properties bin, and refined knob row ergonomics (`Milestone 46`).
 
 ---
 
@@ -377,7 +380,7 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 
 Flexible by design — re-slice at each phase kickoff — but every `[ ]` item above has a home here so nothing is orphaned.
 
-- **Phase 13 (`v0.8.5` — Stability, 4K Hardening, Daily I/O & Core Workspace):** `DiskCache` 4K byte-budget eviction + `[Reload]` recovery, true atomic Windows file replacement, multi-part EXR + overscan preservation, PNG/JPEG/TIFF still I/O + EXR `f16`/ZIP/PIZ/DWAA knobs, Project Settings (`S` / `Root`), Node Rename (`N`), Viewer A/B Wipe (`W`), and the essential daily nodes (`Copy`, `Erode`/`Dilate`, `Keyer`, `EdgeBlur`).
+- **Phase 13 (`v0.8.5` — Stability, 4K Hardening, Daily I/O & Core Workspace):** `DiskCache` 4K byte-budget eviction + `[Reload]` recovery, true atomic Windows file replacement, multi-part EXR + overscan preservation, PNG/JPEG/TIFF still I/O + EXR `f16`/ZIP/PIZ/DWAA knobs, Project Settings (`S` / `Root`), Node Rename (`N`), Viewer A/B Wipe (`W`), and the essential daily nodes (`Copy`, `Erode`/`Dilate`, `Keyer`, `EdgeBlur`). Milestone 45 adds `PlaybackRamCache` byte budgeting, Windows disk-space preflight, `Auto-Align (L)`, `StickyNote`/`NoOp`, and the `perf_parity` speedup; Milestone 46 adds dual side-by-side Viewers and the Properties panel UI/UX overhaul.
 - **Phase 14 (`v0.9.0` — Daily FX Depth, Live Expressions & Animation Tools):** `Grain`/`Noise`, `HueCorrect`/`HueShift`, `STMap`, `Text` + `StickyNote`/`NoOp`, basic `RotoPaint`, live per-frame TCL expressions (`=`), Node Cloning (`Alt+K`), Multi-Card Pinned Properties, Auto-Align (`L`), Dope Sheet tab, Viewer Scopes, `Group`/Gizmo sub-graphs, and weighted cubic Bezier handles + Roto curve visibility.
 - **Phase 15 (`v0.9.5` — GPU Residency, Extensibility & Ecosystem):** Batched GPU tile dispatches + `TileStorage::GpuResident` + `DEFOCUS_WGSL` + GPU higher-order filters + `Merge2` `also_merge` + parallel DAG branch evaluation; expanded ROI culling, smart `Fit`, and byte-budgeted `PlaybackRamCache`; Extensible Node Data Model; optional 2D Tracker / knob linking; optional external `.ocio`; out-of-process sandboxed OpenFX (`.ofx`) discovery probe + thin C-ABI host.
 - **Phase 16 (`v1.0.0` — Release Hardening & Polish):** Optional review-video bridge (`.mp4`/`.mov`/ProRes), full CLI/headless parity audit, Windows code signing, cross-platform disk preflight + cooperative mid-encode cancel, `perf_parity` debug-runtime fix, final `.tnv`/`.nk` round-trip and 4K/8K stress sign-off, and the `v1.0.0` launch.

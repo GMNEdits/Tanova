@@ -74,6 +74,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Erode` and `EdgeBlur` currently run on the tile-parallel CPU engine (`matte_ops.rs`) rather than dedicated WGSL GPU shaders.
 
+**Milestone 44 — Core Daily Workspace (Project Settings (S), Node Rename (N), Viewer A/B Split-Screen Wipe (W)) & Desktop Window/Dock Polish**
+
+### Added
+
+- **Project Settings Dialog (`S` Key, `File -> Project Settings...`, Clickable `frame WxH` Badge) & `Root { ... }` Persistence (`tanova-kernel/src/{dag.rs,bus.rs}`, `tanova-parse/src/nk_stack.rs`, `tanova-app/src/main.rs`):**
+  - Added sanitized `ProjectSettings` (`width`, `height`, `first_frame`, `last_frame`, `fps`) on `Dag` and `ParsedScript` with Nuke-compatible `Root { ... }` export (omitted on bare `Dag::new()` for backward compatibility) and clean parsing that restores project format, frame range, and FPS on Open/Recovery without spawning a fake `"Root"` node card on the canvas.
+  - Added the Project Settings modal with active-highlighted resolution presets (`256x256`, `1280x720`, `1920x1080`, `2048x1080`, `3840x2160`) and FPS presets (`24`, `25`, `30`, `60`), immediate top-bar `frame WxH` badge updates (plus Viewer dimension comparison tooltip), generator format inheritance, and `NewScript` reset.
+- **Node Rename (`N` Key & Properties `Rename` Button) & Custom Titles (`tanova-ui/src/{canvas.rs,properties.rs,viewer.rs,render_dialog.rs}`, `tanova-parse/src/nk_stack.rs`, `tanova-app/src/main.rs`):**
+  - Added the Node Rename modal with inline validation (rejecting `#`, numeric-only, invalid chars, and duplicate names) committing via a single atomic undoable `SetKnob` edit.
+  - Displayed custom node names across Canvas cards (with `{kind} #{id}` footer), Properties headers (hiding raw `name` from knob rows and excluding it from `Reset`), Viewer toolbar readouts, and Render Sequence node pickers; hardened `.nk`/`.tnv` `name` trimming and empty-name suppression.
+- **Viewer A/B Split-Screen Wipe (`W` Over Viewer & `[Wipe]` Toolbar Toggle) (`tanova-kernel/src/bus.rs`, `tanova-ui/src/{viewer.rs,overlay.rs}`, `tanova-app/src/main.rs`):**
+  - Added zero-overhead `KernelMessage::SetWipeNode` / `KernelEvent::WipeFrameReady` secondary-slot evaluation (inactive when Wipe is off), interactive 60 FPS GPU-clipped split divider drag (yielding to Transform/Roto handles and blocking Viewer pan during drag), side-aware `[A]` / `[B]` pixel sampler HUD, and Viewer-scoped `W` shortcut isolation (preserving plain `W` spawning `Write` over the Canvas).
+- **Desktop Window Chrome, Modal Navigation & Zero-Gap Dock Splitter (`tanova-app/src/main.rs`, `tanova-ui/src/viewer.rs`):**
+  - Replaced OS window decorations with a theme-matched centered `Tanova` title bar featuring crisp vector-drawn Minimize, Maximize/Restore, and Close controls, drag/double-click maximize, and 8-edge resize handles.
+  - Added `ArrowLeft` / `ArrowRight` / `Tab` + `Enter` keyboard navigation with accent focus ring to the Save Changes confirmation modal.
+  - Replaced `egui`'s resizable Properties side-panel drag with a deterministic pre-clamped `6 px` splitter eliminating black gap artifacts on both left and right drags while keeping `220 px` minimum shrink intact.
+  - Compacted Viewer toolbar spacing so `Wipe` and `Overlays` remain 100% visible at `1280x720`.
+
+### Fixed
+
+- **Wide-Range Timeline Ruler, Recovery Dirty State & `Root` Fallback (`tanova-app/src/main.rs`, `tanova-parse/src/nk_stack.rs`):** Fixed timeline ruler label overflow on wide imported frame ranges, crash-recovery dirty-state handling, malformed `Root` dimension fallback, and FPS formatting precision.
+
+### Known issues and limitations
+
+- Dual side-by-side Viewer panes (`Viewer 1 | Viewer 2`) and the Properties panel UI/UX overhaul are scheduled next in Milestone 46 prior to the `v0.8.5` release.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added
