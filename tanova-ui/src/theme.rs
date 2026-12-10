@@ -34,13 +34,15 @@ pub fn node_category(kind: &str) -> NodeCategory {
         "Read" | "Write" => NodeCategory::Io,
         "Constant" | "Grade" | "Colorspace" | "CubeLUT" | "ColorCorrect" | "Invert" | "Premult"
         | "Unpremult" | "Clamp" | "Saturation" | "CheckerBoard2" | "Ramp" => NodeCategory::Color,
-        "Merge2" | "Switch" | "Shuffle" => NodeCategory::Merge,
-        "Blur" | "TimeOffset" | "FrameHold" | "Glow" | "Defocus" => NodeCategory::Filter,
+        "Merge2" | "Switch" | "Shuffle" | "Copy" => NodeCategory::Merge,
+        "Blur" | "TimeOffset" | "FrameHold" | "Glow" | "Defocus" | "Erode" | "EdgeBlur" => {
+            NodeCategory::Filter
+        }
         "Transform" | "Crop" | "Reformat" | "Mirror" | "CornerPin2D" | "Roto" => {
             NodeCategory::Transform
         }
         "Viewer" => NodeCategory::Viewer,
-        "ChromaKey" => NodeCategory::Keyer,
+        "ChromaKey" | "Keyer" => NodeCategory::Keyer,
         _ => NodeCategory::Other,
     }
 }

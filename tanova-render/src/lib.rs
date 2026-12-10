@@ -11,6 +11,7 @@ pub mod chroma_key_raster;
 pub mod color;
 pub mod coords;
 pub mod matrix;
+pub mod matte_ops;
 pub mod ops;
 pub mod pool;
 pub mod roto;
@@ -24,6 +25,10 @@ pub use coords::{
     tile_coords_for_roi, world_to_tile,
 };
 pub use matrix::{Mat3x3, TransformChain};
+pub use matte_ops::{
+    EdgeBlurChannels, EdgeBlurParams, ErodeChannels, ErodeMode, ErodeParams, edge_blur_raster,
+    erode_raster,
+};
 pub use ops::{
     DefocusOp, GradeOp, MergeOp, MergeRequest, SampleFilter, blur_padded_planes_serial,
     blur_padded_rgba, blur_padded_rgba_serial, blur_padded_tile, defocus_raster,

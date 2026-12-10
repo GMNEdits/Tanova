@@ -74,6 +74,10 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "Defocus",
     "Glow",
     "ChromaKey",
+    "Copy",
+    "Erode",
+    "Keyer",
+    "EdgeBlur",
 ];
 
 const WIRE_ACTIVE: Color32 = Color32::from_rgb(245, 220, 120);
@@ -3309,9 +3313,9 @@ pub fn input_port_side(kind: &str, input_count: usize, port_index: usize) -> Por
 fn input_port_count(kind: &str) -> usize {
     match kind {
         "Constant" | "Read" | "BackdropNode" | "CheckerBoard2" | "Ramp" => 0,
-        "Merge2" => 3,
+        "Merge2" | "Copy" => 3,
         "Grade" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp" | "Saturation" | "Glow"
-        | "Defocus" | "ChromaKey" => 2,
+        | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" => 2,
         _ => 1,
     }
 }

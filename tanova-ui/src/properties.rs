@@ -1437,6 +1437,24 @@ pub(crate) fn set_curve_values(
 
 fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
     match name {
+        "from0" if kind == "Copy" => {
+            Some(&["alpha", "red", "green", "blue", "depth.Z", "black", "white"])
+        }
+        "to0" if kind == "Copy" => Some(&["alpha", "red", "green", "blue", "depth.Z"]),
+        "bbox" if kind == "Copy" => Some(&["B", "union", "intersection", "A"]),
+        "mode" if kind == "Erode" => Some(&["filter", "box", "gaussian"]),
+        "channels" if kind == "Erode" => Some(&["alpha", "rgba"]),
+        "operation" if kind == "Keyer" => Some(&[
+            "luminance",
+            "saturation",
+            "red",
+            "green",
+            "blue",
+            "max",
+            "min",
+        ]),
+        "output" if kind == "Keyer" => Some(&["alpha", "rgba"]),
+        "channels" if kind == "EdgeBlur" => Some(&["rgba", "rgb", "alpha"]),
         "operation" => Some(OPERATIONS),
         "bbox" => Some(BBOX_MODES),
         "channels" if kind == "Write" => Some(CHANNELS_MODES),
