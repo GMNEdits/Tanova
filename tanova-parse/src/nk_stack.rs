@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
-use tanova_kernel::{Dag, Edge, KnobTable, KnobValue, NodeId, PortId, find_cartridge};
+use tanova_kernel::{
+    Dag, Edge, KnobTable, KnobValue, NodeId, PortId, ProjectFormat, find_cartridge,
+};
 
 use crate::ParseError;
 use crate::curve::{AnimationCurve, parse_nuke_curve};
@@ -94,6 +96,11 @@ pub struct ParsedScript {
     /// A restored crash session is re-bound to this path, never to the hidden
     /// `autosave.tnv` file.
     pub recovery_source: Option<std::path::PathBuf>,
+    /// Project-wide settings parsed from a `Root { ... }` block, when present.
+    ///
+    /// `Root` is deliberately not inserted as a graph node, so these settings
+    /// are the only representation of resolution, frame range, and FPS.
+    pub project_settings: Option<tanova_kernel::dag::ProjectSettings>,
 }
 
 impl ParsedScript {
@@ -445,10 +452,34 @@ impl<'a> Machine<'a> {
             };
             if knob == "name" {
                 if let KnobValue::Text(text) = &value {
-                    name = Some(text.clone());
+                    // Trim surrounding whitespace; an empty name behaves as
+                    // "unnamed" and must never enter the name map or be
+                    // re-emitted as `name ""`.
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        name = None;
+                    } else {
+                        name = Some(trimmed.to_string());
+                        knobs.insert(knob, KnobValue::Text(trimmed.to_string()));
+                    }
+                    continue;
                 }
             }
             knobs.insert(knob, value);
+        }
+
+        // `Root` is project metadata, not a canvas node. Parse its knobs into
+        // `ProjectSettings` and skip graph insertion so opening a file never
+        // spawns a grey `Root` card.
+        if class == "Root" {
+            let fallback_format = self.dag.as_deref().and_then(|dag| dag.project_format());
+            if let Some(settings) = parse_root_project_settings(&knobs, fallback_format) {
+                self.script.project_settings = Some(settings);
+                if let Some(dag) = self.dag.as_deref_mut() {
+                    dag.set_project_settings(Some(settings));
+                }
+            }
+            return Ok(());
         }
 
         let total_inputs = explicit_inputs.unwrap_or_else(|| default_input_count(class));
@@ -590,6 +621,89 @@ impl<'a> Machine<'a> {
 
 fn is_group_header(trimmed: &str) -> bool {
     trimmed.strip_suffix('{').map(str::trim) == Some("Group")
+}
+
+/// Extracts [`ProjectSettings`] from a parsed `Root { ... }` knob table.
+///
+/// Returns `None` when the block carries none of the knobs we understand, so
+/// a stray bare `Root {}` never resets an existing project format. Format
+/// parsing accepts both full Nuke strings (`"3840 2160 0 0 ..."`) and short
+/// `"1920 1080"` forms, then falls back to explicit `format_width` /
+/// `format_height`, then to the graph's current format, then 1920x1080.
+fn parse_root_project_settings(
+    knobs: &KnobTable,
+    fallback_format: Option<ProjectFormat>,
+) -> Option<tanova_kernel::dag::ProjectSettings> {
+    let relevant = [
+        "format",
+        "format_width",
+        "format_height",
+        "first_frame",
+        "last_frame",
+        "fps",
+    ];
+    if !relevant.iter().any(|key| knobs.contains_key(key)) {
+        return None;
+    }
+
+    let mut dimensions = None;
+    match knobs.get("format") {
+        Some(KnobValue::Text(text)) => {
+            let mut integers = text
+                .split_whitespace()
+                .filter_map(|token| token.parse::<u32>().ok())
+                .filter(|value| *value > 0);
+            if let (Some(width), Some(height)) = (integers.next(), integers.next()) {
+                dimensions = Some((width, height));
+            }
+        }
+        Some(KnobValue::Color(channels)) if channels[0] >= 1.0 && channels[1] >= 1.0 => {
+            dimensions = Some((channels[0].round() as u32, channels[1].round() as u32));
+        }
+        _ => {}
+    }
+
+    if dimensions.is_none() {
+        let width = knob_as_positive_u32(knobs.get("format_width"));
+        let height = knob_as_positive_u32(knobs.get("format_height"));
+        if let (Some(width), Some(height)) = (width, height) {
+            dimensions = Some((width, height));
+        }
+    }
+
+    let (width, height) = dimensions.unwrap_or_else(|| {
+        let format = fallback_format.unwrap_or_else(|| ProjectFormat::new(1920, 1080));
+        (format.width, format.height)
+    });
+
+    let first_frame = knobs
+        .get("first_frame")
+        .and_then(knob_as_f64)
+        .map(|value| value as i64)
+        .unwrap_or(1);
+    let last_frame = knobs
+        .get("last_frame")
+        .and_then(knob_as_f64)
+        .map(|value| value as i64)
+        .unwrap_or(100);
+    let fps = knobs.get("fps").and_then(knob_as_f64).unwrap_or(24.0);
+
+    Some(tanova_kernel::dag::ProjectSettings::new(
+        width,
+        height,
+        first_frame,
+        last_frame,
+        fps,
+    ))
+}
+
+fn knob_as_positive_u32(value: Option<&KnobValue>) -> Option<u32> {
+    let number = knob_as_f64(value?)?;
+    if number.is_finite() && number >= 1.0 {
+        Some(number.round() as u32)
+    } else {
+        None
+    }
 }
 
 fn default_input_count(class: &str) -> usize {
