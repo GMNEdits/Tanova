@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use tanova_io::{resolve_sequence_path, write_exr_to_path};
+use tanova_io::exr::{ExrCompression, ExrDatatype, ExrWriteOptions, write_exr_with_options};
+use tanova_io::resolve_sequence_path;
 use tanova_kernel::{
     Dag, DagNode, Edge, EvalContext, KnobValue, MemoryGovernor, NodeError, NodeId, Packet, PortId,
     ProxyScale, RenderEpoch, Time, View, find_cartridge,
@@ -118,16 +119,43 @@ fn run() -> Result<(), CliError> {
         target.0, raster.format.width, raster.format.height, args.frame
     );
 
-    if let Some(path) = args.out_ppm {
-        write_ppm(&path, &raster)?;
+    if let Some(path) = args.out_ppm.as_deref() {
+        write_ppm(path, &raster)?;
         println!("wrote {}", path.display());
     }
-    if let Some(path) = args.out_exr {
+    if let Some(path) = args.out_exr.as_deref() {
         let resolved =
             resolve_sequence_path(path.to_str().ok_or("invalid --out-exr path")?, args.frame);
         let resolved_path = PathBuf::from(resolved);
-        export_exr(&resolved_path, &raster, &parsed, target, args.colorspace)?;
+        if args.exr_datatype.is_none() && args.exr_compression.is_none() {
+            export_exr(&resolved_path, &raster, &parsed, target, args.colorspace)?;
+        } else {
+            export_exr_with_options(
+                &resolved_path,
+                &raster,
+                &parsed,
+                target,
+                args.colorspace,
+                args.exr_datatype,
+                args.exr_compression,
+            )?;
+        }
         println!("wrote {}", resolved_path.display());
+    }
+    if let Some(path) = args.out.as_deref() {
+        let written = write_format_aware(
+            path,
+            &raster,
+            &parsed,
+            target,
+            args.frame,
+            OutputOptions {
+                colorspace: args.colorspace,
+                datatype: args.exr_datatype,
+                compression: args.exr_compression,
+            },
+        )?;
+        println!("wrote {}", written.display());
     }
     Ok(())
 }
@@ -139,25 +167,38 @@ struct Args {
     node: Option<String>,
     out_ppm: Option<PathBuf>,
     out_exr: Option<PathBuf>,
+    out: Option<PathBuf>,
     colorspace: Option<ColorSpace>,
+    exr_datatype: Option<ExrDatatype>,
+    exr_compression: Option<ExrCompression>,
     check_headless: bool,
     bench_1080p: bool,
 }
 
 impl Args {
     fn parse() -> Result<Self, CliError> {
+        Self::parse_from(std::env::args().skip(1))
+    }
+
+    fn parse_from<I>(arguments: I) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = String>,
+    {
         let mut args = Self {
             script: None,
             frame: 1.0,
             node: None,
             out_ppm: None,
             out_exr: None,
+            out: None,
             colorspace: None,
+            exr_datatype: None,
+            exr_compression: None,
             check_headless: false,
             bench_1080p: false,
         };
 
-        let mut iter = std::env::args().skip(1);
+        let mut iter = arguments.into_iter();
         while let Some(argument) = iter.next() {
             match argument.as_str() {
                 "--script" => {
@@ -179,9 +220,28 @@ impl Args {
                 "--out-exr" => {
                     args.out_exr = Some(iter.next().ok_or("--out-exr needs a path")?.into());
                 }
+                "--out" => {
+                    args.out = Some(iter.next().ok_or("--out needs a path")?.into());
+                }
                 "--colorspace" => {
                     let name = iter.next().ok_or("--colorspace needs a name")?;
                     args.colorspace = Some(parse_colorspace(&name)?);
+                }
+                "--exr-datatype" => {
+                    let name = iter.next().ok_or("--exr-datatype needs a value")?;
+                    args.exr_datatype = Some(ExrDatatype::from_name(&name).ok_or_else(|| {
+                        format!("unknown --exr-datatype `{name}` (expected f32 or f16)")
+                    })?);
+                }
+                "--exr-compression" => {
+                    let name = iter.next().ok_or("--exr-compression needs a value")?;
+                    args.exr_compression =
+                        Some(ExrCompression::from_name(&name).ok_or_else(|| {
+                            format!(
+                                "unknown --exr-compression `{name}` \
+                                 (expected rle, zip, zip1, piz, dwaa, or uncompressed)"
+                            )
+                        })?);
                 }
                 "--check-headless" => args.check_headless = true,
                 "--bench-1080p" => args.bench_1080p = true,
@@ -202,11 +262,17 @@ fn print_usage() {
         "tanova-cli {}\n\
          \n\
          Usage:\n\
-           tanova-cli --script <path.nk> [--frame <f64>] [--node <name|id>] [--out-ppm <path>] [--out-exr <path> [--colorspace <name>]]\n\
+           tanova-cli --script <path.nk> [--frame <f64>] [--node <name|id>]\n\
+                       [--out <path>] [--out-ppm <path>] [--out-exr <path>]\n\
+                       [--colorspace <name>] [--exr-datatype <f32|f16>]\n\
+                       [--exr-compression <rle|zip|zip1|piz|dwaa|uncompressed>]\n\
            tanova-cli --check-headless\n\
            tanova-cli --bench-1080p\n\
            tanova-cli --version | -V\n\
-         EXR output spaces: Linear, sRGB, Rec.709, Cineon, LogC3, ACEScg.\n",
+         EXR output spaces: Linear, sRGB, Rec.709, Cineon, LogC3, ACEScg.\n\
+         --out routes .ppm/.pnm to PPM and .exr to EXR by file extension.\n\
+         EXR options default to the target Write node's datatype/compression\n\
+         knobs, then to f32 + rle.\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -265,6 +331,22 @@ fn export_exr(
     target: NodeId,
     override_space: Option<ColorSpace>,
 ) -> Result<(), CliError> {
+    export_exr_with_options(path, raster, parsed, target, override_space, None, None)
+}
+
+/// EXR export with optional datatype/compression overrides.
+///
+/// Explicit CLI flags win; otherwise the target `Write` node's `datatype` and
+/// `compression` text knobs are honored, falling back to `f32` + `rle`.
+fn export_exr_with_options(
+    path: &Path,
+    raster: &Raster2D,
+    parsed: &ParsedScript,
+    target: NodeId,
+    override_space: Option<ColorSpace>,
+    override_datatype: Option<ExrDatatype>,
+    override_compression: Option<ExrCompression>,
+) -> Result<(), CliError> {
     let write = parsed
         .nodes
         .iter()
@@ -282,6 +364,26 @@ fn export_exr(
     } else {
         "all"
     });
+    let datatype = match override_datatype {
+        Some(datatype) => datatype,
+        None => match text("datatype") {
+            Some(raw) => ExrDatatype::from_name(raw)
+                .ok_or_else(|| format!("unknown Write datatype `{raw}` (expected f32 or f16)"))?,
+            None => ExrDatatype::F32,
+        },
+    };
+    let compression = match override_compression {
+        Some(compression) => compression,
+        None => match text("compression") {
+            Some(raw) => ExrCompression::from_name(raw).ok_or_else(|| {
+                format!(
+                    "unknown Write compression `{raw}` \
+                     (expected rle, zip, zip1, piz, dwaa, or uncompressed)"
+                )
+            })?,
+            None => ExrCompression::Rle,
+        },
+    };
     let encoded;
     let output = if space == ColorSpace::Linear {
         raster
@@ -290,8 +392,65 @@ fn export_exr(
             tanova_render::colorspace_raster(raster, None, ColorSpace::Linear, space, 1.0, None)?;
         &encoded
     };
-    write_exr_to_path(path, output, channels)?;
+    write_exr_with_options(
+        path,
+        output,
+        channels,
+        ExrWriteOptions {
+            datatype,
+            compression,
+        },
+    )?;
     Ok(())
+}
+
+/// Optional output settings shared by `--out` and `--out-exr`.
+#[derive(Debug, Clone, Copy, Default)]
+struct OutputOptions {
+    colorspace: Option<ColorSpace>,
+    datatype: Option<ExrDatatype>,
+    compression: Option<ExrCompression>,
+}
+
+/// Writes `--out` by file extension: `.exr` uses the EXR path, `.ppm`/`.pnm`
+/// use the binary PPM path. Unknown extensions are rejected with a clear error.
+fn write_format_aware(
+    path: &Path,
+    raster: &Raster2D,
+    parsed: &ParsedScript,
+    target: NodeId,
+    frame: f64,
+    options: OutputOptions,
+) -> Result<PathBuf, CliError> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("exr") => {
+            let resolved = resolve_sequence_path(path.to_str().ok_or("invalid --out path")?, frame);
+            let resolved = PathBuf::from(resolved);
+            export_exr_with_options(
+                &resolved,
+                raster,
+                parsed,
+                target,
+                options.colorspace,
+                options.datatype,
+                options.compression,
+            )?;
+            Ok(resolved)
+        }
+        Some("ppm") | Some("pnm") => {
+            write_ppm(path, raster)?;
+            Ok(path.to_path_buf())
+        }
+        _ => Err(format!(
+            "unsupported --out extension for `{}` (expected .exr, .ppm, or .pnm)",
+            path.display()
+        )
+        .into()),
+    }
 }
 
 /// Writes a binary portable pixmap (P6) from the display-transformed frame.
@@ -961,6 +1120,163 @@ mod tests {
             assert_eq!(raw(&output).sample_rgba(0, 0), expected);
         }
         assert!(parse_colorspace("unknown").is_err());
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// Reads the on-disk EXR compression id and per-channel pixel types.
+    fn read_exr_header_summary(path: &Path) -> (u8, Vec<i32>) {
+        let bytes = std::fs::read(path).expect("read EXR header");
+        assert_eq!(&bytes[..4], &[0x76, 0x2f, 0x31, 0x01], "EXR magic");
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        assert_eq!(version & 0xff, 2, "EXR version");
+        let mut pos = 8usize;
+        let mut compression = None;
+        let mut sample_types = Vec::new();
+        loop {
+            let name_start = pos;
+            while bytes[pos] != 0 {
+                pos += 1;
+            }
+            let name = std::str::from_utf8(&bytes[name_start..pos]).expect("attribute name");
+            pos += 1;
+            if name.is_empty() {
+                break;
+            }
+            let type_start = pos;
+            while bytes[pos] != 0 {
+                pos += 1;
+            }
+            let attribute_type =
+                std::str::from_utf8(&bytes[type_start..pos]).expect("attribute type");
+            pos += 1;
+            let size =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            pos += 4;
+            let value_start = pos;
+            if name == "compression" && attribute_type == "compression" {
+                compression = Some(bytes[value_start]);
+            }
+            if name == "channels" && attribute_type == "chlist" {
+                let mut cursor = value_start;
+                while bytes[cursor] != 0 {
+                    while bytes[cursor] != 0 {
+                        cursor += 1;
+                    }
+                    cursor += 1;
+                    let pixel_type = i32::from_le_bytes([
+                        bytes[cursor],
+                        bytes[cursor + 1],
+                        bytes[cursor + 2],
+                        bytes[cursor + 3],
+                    ]);
+                    sample_types.push(pixel_type);
+                    // pLinear (1) + reserved (3) + xSampling (4) + ySampling (4).
+                    cursor += 4 + 4 + 4 + 4;
+                }
+            }
+            pos = value_start + size;
+        }
+        (compression.expect("compression attribute"), sample_types)
+    }
+
+    #[test]
+    fn cli_exr_options_flag_and_write_node_knobs_encode_f16_zip16_exr() {
+        tanova_nodes::ensure_linked();
+
+        let parsed_args = Args::parse_from(
+            [
+                "--script",
+                "shot.nk",
+                "--exr-datatype",
+                "F16",
+                "--exr-compression",
+                "zip",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("parse EXR option flags");
+        assert_eq!(parsed_args.exr_datatype, Some(ExrDatatype::F16));
+        assert_eq!(parsed_args.exr_compression, Some(ExrCompression::Zip16));
+        assert!(
+            Args::parse_from(["--exr-datatype", "quad"].into_iter().map(String::from)).is_err()
+        );
+        assert!(
+            Args::parse_from(["--exr-compression", "lzw"].into_iter().map(String::from)).is_err()
+        );
+
+        let dir = std::env::temp_dir().join(format!("tanova-cli-exr-opts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+
+        // No CLI override: the Write node's datatype/compression knobs win.
+        let script = "Constant {\n inputs 0\n color {0.25 0.5 0.75 1}\n format_width 4\n format_height 4\n}\nWrite {\n inputs 1\n name Output\n channels rgba\n datatype f16\n compression zip16\n}";
+        let (raster, parsed, target) =
+            render_script(script, 1.0, Some("Output"), Some(&dir)).expect("render");
+
+        let knob_path = dir.join("knobs.exr");
+        export_exr_with_options(&knob_path, &raster, &parsed, target, None, None, None)
+            .expect("export using Write knobs");
+        // ZIP16 == 3, FLOAT == 2, HALF == 1 in the EXR header.
+        let (compression, sample_types) = read_exr_header_summary(&knob_path);
+        assert_eq!(compression, 3, "Write knob must select ZIP16");
+        assert_eq!(
+            sample_types,
+            vec![1, 1, 1, 1],
+            "Write knob must select HALF"
+        );
+
+        let loaded = tanova_io::load_exr(&knob_path.to_string_lossy(), None).expect("load CLI EXR");
+        let pixel = loaded.sample_rgba(0, 0);
+        for (actual, expected) in pixel.into_iter().zip([0.25, 0.5, 0.75, 1.0]) {
+            assert!(
+                (actual - expected).abs() <= 1e-3,
+                "pixel {actual} vs {expected}"
+            );
+        }
+
+        // `--out` routes .exr and .ppm by extension and rejects unknown ones.
+        let routed_exr = write_format_aware(
+            &dir.join("alias.exr"),
+            &raster,
+            &parsed,
+            target,
+            1.0,
+            OutputOptions {
+                colorspace: None,
+                datatype: Some(ExrDatatype::F16),
+                compression: Some(ExrCompression::Zip16),
+            },
+        )
+        .expect("route .exr");
+        assert!(routed_exr.exists());
+        assert_eq!(read_exr_header_summary(&routed_exr), (3, vec![1, 1, 1, 1]));
+
+        let routed_ppm = write_format_aware(
+            &dir.join("alias.ppm"),
+            &raster,
+            &parsed,
+            target,
+            1.0,
+            OutputOptions::default(),
+        )
+        .expect("route .ppm");
+        let ppm_bytes = std::fs::read(&routed_ppm).expect("read PPM");
+        assert!(ppm_bytes.starts_with(b"P6\n4 4\n255\n"));
+
+        assert!(
+            write_format_aware(
+                &dir.join("alias.png"),
+                &raster,
+                &parsed,
+                target,
+                1.0,
+                OutputOptions::default(),
+            )
+            .is_err(),
+            "unknown --out extensions must fail cleanly"
+        );
+
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

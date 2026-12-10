@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use exr::prelude::{
-    AnyChannel, AnyChannels, Encoding, FlatSamples, Image, ImageAttributes, IntegerBounds, Layer,
-    LayerAttributes, SmallVec, Vec2, WritableImage, read_all_flat_layers_from_file,
+    AnyChannel, AnyChannels, Blocks, Compression, Encoding, FlatSamples, Image, ImageAttributes,
+    IntegerBounds, Layer, LayerAttributes, LineOrder, SmallVec, Vec2, WritableImage, f16,
+    read_all_flat_layers_from_file,
 };
 use tanova_kernel::{MemoryGovernor, NodeError};
 use tanova_render::{
@@ -189,6 +190,134 @@ fn write_io_error(path: &Path, action: &str, error: io::Error) -> NodeError {
     NodeError::ExecutionFailed(format!("{action} {}: {detail}{error}", path.display()))
 }
 
+/// Sample datatype stored in the EXR file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExrDatatype {
+    /// 32-bit floating point (`FLOAT`), lossless for Tanova's f32 raster.
+    #[default]
+    F32,
+    /// 16-bit half float (`HALF`), half the size with reduced precision.
+    F16,
+}
+
+impl ExrDatatype {
+    /// Canonical lowercase name used by the CLI and `Write` knobs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+        }
+    }
+
+    /// Parses a user-facing datatype name, case-insensitively.
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "f32" | "float" | "32" | "float32" => Some(Self::F32),
+            "f16" | "half" | "16" | "half-float" | "float16" => Some(Self::F16),
+            _ => None,
+        }
+    }
+}
+
+/// Compression method stored in the EXR file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExrCompression {
+    /// No compression; largest files, fastest encode.
+    Uncompressed,
+    /// Run-length encoding; the historical default.
+    #[default]
+    Rle,
+    /// ZIP per scanline (`ZIP1`).
+    Zip1,
+    /// ZIP over 16-line blocks (`ZIP16`), also spelled `zip`.
+    Zip16,
+    /// PIZ wavelet + Huffman compression.
+    Piz,
+    /// Lossy DCT compression (`DWAA`).
+    Dwaa,
+}
+
+impl ExrCompression {
+    /// Canonical lowercase name used by the CLI and `Write` knobs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Uncompressed => "uncompressed",
+            Self::Rle => "rle",
+            Self::Zip1 => "zip1",
+            Self::Zip16 => "zip",
+            Self::Piz => "piz",
+            Self::Dwaa => "dwaa",
+        }
+    }
+
+    /// Parses a user-facing compression name, case-insensitively.
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "uncompressed" | "none" => Some(Self::Uncompressed),
+            "rle" => Some(Self::Rle),
+            "zip1" | "zips" => Some(Self::Zip1),
+            "zip" | "zip16" => Some(Self::Zip16),
+            "piz" => Some(Self::Piz),
+            "dwaa" | "dwa" => Some(Self::Dwaa),
+            _ => None,
+        }
+    }
+
+    /// Maps this choice onto an `exr` [`Encoding`], including block layout.
+    pub fn to_encoding(self) -> Encoding {
+        match self {
+            Self::Uncompressed => Encoding::UNCOMPRESSED,
+            // Byte-identical to `Encoding::default()`, which is what every
+            // existing caller wrote before write options existed.
+            Self::Rle => Encoding::FAST_LOSSLESS,
+            Self::Zip1 => Encoding {
+                compression: Compression::ZIP1,
+                blocks: Blocks::ScanLines,
+                line_order: LineOrder::Increasing,
+            },
+            Self::Zip16 => Encoding::SMALL_LOSSLESS,
+            Self::Piz => Encoding::SMALL_FAST_LOSSLESS,
+            Self::Dwaa => Encoding {
+                compression: Compression::DWAA(None),
+                blocks: Blocks::ScanLines,
+                line_order: LineOrder::Increasing,
+            },
+        }
+    }
+}
+
+/// Datatype and compression used when encoding an EXR file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExrWriteOptions {
+    /// Sample datatype written for every channel.
+    pub datatype: ExrDatatype,
+    /// Compression method written for the layer.
+    pub compression: ExrCompression,
+}
+
+/// Converts f32 samples into the selected on-disk datatype.
+///
+/// Half floats are clamped to the finite `f16` range so bright HDR pixels
+/// never turn into `Inf` or `NaN`; non-finite inputs become `0.0`.
+fn f32_vec_to_samples(values: Vec<f32>, datatype: ExrDatatype) -> FlatSamples {
+    match datatype {
+        ExrDatatype::F32 => FlatSamples::F32(values),
+        ExrDatatype::F16 => FlatSamples::F16(
+            values
+                .into_iter()
+                .map(|value| {
+                    let finite = if value.is_finite() {
+                        value.clamp(-65504.0, 65504.0)
+                    } else {
+                        0.0
+                    };
+                    f16::from_f32(finite)
+                })
+                .collect(),
+        ),
+    }
+}
+
 fn write_atomically(
     path: &Path,
     encode: impl FnOnce(&mut BufWriter<std::fs::File>) -> Result<(), NodeError>,
@@ -220,7 +349,8 @@ fn write_atomically(
     result
 }
 
-/// Writes a [`Raster2D`] to an OpenEXR file at `path`.
+/// Writes a [`Raster2D`] to an OpenEXR file at `path` with default options
+/// (`f32` samples, RLE compression).
 ///
 /// The raster uses Bottom-Left origin (`+Y` up); OpenEXR scanlines run
 /// Top-Left (`+Y` down), so pixels are inverted before writing.
@@ -230,6 +360,22 @@ pub fn write_exr_to_path(
     path: &std::path::Path,
     raster: &Raster2D,
     channels_mode: &str,
+) -> Result<(), NodeError> {
+    write_exr_with_options(path, raster, channels_mode, ExrWriteOptions::default())
+}
+
+/// Writes a [`Raster2D`] to an OpenEXR file with explicit datatype and
+/// compression options.
+///
+/// The raster uses Bottom-Left origin (`+Y` up); OpenEXR scanlines run
+/// Top-Left (`+Y` down), so pixels are inverted before writing.
+///
+/// Parent directories are created automatically.
+pub fn write_exr_with_options(
+    path: &std::path::Path,
+    raster: &Raster2D,
+    channels_mode: &str,
+    options: ExrWriteOptions,
 ) -> Result<(), NodeError> {
     // Create parent directories.
     if let Some(parent) = path.parent() {
@@ -267,10 +413,22 @@ pub fn write_exr_to_path(
 
     // Build sorted channel map as required by the EXR spec.
     let mut channel_list: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
-    channel_list.push(AnyChannel::new("A", FlatSamples::F32(a_data)));
-    channel_list.push(AnyChannel::new("B", FlatSamples::F32(b_data)));
-    channel_list.push(AnyChannel::new("G", FlatSamples::F32(g_data)));
-    channel_list.push(AnyChannel::new("R", FlatSamples::F32(r_data)));
+    channel_list.push(AnyChannel::new(
+        "A",
+        f32_vec_to_samples(a_data, options.datatype),
+    ));
+    channel_list.push(AnyChannel::new(
+        "B",
+        f32_vec_to_samples(b_data, options.datatype),
+    ));
+    channel_list.push(AnyChannel::new(
+        "G",
+        f32_vec_to_samples(g_data, options.datatype),
+    ));
+    channel_list.push(AnyChannel::new(
+        "R",
+        f32_vec_to_samples(r_data, options.datatype),
+    ));
 
     // Add extra channels when mode is "all".
     if channels_mode.eq_ignore_ascii_case("all") {
@@ -285,7 +443,10 @@ pub fn write_exr_to_path(
                             z_data.push(plane.sample(nuke_x, nuke_y, bounds, raster.edge_mode));
                         }
                     }
-                    channel_list.push(AnyChannel::new("Z", FlatSamples::F32(z_data)));
+                    channel_list.push(AnyChannel::new(
+                        "Z",
+                        f32_vec_to_samples(z_data, options.datatype),
+                    ));
                 }
                 Channel::Custom(name) => {
                     if name.is_empty() {
@@ -310,7 +471,7 @@ pub fn write_exr_to_path(
                         }
                         channel_list.push(AnyChannel::new(
                             name.as_str(),
-                            FlatSamples::F32(custom_data),
+                            f32_vec_to_samples(custom_data, options.datatype),
                         ));
                     }
                 }
@@ -327,7 +488,7 @@ pub fn write_exr_to_path(
     };
     let image_attributes = ImageAttributes::new(display_window);
     let layer_attributes = LayerAttributes::default();
-    let encoding = Encoding::default();
+    let encoding = options.compression.to_encoding();
 
     let layer = Layer::new(
         Vec2(width, height),
@@ -1422,5 +1583,141 @@ mod tests {
         assert_eq!(preserved.sample(&Channel::RgbaRed, 36, 36), 35995.0);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_exr_with_options_round_trips_f16_and_all_compressions() {
+        use exr::prelude::SampleType;
+
+        const SIZE: i32 = 64;
+        let mut raster = Raster2D::new(
+            Format::new("options", SIZE as u32, SIZE as u32, 1.0),
+            BBox::new(0, 0, SIZE, SIZE),
+            EdgeMode::BlackOutside,
+        );
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let gradient = (x + y) as f32 / 128.0;
+                raster
+                    .set_pixel(Channel::RgbaRed, x, y, gradient, None)
+                    .expect("red");
+                raster
+                    .set_pixel(Channel::RgbaGreen, x, y, gradient * 0.5, None)
+                    .expect("green");
+                raster
+                    .set_pixel(Channel::RgbaBlue, x, y, gradient * 0.25, None)
+                    .expect("blue");
+                raster
+                    .set_pixel(Channel::RgbaAlpha, x, y, 1.0, None)
+                    .expect("alpha");
+                raster
+                    .set_pixel(
+                        Channel::DepthZ,
+                        x,
+                        y,
+                        if x == 0 && y == 0 { 100_000.0 } else { 2.0 },
+                        None,
+                    )
+                    .expect("depth");
+            }
+        }
+
+        assert_eq!(
+            ExrCompression::Rle.to_encoding(),
+            Encoding::default(),
+            "the default compression must stay byte-identical to the legacy writer"
+        );
+
+        for datatype in [ExrDatatype::F32, ExrDatatype::F16] {
+            for compression in [
+                ExrCompression::Uncompressed,
+                ExrCompression::Rle,
+                ExrCompression::Zip1,
+                ExrCompression::Zip16,
+                ExrCompression::Piz,
+                ExrCompression::Dwaa,
+            ] {
+                let tag = format!("wopts-{}-{}", datatype.as_str(), compression.as_str());
+                let path = temp_exr(&tag);
+                write_exr_with_options(
+                    &path,
+                    &raster,
+                    "all",
+                    ExrWriteOptions {
+                        datatype,
+                        compression,
+                    },
+                )
+                .expect("write EXR with options");
+
+                assert!(
+                    is_resumable_exr(&path),
+                    "{tag}: written file must be a complete resumable EXR"
+                );
+
+                let metadata =
+                    exr::meta::MetaData::read_from_file(&path, false).expect("read EXR metadata");
+                let header = metadata.headers.first().expect("one EXR header");
+                assert_eq!(
+                    header.compression,
+                    compression.to_encoding().compression,
+                    "{tag}: on-disk compression"
+                );
+                let expected_sample = match datatype {
+                    ExrDatatype::F32 => SampleType::F32,
+                    ExrDatatype::F16 => SampleType::F16,
+                };
+                for channel in &header.channels.list {
+                    assert_eq!(
+                        channel.sample_type, expected_sample,
+                        "{tag}: on-disk sample type for {:?}",
+                        channel.name
+                    );
+                }
+
+                let loaded = load_exr(path.to_str().expect("utf-8 path"), None)
+                    .expect("load EXR with options");
+                // F16 quantization and DWAA are lossy; lossless variants are
+                // exact. One tolerance covers every combination.
+                let tolerance = if compression == ExrCompression::Dwaa {
+                    2e-2
+                } else {
+                    1e-3
+                };
+                for (x, y) in [(0, 0), (SIZE - 1, 0), (SIZE - 1, SIZE - 1)] {
+                    let expected = raster.sample_rgba(x, y);
+                    let actual = loaded.sample_rgba(x, y);
+                    for (actual, expected) in actual.into_iter().zip(expected) {
+                        assert!(
+                            (actual - expected).abs() <= tolerance,
+                            "{tag}: rgba mismatch at ({x},{y}): {actual} vs {expected}"
+                        );
+                    }
+                }
+
+                let expected_depth = if datatype == ExrDatatype::F16 {
+                    65504.0
+                } else {
+                    100_000.0
+                };
+                let depth = loaded.sample(&Channel::DepthZ, 0, 0);
+                if compression == ExrCompression::Dwaa {
+                    assert!(depth.is_finite(), "{tag}: DWAA depth must stay finite");
+                } else {
+                    assert!(
+                        (depth - expected_depth).abs() <= 1.0,
+                        "{tag}: depth {depth} vs {expected_depth}"
+                    );
+                }
+                let near_depth = loaded.sample(&Channel::DepthZ, 1, 1);
+                assert!(
+                    (near_depth - 2.0).abs() <= tolerance,
+                    "{tag}: near depth {near_depth}"
+                );
+                assert!(depth.is_finite(), "{tag}: f16 clamp must never produce Inf");
+
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 }
