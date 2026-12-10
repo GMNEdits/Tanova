@@ -890,7 +890,15 @@ impl NodeCanvasState {
     /// *other* slot and that slot is active, pressing this slot's key re-shows
     /// the target already stored here instead of overwriting it with the
     /// selection.
-    pub fn select_viewer_slot(&mut self, slot_idx: usize) -> Option<NodeId> {
+    pub fn select_viewer_slot(&mut self, slot_idx: usize, graph: &GraphMirror) -> Option<NodeId> {
+        if self
+            .primary_selected
+            .and_then(|id| graph.node(id))
+            .is_some_and(|node| !has_output_port(&node.kind))
+        {
+            return None;
+        }
+
         let slot_idx = slot_idx.min(1);
         let other_slot = 1 - slot_idx;
 
@@ -1924,16 +1932,10 @@ impl NodeCanvas {
                     None
                 }
             });
-            if let Some(slot) = viewer_slot_key {
-                let primary_is_annotation = state
-                    .primary_selected
-                    .and_then(|id| graph.node(id))
-                    .is_some_and(|node| !has_output_port(&node.kind));
-                if !primary_is_annotation {
-                    if let Some(target) = state.select_viewer_slot(slot) {
-                        messages.push(viewer_message(graph, workflow, target));
-                    }
-                }
+            if let Some(slot) = viewer_slot_key
+                && let Some(target) = state.select_viewer_slot(slot, graph)
+            {
+                messages.push(viewer_message(graph, workflow, target));
             }
         }
 

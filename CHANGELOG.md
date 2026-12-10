@@ -100,6 +100,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Dual side-by-side Viewer panes (`Viewer 1 | Viewer 2`) and the Properties panel UI/UX overhaul are scheduled next in Milestone 46 prior to the `v0.8.5` release.
 
+**Milestone 45 — Playback Byte Budget, Windows Disk Preflight, `Auto-Align (L)`, `StickyNote` & `NoOp`, and `perf_parity` Speedup**
+
+### Added
+
+- **Utility & Script-Annotation Nodes (`36 -> 38` artist-facing nodes; `39` registered cartridges incl. `Dummy`):**
+  - **`StickyNote` (`tanova-nodes/src/sticky_note.rs`, `tanova-ui/src/{canvas.rs,properties.rs}`):** Wire-free annotation card (0 input pins, 0 output pins) with multiline `label`, 6-color palette (`amber`, `slate`, `teal`, `violet`, `green`, `crimson`), `note_font_size` (`9..=36`), clipboard copy/paste, and lossless `.tnv`/`.nk` round-trip escaping.
+  - **`NoOp` (`tanova-nodes/src/noop.rs`, `tanova-ui/src/canvas.rs`):** Zero-copy 1-input/1-output passthrough bookmark (`label`, shared `Arc` RGBA + AOV tiles) for organizing pipelines and naming tap points.
+- **`Auto-Align / Tidy Selected Nodes (L)` (`tanova-ui/src/canvas.rs`, `tanova-kernel/src/bus.rs`):** Added topological layered auto-alignment via `L` (canvas-scoped, isolated from Curve Editor `L`) and `[Align]` toolbar button, ordering upstream-to-downstream chains and unconnected rows cleanly in place as a single non-coalescing undoable batch.
+- **`PlaybackRamCache` Explicit Byte Budget (`tanova-kernel/src/bus.rs`):** Added adaptive byte-budget accounting (`cached_bytes` alongside the 128-frame cap) with LRU byte eviction, oversized single-frame skip protection, and synchronized `PlaybackCacheUpdated` timeline updates on eviction.
+- **Safe Windows Disk-Space Preflight (`tanova-io/src/exr.rs`):** Added zero-`unsafe` Windows free-space preflight using `powershell` (`Get-PSDrive` with `CREATE_NO_WINDOW` to prevent console flashes) plus cross-platform drive-letter and output-parsing unit tests mirroring Unix's advisory `Ok(None)` fallback contract.
+
+### Changed
+
+- **`CornerPin2D` Partial-Tile & Filter Hot-Loop Speedup (`tanova-render/src/ops.rs`):** Skipped out-of-bounds pixels on partial edge tiles and eliminated redundant per-pixel heap allocations and tile lookups in `CornerPin2D` warping, cutting `perf_parity` debug runtime by ~45% (`6.92 s -> 3.83 s` in Codex lane; `4.81 s` post-merge) with identical pixel accuracy.
+
+### Fixed
+
+- **Viewer Shortcut Guard for `StickyNote` (`tanova-app/src/main.rs`):** Blocked `1` / `2` Viewer slot assignment when a `StickyNote` is selected so annotation cards cannot overwrite active A/B Viewer bindings.
+
+### Known issues and limitations
+
+- `StickyNote` cards currently use a fixed `72 px` node height, so notes longer than ~3 lines clip at the bottom edge (dynamic note height scheduled alongside Milestone 46 UI/UX polish).
+- Windows disk-space preflight uses `powershell` (`Get-PSDrive`) and was validated via source review and cross-platform parsing tests on Linux (UNC network shares return advisory `Ok(None)`).
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

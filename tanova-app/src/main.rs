@@ -1339,7 +1339,7 @@ impl TanovaApp {
             }
         });
         if let Some(slot) = viewer_slot_key {
-            if let Some(target) = self.canvas.select_viewer_slot(slot) {
+            if let Some(target) = self.canvas.select_viewer_slot(slot, &self.graph) {
                 messages.push(tanova_ui::viewer_message(
                     &self.graph,
                     self.workflow,
@@ -6766,6 +6766,192 @@ mod tests {
             "a stall advances at most two frames"
         );
         app.kernel.shutdown();
+    }
+
+    #[test]
+    fn note_and_bookmark_spawn_edit_undo_and_round_trip_in_app() {
+        fn text_rect(
+            ctx: &egui::Context,
+            app: &mut TanovaApp,
+            screen: Rect,
+            label: &str,
+            scope: Rect,
+        ) -> Rect {
+            fn find(shape: &egui::Shape, label: &str, found: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        found.push(text.galley.rect.translate(text.pos.to_vec2()));
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            find(shape, label, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            let mut matches = Vec::new();
+            for shape in &output.shapes {
+                find(&shape.shape, label, &mut matches);
+            }
+            output.drop_without_applying_deltas();
+            matches
+                .into_iter()
+                .filter(|rect| scope.contains(rect.center()))
+                .max_by(|a, b| a.left().total_cmp(&b.left()))
+                .unwrap_or_else(|| panic!("missing text {label:?}"))
+        }
+
+        fn click(ctx: &egui::Context, app: &mut TanovaApp, screen: Rect, pos: Pos2) {
+            run_app_frame(ctx, app, screen, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run_app_frame(
+                    ctx,
+                    app,
+                    screen,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        }
+
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node_count() == 3 && app.viewer.has_frame()
+        });
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0));
+        let plain = egui::Modifiers::NONE;
+
+        let menu = text_rect(&ctx, &mut app, screen, "+ Add Node", screen);
+        click(&ctx, &mut app, screen, menu.center());
+        let item = text_rect(&ctx, &mut app, screen, "StickyNote", screen);
+        click(&ctx, &mut app, screen, item.center());
+        let note = app.canvas.primary_selected.expect("spawned note");
+        wait_for_project_event(&mut app, |app| app.graph.node(note).is_some());
+        let knobs = &app.graph.node(note).expect("note").knobs;
+        assert_eq!(*knobs, tanova_nodes::sticky_note::default_knobs());
+
+        let slots = app.canvas.viewer_slots;
+        let active = app.canvas.active_viewer_slot;
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Num2, plain)],
+        );
+        assert_eq!(app.canvas.viewer_slots, slots);
+        assert_eq!(app.canvas.active_viewer_slot, active);
+
+        let editor = text_rect(&ctx, &mut app, screen, "Note", screen);
+        click(&ctx, &mut app, screen, editor.center());
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                edit_key(egui::Key::End, plain),
+                egui::Event::Paste("\nBefore publish".into()),
+            ],
+        );
+        let label = KnobValue::Text("Note\nBefore publish".into());
+        wait_for_project_event(&mut app, |app| {
+            app.graph
+                .node(note)
+                .is_some_and(|node| node.knobs.get("label") == Some(&label))
+        });
+        // The note should be painted with both edited lines on the canvas.
+        let canvas = app.canvas.last_canvas_rect.expect("canvas");
+        click(&ctx, &mut app, screen, canvas.center());
+        app.canvas.selected_nodes = HashSet::from([note]);
+        app.canvas.primary_selected = Some(note);
+        let rendered = text_rect(&ctx, &mut app, screen, "Note\nBefore publish", canvas);
+        assert!(rendered.height() > 16.0);
+
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                egui::Event::PointerMoved(canvas.center()),
+                edit_key(egui::Key::Tab, plain),
+            ],
+        );
+        assert!(app.canvas.is_search_open());
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                egui::Event::Text("NoOp".into()),
+                edit_key(egui::Key::Enter, plain),
+            ],
+        );
+        let bookmark = app.canvas.primary_selected.expect("spawned bookmark");
+        assert_ne!(bookmark, note);
+        wait_for_project_event(&mut app, |app| app.graph.node(bookmark).is_some());
+        assert_eq!(
+            app.graph.node(bookmark).expect("NoOp").knobs,
+            tanova_nodes::noop::default_knobs()
+        );
+        assert!(
+            !app.graph
+                .edges()
+                .iter()
+                .any(|edge| edge.from_node == note || edge.to_node == note)
+        );
+
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| app.graph.node(bookmark).is_none());
+        app.dispatch(vec![KernelMessage::Redo]);
+        wait_for_project_event(&mut app, |app| app.graph.node(bookmark).is_some());
+
+        click(&ctx, &mut app, screen, canvas.center());
+        app.canvas.selected_nodes = HashSet::from([note, bookmark]);
+        app.canvas.primary_selected = Some(note);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                egui::Event::PointerMoved(canvas.center()),
+                edit_key(egui::Key::L, plain),
+            ],
+        );
+        let (note_node, bookmark_node) = (
+            app.graph.node(note).expect("aligned note"),
+            app.graph.node(bookmark).expect("aligned bookmark"),
+        );
+        assert_eq!(note_node.y, bookmark_node.y);
+        assert!((note_node.x - bookmark_node.x).abs() >= tanova_ui::NODE_SIZE.x);
+
+        let path = std::env::temp_dir().join(format!("tanova-m45-note-{}.tnv", std::process::id()));
+        app.execute_save_to_path(path.clone(), None);
+        wait_for_project_event(&mut app, |app| !app.save_in_flight);
+        app.execute_open_path(path.clone())
+            .expect("open saved note and bookmark");
+        std::fs::remove_file(path).expect("remove fixture");
+        let saved_note = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "StickyNote")
+            .expect("reopened note");
+        assert_eq!(saved_note.knobs.get("label"), Some(&label));
+        assert!(app.graph.nodes().iter().any(|node| node.kind == "NoOp"));
     }
 
     #[test]

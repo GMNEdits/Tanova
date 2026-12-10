@@ -5349,6 +5349,65 @@ mod tests {
     }
 
     #[test]
+    fn playback_budget_eviction_updates_published_frame_numbers() {
+        struct TestFrame;
+
+        impl crate::NodeTrait for TestFrame {
+            fn evaluate(&self, ctx: &EvalContext, _inputs: &[Packet]) -> Result<Packet, NodeError> {
+                let mut packet = Packet::new().with_estimated_bytes(12 * 1024 * 1024);
+                packet.insert(ctx.time().unwrap_or_default());
+                Ok(packet)
+            }
+
+            fn serialize_to_tcl(&self) -> String {
+                String::new()
+            }
+        }
+
+        let kernel = KernelHandle::spawn_with_governor(MemoryGovernor::new(64 * 1024 * 1024))
+            .expect("kernel");
+        let node = NodeId(1);
+        let mut dag = Dag::new();
+        dag.add_node_with_implementation(node, "TestFrame", Arc::new(TestFrame))
+            .expect("test node");
+        kernel
+            .send(KernelMessage::SetTime(1.0))
+            .expect("initial time");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(node),
+            })
+            .expect("install graph");
+
+        let receive = || {
+            kernel
+                .frames()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame")
+                .packet
+        };
+        assert_eq!(receive().get::<f64>(), Some(&1.0));
+        for time in [2.0, 1.0, 3.0] {
+            kernel
+                .send(KernelMessage::SetTime(time))
+                .expect("request frame");
+            assert_eq!(receive().get::<f64>(), Some(&time));
+        }
+        let updates: Vec<_> = kernel
+            .events()
+            .try_iter()
+            .filter_map(|event| match event {
+                KernelEvent::PlaybackCacheUpdated(frames) => Some(frames),
+                _ => None,
+            })
+            .collect();
+        assert!(updates.contains(&vec![1, 2]));
+        assert_eq!(updates.last(), Some(&vec![1, 3]));
+        kernel.shutdown();
+    }
+
+    #[test]
     fn playback_reuses_viewer_packets_and_invalidates_on_edit_and_purge() {
         let kernel = KernelHandle::spawn().expect("kernel");
         let node = NodeId(1);

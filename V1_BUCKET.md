@@ -329,10 +329,12 @@ Every limitation audited at `v0.8.0`. Each must be either resolved or explicitly
 - [ ] **GPU Acceleration for `Defocus` & Higher-Order Spatial Filters:** Add `DEFOCUS_WGSL` and GPU paths for `impulse`, `cubic`, `mitchell`, and `lanczos4` on `Transform` / `CornerPin2D` (currently CPU-only for exact numerical parity).
 - [ ] **`Merge2` Multi-Layer Channel Routing (`also_merge`):** Support merging selected non-RGBA AOV layers in `Merge2` (currently RGBA-only, with non-RGBA planes passed through from the `B` pipe).
 - [ ] **Weighted Cubic Bezier Curve Handles & Roto Curve Visibility:** Support independent horizontal Bezier handle weights (beyond slope-driven Hermite tangents) and surface Roto `[+Key Shape]` keyframe timing cleanly in the Dope Sheet / animation view.
-- [ ] **Expanded ROI Culling, Smart `Fit` & Byte-Budgeted `PlaybackRamCache`:** Expand `ViewportRoi` culling beyond `Blur` / `Defocus` / `Glow` / `CheckerBoard2`, minimize full-frame `Fit` recomputes after zoomed `1:1` edits, and give `PlaybackRamCache` an exact per-entry byte budget (beyond the 128-frame cap + 70% headroom rule).
+- [x] **Byte-Budgeted `PlaybackRamCache`:** Added an exact per-entry byte budget with `cached_bytes` accounting, LRU byte eviction, oversized single-frame skip protection, and synchronized `PlaybackCacheUpdated` timeline updates (beyond the 128-frame cap + 70% headroom rule).
+- [ ] **Expanded ROI Culling & Smart `Fit`:** Expand `ViewportRoi` culling beyond `Blur` / `Defocus` / `Glow` / `CheckerBoard2` and minimize full-frame `Fit` recomputes after zoomed `1:1` edits.
 - [ ] **Multi-Threaded DAG Branch Evaluation (`Dag::pull`):** Evaluate independent upstream branches (e.g. `Merge2` `A` and `B`) concurrently across CPU cores instead of serially.
-- [ ] **Cross-Platform Disk-Space Preflight & Cooperative Mid-Encode Cancel:** Add native Windows free-space preflight (beyond the Unix `df -kP` query) and evaluate cooperative cancellation for large 4K EXR encodes (today a cancel waits for the in-flight frame's atomic write).
-- [ ] **Fast Debug `perf_parity` Suite:** Optimize or split `tanova-nodes/tests/perf_parity.rs` (~13 s unoptimized debug runtime from 5-filter multi-tile `CornerPin2D` sweeps; fast in release).
+- [x] **Native Windows Disk-Space Preflight:** Added a zero-`unsafe` `powershell` (`Get-PSDrive` + `CREATE_NO_WINDOW`) free-space query with cross-platform drive-letter/output parsing tests and the advisory `Ok(None)` fallback contract beyond the Unix `df -kP` query.
+- [ ] **Cooperative Mid-Encode Cancel:** Evaluate cooperative cancellation for large 4K EXR encodes (today a cancel waits for the in-flight frame's atomic write).
+- [x] **Fast Debug `perf_parity` Suite:** Optimized `CornerPin2D` partial-tile edge handling and filter hot loops in `tanova-render/src/ops.rs`, cutting debug `perf_parity` runtime by ~45% (~6.92 s -> ~4.81 s post-merge) with identical pixel accuracy.
 
 *Intentional by design, not bugs: unsaved `Untitled.tnv` projects store absolute media paths; media more than two parent directories above the project, or on another Windows drive, remains absolute by design.*
 
@@ -357,7 +359,8 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [ ] **`Grain` & procedural `Noise`** — film-grain matching and organic mask breakup.
 - [ ] **`HueCorrect` / `HueShift` (or `ColorLookup`)** — selective hue/saturation grading and spill control.
 - [ ] **`STMap`** — 2-input UV warp for lens undistort/redistort workflows.
-- [ ] **`Text`** (review slates & frame burn-in) and **`StickyNote` / `NoOp`** (script annotation & rig controllers).
+- [ ] **`Text`** (review slates & frame burn-in).
+- [x] **`StickyNote` / `NoOp`** (script annotation & rig controllers) with wire-free note cards, 6-color palette, `note_font_size` (9..=36), zero-copy `NoOp` passthrough, and lossless `.tnv`/`.nk` escaping.
 - [ ] **Basic `RotoPaint`** — clone / paint strokes for wire, tracking-marker, and rig removal.
 
 ### F3 — Daily Workspace, Pipeline & Viewer Controls
@@ -367,7 +370,8 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [x] **Node Renaming (`N` key)** plus custom node names across Canvas cards, Properties, Viewer, and Render pickers.
 - [ ] **Node Cloning (`Alt+K`)** with shared parameter links.
 - [ ] **Live Per-Frame Knob Expressions (`=` key)** wiring `tanova-parse/src/expr_tcl.rs` into `Dag::pull` so expressions re-evaluate every frame.
-- [ ] **Multi-Card Pinned Properties Inspector** and **Node Graph Auto-Align (`L` key, Milestone 45)**.
+- [x] **Node Graph Auto-Align (`L` key)** — topological layered alignment (canvas-scoped, isolated from Curve Editor `L`) plus an `[Align]` toolbar button, applied as one undoable batch.
+- [ ] **Multi-Card Pinned Properties Inspector**.
 - [ ] **Viewer Scopes** — Histogram, Waveform, and Vectorscope.
 - [ ] **`Group` / Gizmo Sub-Graphs** — create, enter, expose user knobs, and save/load reusable sub-graphs.
 - [ ] **Dope Sheet Tab** — keyframe timing bar alongside the Curve Editor, surfacing both numeric `K` keys and `Roto` shape keys.
