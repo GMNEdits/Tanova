@@ -105,6 +105,9 @@ pub struct DagNode {
     /// A registered node added before the project format was known can still
     /// inherit its untouched extent from an evaluation context.
     inherits_unset_extent: bool,
+    /// Opaque inner TCL of a `Group` block, preserved verbatim so `.nk`
+    /// gizmos survive a Tanova round trip without being flattened.
+    pub raw_group_body: Option<String>,
 }
 
 impl DagNode {
@@ -121,6 +124,7 @@ impl DagNode {
             y: 0.0,
             disabled: false,
             inherits_unset_extent: false,
+            raw_group_body: None,
         }
     }
 
@@ -619,6 +623,16 @@ impl Dag {
             }
             out.push_str("}\n");
 
+            // `Group` bodies are opaque TCL in Nuke; replay them verbatim so
+            // gizmos round-trip instead of collapsing to an empty passthrough.
+            if let Some(body) = node.raw_group_body.as_deref() {
+                out.push_str(body);
+                if !body.is_empty() && !body.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("end_group\n");
+            }
+
             if let Some(variable) = variables.get(id) {
                 let _ = writeln!(out, "set N{variable} [stack 0]");
             }
@@ -735,6 +749,23 @@ impl Dag {
     /// Returns a node's bypass state, or `None` when it does not exist.
     pub fn is_disabled(&self, id: NodeId) -> Option<bool> {
         self.nodes.get(&id).map(|node| node.disabled)
+    }
+
+    /// Stores the opaque inner TCL of a `Group` block verbatim.
+    pub fn set_raw_group_body(&mut self, id: NodeId, body: String) -> Result<(), NodeError> {
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or(NodeError::UnknownNode(id.0))?;
+        node.raw_group_body = Some(body);
+        Ok(())
+    }
+
+    /// Returns the preserved inner TCL of a `Group` block, if any.
+    pub fn raw_group_body(&self, id: NodeId) -> Option<&str> {
+        self.nodes
+            .get(&id)
+            .and_then(|node| node.raw_group_body.as_deref())
     }
 
     /// Stamps default format and spatial knobs when a node is first added.
