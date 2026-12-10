@@ -52,6 +52,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Still-image resume (`is_resumable_image` for PNG/JPEG/TIFF) validates file presence, non-zero size, and decodable image dimensions rather than full pixel decompression, so mid-file pixel corruption beyond the header is not detected on resume.
 - Non-EXR still exports (PNG/JPEG/TIFF) clamp normalized output to `0.0..=1.0` and omit non-RGBA AOVs (use EXR for unclamped HDR float and multi-layer AOVs).
 
+**Milestone 43 — Essential Daily Compositing Nodes (`Copy`, `Erode`, `Keyer`, `EdgeBlur`) & `Tab` Search Navigation**
+
+### Added
+
+- **Four New Daily Compositing Nodes (`32 -> 36` artist-facing nodes; `37` registered cartridges incl. `Dummy`):**
+  - **`Copy` (`tanova-nodes/src/copy.rs`):** 2-input channel transfer (`B` base, `A` source, optional `M` mask) supporting `from0` (`alpha`, `red`, `green`, `blue`, `depth.Z`, `black`, `white`, or custom AOVs), `to0` (`alpha`, `red`, `green`, `blue`, `depth.Z`, or custom AOVs), `bbox` (`B`, `union`, `intersection`, `A`), `mix`, and `invert_mask`, with zero-copy `Arc` plane transfer when unmasked at full mix and matching bounds.
+  - **`Erode` (`tanova-render/src/matte_ops.rs`, `tanova-nodes/src/erode.rs`):** Tile-parallel standalone matte/channel choke and expand (`filter`, `box`, `gaussian` modes; `alpha` or `rgba` channels; signed fractional `size` `-50..=50` scaled by `ProxyScale`; `mix` + optional `M` mask) with seam-free aprons and zero-copy AOV preservation.
+  - **`Keyer` (`tanova-nodes/src/keyer.rs`):** Tile-parallel `luminance`, `saturation`, `red`, `green`, `blue`, `max`, and `min` keyer with Nuke-style 4-point `[range_a, range_b, range_c, range_d]` soft-clip / band-pass control, `invert`, `output` (`alpha` sharing RGB via `Arc` or `rgba`), `mix`, and optional `M` mask.
+  - **`EdgeBlur` (`tanova-render/src/matte_ops.rs`, `tanova-nodes/src/edge_blur.rs`):** Tile-parallel alpha-edge blur (`size`, `edge_width`, `edge_mult`, `channels` `rgba`/`rgb`/`alpha`, `mix`, optional `M` mask) that softens alpha borders while bypassing uniform interiors at zero blur cost and preserving sharp interior detail and AOVs.
+- **UI & Test Coverage (`tanova-ui/src/{canvas.rs,theme.rs,properties.rs}`, `tanova-nodes/tests/{core_cartridges.rs,hdr_safety.rs}`, `tanova-parse/tests/round_trip_all_nodes.rs`):**
+  - Wired all 4 nodes into `+ Add Node` / `Tab` search, pin layouts (`Copy`: `B`/`A`/`M`; `Erode`/`Keyer`/`EdgeBlur`: `in`/`M`), studio categories (`Merge`, `Filter`, `Keyer`), and Properties dropdowns + drag limits.
+  - Updated registry count (`37`), HDR finite-output stress tests, and full 36-node `.tnv`/`.nk` round-trip tests.
+- **`Tab` Search Keyboard Arrow Navigation (`tanova-ui/src/canvas.rs`):** Added `ArrowUp` / `ArrowDown` row highlighting with wrap-around, auto-scroll, reset on query/category change, and `Enter` spawning of the highlighted result.
+
+### Fixed
+
+- **`Copy` Boundary & Destination Validation (`tanova-nodes/src/copy.rs`):** Rejected blank and constant destinations for `to0`, ensured implicit alpha from `A` is `1.0` inside `A`'s bounds and `0.0` outside even under `ClampToEdge`, and aligned blended copies' raw depth/HDR handling with the zero-copy path.
+
+### Known issues and limitations
+
+- `Erode` and `EdgeBlur` currently run on the tile-parallel CPU engine (`matte_ops.rs`) rather than dedicated WGSL GPU shaders.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

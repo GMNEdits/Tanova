@@ -88,85 +88,108 @@ fn sanitize(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+enum KeyOperation {
+    Luminance,
+    Saturation,
+    Red,
+    Green,
+    Blue,
+    Max,
+    Min,
+}
+
 struct KeyerOp {
-    operation: String,
-    range_a: f32,
-    range_b: f32,
-    range_c: f32,
-    range_d: f32,
+    operation: KeyOperation,
+    range: [f64; 4],
     invert: bool,
     rgba_output: bool,
     mix: f32,
 }
 
 impl KeyerOp {
-    fn from_knobs(knobs: &KnobTable) -> Self {
-        let mix = float_knob(knobs, "mix", DEFAULT_MIX);
-        Self {
-            operation: text_knob(knobs, "operation", DEFAULT_OPERATION),
-            range_a: float_knob(knobs, "range_a", DEFAULT_RANGE_A),
-            range_b: float_knob(knobs, "range_b", DEFAULT_RANGE_B),
-            range_c: float_knob(knobs, "range_c", DEFAULT_RANGE_C),
-            range_d: float_knob(knobs, "range_d", DEFAULT_RANGE_D),
+    fn from_knobs(knobs: &KnobTable) -> Result<Self, NodeError> {
+        let operation = text_knob(knobs, "operation", DEFAULT_OPERATION);
+        let operation = match operation.trim().to_ascii_lowercase().as_str() {
+            "luminance" => KeyOperation::Luminance,
+            "saturation" => KeyOperation::Saturation,
+            "red" => KeyOperation::Red,
+            "green" => KeyOperation::Green,
+            "blue" => KeyOperation::Blue,
+            "max" => KeyOperation::Max,
+            "min" => KeyOperation::Min,
+            _ => {
+                return Err(NodeError::InvalidKnob {
+                    knob: "operation".into(),
+                    reason: format!("unknown Keyer operation {operation:?}"),
+                });
+            }
+        };
+        let output = text_knob(knobs, "output", DEFAULT_OUTPUT);
+        let rgba_output = match output.trim().to_ascii_lowercase().as_str() {
+            "alpha" => false,
+            "rgba" => true,
+            _ => {
+                return Err(NodeError::InvalidKnob {
+                    knob: "output".into(),
+                    reason: format!("unknown Keyer output {output:?}"),
+                });
+            }
+        };
+        let [a, b, c, d] = [
+            float_knob(knobs, "range_a", DEFAULT_RANGE_A),
+            float_knob(knobs, "range_b", DEFAULT_RANGE_B),
+            float_knob(knobs, "range_c", DEFAULT_RANGE_C),
+            float_knob(knobs, "range_d", DEFAULT_RANGE_D),
+        ]
+        .map(|value| f64::from(sanitize(value)));
+        let b = b.max(a);
+        let c = c.max(b);
+        Ok(Self {
+            operation,
+            range: [a, b, c, d.max(c)],
             invert: bool_knob(knobs, "invert", false),
-            rgba_output: text_knob(knobs, "output", DEFAULT_OUTPUT)
-                .trim()
-                .eq_ignore_ascii_case("rgba"),
-            mix: if mix.is_finite() {
-                mix.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-        }
+            rgba_output,
+            mix: sanitize(float_knob(knobs, "mix", DEFAULT_MIX)).clamp(0.0, 1.0),
+        })
     }
 
     /// Applies the four-point trapezoidal range to one key value.
-    fn range(&self, value: f32) -> f32 {
-        let a = sanitize(self.range_a);
-        let b = sanitize(self.range_b).max(a);
-        let c = sanitize(self.range_c).max(b);
-        let d = sanitize(self.range_d).max(c);
-        if value <= a {
+    fn range(&self, value: f64) -> f32 {
+        let [a, b, c, d] = self.range;
+        let value = if value <= a {
             0.0
         } else if value < b {
-            ((value - a) / (b - a)).clamp(0.0, 1.0)
-        } else if d <= c + 1e-6 {
-            // No upper falloff: an open-top ramp.
-            1.0
-        } else if value <= c {
+            (value - a) / (b - a)
+        } else if d <= c + 1e-6 || value <= c {
+            // Equal upper points create an open-top ramp.
             1.0
         } else if value < d {
-            (1.0 - (value - c) / (d - c)).clamp(0.0, 1.0)
+            1.0 - (value - c) / (d - c)
         } else {
             0.0
-        }
+        };
+        value as f32
     }
 
     /// Builds the matte for one sanitized pixel.
     fn matte(&self, rgb: [f32; 3]) -> f32 {
-        let [r, g, b] = rgb.map(sanitize);
-        let value = match self.operation.trim().to_ascii_lowercase().as_str() {
-            "saturation" => {
-                // Clamp to non-negative before the ratio so negative HDR input
-                // never yields NaN or a negative saturation.
-                let rp = r.max(0.0);
-                let gp = g.max(0.0);
-                let bp = b.max(0.0);
-                let high = rp.max(gp).max(bp);
-                let low = rp.min(gp).min(bp);
+        let [r, g, b] = rgb.map(|value| f64::from(sanitize(value)));
+        let value = match self.operation {
+            KeyOperation::Luminance => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+            KeyOperation::Saturation => {
+                let high = r.max(g).max(b);
+                let low = r.min(g).min(b).max(0.0);
                 if high > 1e-6 {
-                    ((high - low) / high).clamp(0.0, 1.0)
+                    (high - low) / high
                 } else {
                     0.0
                 }
             }
-            "red" => r,
-            "green" => g,
-            "blue" => b,
-            "max" => r.max(g).max(b),
-            "min" => r.min(g).min(b),
-            // `luminance` and any unrecognized name use Rec.709 luma.
-            _ => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+            KeyOperation::Red => r,
+            KeyOperation::Green => g,
+            KeyOperation::Blue => b,
+            KeyOperation::Max => r.max(g).max(b),
+            KeyOperation::Min => r.min(g).min(b),
         };
         let matte = self.range(value);
         if self.invert { 1.0 - matte } else { matte }
@@ -187,15 +210,15 @@ enum KeyerTile {
 /// Blends one channel toward the matte, keeping every value finite.
 fn blend_channel(original: f32, matte: f32, weight: f32) -> f32 {
     let original = sanitize(original);
-    let weight = sanitize(weight).clamp(0.0, 1.0);
-    sanitize(original + (matte - original) * weight)
+    let weight = f64::from(weight);
+    (f64::from(original) * (1.0 - weight) + f64::from(matte) * weight) as f32
 }
 
 impl NodeTrait for KeyerNode {
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let input = raster_input(inputs, 0).ok_or(NodeError::MissingInput("in"))?;
         let mask = raster_input(inputs, 1);
-        let op = KeyerOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs));
+        let op = KeyerOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs))?;
 
         if op.mix <= 0.0 {
             return Ok(inputs[0].clone());
@@ -225,7 +248,7 @@ impl NodeTrait for KeyerNode {
                 uniform_mask_value(mask, *tile, region),
             ) {
                 let matte = op.matte([r, g, b]);
-                let weight = (op.mix * mask_factor).clamp(0.0, 1.0);
+                let weight = op.mix * sanitize(mask_factor).clamp(0.0, 1.0);
                 let alpha = blend_channel(base_alpha, matte, weight).clamp(0.0, 1.0);
                 let rgb = rgba_output.then(|| {
                     [
@@ -247,7 +270,8 @@ impl NodeTrait for KeyerNode {
                     let world_y = bounds.min_y + y;
                     let [r, g, b, base_alpha] = input.sample_rgba(world_x, world_y);
                     let matte = op.matte([r, g, b]);
-                    let weight = (op.mix * mask_value(mask, world_x, world_y)).clamp(0.0, 1.0);
+                    let weight =
+                        op.mix * sanitize(mask_value(mask, world_x, world_y)).clamp(0.0, 1.0);
                     alpha.push(blend_channel(base_alpha, matte, weight).clamp(0.0, 1.0));
                     if let Some(rgb) = rgb.as_mut() {
                         rgb[0].push(blend_channel(r, matte, weight));
@@ -541,6 +565,25 @@ mod tests {
             &tile(&input, &Channel::RgbaAlpha),
             &tile(&untouched, &Channel::RgbaAlpha)
         ));
+    }
+
+    #[test]
+    fn keyer_rejects_invalid_enum_choices_and_keeps_extreme_ranges_finite() {
+        let image = [packet(raster(&[[f32::MAX / 2.0, 0.0, 0.0, 1.0]]))];
+        for name in ["operation", "output"] {
+            let mut knobs = default_knobs();
+            knobs.insert(name, KnobValue::Text("invalid".into()));
+            assert!(matches!(
+                KeyerNode::from_knobs(knobs).evaluate(&EvalContext::new(), &image),
+                Err(NodeError::InvalidKnob { knob, .. }) if knob == name
+            ));
+        }
+        let mut knobs = default_knobs();
+        knobs.insert("operation", KnobValue::Text("red".into()));
+        knobs.insert("output", KnobValue::Text("rgba".into()));
+        knobs.insert("range_a", KnobValue::Float(-f64::from(f32::MAX)));
+        knobs.insert("range_b", KnobValue::Float(f64::from(f32::MAX)));
+        assert_eq!(evaluate(knobs, &image).sample_rgba(0, 0), [0.75; 4]);
     }
 
     #[test]

@@ -108,38 +108,56 @@ impl Selector {
 
 struct CopyOp {
     from: Selector,
-    to: Option<Channel>,
+    to: Channel,
     bbox: String,
     mix: f32,
     invert_mask: bool,
 }
 
 impl CopyOp {
-    fn from_knobs(knobs: &KnobTable) -> Self {
-        let mix = float_knob(knobs, "mix", DEFAULT_MIX);
-        Self {
+    fn from_knobs(knobs: &KnobTable) -> Result<Self, NodeError> {
+        let mix = sanitize(float_knob(knobs, "mix", DEFAULT_MIX)).clamp(0.0, 1.0);
+        let to_name = text_knob(knobs, "to0", DEFAULT_TO);
+        let to = Selector::parse(&to_name)
+            .channel()
+            .cloned()
+            .ok_or_else(|| NodeError::InvalidKnob {
+                knob: "to0".into(),
+                reason: format!("expected a destination channel, got {to_name:?}"),
+            })?;
+        Ok(Self {
             from: Selector::parse(&text_knob(knobs, "from0", DEFAULT_FROM)),
-            to: Selector::parse(&text_knob(knobs, "to0", DEFAULT_TO))
-                .channel()
-                .cloned(),
+            to,
             bbox: text_knob(knobs, "bbox", DEFAULT_BBOX),
-            mix: if mix.is_finite() {
-                mix.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
+            mix,
             invert_mask: bool_knob(knobs, "invert_mask", false),
-        }
+        })
     }
 
     /// Resolves the output data window while keeping `B`'s format.
-    fn output_bbox(&self, background: &Raster2D, foreground: &Raster2D) -> BBox {
-        match self.bbox.trim().to_ascii_lowercase().as_str() {
+    fn output_bbox(&self, background: &Raster2D, foreground: &Raster2D) -> Result<BBox, NodeError> {
+        Ok(match self.bbox.trim().to_ascii_lowercase().as_str() {
+            "b" | "background" => background.bbox,
             "union" => background.bbox.union(&foreground.bbox),
             "intersection" => background.bbox.intersection(&foreground.bbox),
             "a" | "foreground" => foreground.bbox,
-            _ => background.bbox,
-        }
+            _ => {
+                return Err(NodeError::InvalidKnob {
+                    knob: "bbox".into(),
+                    reason: format!("unknown Copy data window {:?}", self.bbox),
+                });
+            }
+        })
+    }
+
+    fn weight(&self, mask_value: f32, has_mask: bool) -> f32 {
+        let coverage = sanitize(mask_value).clamp(0.0, 1.0);
+        self.mix
+            * if self.invert_mask && has_mask {
+                1.0 - coverage
+            } else {
+                coverage
+            }
     }
 }
 
@@ -167,18 +185,12 @@ fn sample_source(raster: &Raster2D, selector: &Selector, x: i32, y: i32) -> f32 
     }
 }
 
-/// Blends one destination value. Alpha stays inside `0..=1`; every other
-/// channel keeps unclamped HDR values.
-fn blend(destination: &Channel, base: f32, source: f32, factor: f32) -> f32 {
-    let base = sanitize(base);
-    let source = sanitize(source);
-    let factor = sanitize(factor);
-    let value = base + (source - base) * factor;
-    if *destination == Channel::RgbaAlpha {
-        value.clamp(0.0, 1.0)
-    } else {
-        sanitize(value)
-    }
+/// Copies raw channel values, including depth stored in an alpha plane.
+fn blend(base: f32, source: f32, factor: f32) -> f32 {
+    let base = f64::from(sanitize(base));
+    let source = f64::from(sanitize(source));
+    let factor = f64::from(factor);
+    (base * (1.0 - factor) + source * factor) as f32
 }
 
 fn bbox_contains(outer: BBox, inner: BBox) -> bool {
@@ -204,10 +216,10 @@ fn uniform_source(
                 return Some(0.0);
             }
             if region.intersection(&raster.bbox).is_empty() {
-                return match raster.edge_mode {
-                    EdgeMode::BlackOutside => Some(0.0),
-                    _ => None,
-                };
+                let implicit_alpha =
+                    *channel == Channel::RgbaAlpha && raster.channel(channel).is_none();
+                return (implicit_alpha || raster.edge_mode == EdgeMode::BlackOutside)
+                    .then_some(0.0);
             }
             if !bbox_contains(raster.bbox, region) {
                 return None;
@@ -229,44 +241,37 @@ impl NodeTrait for CopyNode {
         let background = raster_input(inputs, 0).ok_or(NodeError::MissingInput("B"))?;
         let foreground = raster_input(inputs, 1).ok_or(NodeError::MissingInput("A"))?;
         let mask = raster_input(inputs, 2);
-        let op = CopyOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs));
+        let op = CopyOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs))?;
 
-        let output_bbox = op.output_bbox(background, foreground);
+        let output_bbox = op.output_bbox(background, foreground)?;
 
         // A zero blend is `B` unchanged; sharing the whole packet avoids a copy.
         if op.mix <= 0.0 && output_bbox == background.bbox {
             return Ok(inputs[0].clone());
         }
 
-        if let Some(destination) = op.to.as_ref() {
-            // Whole-plane fast path: identical windows and an unmasked copy are
-            // an `Arc` hand-off of `A`'s plane onto `B`.
-            if op.mix >= 1.0
-                && mask.is_none()
-                && output_bbox == background.bbox
-                && foreground.bbox == background.bbox
-                && let Selector::Channel(source) = &op.from
-                && let Some(plane) = foreground.channel(source)
-            {
-                let mut output = background.clone();
-                output.insert_channel(destination.clone(), plane.clone());
-                return Ok(crate::util::raster_packet(output));
-            }
+        // For identical windows an unmasked copy hands off A's plane.
+        if op.mix >= 1.0
+            && mask.is_none()
+            && output_bbox == background.bbox
+            && foreground.bbox == background.bbox
+            && let Selector::Channel(source) = &op.from
+            && let Some(plane) = foreground.channel(source)
+        {
+            let mut output = background.clone();
+            output.insert_channel(op.to, plane.clone());
+            return Ok(crate::util::raster_packet(output));
         }
 
         let mut output =
             Raster2D::new(background.format.clone(), output_bbox, background.edge_mode);
         for (channel, plane) in &background.channels {
-            if Some(channel) != op.to.as_ref() {
+            if *channel != op.to {
                 output.insert_channel(channel.clone(), plane.clone());
             }
         }
 
-        let Some(destination) = op.to.clone() else {
-            return Ok(crate::util::raster_packet(output));
-        };
-
-        let invert_connected_mask = op.invert_mask && mask.is_some();
+        let destination = &op.to;
         let background_selector = Selector::Channel(destination.clone());
         let tiles = output_bbox.tile_coords();
         let compute = |tile: &TileCoord| -> Result<(TileCoord, CopyTile), NodeError> {
@@ -276,15 +281,8 @@ impl NodeTrait for CopyNode {
                 .zip(uniform_mask_value(mask, *tile, region));
 
             if let Some(((base, source), mask_factor)) = uniform {
-                let factor = if invert_connected_mask {
-                    op.mix * (1.0 - mask_factor)
-                } else {
-                    op.mix * mask_factor
-                };
-                return Ok((
-                    *tile,
-                    CopyTile::Uniform(blend(&destination, base, source, factor)),
-                ));
+                let weight = op.weight(mask_factor, mask.is_some());
+                return Ok((*tile, CopyTile::Uniform(blend(base, source, weight))));
             }
 
             let bounds = tile.to_bbox();
@@ -293,15 +291,10 @@ impl NodeTrait for CopyNode {
                 for x in 0..TILE_SIZE as i32 {
                     let world_x = bounds.min_x + x;
                     let world_y = bounds.min_y + y;
-                    let base = sample_plane(background, &destination, world_x, world_y);
+                    let base = sample_plane(background, destination, world_x, world_y);
                     let source = sample_source(foreground, &op.from, world_x, world_y);
-                    let mask_factor = mask_value(mask, world_x, world_y);
-                    let factor = if invert_connected_mask {
-                        op.mix * (1.0 - mask_factor)
-                    } else {
-                        op.mix * mask_factor
-                    };
-                    values.push(blend(&destination, base, source, factor));
+                    let weight = op.weight(mask_value(mask, world_x, world_y), mask.is_some());
+                    values.push(blend(base, source, weight));
                 }
             }
             Ok((*tile, CopyTile::Dense(values)))
@@ -316,7 +309,7 @@ impl NodeTrait for CopyNode {
             };
             plane.insert(tile, Arc::new(buffer));
         }
-        output.insert_channel(destination, plane);
+        output.insert_channel(op.to, plane);
 
         Ok(crate::util::raster_packet(output))
     }
@@ -538,6 +531,66 @@ mod tests {
         foreground.channels.shift_remove(&Channel::RgbaAlpha);
         let output = evaluate(default_knobs(), &[packet(background), packet(foreground)]);
         assert_eq!(output.sample(&Channel::RgbaAlpha, 1, 1), 1.0);
+    }
+
+    #[test]
+    fn implicit_alpha_stops_at_the_source_window_even_if_clamped() {
+        let background = raster(BBox::new(0, 0, 264, 4), [0.0, 0.0, 0.0, 0.25], &[]);
+        let mut foreground = raster(BBox::new(1, 0, 3, 4), [1.0, 1.0, 1.0, 0.0], &[]);
+        foreground.channels.shift_remove(&Channel::RgbaAlpha);
+        foreground.edge_mode = EdgeMode::ClampToEdge;
+        let output = evaluate(default_knobs(), &[packet(background), packet(foreground)]);
+        for (x, expected) in [(0, 0.0), (1, 1.0), (2, 1.0), (3, 0.0), (256, 0.0)] {
+            assert_eq!(output.sample(&Channel::RgbaAlpha, x, 1), expected);
+        }
+    }
+
+    #[test]
+    fn copy_options_accept_every_ui_choice_and_reject_constant_destinations() {
+        let inputs = [
+            packet(raster(BBox::new(0, 0, 1, 1), [0.0, 0.0, 0.0, 0.25], &[])),
+            packet(raster(BBox::new(0, 0, 1, 1), [1.0, 1.0, 1.0, 0.75], &[])),
+        ];
+        for (knob, choices) in [
+            (
+                "from0",
+                &["alpha", "red", "green", "blue", "depth.Z", "black", "white"][..],
+            ),
+            ("to0", &["alpha", "red", "green", "blue", "depth.Z"][..]),
+            ("bbox", &["B", "union", "intersection", "A"][..]),
+        ] {
+            for &value in choices {
+                let mut knobs = default_knobs();
+                knobs.insert(knob, KnobValue::Text(value.into()));
+                CopyNode::from_knobs(knobs)
+                    .evaluate(&EvalContext::new(), &inputs)
+                    .expect("valid UI choice");
+            }
+        }
+        for value in ["", "black", "white"] {
+            let mut knobs = default_knobs();
+            knobs.insert("to0", KnobValue::Text(value.into()));
+            assert!(matches!(
+                CopyNode::from_knobs(knobs).evaluate(&EvalContext::new(), &inputs),
+                Err(NodeError::InvalidKnob { knob, .. }) if knob == "to0"
+            ));
+        }
+    }
+
+    #[test]
+    fn blended_copy_preserves_raw_alpha_and_extreme_signed_hdr() {
+        let background = raster(BBox::new(0, 0, 4, 4), [-f32::MAX, 0.0, 0.0, 1.0], &[]);
+        let foreground = raster(BBox::new(0, 0, 4, 4), [f32::MAX, 0.0, 0.0, 7.0], &[]);
+        let inputs = [packet(background), packet(foreground)];
+        let mut knobs = default_knobs();
+        knobs.insert("mix", KnobValue::Float(0.5));
+        let alpha = evaluate(knobs.clone(), &inputs);
+        assert_eq!(alpha.sample(&Channel::RgbaAlpha, 0, 0), 4.0);
+        knobs.insert("from0", KnobValue::Text("red".into()));
+        knobs.insert("to0", KnobValue::Text("red".into()));
+        knobs.insert("mix", KnobValue::Float(0.75));
+        let red = evaluate(knobs, &inputs);
+        assert_eq!(red.sample(&Channel::RgbaRed, 0, 0), f32::MAX * 0.5);
     }
 
     #[test]

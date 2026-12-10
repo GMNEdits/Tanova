@@ -730,6 +730,20 @@ impl PropertiesPanel {
                                                 .speed(0.01)
                                                 .range(0.25..=4.0),
                                         )
+                                    } else if let Some((minimum, maximum, speed)) =
+                                        match (node.kind.as_str(), name) {
+                                            ("Erode", "size") => Some((-50.0, 50.0, 0.1)),
+                                            ("EdgeBlur", "size") => Some((0.0, 100.0, 0.1)),
+                                            ("EdgeBlur", "edge_width") => Some((0.0, 50.0, 0.1)),
+                                            ("EdgeBlur", "edge_mult") => Some((0.0, 5.0, 0.01)),
+                                            _ => None,
+                                        }
+                                    {
+                                        ui.add(
+                                            DragValue::new(&mut number)
+                                                .speed(speed)
+                                                .range(minimum..=maximum),
+                                        )
                                     } else if node.kind == "Roto" && name == "shutter" {
                                         ui.add(
                                             DragValue::new(&mut number)

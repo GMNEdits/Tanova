@@ -141,6 +141,22 @@ fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
         knobs.insert("operation", KnobValue::Text(operation.into()));
         assert_finite("Keyer", &context, knobs, std::slice::from_ref(&packet));
     }
+    for mode in ["filter", "box", "gaussian"] {
+        for size in [-1.5, 1.5] {
+            for channels in ["alpha", "rgba"] {
+                let mut knobs = tanova_nodes::erode::default_knobs();
+                knobs.insert("mode", KnobValue::Text(mode.into()));
+                knobs.insert("size", KnobValue::Float(size));
+                knobs.insert("channels", KnobValue::Text(channels.into()));
+                assert_finite("Erode", &context, knobs, std::slice::from_ref(&packet));
+            }
+        }
+    }
+    for channels in ["rgba", "rgb", "alpha"] {
+        let mut knobs = tanova_nodes::edge_blur::default_knobs();
+        knobs.insert("channels", KnobValue::Text(channels.into()));
+        assert_finite("EdgeBlur", &context, knobs, std::slice::from_ref(&packet));
+    }
     for filter in ["impulse", "bilinear", "cubic", "mitchell", "lanczos4"] {
         let mut transform = tanova_nodes::transform::default_knobs();
         transform.insert("translate", KnobValue::Color([0.5, 0.0, 0.0, 1.0]));

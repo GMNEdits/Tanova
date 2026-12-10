@@ -350,10 +350,10 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 
 ### F2 — Essential Daily Compositing Nodes
 
-- [ ] **`Copy`** — 2-input channel copy (e.g. copy `Roto` / keyed alpha from `A` onto RGB `B`).
-- [ ] **Standalone `Erode` / `Dilate`** — Filter / Box / Blur matte choke and expand, independent of `ChromaKey`.
-- [ ] **`Keyer`** — Luminance / Saturation / RGB channel keyer for skies, fire, and luma mattes.
-- [ ] **`EdgeBlur`** — alpha-edge softening and edge extension into live-action plates.
+- [x] **`Copy`** — 2-input channel copy (e.g. copy `Roto` / keyed alpha from `A` onto RGB `B`).
+- [x] **Standalone `Erode` / `Dilate`** — Filter / Box / Blur matte choke and expand, independent of `ChromaKey`.
+- [x] **`Keyer`** — Luminance / Saturation / RGB channel keyer for skies, fire, and luma mattes.
+- [x] **`EdgeBlur`** — alpha-edge softening and edge extension into live-action plates.
 - [ ] **`Grain` & procedural `Noise`** — film-grain matching and organic mask breakup.
 - [ ] **`HueCorrect` / `HueShift` (or `ColorLookup`)** — selective hue/saturation grading and spill control.
 - [ ] **`STMap`** — 2-input UV warp for lens undistort/redistort workflows.

@@ -575,6 +575,8 @@ pub struct TabSearchState {
     pub world_pos: Pos2,
     /// Current case-insensitive substring query.
     pub query: String,
+    /// Highlighted row in the filtered results.
+    pub selected_index: usize,
     /// `true` on the frame the popup opened; requests keyboard focus once.
     pub just_opened: bool,
     /// Selection snapshot captured the moment Tab opens, so spawning from the
@@ -1252,6 +1254,7 @@ impl NodeCanvas {
                     screen_pos: anchor,
                     world_pos: state.screen_to_world(rect, raw_anchor),
                     query: String::new(),
+                    selected_index: 0,
                     just_opened: true,
                     selected_snapshot: state.selected_nodes.clone(),
                     primary_snapshot: state.primary_selected,
@@ -2409,6 +2412,20 @@ fn draw_tab_search(
     // A stray tab/newline must never leak into the query string.
     search.query.retain(|c| c != '\t' && c != '\n' && c != '\r');
 
+    // TextEdit handles vertical arrows when focused. Reserve them for the
+    // result list before drawing it, while keeping text navigation shortcuts.
+    let (down, up) = ui.ctx().input_mut(|input| {
+        let modifiers = input.modifiers;
+        if modifiers.ctrl || modifiers.command || modifiers.alt {
+            return (false, false);
+        }
+        (
+            input.consume_key(Modifiers::NONE, Key::ArrowDown),
+            input.consume_key(Modifiers::NONE, Key::ArrowUp),
+        )
+    });
+    let mut filter_changed = false;
+
     let mut spawn: Option<&'static str> = None;
     let modal_style = ModalStyle::for_theme(state.theme);
     let row_palette = palette(state.theme);
@@ -2440,6 +2457,7 @@ fn draw_tab_search(
                                     .frame(egui::Frame::new())
                                     .font(FontId::proportional(13.0)),
                             );
+                            filter_changed |= text.changed();
                             if !text.has_focus() && !header_close {
                                 text.request_focus();
                             }
@@ -2472,6 +2490,7 @@ fn draw_tab_search(
                                 )
                                 .clicked()
                                 {
+                                    filter_changed |= search.category_filter != category;
                                     search.category_filter = category;
                                 }
                             }
@@ -2489,34 +2508,52 @@ fn draw_tab_search(
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                let matches = matching_kinds(workflow, &search.query);
-                                let mut results = matches
+                                let results: Vec<_> = matching_kinds(workflow, &search.query)
                                     .into_iter()
                                     .filter(|kind| {
                                         search
                                             .category_filter
                                             .is_none_or(|cat| cat == node_category(kind))
                                     })
-                                    .peekable();
-                                if ui.input(|input| input.key_pressed(Key::Enter)) {
-                                    spawn = results.peek().copied();
+                                    .collect();
+                                if filter_changed {
+                                    search.selected_index = 0;
                                 }
-                                if results.peek().is_none() {
+                                search.selected_index =
+                                    search.selected_index.min(results.len().saturating_sub(1));
+
+                                if results.is_empty() {
                                     ui.weak("No matching node");
+                                    return;
                                 }
-                                for (idx, kind) in results.enumerate() {
+                                if down {
+                                    search.selected_index =
+                                        (search.selected_index + 1) % results.len();
+                                }
+                                if up {
+                                    search.selected_index =
+                                        (search.selected_index + results.len() - 1) % results.len();
+                                }
+                                let scroll_to_selected = down || up || filter_changed;
+                                if ui.input(|input| input.key_pressed(Key::Enter)) {
+                                    spawn = results.get(search.selected_index).copied();
+                                }
+                                for (idx, kind) in results.into_iter().enumerate() {
                                     let category = node_category(kind);
-                                    if draw_list_row(
+                                    let selected = idx == search.selected_index;
+                                    let row = draw_list_row(
                                         ui,
                                         &modal_style,
                                         24.0,
                                         RowMark::Node(kind, row_palette.category_color(category)),
                                         kind,
                                         category_label(category),
-                                        idx == 0,
-                                    )
-                                    .clicked()
-                                    {
+                                        selected,
+                                    );
+                                    if selected && scroll_to_selected {
+                                        row.scroll_to_me(None);
+                                    }
+                                    if row.clicked() {
                                         spawn = Some(kind);
                                     }
                                 }
@@ -5015,6 +5052,7 @@ mod tests {
             screen_pos: Pos2::ZERO,
             world_pos: Pos2::ZERO,
             query: String::new(),
+            selected_index: 0,
             just_opened: true,
             selected_snapshot: HashSet::new(),
             primary_snapshot: None,
@@ -5175,6 +5213,90 @@ mod tests {
             }
             other => panic!("expected an AddNode for Grade, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tab_search_arrows_move_and_wrap_the_spawn_selection() {
+        let ctx = egui::Context::default();
+        let graph = GraphMirror::default();
+        let mut canvas = NodeCanvasState::default();
+        let workflow = ViewerWorkflow::Nuke;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let frame = |state: &mut NodeCanvasState, events| {
+            let mut messages = Vec::new();
+            ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            messages = NodeCanvas::show(ui, state, &graph, None, workflow, false);
+                        });
+                    });
+                },
+            )
+            .drop_without_applying_deltas();
+            messages
+        };
+        let index = |state: &NodeCanvasState| {
+            state
+                .tab_search
+                .as_ref()
+                .expect("search open")
+                .selected_index
+        };
+        let start_search = |state: &mut NodeCanvasState| {
+            assert!(frame(state, vec![key(Key::Tab, true)]).is_empty());
+            assert!(
+                frame(
+                    state,
+                    vec![key(Key::Tab, false), egui::Event::Text("c".into())],
+                )
+                .is_empty()
+            );
+            assert_eq!(index(state), 0);
+            assert_eq!(state.tab_search.as_ref().expect("search open").query, "c");
+        };
+        let spawn_selected = |state: &mut NodeCanvasState, expected: &str| {
+            let messages = frame(state, vec![key(Key::Enter, true)]);
+            assert!(
+                matches!(
+                    messages.as_slice(),
+                    [KernelMessage::Execute(UndoableCommand::AddNode { kind, .. })] if kind == expected
+                ),
+                "expected {expected}, got {messages:?}"
+            );
+            assert!(!state.is_search_open());
+            frame(state, vec![key(Key::Enter, false)]);
+        };
+
+        let matches = matching_kinds(workflow, "c");
+        assert!(matches.len() > 2);
+        start_search(&mut canvas);
+        for expected in [1, 2] {
+            assert!(frame(&mut canvas, vec![key(Key::ArrowDown, true)]).is_empty());
+            assert_eq!(index(&canvas), expected);
+            frame(&mut canvas, vec![key(Key::ArrowDown, false)]);
+        }
+        assert!(frame(&mut canvas, vec![key(Key::ArrowUp, true)]).is_empty());
+        assert_eq!(index(&canvas), 1);
+        frame(&mut canvas, vec![key(Key::ArrowUp, false)]);
+        spawn_selected(&mut canvas, matches[1]);
+
+        start_search(&mut canvas);
+        assert!(frame(&mut canvas, vec![key(Key::ArrowUp, true)]).is_empty());
+        assert_eq!(index(&canvas), matches.len() - 1);
+        spawn_selected(&mut canvas, matches.last().expect("last result"));
     }
 
     /// 3-frame test: dragging on empty canvas background starts a box selection,
