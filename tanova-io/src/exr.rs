@@ -10,7 +10,7 @@
 //! file written with `write_exr_to_path(..., "all")` round-trips losslessly.
 
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -126,21 +126,105 @@ pub fn load_exr_with_options(
 
 static NEXT_WRITE_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Parses POSIX `df -kP` output and returns the available bytes.
+///
+/// The second line carries `Filesystem 1024-blocks Used Available Capacity
+/// Mounted on`; field index 3 is the available kibibyte count.
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_unix_df_kib_output(stdout: &str) -> Option<u64> {
+    stdout
+        .lines()
+        .nth(1)
+        .and_then(|line| {
+            let mut fields = line.split_whitespace();
+            fields.nth(3)?.parse::<u64>().ok()
+        })
+        .and_then(|kib| kib.checked_mul(1024))
+}
+
+/// Extracts the local drive letter from a Windows path.
+///
+/// Verbatim prefixes are stripped (`\\?\C:\...`). UNC paths
+/// (`\\server\share`, `\\?\UNC\server\share`) return `None` because their free
+/// space cannot be queried through a local drive letter.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_windows_drive_letter(path_str: &str) -> Option<char> {
+    let path = path_str.trim_start();
+    let path = if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+        {
+            return None;
+        }
+        rest
+    } else if path.starts_with(r"\\") {
+        return None;
+    } else {
+        path
+    };
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Parses PowerShell's `(Get-PSDrive -Name 'C').Free` output.
+///
+/// PowerShell may print warnings around the number, so the first non-empty
+/// line that parses as a `u64` wins.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_free_bytes_output(stdout: &str) -> Option<u64> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .find_map(|line| line.parse::<u64>().ok())
+}
+
+/// Fails when the reported free space is below the requested floor.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+fn verify_available_space(
+    target_path: &Path,
+    available: u64,
+    min_bytes: u64,
+) -> Result<Option<u64>, NodeError> {
+    if available < min_bytes {
+        return Err(NodeError::ExecutionFailed(format!(
+            "Insufficient disk space on {}: {available} bytes available, {min_bytes} needed",
+            target_path.display()
+        )));
+    }
+    Ok(Some(available))
+}
+
+/// Resolves the closest existing directory at or above `target_path`.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+fn nearest_existing_directory(target_path: &Path) -> Option<PathBuf> {
+    target_path.ancestors().find_map(|path| {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        path.is_dir().then(|| path.to_path_buf())
+    })
+}
+
 /// Returns available bytes when the platform's disk-space tool reports them.
+///
+/// The check is advisory: when the platform tool is missing, exits non-zero,
+/// or prints something unexpected, `Ok(None)` lets the write proceed and any
+/// real storage error is reported by the I/O call itself.
 pub fn check_free_disk_space(target_path: &Path, min_bytes: u64) -> Result<Option<u64>, NodeError> {
     #[cfg(unix)]
     {
-        let Some(dir) = target_path.ancestors().find_map(|path| {
-            let path = if path.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                path
-            };
-            path.is_dir().then_some(path)
-        }) else {
+        let Some(dir) = nearest_existing_directory(target_path) else {
             return Ok(None);
         };
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
         let Ok(output) = std::process::Command::new("df")
             .env("LC_ALL", "C")
             .arg("-kP")
@@ -153,26 +237,44 @@ pub fn check_free_disk_space(target_path: &Path, min_bytes: u64) -> Result<Optio
             return Ok(None);
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let Some(available) = stdout
-            .lines()
-            .nth(1)
-            .and_then(|line| {
-                let mut fields = line.split_whitespace();
-                fields.nth(3)?.parse::<u64>().ok()
-            })
-            .and_then(|kib| kib.checked_mul(1024))
+        let Some(available) = parse_unix_df_kib_output(&stdout) else {
+            return Ok(None);
+        };
+        verify_available_space(&dir, available, min_bytes)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let Some(dir) = nearest_existing_directory(target_path) else {
+            return Ok(None);
+        };
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        // Only the validated ASCII drive letter ever reaches the script, so
+        // there is no shell-injection surface.
+        let Some(drive) = extract_windows_drive_letter(&dir.to_string_lossy()) else {
+            return Ok(None);
+        };
+        let script = format!("(Get-PSDrive -Name '{drive}').Free");
+        // CREATE_NO_WINDOW keeps the PowerShell probe from flashing a console
+        // window in the GUI build.
+        let Ok(output) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+            .creation_flags(0x0800_0000)
+            .output()
         else {
             return Ok(None);
         };
-        if available < min_bytes {
-            return Err(NodeError::ExecutionFailed(format!(
-                "Insufficient disk space on {}: {available} bytes available, {min_bytes} needed",
-                dir.display()
-            )));
+        if !output.status.success() {
+            return Ok(None);
         }
-        Ok(Some(available))
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(available) = parse_windows_free_bytes_output(&stdout) else {
+            return Ok(None);
+        };
+        verify_available_space(&dir, available, min_bytes)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (target_path, min_bytes);
         Ok(None)
@@ -1718,6 +1820,83 @@ mod tests {
 
                 let _ = std::fs::remove_file(&path);
             }
+        }
+    }
+
+    #[test]
+    fn windows_drive_letter_parsing_handles_drives_and_unc_shares() {
+        assert_eq!(
+            extract_windows_drive_letter(r"C:\renders\out.exr"),
+            Some('C')
+        );
+        assert_eq!(
+            extract_windows_drive_letter(r"\\?\D:\renders\out.exr"),
+            Some('D')
+        );
+        assert_eq!(extract_windows_drive_letter("e:/shots/a.png"), Some('E'));
+        assert_eq!(
+            extract_windows_drive_letter(r"\\server\share\out.exr"),
+            None
+        );
+        assert_eq!(extract_windows_drive_letter(r"\\?\UNC\server\share"), None);
+        assert_eq!(extract_windows_drive_letter("out.exr"), None);
+    }
+
+    #[test]
+    fn windows_free_bytes_parsing_accepts_powershell_output_and_rejects_garbage() {
+        assert_eq!(
+            parse_windows_free_bytes_output("123456789012\r\n"),
+            Some(123_456_789_012)
+        );
+        assert_eq!(parse_windows_free_bytes_output("  0 \n"), Some(0));
+        assert_eq!(
+            parse_windows_free_bytes_output("Get-PSDrive : Access is denied.\r\n"),
+            None
+        );
+        assert_eq!(parse_windows_free_bytes_output(""), None);
+    }
+
+    #[test]
+    fn unix_df_output_parsing_reads_available_kibibytes() {
+        let stdout = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                      /dev/sda1 1000000 250000 750000 25% /\n";
+        assert_eq!(parse_unix_df_kib_output(stdout), Some(768_000_000));
+        assert_eq!(parse_unix_df_kib_output(""), None);
+        assert_eq!(
+            parse_unix_df_kib_output("Filesystem 1024-blocks Used Available Capacity Mounted on\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn available_space_check_compares_against_the_requested_floor() {
+        let path = Path::new("renders/out.exr");
+        assert_eq!(verify_available_space(path, 2048, 1024), Ok(Some(2048)));
+        assert_eq!(verify_available_space(path, 1024, 1024), Ok(Some(1024)));
+        let error = verify_available_space(path, 512, 1024).expect_err("below floor");
+        assert!(matches!(error, NodeError::ExecutionFailed(_)));
+        assert!(error.to_string().contains("Insufficient disk space"));
+        assert!(error.to_string().contains("renders/out.exr"));
+    }
+
+    #[test]
+    fn check_free_disk_space_reports_free_bytes_for_the_temp_directory() {
+        let dir = std::env::temp_dir();
+        let reported = check_free_disk_space(&dir, 1).expect("platform probe");
+        #[cfg(unix)]
+        {
+            assert!(
+                matches!(reported, Some(bytes) if bytes >= 1),
+                "df must report free bytes: {reported:?}"
+            );
+            let error = check_free_disk_space(&dir, u64::MAX)
+                .expect_err("u64::MAX exceeds any real filesystem");
+            assert!(matches!(error, NodeError::ExecutionFailed(_)));
+            assert!(error.to_string().contains("Insufficient disk space"));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = reported;
         }
     }
 }
