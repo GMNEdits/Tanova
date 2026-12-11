@@ -12,7 +12,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use tanova_io::{DiskCache, resolve_project_path, resolve_sequence_path};
+use tanova_io::{
+    DiskCache, PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout,
+    PropertiesStylePreset, ResolvedPropertiesLayout, WorkspacePreferences, resolve_project_path,
+    resolve_sequence_path,
+};
 use tanova_kernel::dag::ProjectSettings;
 use tanova_kernel::{
     Dag, Edge, EvalContext, FrameNotification, KernelEvent, KernelHandle, KernelMessage, KnobTable,
@@ -373,6 +377,10 @@ fn run_desktop(project: Option<PathBuf>) -> Result<(), AppError> {
             .map_err(kernel_error)?;
             let mut app = TanovaApp::new(kernel, gpu);
             app.recovery_dir = TanovaApp::default_recovery_dir();
+            app.preferences_path = tanova_io::default_workspace_preferences_path();
+            if let Some(path) = &app.preferences_path {
+                app.workspace_prefs = WorkspacePreferences::load_from_file(path);
+            }
             app.recent_projects_path = tanova_io::default_recent_projects_path();
             if let Some(path) = &app.recent_projects_path {
                 app.recent_projects = tanova_io::RecentProjects::load_from_file(path);
@@ -612,6 +620,10 @@ struct TanovaApp {
     pub file_browser_store_relative: bool,
     pub recent_projects: tanova_io::RecentProjects,
     pub recent_projects_path: Option<PathBuf>,
+    pub workspace_prefs: WorkspacePreferences,
+    preferences_path: Option<PathBuf>,
+    pub properties_panel_visible: bool,
+    pub preferences_modal_open: bool,
     /// Action blocked by unsaved changes, if any.
     pub pending_unsaved: Option<PendingUnsavedAction>,
     /// Whether the app is allowed to close (set after user confirms discard).
@@ -716,6 +728,10 @@ impl TanovaApp {
             file_browser_store_relative: true,
             recent_projects: tanova_io::RecentProjects::new(),
             recent_projects_path: None,
+            workspace_prefs: WorkspacePreferences::default(),
+            preferences_path: None,
+            properties_panel_visible: true,
+            preferences_modal_open: false,
             pending_unsaved: None,
             allow_close: false,
             test_clipboard: None,
@@ -902,7 +918,7 @@ impl TanovaApp {
         // above can over-count, and a stuck counter would suppress echoes for
         // the rest of the session.
         if frame_received
-            && !self.properties.is_dragging_knob()
+            && !self.properties_knob_drag_active()
             && !self.curve_editor.is_dragging_key()
         {
             self.in_flight_knob_edits = 0;
@@ -1072,7 +1088,7 @@ impl TanovaApp {
         {
             self.in_flight_knob_edits = self.in_flight_knob_edits.saturating_sub(1);
             if self.in_flight_knob_edits > 0
-                || self.properties.is_dragging_knob()
+                || self.properties_knob_drag_active()
                 || self.curve_editor.is_dragging_key()
                 || self.viewer.is_dragging_overlay()
             {
@@ -2374,7 +2390,14 @@ impl TanovaApp {
                     self.set_dual_viewer(true);
                 }
                 ui.separator();
-                ui.label("Viewer Mode:");
+                if ui
+                    .selectable_label(self.properties_panel_visible, "Props")
+                    .on_hover_text("Toggle Properties panel (Ctrl+I)")
+                    .clicked()
+                {
+                    self.properties_panel_visible = !self.properties_panel_visible;
+                }
+                ui.label("Viewer:").on_hover_text("Viewer Mode");
                 let mut next_workflow = self.workflow;
                 ui.selectable_value(&mut next_workflow, ViewerWorkflow::Nuke, "Viewer Node");
                 ui.selectable_value(&mut next_workflow, ViewerWorkflow::Fusion, "Direct Target");
@@ -2427,7 +2450,19 @@ impl TanovaApp {
 
         self.validate_chromakey_pick();
 
-        // Nuke layout: Viewer on top, Properties on the right, graph below.
+        let roto_node = self
+            .canvas
+            .primary_selected
+            .filter(|id| self.graph.node(*id).is_some_and(|node| node.kind == "Roto"));
+        self.viewer.overlay.sync_roto_node(roto_node);
+        let dock_context = ui.ctx().clone();
+        let dock_position = self.resolved_properties_layout().dock_position;
+        if !self.properties_panel_visible {
+            self.dragging_properties_splitter = false;
+        } else if dock_position == PropertiesDockPosition::RightRail {
+            self.draw_properties_rail_and_splitter(ui, &dock_context);
+        }
+
         let mut viewer_hovered = false;
         egui::Panel::top("tanova_viewer")
             .resizable(true)
@@ -2448,11 +2483,6 @@ impl TanovaApp {
                 keyframes.sort_unstable();
                 keyframes.dedup();
                 self.viewer.current_frame = self.timeline.current;
-                let roto_node = self
-                    .canvas
-                    .primary_selected
-                    .filter(|id| self.graph.node(*id).is_some_and(|node| node.kind == "Roto"));
-                self.viewer.overlay.sync_roto_node(roto_node);
                 self.update_viewer_labels();
                 self.viewer.keyboard_shortcuts_blocked = self.edit_modal_open()
                     || render_modal_open
@@ -2503,162 +2533,20 @@ impl TanovaApp {
 
                 if self.viewer.overlay.take_chromakey_exit_request() {
                     self.exit_chromakey_pick();
+                    if self.properties_panel_visible
+                        && dock_position == PropertiesDockPosition::RightRail
+                    {
+                        // The rail already painted the active picker button this pass.
+                        ui.ctx()
+                            .request_discard("Refresh the Properties picker button");
+                    }
                 }
                 self.validate_chromakey_pick();
             });
 
-        // The custom splitter owns the Properties width. It is clamped on
-        // *every* frame before either pane is painted, so a fast drag past
-        // either limit can never expose an unpainted strip and releasing the
-        // mouse never snaps the pane back.
-        let available_width = ui.available_width();
-        let dock_right = ui.max_rect().right();
-        let min_properties_width = 220.0;
-        let max_properties_width = (available_width - 300.0).max(min_properties_width);
-        self.properties_panel_width = self
-            .properties_panel_width
-            .clamp(min_properties_width, max_properties_width);
-        if self.dragging_properties_splitter {
-            let pointer =
-                ui.input(|input| (input.pointer.primary_down(), input.pointer.latest_pos()));
-            match pointer {
-                (true, Some(pos)) => {
-                    self.properties_panel_width =
-                        (dock_right - pos.x).clamp(min_properties_width, max_properties_width);
-                }
-                _ => self.dragging_properties_splitter = false,
-            }
+        if self.properties_panel_visible && dock_position == PropertiesDockPosition::BottomRight {
+            self.draw_properties_rail_and_splitter(ui, &dock_context);
         }
-        let properties_width = self.properties_panel_width;
-        let properties_response = egui::Panel::right("tanova_properties")
-            .resizable(false)
-            .exact_size(properties_width)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                self.properties
-                    .set_active_chromakey_pick(self.viewer.overlay.active_chromakey_pick_node());
-                self.properties.set_render_in_progress(
-                    self.render_dialog
-                        .as_ref()
-                        .is_some_and(RenderDialogState::is_rendering),
-                );
-                self.properties.theme = self.canvas.theme;
-                self.properties.current_frame = self.timeline.current;
-                let selected = self.canvas.primary_selected;
-                self.properties.active_shape_index = self.viewer.overlay.active_shape_index;
-
-                // `Reset` must be exact on every stacked/pinned card, so warm
-                // the defaults cache for the selected kind and for every kind
-                // still open in the bin -- not just the inspected node.
-                let mut cache_kinds: Vec<String> = self
-                    .properties
-                    .open_nodes
-                    .iter()
-                    .filter_map(|id| self.graph.node(*id).map(|node| node.kind.clone()))
-                    .collect();
-                if let Some(kind) = selected
-                    .and_then(|id| self.graph.node(id))
-                    .map(|node| node.kind.clone())
-                {
-                    cache_kinds.push(kind);
-                }
-                for kind in cache_kinds {
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        self.default_knobs_cache.entry(kind.clone())
-                    {
-                        let defaults = find_cartridge(&kind)
-                            .map_or_else(KnobTable::new, |descriptor| (descriptor.default_knobs)());
-                        entry.insert(defaults);
-                    }
-                }
-
-                let messages = self.properties.show_bin(ui, &self.graph, selected, |kind| {
-                    self.default_knobs_cache.get(kind)
-                });
-                if self.properties.take_roto_shape_selection_change() {
-                    self.viewer
-                        .overlay
-                        .select_roto_shape(self.properties.active_shape_index);
-                }
-                self.dispatch(messages);
-
-                if let Some(write_node_id) = self.properties.take_pending_write_render() {
-                    self.open_write_render_dialog(write_node_id);
-                }
-
-                if let Some(node) = self.properties.take_pending_node_rename() {
-                    self.open_rename_node(node);
-                }
-
-                if let Some(req) = self.properties.take_pending_file_browse() {
-                    self.open_exr_browse_modal(req);
-                }
-
-                if let Some(req) = self.properties.take_pending_media_reload() {
-                    self.reload_media(req);
-                }
-
-                if let Some(action) = self.properties.take_pending_chromakey_pick() {
-                    match action {
-                        ChromaKeyPickAction::Start {
-                            chroma_node_id,
-                            upstream_node_id,
-                            initial_screen_color,
-                        } => {
-                            let previous_viewer_target = self.viewer.viewer_node();
-                            self.viewer.overlay.chromakey_pick = Some(ChromaKeyPickState {
-                                chroma_node_id,
-                                upstream_node_id,
-                                previous_viewer_target,
-                                initial_screen_color,
-                            });
-                            self.dispatch(vec![KernelMessage::SetViewerNode(Some(
-                                upstream_node_id,
-                            ))]);
-                        }
-                        ChromaKeyPickAction::Cancel { chroma_node_id } => {
-                            if self.viewer.overlay.active_chromakey_pick_node()
-                                == Some(chroma_node_id)
-                            {
-                                self.exit_chromakey_pick();
-                            }
-                        }
-                    }
-                }
-            });
-
-        // 6 px splitter hugging the left edge of Properties. The width above
-        // is already clamped, so the drag stops cleanly at both limits.
-        let properties_rect = properties_response.response.rect;
-        let splitter_rect = egui::Rect::from_min_size(
-            egui::pos2(properties_rect.left(), properties_rect.top()),
-            egui::vec2(6.0, properties_rect.height()),
-        );
-        let splitter = ui.interact(
-            splitter_rect,
-            ui.scope_id().with("tanova_properties_splitter"),
-            egui::Sense::click_and_drag(),
-        );
-        if splitter.hovered() || splitter.dragged() || self.dragging_properties_splitter {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-        if splitter.drag_started_by(egui::PointerButton::Primary)
-            || splitter.is_pointer_button_down_on()
-        {
-            self.dragging_properties_splitter = true;
-        }
-        let splitter_active = splitter.hovered() || self.dragging_properties_splitter;
-        let splitter_style = tanova_ui::ModalStyle::for_theme(self.canvas.theme);
-        let splitter_stroke = if splitter_active {
-            egui::Stroke::new(1.5, splitter_style.accent)
-        } else {
-            egui::Stroke::new(1.0, splitter_style.divider)
-        };
-        ui.painter().vline(
-            splitter_rect.center().x,
-            splitter_rect.y_range(),
-            splitter_stroke,
-        );
 
         let modal_open = self.edit_modal_open()
             || self.file_modal.is_some()
@@ -2782,6 +2670,9 @@ impl TanovaApp {
         self.sync_wipe();
         self.sync_viewer2();
         self.draw_edit_modal(ui.ctx());
+        if self.preferences_modal_open {
+            self.draw_preferences_modal(ui.ctx());
+        }
 
         // Crash-recovery modal: offered before any file or unsaved-changes
         // modal, so a restored session re-binds to its real project path.
@@ -2820,7 +2711,7 @@ impl TanovaApp {
         // Keep repainting while any drag is live so `FrameReady` texture
         // uploads are displayed the instant the worker finishes — even if the
         // mouse isn't moving and no new kernel messages are in flight.
-        let is_dragging = self.properties.is_dragging_knob()
+        let is_dragging = self.properties_knob_drag_active()
             || self.curve_editor.is_dragging_key()
             || self.viewer.is_dragging_overlay();
         if is_dragging || (self.awaiting_kernel && !self.timeline.playing) {
@@ -2831,8 +2722,299 @@ impl TanovaApp {
         }
     }
 
+    fn properties_knob_drag_active(&self) -> bool {
+        self.properties_panel_visible && self.properties.is_dragging_knob()
+    }
+
+    fn draw_properties_rail_and_splitter(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // The custom splitter owns the Properties width. It is clamped on
+        // *every* frame before either pane is painted, so a fast drag past
+        // either limit can never expose an unpainted strip and releasing the
+        // mouse never snaps the pane back.
+        let available_width = ui.available_width();
+        let dock_right = ui.max_rect().right();
+        let min_properties_width = 220.0;
+        let max_properties_width = (available_width - 300.0).max(min_properties_width);
+        self.properties_panel_width = self
+            .properties_panel_width
+            .clamp(min_properties_width, max_properties_width);
+        if self.dragging_properties_splitter {
+            let pointer =
+                ui.input(|input| (input.pointer.primary_down(), input.pointer.latest_pos()));
+            match pointer {
+                (true, Some(pos)) => {
+                    self.properties_panel_width =
+                        (dock_right - pos.x).clamp(min_properties_width, max_properties_width);
+                }
+                _ => self.dragging_properties_splitter = false,
+            }
+        }
+        let max_open_cards = self.resolved_properties_layout().max_open_cards;
+        self.properties.max_open_cards = max_open_cards;
+        let properties_width = self.properties_panel_width;
+        let properties_response = egui::Panel::right("tanova_properties")
+            .resizable(false)
+            .exact_size(properties_width)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                // Leave room for the swatch and four numeric fields on color rows.
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().interact_size.x = 34.0;
+                ui.spacing_mut().button_padding.x = 4.0;
+                self.properties
+                    .set_active_chromakey_pick(self.viewer.overlay.active_chromakey_pick_node());
+                self.properties.set_render_in_progress(
+                    self.render_dialog
+                        .as_ref()
+                        .is_some_and(RenderDialogState::is_rendering),
+                );
+                self.properties.theme = self.canvas.theme;
+                self.properties.current_frame = self.timeline.current;
+                let selected = self.canvas.primary_selected;
+                self.properties.active_shape_index = self.viewer.overlay.active_shape_index;
+
+                // `Reset` must be exact on every stacked/pinned card, so warm
+                // the defaults cache for the selected kind and for every kind
+                // still open in the bin -- not just the inspected node.
+                let mut cache_kinds: Vec<String> = self
+                    .properties
+                    .open_nodes
+                    .iter()
+                    .filter_map(|id| self.graph.node(*id).map(|node| node.kind.clone()))
+                    .collect();
+                if let Some(kind) = selected
+                    .and_then(|id| self.graph.node(id))
+                    .map(|node| node.kind.clone())
+                {
+                    cache_kinds.push(kind);
+                }
+                for kind in cache_kinds {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.default_knobs_cache.entry(kind.clone())
+                    {
+                        let defaults = find_cartridge(&kind)
+                            .map_or_else(KnobTable::new, |descriptor| (descriptor.default_knobs)());
+                        entry.insert(defaults);
+                    }
+                }
+
+                let messages = self.properties.show_bin(ui, &self.graph, selected, |kind| {
+                    self.default_knobs_cache.get(kind)
+                });
+                if self.properties.max_open_cards != max_open_cards {
+                    self.workspace_prefs
+                        .customize_from(self.canvas.theme == StudioTheme::Midnight);
+                    self.workspace_prefs.max_open_cards = self.properties.max_open_cards;
+                    self.persist_workspace_prefs();
+                }
+                if self.properties.take_roto_shape_selection_change() {
+                    self.viewer
+                        .overlay
+                        .select_roto_shape(self.properties.active_shape_index);
+                }
+                self.dispatch(messages);
+
+                if let Some(write_node_id) = self.properties.take_pending_write_render() {
+                    self.open_write_render_dialog(write_node_id);
+                }
+
+                if let Some(node) = self.properties.take_pending_node_rename() {
+                    self.open_rename_node(node);
+                }
+
+                if let Some(req) = self.properties.take_pending_file_browse() {
+                    self.open_exr_browse_modal(req);
+                }
+
+                if let Some(req) = self.properties.take_pending_media_reload() {
+                    self.reload_media(req);
+                }
+
+                if let Some(action) = self.properties.take_pending_chromakey_pick() {
+                    match action {
+                        ChromaKeyPickAction::Start {
+                            chroma_node_id,
+                            upstream_node_id,
+                            initial_screen_color,
+                        } => {
+                            let previous_viewer_target = self.viewer.viewer_node();
+                            self.viewer.overlay.chromakey_pick = Some(ChromaKeyPickState {
+                                chroma_node_id,
+                                upstream_node_id,
+                                previous_viewer_target,
+                                initial_screen_color,
+                            });
+                            self.dispatch(vec![KernelMessage::SetViewerNode(Some(
+                                upstream_node_id,
+                            ))]);
+                        }
+                        ChromaKeyPickAction::Cancel { chroma_node_id } => {
+                            if self.viewer.overlay.active_chromakey_pick_node()
+                                == Some(chroma_node_id)
+                            {
+                                self.exit_chromakey_pick();
+                            }
+                        }
+                    }
+                }
+            });
+
+        // 6 px splitter hugging the left edge of Properties. The width above
+        // is already clamped, so the drag stops cleanly at both limits.
+        let properties_rect = properties_response.response.rect;
+        let splitter_rect = egui::Rect::from_min_size(
+            egui::pos2(properties_rect.left(), properties_rect.top()),
+            egui::vec2(6.0, properties_rect.height()),
+        );
+        let splitter = ui.interact(
+            splitter_rect,
+            ui.scope_id().with("tanova_properties_splitter"),
+            egui::Sense::click_and_drag(),
+        );
+        if splitter.hovered() || splitter.dragged() || self.dragging_properties_splitter {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if splitter.drag_started_by(egui::PointerButton::Primary)
+            || splitter.is_pointer_button_down_on()
+        {
+            self.dragging_properties_splitter = true;
+        }
+        let splitter_active = splitter.hovered() || self.dragging_properties_splitter;
+        let splitter_style = tanova_ui::ModalStyle::for_theme(self.canvas.theme);
+        let splitter_stroke = if splitter_active {
+            egui::Stroke::new(1.5, splitter_style.accent)
+        } else {
+            egui::Stroke::new(1.0, splitter_style.divider)
+        };
+        ui.painter().vline(
+            splitter_rect.center().x,
+            splitter_rect.y_range(),
+            splitter_stroke,
+        );
+    }
+
+    pub fn resolved_properties_layout(&self) -> ResolvedPropertiesLayout {
+        self.workspace_prefs
+            .resolve(self.canvas.theme == StudioTheme::Midnight)
+    }
+
+    fn persist_workspace_prefs(&self) {
+        if let Some(path) = &self.preferences_path
+            && let Err(error) = self.workspace_prefs.save_to_file(path)
+        {
+            eprintln!("Could not save workspace preferences: {error}");
+        }
+    }
+
+    fn open_preferences(&mut self) {
+        if self.can_open_edit_modal() {
+            self.preferences_modal_open = true;
+        }
+    }
+
+    fn draw_preferences_modal(&mut self, ctx: &egui::Context) {
+        use tanova_ui::modal_style::*;
+
+        let style = ModalStyle::for_theme(self.canvas.theme);
+        let is_midnight = self.canvas.theme == StudioTheme::Midnight;
+        let previous = self.workspace_prefs;
+        let prefs = &mut self.workspace_prefs;
+        let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+
+        draw_modal_scrim(ctx, egui::Id::unique("workspace_preferences_scrim"), &style);
+        egui::Window::new("Preferences")
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .frame(modal_window_frame(&style))
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_width(405.0);
+                close |= draw_modal_header(ui, &style, ModalTone::Accent, "Preferences", None, true);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.label("Properties Style");
+                        let mut preset = prefs.style_preset;
+                        ui.horizontal_wrapped(|ui| {
+                            for (choice, label) in [
+                                (PropertiesStylePreset::FollowTheme, "Follow Theme"),
+                                (PropertiesStylePreset::NukeNatron, "Nuke / Natron"),
+                                (PropertiesStylePreset::Fusion, "Fusion"),
+                                (PropertiesStylePreset::Custom, "Custom"),
+                            ] {
+                                ui.selectable_value(&mut preset, choice, label);
+                            }
+                        });
+                        if preset != prefs.style_preset {
+                            if preset == PropertiesStylePreset::Custom {
+                                prefs.customize_from(is_midnight);
+                            } else {
+                                prefs.apply_preset(preset);
+                            }
+                        }
+                        ui.colored_label(style.text_secondary, "Follow Theme: Classic / Slate use Nuke / Natron. Midnight uses Fusion.");
+                        ui.separator();
+                        let before = prefs.resolve(is_midnight);
+                        let mut layout = before;
+                        ui.label("Dock Position");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut layout.dock_position, PropertiesDockPosition::RightRail, "Full-Height Right Rail");
+                            ui.selectable_value(&mut layout.dock_position, PropertiesDockPosition::BottomRight, "Bottom-Right Corner");
+                        });
+                        ui.label("Card Mode");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut layout.card_mode, PropertiesCardMode::MultiCardStack, "Multi-Card Stack");
+                            ui.selectable_value(&mut layout.card_mode, PropertiesCardMode::SingleActivePinned, "Single Active + Pinned");
+                        });
+                        if layout.card_mode == PropertiesCardMode::MultiCardStack {
+                            ui.horizontal(|ui| {
+                                ui.label("Max Open Cards");
+                                ui.add(egui::DragValue::new(&mut layout.max_open_cards).range(1..=5));
+                            });
+                        }
+                        ui.label("Knob Layout");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut layout.knob_layout, PropertiesKnobLayout::FlatList, "Flat List");
+                            ui.selectable_value(&mut layout.knob_layout, PropertiesKnobLayout::ControlsSettingsTabs, "Controls | Settings Tabs");
+                        });
+                        ui.checkbox(&mut layout.fusion_flat_chrome, "Flat compact card styling");
+                        ui.checkbox(&mut layout.hide_empty_viewer_cards, "Hide empty Viewer cards");
+                        if layout != before {
+                            prefs.customize_from(is_midnight);
+                            prefs.dock_position = layout.dock_position;
+                            prefs.card_mode = layout.card_mode;
+                            prefs.max_open_cards = layout.max_open_cards;
+                            prefs.knob_layout = layout.knob_layout;
+                            prefs.fusion_flat_chrome = layout.fusion_flat_chrome;
+                            prefs.hide_empty_viewer_cards = layout.hide_empty_viewer_cards;
+                        }
+                    });
+                draw_modal_footer(
+                    ui,
+                    &style,
+                    |ui| {
+                        if styled_button(ui, &style, ButtonTier::Secondary, "Reset to Follow Theme", true).clicked() {
+                            *prefs = WorkspacePreferences::default();
+                        }
+                    },
+                    |ui| {
+                        close |= styled_button(ui, &style, ButtonTier::Primary, "Close", true).clicked();
+                    },
+                );
+            });
+
+        self.preferences_modal_open = !close;
+        if self.workspace_prefs != previous {
+            self.persist_workspace_prefs();
+            ctx.request_repaint();
+        }
+    }
+
     fn edit_modal_open(&self) -> bool {
-        self.project_settings_modal.is_some() || self.rename_modal.is_some()
+        self.project_settings_modal.is_some()
+            || self.rename_modal.is_some()
+            || self.preferences_modal_open
     }
 
     fn can_open_edit_modal(&self) -> bool {
@@ -3551,6 +3733,10 @@ impl TanovaApp {
                 self.open_project_settings();
                 ui.close();
             }
+            if ui.button("Preferences... (Ctrl+,)").clicked() {
+                self.open_preferences();
+                ui.close();
+            }
             ui.separator();
             if ui.button("New Script (Ctrl+N)").clicked() {
                 self.request_new_script(ui.ctx());
@@ -3699,6 +3885,7 @@ impl TanovaApp {
                 key,
                 pressed: true,
                 modifiers,
+                repeat,
                 ..
             } = event
             {
@@ -3706,6 +3893,13 @@ impl TanovaApp {
                     continue;
                 }
                 match key {
+                    egui::Key::I if !repeat && !modifiers.shift && !modifiers.alt => {
+                        self.properties_panel_visible = !self.properties_panel_visible;
+                    }
+                    egui::Key::Comma if !repeat && !modifiers.shift && !modifiers.alt => {
+                        self.open_preferences();
+                        return;
+                    }
                     egui::Key::N => self.request_new_script(ctx),
                     egui::Key::O => self.request_open_script(ctx),
                     egui::Key::S if modifiers.shift => self.request_save_as(ctx, None),
@@ -4779,7 +4973,7 @@ impl TanovaApp {
         {
             return None;
         }
-        let is_dragging = self.properties.is_dragging_knob()
+        let is_dragging = self.properties_knob_drag_active()
             || self.curve_editor.is_dragging_key()
             || self.viewer.is_dragging_overlay();
         if is_dragging {
@@ -13826,6 +14020,147 @@ mod tests {
             labels.iter().any(|(text, _)| text == "frame 256x256"),
             "badge must reset to 'frame 256x256' on NewScript: {labels:?}"
         );
+    }
+
+    #[test]
+    fn properties_rail_toggle_ctrl_i_and_dock_position_switch_update_layout_cleanly() {
+        use egui::containers::panel::PanelState;
+
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        app.canvas.primary_selected = Some(GRADE);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let draw = |app: &mut TanovaApp, events| {
+            let mut rects = None;
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        let scope = ui.scope_id();
+                        app.draw(ui);
+                        let panel = |salt: &'static str| {
+                            PanelState::load(ctx, scope.with_salt(egui::IdSalt::new(salt)))
+                                .expect(salt)
+                                .outer_rect
+                        };
+                        rects = Some((
+                            panel("tanova_properties"),
+                            panel("tanova_viewer"),
+                            app.canvas.last_canvas_rect.expect("Canvas"),
+                        ));
+                    });
+                },
+            );
+            let properties_drawn = output
+                .shapes
+                .iter()
+                .any(|shape| shape_text_center(&shape.shape, "Properties").is_some());
+            output.drop_without_applying_deltas();
+            (rects.expect("layout"), properties_drawn)
+        };
+
+        assert!(app.preferences_path.is_none());
+        let ((properties, viewer, canvas), drawn) = draw(&mut app, vec![]);
+        assert!(drawn);
+        assert!(properties.top() <= viewer.top() + 2.0);
+        assert!(properties.bottom() >= canvas.bottom() - 2.0);
+        assert!(viewer.right() <= properties.left() + 2.0);
+
+        app.workspace_prefs.customize_from(false);
+        app.workspace_prefs.dock_position = PropertiesDockPosition::BottomRight;
+        let ((properties, viewer, canvas), drawn) = draw(&mut app, vec![]);
+        assert!(drawn);
+        assert!(viewer.right() >= screen.right() - 2.0);
+        assert!(properties.top() >= viewer.bottom() - 2.0);
+        assert!(canvas.right() <= properties.left() + 2.0);
+
+        let ((_, viewer, canvas), drawn) = draw(&mut app, vec![edit_key(egui::Key::I, ctrl())]);
+        assert!(!drawn);
+        assert!(!app.properties_panel_visible);
+        assert!(!app.dragging_properties_splitter);
+        assert!(viewer.right() >= screen.right() - 2.0);
+        assert!(canvas.right() >= screen.right() - 2.0);
+
+        let mut release = edit_key(egui::Key::I, ctrl());
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        let ((properties, _, canvas), drawn) =
+            draw(&mut app, vec![release, edit_key(egui::Key::I, ctrl())]);
+        assert!(drawn);
+        assert!(app.properties_panel_visible);
+        assert!(canvas.right() <= properties.left() + 2.0);
+        app.shutdown();
+    }
+
+    #[test]
+    fn preferences_modal_opens_with_ctrl_comma_and_decouples_properties_style_from_theme() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Comma, ctrl())],
+        );
+        assert!(app.preferences_modal_open);
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| ctx.root_ui(|ui| app.draw(ui)),
+        );
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| shape_text_center(&shape.shape, "Fusion"))
+            .expect("Fusion style pill");
+        output.drop_without_applying_deltas();
+        for pressed in [true, false] {
+            run_app_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(
+            app.workspace_prefs.style_preset,
+            PropertiesStylePreset::Fusion
+        );
+        assert_eq!(app.canvas.theme, StudioTheme::Classic);
+        assert_eq!(
+            app.resolved_properties_layout().card_mode,
+            PropertiesCardMode::SingleActivePinned
+        );
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!app.preferences_modal_open);
+        app.shutdown();
     }
 
     #[test]

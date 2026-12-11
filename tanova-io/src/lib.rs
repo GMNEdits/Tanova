@@ -7,6 +7,7 @@ pub mod disk;
 pub mod exr;
 pub mod image_io;
 pub mod path;
+pub mod preferences;
 pub mod recent;
 
 pub use disk::{CACHE_CAPACITY, CacheEntry, CacheStatus, DiskCache};
@@ -22,5 +23,9 @@ pub use image_io::{
 pub use path::{
     format_portable_path, normalize_lexical_path, rebase_relative_media_path, resolve_project_path,
     resolve_sequence_path, try_make_project_relative,
+};
+pub use preferences::{
+    PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout, PropertiesStylePreset,
+    ResolvedPropertiesLayout, WorkspacePreferences, default_workspace_preferences_path,
 };
 pub use recent::{MAX_RECENT_PROJECTS, RecentProjects, default_recent_projects_path};

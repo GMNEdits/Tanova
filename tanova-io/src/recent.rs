@@ -183,6 +183,10 @@ impl RecentProjects {
 /// `%APPDATA%/tanova/recent_projects.txt`.
 /// macOS: `$HOME/Library/Application Support/tanova/recent_projects.txt`.
 pub fn default_recent_projects_path() -> Option<PathBuf> {
+    default_data_dir().map(|dir| dir.join("recent_projects.txt"))
+}
+
+pub(crate) fn default_data_dir() -> Option<PathBuf> {
     let base: Option<PathBuf> = if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("APPDATA"))
@@ -198,7 +202,7 @@ pub fn default_recent_projects_path() -> Option<PathBuf> {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
             })
     };
-    base.map(|b| b.join("tanova/recent_projects.txt"))
+    base.map(|b| b.join("tanova"))
 }
 
 #[cfg(test)]
