@@ -1568,6 +1568,9 @@ impl TanovaApp {
 
     fn reset_script_view(&mut self, viewer_target: Option<NodeId>) {
         self.canvas.reset_for_script(&self.graph);
+        // Scripts never share stacked/pinned Properties Bin cards: a card from
+        // the previous project must not linger over the new graph.
+        self.properties.reset_bin();
         self.viewer2_node = None;
         self.active_viewer_pane = 1;
         self.dragging_viewer_splitter = false;
@@ -2543,22 +2546,35 @@ impl TanovaApp {
                 self.properties.current_frame = self.timeline.current;
                 let selected = self.canvas.primary_selected;
                 self.properties.active_shape_index = self.viewer.overlay.active_shape_index;
-                let defaults = selected
+
+                // `Reset` must be exact on every stacked/pinned card, so warm
+                // the defaults cache for the selected kind and for every kind
+                // still open in the bin -- not just the inspected node.
+                let mut cache_kinds: Vec<String> = self
+                    .properties
+                    .open_nodes
+                    .iter()
+                    .filter_map(|id| self.graph.node(*id).map(|node| node.kind.clone()))
+                    .collect();
+                if let Some(kind) = selected
                     .and_then(|id| self.graph.node(id))
-                    .and_then(|node| {
-                        let kind = node.kind.as_str();
-                        if !self.default_knobs_cache.contains_key(kind) {
-                            let defaults = find_cartridge(kind)
-                                .map_or_else(KnobTable::new, |descriptor| {
-                                    (descriptor.default_knobs)()
-                                });
-                            self.default_knobs_cache.insert(kind.to_owned(), defaults);
-                        }
-                        self.default_knobs_cache.get(kind)
-                    });
-                let messages =
-                    self.properties
-                        .show_with_defaults(ui, &self.graph, selected, defaults);
+                    .map(|node| node.kind.clone())
+                {
+                    cache_kinds.push(kind);
+                }
+                for kind in cache_kinds {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.default_knobs_cache.entry(kind.clone())
+                    {
+                        let defaults = find_cartridge(&kind)
+                            .map_or_else(KnobTable::new, |descriptor| (descriptor.default_knobs)());
+                        entry.insert(defaults);
+                    }
+                }
+
+                let messages = self.properties.show_bin(ui, &self.graph, selected, |kind| {
+                    self.default_knobs_cache.get(kind)
+                });
                 if self.properties.take_roto_shape_selection_change() {
                     self.viewer
                         .overlay
@@ -2752,6 +2768,11 @@ impl TanovaApp {
                     // key pressed while the dialog is open cannot spawn a node.
                     if !modal_open {
                         self.dispatch(messages);
+                    }
+                    // Double-clicking a graph card re-opens its Properties Bin
+                    // card, even when `x` closed it while it stayed selected.
+                    if let Some(node) = self.canvas.take_double_clicked_node() {
+                        self.properties.open_in_bin(node, &self.graph);
                     }
                 }
             });
@@ -14056,5 +14077,99 @@ mod tests {
             properties_left >= 300.0,
             "left pane must keep at least 300 px: {properties_left}"
         );
+    }
+
+    #[test]
+    fn properties_bin_in_app_stacks_pins_resets_and_clears_on_new_script() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(CONSTANT).is_some()
+                && app.graph.node(GRADE).is_some()
+                && app.graph.node(VIEWER).is_some()
+        });
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let draw = |app: &mut TanovaApp| {
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            output.drop_without_applying_deltas();
+        };
+
+        // Selecting Constant #1 opens its card and warms the defaults cache.
+        app.canvas.primary_selected = Some(CONSTANT);
+        draw(&mut app);
+        assert!(
+            app.properties.open_nodes.contains(&CONSTANT),
+            "selected node must open a bin card: {:?}",
+            app.properties.open_nodes
+        );
+        assert!(
+            app.default_knobs_cache.contains_key("Constant"),
+            "the open card's defaults must be cached"
+        );
+
+        // Pin it, then move the selection on: the pinned card stays stacked.
+        app.properties.pinned_nodes.insert(CONSTANT);
+        app.canvas.primary_selected = Some(GRADE);
+        draw(&mut app);
+        app.canvas.primary_selected = Some(VIEWER);
+        draw(&mut app);
+        for id in [CONSTANT, GRADE, VIEWER] {
+            assert!(
+                app.properties.open_nodes.contains(&id),
+                "card {id:?} must stay open: {:?}",
+                app.properties.open_nodes
+            );
+        }
+
+        // `Reset` on the pinned Constant while Grade/Viewer are selected uses
+        // the cache warmed for every open card, not just the selection.
+        let constant_defaults = app
+            .default_knobs_cache
+            .get("Constant")
+            .expect("Constant defaults cached for the pinned card")
+            .clone();
+        let previous = app
+            .graph
+            .node(CONSTANT)
+            .and_then(|node| node.knobs.get("color").cloned())
+            .expect("Constant color knob");
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: CONSTANT,
+            knob: "color".to_string(),
+            value: KnobValue::Color([0.0, 1.0, 0.0, 1.0]),
+            previous,
+        })]);
+        let reset = tanova_ui::properties::reset_properties_command(
+            app.graph.node(CONSTANT).expect("Constant"),
+            &constant_defaults,
+            None,
+        )
+        .expect("reset must find a modified knob");
+        app.dispatch(vec![KernelMessage::Execute(reset)]);
+        assert_eq!(
+            app.graph
+                .node(CONSTANT)
+                .expect("Constant")
+                .knobs
+                .get("color"),
+            constant_defaults.get("color"),
+            "reset must restore the pinned card's cartridge default"
+        );
+
+        // A new script must not inherit stacked, pinned, or collapsed cards.
+        app.execute_new_script();
+        assert!(app.properties.open_nodes.is_empty());
+        assert!(app.properties.pinned_nodes.is_empty());
+        assert!(app.properties.collapsed_nodes.is_empty());
+        app.shutdown();
     }
 }

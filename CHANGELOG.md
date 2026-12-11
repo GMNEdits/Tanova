@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Milestone 46 — Dual Side-by-Side Viewers (`Viewer 1 | Viewer 2`), Multi-Node Properties Bin & Auto-Growing `StickyNote`**
+
+### Added
+
+- **Dual Side-by-Side Viewer Panels (`1V` / `2V`, `Viewer 1 | Viewer 2`) (`tanova-kernel/src/bus.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):**
+  - Added a top-bar `1V` / `2V` toggle and pre-clamped vertical splitter hosting independent `VIEWER 1` and `VIEWER 2` panes above a single shared timeline.
+  - Added zero-overhead secondary Viewer evaluation via `KernelHandle::secondary_frames()` (`SetSecondaryViewerNode`, `SetSecondaryViewerRoi`, `SetSecondaryViewerProxy`), delivering Viewer 1 first, reusing Viewer 1's `Arc<Packet>` when target, proxy, and ROI match (e.g., RGB + Alpha inspection of the same node), and performing zero extra evaluations or uploads when Single View is active.
+  - Added compact 2-row Dual View toolbars (`630 px` safe), independent per-pane channel (`RGBA`/`R`/`G`/`B`/`A`), display transform, gain/gamma, zoom/pan, proxy, and ROI controls, `[Bind]` / active-pane `1`/`2` routing (excluding `StickyNote` and `BackdropNode`), and single active-pane overlay ownership.
+
+- **Multi-Node Collapsible/Pinned Properties Bin & Responsive 2-Row Headers (`tanova-ui/src/properties.rs`, `tanova-app/src/main.rs`, `tanova-ui/src/canvas.rs`):**
+  - Redesigned per-node Properties card headers into 2 responsive rows (colored title bar with `v`/`>` collapse, `Pin` -> accent-filled `Pinned` pill + `1.5 px` accent card border, and `x` close; compact wrapping action strip for `Rename`, `Reset`, `[Bypass (D)]`) so node titles remain readable down to `220 px` width.
+  - Added a stacked multi-node Properties Bin (`max_open_cards` stepper `1..=5`, `Clear`, per-card `Reset` backed by cached defaults, canvas double-click re-open after `x`, and automatic `reset_bin()` on `NewScript`/`OpenScript`/recovery).
+
+- **Auto-Growing `StickyNote` Cards & Height-Aware `Auto-Align` (`tanova-ui/src/canvas.rs`):**
+  - Upgraded `StickyNote` cards to expand vertically (`72 px..=640 px`) for multiline notes and large `note_font_size` (`9..=36`), keeping hit-testing, selection rim, left accent bar, `#id` footer clearance, and `Auto-Align (L)` layer row pitch synchronized with actual card height.
+
+### Fixed
+
+- **Single-View Toolbar Wrapping at `1280x720` (`tanova-ui/src/viewer.rs`):** Switched the non-compact Viewer toolbar to `ui.horizontal_wrapped` so `Wipe` and `Overlays` never clip past `1280 px`.
+- **`StickyNote` Multiline Escaping & Wrapping (`tanova-ui/src/canvas.rs`):** Split raw `StickyNote` labels on `\n` before `printable_node_label` sanitization and added conservative proportional wrapping + galley height headroom so multiline and unbroken strings never collapse to `72 px` or clip against the `#id` footer.
+
+### Known issues and limitations
+
+- `StickyNote` cards no longer stay fixed at `72 px`; dynamic height resolves the M45 fixed-height clipping note (was "notes longer than ~3 lines clip at the bottom edge").
+- A dedicated Properties panel layout/ergonomics UX polish pass is planned prior to tagging `v0.8.5` (functional bin and 2-row headers landed in M46; final dock/layout refinement deferred).
+- Windows `.exe` installer and binaries are unsigned. SmartScreen may show an unknown-publisher warning on first launch.
+- Direct `std::fs::rename` overwrite behavior on Windows will be verified on `windows-latest` during the `v0.8.5` GitHub Actions release build (verified on Linux locally).
+
 **Milestone 41 — 4K Stability, `[Reload]`, Atomic Windows Safety, Multi-Part EXR & `.nk` Fidelity**
 
 ### Added

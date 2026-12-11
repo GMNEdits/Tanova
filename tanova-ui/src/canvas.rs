@@ -739,6 +739,9 @@ pub struct NodeCanvasState {
     /// True while the artist is dragging inside the minimap to pan the canvas.
     dragging_minimap: bool,
     pending_commands: Vec<UndoableCommand>,
+    /// Node whose card the artist double-clicked this frame, consumed by
+    /// `TanovaApp` to re-open a closed Properties Bin card.
+    double_clicked_node: Option<NodeId>,
     /// Set when `[Fit]` is clicked; applied after `canvas_rect` is allocated.
     pub fit_requested: bool,
 }
@@ -774,6 +777,7 @@ impl Default for NodeCanvasState {
             dragging_minimap: false,
             fit_requested: false,
             pending_commands: Vec::new(),
+            double_clicked_node: None,
         }
     }
 }
@@ -845,6 +849,7 @@ impl NodeCanvasState {
         self.selected_nodes.clear();
         self.primary_selected = None;
         self.pending_commands.clear();
+        self.double_clicked_node = None;
         self.viewer_slots = [None, None];
         self.active_viewer_slot = 0;
         self.active_wire_drag = None;
@@ -874,6 +879,14 @@ impl NodeCanvasState {
     /// `true` while the `Tab` quick-search popup owns the keyboard.
     pub fn is_search_open(&self) -> bool {
         self.tab_search.is_some()
+    }
+
+    /// Consumes the node double-clicked on this frame, if any.
+    ///
+    /// `TanovaApp` uses this to re-open a Properties Bin card the artist closed
+    /// with `x` while the node stayed selected.
+    pub fn take_double_clicked_node(&mut self) -> Option<NodeId> {
+        self.double_clicked_node.take()
     }
 
     /// Raises the node-id high-water mark so externally allocated ids can never
@@ -1540,6 +1553,13 @@ impl NodeCanvas {
                     state.dragging_nodes = true;
                     state.box_selection = None;
                     state.box_dragging = false;
+                    // Double-clicking a card is the Nuke/Natron way of asking
+                    // for its properties: report it so the app can re-open a
+                    // bin card the artist closed with `x`.
+                    if ui.input(|input| input.pointer.button_double_clicked(PointerButton::Primary))
+                    {
+                        state.double_clicked_node = Some(node);
+                    }
                     // Latch the pre-drag position of every selected node from
                     // the mirror. Every frame of this gesture reports these as
                     // `from`, so undo returns the whole group to this exact
@@ -3629,8 +3649,9 @@ pub fn node_world_size(node: &CanvasNode) -> Vec2 {
 
 /// Deterministic world size for a `StickyNote` card: `NODE_W` wide, with a
 /// height that grows with the wrapped line count of its multiline `label`.
-/// Short 1-2 line notes stay at `NODE_H` (72.0 px); 4-10 line notes expand
-/// smoothly up to 420.0 px with zero `#id` footer overlap.
+/// Short 1-2 line notes stay at `NODE_H` (72.0 px); long continuous words,
+/// punctuation-broken strings, and larger fonts expand smoothly up to 640.0
+/// px with generous clearance above the `#id` footer.
 fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
     let font_size = match node.knobs.get("note_font_size") {
         Some(KnobValue::Float(size)) if size.is_finite() => size.clamp(9.0, 36.0) as f32,
@@ -3640,20 +3661,32 @@ fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
         Some(KnobValue::Text(label)) => label.as_str(),
         _ => "Note",
     };
-    let label = printable_node_label(label);
+    // Split on raw newlines BEFORE printable_node_label escapes them into
+    // literal "\n" text, so multi-line labels keep their true line count.
+    let raw_lines: Vec<&str> = label.split('\n').collect();
     let usable_w = (NODE_W - 22.0_f32).max(60.0_f32);
-    let max_chars = ((usable_w / (font_size * 0.58_f32)).floor() as usize).max(6);
+    // Conservative proportional-wrap factor (0.72 vs egui's ~0.68) so
+    // unbroken strings, punctuation-broken strings, and wide glyphs never
+    // undercount lines.
+    let max_chars = ((usable_w / (font_size * 0.72_f32)).floor() as usize).max(3);
     let mut total_lines: usize = 0;
-    for line in label.lines() {
+    for line in raw_lines {
         if line.is_empty() {
             total_lines += 1;
             continue;
         }
-        // Greedy word wrap: accumulate words until they exceed max_chars.
+        // Greedy wrap: split on whitespace; break over-long words at char
+        // boundaries so every chunk gets its own line.
         let mut line_len = 0;
         for word in line.split_whitespace() {
             let wlen = word.len();
-            if line_len == 0 {
+            if wlen > max_chars {
+                if line_len > 0 {
+                    total_lines += 1;
+                    line_len = 0;
+                }
+                total_lines += wlen.div_ceil(max_chars);
+            } else if line_len == 0 {
                 line_len = wlen;
             } else if line_len + 1 + wlen > max_chars {
                 total_lines += 1;
@@ -3667,8 +3700,10 @@ fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
         }
     }
     let total_lines = total_lines.max(1);
-    let height = (total_lines as f32) * (font_size * 1.38_f32) + 38.0;
-    let height = height.clamp(NODE_H, 420.0);
+    // Line advance ~1.48 * font_size; 42.0 px reserves room for the `#id`
+    // footer and top/bottom padding.
+    let height = (total_lines as f32) * (font_size * 1.48_f32) + 42.0;
+    let height = height.clamp(NODE_H, 640.0);
     Vec2::new(NODE_W, height)
 }
 
@@ -4353,21 +4388,6 @@ fn draw_sticky_note(
         _ => "amber",
     };
     let tint = backdrop_tint_color(color);
-    painter.rect_filled(rect, 4, pal.card_body_bg.lerp_to_gamma(tint, 0.35));
-    painter.rect_stroke(
-        rect,
-        4,
-        Stroke::new(1.0, if selected { pal.selected_rim } else { tint }),
-        StrokeKind::Inside,
-    );
-    let accent = Rect::from_min_size(
-        rect.min + Vec2::new(2.0, 4.0),
-        Vec2::new((4.0 * zoom).max(1.0), (rect.height() - 8.0).max(0.0)),
-    );
-    painter.rect_filled(accent, 1, tint);
-    if zoom < 0.28 {
-        return;
-    }
     let size = match node.knobs.get("note_font_size") {
         Some(KnobValue::Float(size)) if size.is_finite() => size.clamp(9.0, 36.0) as f32,
         _ => 13.0,
@@ -4377,26 +4397,54 @@ fn draw_sticky_note(
         _ => "Note",
     };
     let pad = 9.0 * zoom;
-    let body = Rect::from_min_max(
+    let mut body = Rect::from_min_max(
         rect.min + Vec2::splat(pad),
-        rect.max - Vec2::new(pad, 19.0 * zoom),
+        rect.max - Vec2::new(pad, 20.0 * zoom),
     );
-    let label = label
-        .lines()
-        .map(printable_node_label)
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Split on raw newlines BEFORE printable_node_label escapes them into
+    // literal "\n" text, so egui lays out each line separately with real
+    // line breaks instead of one escaped blob.
+    let lines: Vec<String> = label.split('\n').map(printable_node_label).collect();
+    let label = lines.join("\n");
     let text = painter.layout(
         label,
         FontId::proportional((size * zoom).max(5.0)),
         Color32::WHITE,
         body.width(),
     );
+    // Safety net: if egui's real galley is taller than our body (wide glyphs,
+    // conservative font metrics), grow the painted rect so nothing clips.
+    // Hit-testing uses node_world_size (conservative), so visual headroom is
+    // safe and does not affect selection or Auto-Align.
+    let mut paint_rect = rect;
+    if text.size().y > body.height() {
+        let extra = text.size().y - body.height();
+        paint_rect = Rect::from_min_max(rect.min, rect.max + Vec2::new(0.0, extra));
+        body = Rect::from_min_max(
+            paint_rect.min + Vec2::splat(pad),
+            paint_rect.max - Vec2::new(pad, 20.0 * zoom),
+        );
+    }
+    painter.rect_filled(paint_rect, 4, pal.card_body_bg.lerp_to_gamma(tint, 0.35));
+    painter.rect_stroke(
+        paint_rect,
+        4,
+        Stroke::new(1.0, if selected { pal.selected_rim } else { tint }),
+        StrokeKind::Inside,
+    );
+    let accent = Rect::from_min_size(
+        paint_rect.min + Vec2::new(2.0, 4.0),
+        Vec2::new((4.0 * zoom).max(1.0), (paint_rect.height() - 8.0).max(0.0)),
+    );
+    painter.rect_filled(accent, 1, tint);
+    if zoom < 0.28 {
+        return;
+    }
     painter
         .with_clip_rect(body)
         .galley(body.min, text, Color32::WHITE);
-    painter.with_clip_rect(rect).text(
-        rect.left_bottom() + Vec2::new(pad, -3.0 * zoom),
+    painter.with_clip_rect(paint_rect).text(
+        paint_rect.left_bottom() + Vec2::new(pad, -3.0 * zoom),
         Align2::LEFT_BOTTOM,
         format!("#{}", node.id.0),
         FontId::proportional((10.0 * zoom).max(5.0)),
@@ -6404,6 +6452,41 @@ mod tests {
     /// `DragValue` switches into click-to-type mode.
     #[test]
     fn click_outside_canvas_rect_preserves_selection() {
+        fn frame(
+            ctx: &egui::Context,
+            screen: Rect,
+            events: Vec<egui::Event>,
+            canvas: &mut NodeCanvasState,
+            graph: &GraphMirror,
+        ) {
+            ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(600.0, 400.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                let _ = NodeCanvas::show(
+                                    ui,
+                                    canvas,
+                                    graph,
+                                    None,
+                                    ViewerWorkflow::Nuke,
+                                    false,
+                                );
+                            },
+                        );
+                    });
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+
         let ctx = egui::Context::default();
         let mut graph = GraphMirror::default();
         graph.apply_event(&KernelEvent::Applied(add_node(1, 100.0, 100.0)));
@@ -6413,47 +6496,36 @@ mod tests {
         canvas.primary_selected = Some(NodeId(2));
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));
 
-        // The canvas is laid out inside a 600x400 child Ui, so this press lands
-        // in the strip to its right — where the properties panel lives in the
-        // real app.
-        let canvas_rect = Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::new(600.0, 400.0));
-        let outside = canvas_rect.max + egui::vec2(80.0, -50.0);
+        // Frame 0: lay the canvas out so its real rect is known. The header
+        // row can overflow the nominal 600 px child Ui, so the press point is
+        // derived from `last_canvas_rect` to stay outside as the toolbar grows.
+        frame(&ctx, screen, Vec::new(), &mut canvas, &graph);
+        let canvas_rect = canvas.last_canvas_rect.expect("canvas laid out");
+        let outside = Pos2::new(
+            (canvas_rect.right() + 40.0).min(screen.right() - 4.0),
+            canvas_rect.top() + 40.0,
+        );
+        assert!(
+            !canvas_rect.contains(outside),
+            "test press {outside:?} must land outside the canvas rect {canvas_rect:?}"
+        );
 
         // Frame 1: primary press outside the canvas rect.
-        ctx.run_pass(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events: vec![
-                    egui::Event::PointerMoved(outside),
-                    egui::Event::PointerButton {
-                        pos: outside,
-                        button: PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-            |ctx| {
-                ctx.root_ui(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(600.0, 400.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            let _ = NodeCanvas::show(
-                                ui,
-                                &mut canvas,
-                                &graph,
-                                None,
-                                ViewerWorkflow::Nuke,
-                                false,
-                            );
-                        },
-                    );
-                });
-            },
-        )
-        .drop_without_applying_deltas();
+        frame(
+            &ctx,
+            screen,
+            vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut canvas,
+            &graph,
+        );
         assert!(
             canvas.box_selection.is_none(),
             "a press outside the canvas must not start a box selection"
@@ -6462,37 +6534,18 @@ mod tests {
         assert_eq!(canvas.primary_selected, Some(NodeId(2)));
 
         // Frame 2: release at the same outside coordinate.
-        ctx.run_pass(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events: vec![egui::Event::PointerButton {
-                    pos: outside,
-                    button: PointerButton::Primary,
-                    pressed: false,
-                    modifiers: Modifiers::NONE,
-                }],
-                ..Default::default()
-            },
-            |ctx| {
-                ctx.root_ui(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(600.0, 400.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            let _ = NodeCanvas::show(
-                                ui,
-                                &mut canvas,
-                                &graph,
-                                None,
-                                ViewerWorkflow::Nuke,
-                                false,
-                            );
-                        },
-                    );
-                });
-            },
-        )
-        .drop_without_applying_deltas();
+        frame(
+            &ctx,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: outside,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            &mut canvas,
+            &graph,
+        );
 
         assert_eq!(
             canvas.primary_selected,
@@ -7704,7 +7757,7 @@ mod tests {
         let size = node_world_size(&node);
         assert_eq!(size, NODE_SIZE, "1-line note must stay at NODE_H");
 
-        // --- 6-line note grows strictly taller, clamped at 420.0 ---
+        // --- 6-line note grows strictly taller, clamped at 640.0 ---
         let mut big_knobs = KnobTable::new();
         big_knobs.insert(
             "label",
@@ -7729,11 +7782,68 @@ mod tests {
             big.y
         );
         assert!(
-            big.y <= 420.0,
-            "6-line note must not exceed 420.0, got {}",
+            big.y <= 640.0,
+            "6-line note must not exceed 640.0, got {}",
             big.y
         );
         assert_eq!(big.x, NODE_W, "width must stay NODE_W");
+
+        // --- 4-line note with 20-char words wraps at true line count ---
+        // 20-char continuous words exceed max_chars at both 18 pt and 36 pt,
+        // so each word lands on its own line (9 visual lines total).
+        let mut wide_knobs = KnobTable::new();
+        wide_knobs.insert(
+            "label",
+            KnobValue::Text(
+                "drftyuicvbnmrtyuiufhv drftyuicvbnmrtyuiufhv drftyuicvbnmrtyuiufhv drftyuicvbnmrtyuiufhv drftyuicvbnmrtyuiufhv drftyuicvbnmrtyuiufhv drftyuicvbnmrtyuiufhv drftyuicvbnmrtyuiufhv drftyuicvbnmrtyuiufhv"
+                    .to_string(),
+            ),
+        );
+        let wide_node_18 = CanvasNode {
+            knobs: {
+                let mut k = wide_knobs.clone();
+                k.insert("note_font_size", KnobValue::Float(18.0));
+                k
+            },
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            crashed: None,
+            curves: Default::default(),
+            x: 0.0,
+            y: 0.0,
+            disabled: false,
+        };
+        let wide_node_36 = CanvasNode {
+            knobs: {
+                let mut k = wide_knobs.clone();
+                k.insert("note_font_size", KnobValue::Float(36.0));
+                k
+            },
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            crashed: None,
+            curves: Default::default(),
+            x: 0.0,
+            y: 0.0,
+            disabled: false,
+        };
+        let h18 = node_world_size(&wide_node_18).y;
+        let h36 = node_world_size(&wide_node_36).y;
+        assert!(
+            h18 > 180.0,
+            "4-line note with 20-char words at 18 pt must grow past 180.0, got {}",
+            h18
+        );
+        assert!(
+            h36 > 420.0,
+            "same note at 36 pt must grow past 420.0, got {}",
+            h36
+        );
+        assert!(
+            h36 <= 640.0,
+            "same note at 36 pt must not exceed 640.0, got {}",
+            h36
+        );
 
         // --- larger note_font_size increases height monotonically ---
         let mut small_font_knobs = KnobTable::new();
@@ -7835,6 +7945,174 @@ mod tests {
             pos(NodeId(2)).y,
             pos(NodeId(1)).y + note_h,
             note_h
+        );
+    }
+
+    /// Rendered-frame check: a multiline StickyNote at 13.5 pt and 36.0 pt
+    /// grows past `NODE_H`, hit-testing covers the grown card, and egui's
+    /// real galley height fits inside the painted body rect with zero
+    /// vertical clipping.
+    #[test]
+    fn sticky_note_rendered_screen_rect_and_galley_fit_multiline_and_large_font() {
+        use tanova_kernel::KnobValue;
+
+        fn make_note(label: &str, font_size: f32) -> GraphMirror {
+            let mut graph = GraphMirror::default();
+            graph.apply_command(&UndoableCommand::AddNode {
+                id: NodeId(1),
+                kind: "StickyNote".into(),
+                x: 100.0,
+                y: 100.0,
+            });
+            graph.apply_command(&UndoableCommand::SetKnob {
+                node: NodeId(1),
+                knob: "label".to_string(),
+                value: KnobValue::Text(label.to_string()),
+                previous: KnobValue::Text("Note".to_string()),
+            });
+            graph.apply_command(&UndoableCommand::SetKnob {
+                node: NodeId(1),
+                knob: "note_font_size".to_string(),
+                value: KnobValue::Float(font_size as f64),
+                previous: KnobValue::Float(font_size as f64),
+            });
+            graph
+        }
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));
+
+        // --- Case 1: comma-separated multiline at 13.5 pt ---
+        let label_13_5 =
+            "qwertyuiopzxcvbnm,zxcvbnm,\nqwertyuiopdfghjklxcvbnm,\nertyuiodfghtyutyuiyuvhjghj";
+        let graph_13_5 = make_note(label_13_5, 13.5);
+        let mut state = NodeCanvasState::default();
+        let mut rect_h_13_5 = 0.0;
+        let mut galley_h_13_5 = 0.0;
+
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let _ = NodeCanvas::show(
+                        ui,
+                        &mut state,
+                        &graph_13_5,
+                        None,
+                        ViewerWorkflow::Nuke,
+                        false,
+                    );
+                    rect_h_13_5 = node_screen_rect(&state, NodeId(1), screen, &graph_13_5).height();
+
+                    // Egui's real galley height for the same string + font,
+                    // matching what draw_sticky_note paints inside the body.
+                    let pad = 9.0;
+                    let body_width = NODE_W - 2.0 * pad;
+                    let galley = ui.painter().layout(
+                        label_13_5.to_string(),
+                        FontId::proportional(13.5),
+                        Color32::WHITE,
+                        body_width,
+                    );
+                    galley_h_13_5 = galley.size().y;
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+
+        assert!(
+            rect_h_13_5 > 110.0,
+            "13.5 pt multiline StickyNote rect height must exceed 110.0, got {}",
+            rect_h_13_5
+        );
+
+        // Hit-test near bottom third of the grown card must still hit the node.
+        let click_pos = Pos2::new(100.0 + NODE_W * 0.5, 100.0 + rect_h_13_5 * 0.8);
+        let hit = graph_13_5.nodes().iter().find(|node| {
+            node_screen_rect(&state, node.id, screen, &graph_13_5).contains(click_pos)
+        });
+        assert!(
+            hit.is_some() && hit.map(|n| n.id) == Some(NodeId(1)),
+            "click in bottom third of grown 13.5 pt StickyNote must hit the node"
+        );
+
+        // Galley height must fit inside the painted body (rect_h - 2*pad - bottom_margin).
+        let body_h_13_5 = rect_h_13_5 - 2.0 * 9.0 - 20.0;
+        assert!(
+            galley_h_13_5 <= body_h_13_5,
+            "13.5 pt galley height {} must fit in body height {}",
+            galley_h_13_5,
+            body_h_13_5
+        );
+
+        // --- Case 2: zero-newline continuous string at 13.5 pt ---
+        let label_cont =
+            "qwertyuiopzxcvbnm,zxcvbnm,qwertyuiopdfghjklxcvbnm,ertyuiodfghtyutyuiyuvhjghj";
+        let graph_cont = make_note(label_cont, 13.5);
+        let mut state_cont = NodeCanvasState::default();
+        let mut rect_h_cont = 0.0;
+
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let _ = NodeCanvas::show(
+                        ui,
+                        &mut state_cont,
+                        &graph_cont,
+                        None,
+                        ViewerWorkflow::Nuke,
+                        false,
+                    );
+                    rect_h_cont =
+                        node_screen_rect(&state_cont, NodeId(1), screen, &graph_cont).height();
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+
+        assert!(
+            rect_h_cont > 110.0,
+            "13.5 pt continuous StickyNote rect height must exceed 110.0, got {}",
+            rect_h_cont
+        );
+
+        // --- Case 3: multiline at 36.0 pt ---
+        let graph_36 = make_note(label_13_5, 36.0);
+        let mut state_36 = NodeCanvasState::default();
+        let mut rect_h_36 = 0.0;
+
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let _ = NodeCanvas::show(
+                        ui,
+                        &mut state_36,
+                        &graph_36,
+                        None,
+                        ViewerWorkflow::Nuke,
+                        false,
+                    );
+                    rect_h_36 = node_screen_rect(&state_36, NodeId(1), screen, &graph_36).height();
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+
+        assert!(
+            rect_h_36 > 300.0,
+            "36.0 pt multiline StickyNote rect height must exceed 300.0, got {}",
+            rect_h_36
         );
     }
 }

@@ -371,12 +371,12 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [ ] **Node Cloning (`Alt+K`)** with shared parameter links.
 - [ ] **Live Per-Frame Knob Expressions (`=` key)** wiring `tanova-parse/src/expr_tcl.rs` into `Dag::pull` so expressions re-evaluate every frame.
 - [x] **Node Graph Auto-Align (`L` key)** — topological layered alignment (canvas-scoped, isolated from Curve Editor `L`) plus an `[Align]` toolbar button, applied as one undoable batch.
-- [ ] **Multi-Card Pinned Properties Inspector**.
+- [x] **Multi-Card Pinned Properties Inspector** — collapsible/pinned stacked bin, 2-row headers, canvas double-click re-open (Milestone 46).
 - [ ] **Viewer Scopes** — Histogram, Waveform, and Vectorscope.
 - [ ] **`Group` / Gizmo Sub-Graphs** — create, enter, expose user knobs, and save/load reusable sub-graphs.
 - [ ] **Dope Sheet Tab** — keyframe timing bar alongside the Curve Editor, surfacing both numeric `K` keys and `Roto` shape keys.
-- [ ] **Dual Side-by-Side Viewer Panels (`Viewer 1 | Viewer 2`)** — simultaneous dual Viewer panes (Nuke/Natron workflow) with independent channels (`RGB`/`Alpha`), zoom/pan, and active slot bindings (`Milestone 46`).
-- [ ] **Properties Panel UI/UX Overhaul** — cleaner compact header (no truncated titles at narrow widths), collapsible/stacked multi-node properties bin, and refined knob row ergonomics (`Milestone 46`).
+- [x] **Dual Side-by-Side Viewer Panels (`Viewer 1 | Viewer 2`)** — simultaneous dual Viewer panes (Nuke/Natron workflow) with independent channels (`RGB`/`Alpha`), zoom/pan, and active slot bindings (Milestone 46).
+- [ ] **Properties Panel UI/UX Overhaul** — cleaner compact header (no truncated titles at narrow widths), collapsible/stacked multi-node properties bin, and refined knob row ergonomics (`Milestone 46` landed the functional bin and 2-row headers; final dock/layout refinement scheduled before `v0.8.5` release).
 
 ---
 

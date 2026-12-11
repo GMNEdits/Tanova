@@ -1069,7 +1069,9 @@ impl ViewerPanel {
                 });
             });
         } else {
-            ui.horizontal(|ui| {
+            // Wrapped: a narrow single-viewer pane must never clip the trailing
+            // Proxy/Overlays controls off the right edge.
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 self.toolbar_title(ui);
                 self.toolbar_wipe(ui);

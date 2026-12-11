@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use egui::{Color32, ComboBox, DragValue, RichText, TextEdit, Ui};
+use egui::{Color32, ComboBox, DragValue, RichText, Stroke, TextEdit, Ui};
 use tanova_kernel::{
     AnimationCurve, InterpMode, KernelMessage, KnobTable, KnobValue, NodeId, PortId,
     UndoableCommand,
@@ -525,10 +525,22 @@ impl PropertiesPanel {
             .fill(banner_color)
             .corner_radius(pal.card_corner_radius)
             .inner_margin(egui::Margin::symmetric(10, 6))
+            .stroke(if pinned {
+                Stroke::new(1.5, pal.viewer_badge_accent)
+            } else {
+                Stroke::new(1.0, pal.card_border)
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Right-side controls (right-to-left layout).
+                    // One right-to-left pass: the card controls hug the right
+                    // edge, then the title block takes whatever is left and
+                    // truncates. Splitting this into two sibling layouts made
+                    // the second one start past the panel edge at narrow widths.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Tighter than the default so the full title still fits
+                        // in a 220 px-wide card.
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding.x = 4.0;
                         if bin_mode {
                             // `x` close button.
                             if ui.button("x").on_hover_text("Close card").clicked() {
@@ -538,8 +550,15 @@ impl PropertiesPanel {
                             }
                             // `Pin` toggle (highlighted when pinned).
                             let pin_resp = if pinned {
-                                ui.button(egui::RichText::new("Pin").strong())
-                                    .on_hover_text("Unpin card")
+                                ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Pinned")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.viewer_badge_accent),
+                                )
+                                .on_hover_text("Unpin card")
                             } else {
                                 ui.button("Pin").on_hover_text("Pin card open")
                             };
@@ -598,28 +617,34 @@ impl PropertiesPanel {
                                 messages.push(KernelMessage::Execute(command));
                             }
                         }
-                    });
 
-                    // Left side: collapse toggle (bin mode only) + title.
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        if bin_mode {
-                            let collapse_label = if collapsed { ">" } else { "v" };
-                            if ui
-                                .button(collapse_label)
-                                .on_hover_text("Collapse/Expand card")
-                                .clicked()
-                            {
-                                if collapsed {
-                                    self.collapsed_nodes.remove(&node_id);
-                                } else {
-                                    self.collapsed_nodes.insert(node_id);
+                        // Left side: collapse toggle (bin mode only) + title.
+                        // Inside the right-to-left pass this child fills the
+                        // remaining width, so the left-to-right title starts at
+                        // the card's left edge and truncates inside it.
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if bin_mode {
+                                let collapse_label = if collapsed { ">" } else { "v" };
+                                if ui
+                                    .button(collapse_label)
+                                    .on_hover_text("Collapse/Expand card")
+                                    .clicked()
+                                {
+                                    if collapsed {
+                                        self.collapsed_nodes.remove(&node_id);
+                                    } else {
+                                        self.collapsed_nodes.insert(node_id);
+                                    }
                                 }
                             }
-                        }
-                        ui.add(egui::Label::new(
-                            egui::RichText::new(&title).strong().color(Color32::WHITE),
-                        ))
-                        .on_hover_text(&title);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&title).strong().color(Color32::WHITE),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&title);
+                        });
                     });
                 });
             });
@@ -644,7 +669,11 @@ impl PropertiesPanel {
                 .fill(pal.widget_bg)
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    // Wrapped: at the 220 px minimum width Rename / Reset /
+                    // Bypass cannot share one line without painting past the
+                    // card edge.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
                             .button("Rename")
                             .on_hover_text("Rename node (N)")
@@ -1583,7 +1612,7 @@ impl PropertiesPanel {
     /// Renders the multi-node Properties Bin: a stack of collapsible/pinned
     /// node cards inside a single scroll area, with a toolbar controlling the
     /// maximum number of open cards.
-    pub fn show_bin<F>(
+    pub fn show_bin<'a, F>(
         &mut self,
         ui: &mut Ui,
         graph: &GraphMirror,
@@ -1591,7 +1620,7 @@ impl PropertiesPanel {
         mut defaults_for_kind: F,
     ) -> Vec<KernelMessage>
     where
-        F: FnMut(&str) -> Option<&KnobTable>,
+        F: FnMut(&str) -> Option<&'a KnobTable>,
     {
         let mut messages = Vec::new();
 
@@ -1609,46 +1638,47 @@ impl PropertiesPanel {
 
         let pal = palette(self.theme);
 
-        // Bin Toolbar.
+        // Bin Toolbar. Wrapped rather than right-aligned: at the 220 px minimum
+        // the count + stepper + Clear must flow onto a second line instead of
+        // overlapping each other or pushing past the panel edge.
         egui::Frame::new()
             .fill(pal.widget_bg)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("Properties").strong());
                     ui.separator();
                     ui.label(format!("{}/{}", self.open_nodes.len(), self.max_open_cards));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Clear").clicked() {
-                            let all_pinned = self
-                                .open_nodes
-                                .iter()
-                                .all(|id| self.pinned_nodes.contains(id));
-                            if all_pinned {
-                                self.pinned_nodes.clear();
-                                self.open_nodes.clear();
-                                self.collapsed_nodes.clear();
-                            } else {
-                                self.open_nodes.retain(|id| self.pinned_nodes.contains(id));
-                                self.collapsed_nodes
-                                    .retain(|id| self.pinned_nodes.contains(id));
-                            }
+                    let mut max_cards = self.max_open_cards as f32;
+                    let drag = egui::DragValue::new(&mut max_cards)
+                        .speed(1.0)
+                        .range(1.0..=5.0);
+                    let changed = ui.add(drag).on_hover_text("Max open cards").changed();
+                    if changed {
+                        self.max_open_cards = max_cards.clamp(1.0, 5.0) as usize;
+                    }
+                    if ui.button("-").clicked() && self.max_open_cards > 1 {
+                        self.max_open_cards -= 1;
+                    }
+                    if ui.button("+").clicked() && self.max_open_cards < 5 {
+                        self.max_open_cards += 1;
+                    }
+                    if ui.button("Clear").clicked() {
+                        let all_pinned = self
+                            .open_nodes
+                            .iter()
+                            .all(|id| self.pinned_nodes.contains(id));
+                        if all_pinned {
+                            self.pinned_nodes.clear();
+                            self.open_nodes.clear();
+                            self.collapsed_nodes.clear();
+                        } else {
+                            self.open_nodes.retain(|id| self.pinned_nodes.contains(id));
+                            self.collapsed_nodes
+                                .retain(|id| self.pinned_nodes.contains(id));
                         }
-                        let mut max_cards = self.max_open_cards as f32;
-                        let drag = egui::DragValue::new(&mut max_cards)
-                            .speed(1.0)
-                            .range(1.0..=5.0);
-                        let changed = ui.add(drag).on_hover_text("Max open cards").changed();
-                        if changed {
-                            self.max_open_cards = max_cards.clamp(1.0, 5.0) as usize;
-                        }
-                        if ui.button("-").clicked() && self.max_open_cards > 1 {
-                            self.max_open_cards -= 1;
-                        }
-                        if ui.button("+").clicked() && self.max_open_cards < 5 {
-                            self.max_open_cards += 1;
-                        }
-                    });
+                    }
                 });
             });
 
@@ -2947,7 +2977,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(220.0, 600.0));
-        ctx.run_pass(
+        let output = ctx.run_pass(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
@@ -2961,7 +2991,58 @@ mod tests {
                     let _ = panel.show_bin(ui, &mirror, Some(NODE), |_| None);
                 });
             },
-        )
-        .drop_without_applying_deltas();
+        );
+        fn walk(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            out: &mut Vec<(String, egui::Rect, egui::Rect, bool)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    clip,
+                    text.galley.elided,
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, clipped.clip_rect, &mut labels);
+        }
+        output.drop_without_applying_deltas();
+
+        // Whatever survives clipping must stay inside the 220 px panel, so a
+        // narrow Properties column never paints over the canvas or the screen
+        // edge.
+        for (text, rect, clip, _) in &labels {
+            let visible = clip.intersect(*rect);
+            assert!(
+                visible.right() <= screen.right() + 1.0,
+                "text '{text}' paints past the panel edge: {rect:?} (clip {clip:?})"
+            );
+            assert!(
+                visible.left() >= screen.left() - 1.0,
+                "text '{text}' paints before the panel edge: {rect:?} (clip {clip:?})"
+            );
+        }
+
+        // The card title keeps its full text and sits inside the panel.
+        let expected_title = format!("StickyNote #{}", NODE.0);
+        let (_, title_rect, _, title_elided) = labels
+            .iter()
+            .find(|(text, _, _, _)| text == &expected_title)
+            .expect("card title must be laid out at 220 px");
+        assert!(!title_elided, "title must not be truncated at 220 px");
+        assert!(
+            title_rect.left() >= screen.left() && title_rect.right() <= screen.right() + 1.0,
+            "title must stay inside the 220 px panel: {title_rect:?}"
+        );
     }
 }
