@@ -564,6 +564,13 @@ struct TanovaApp {
     graph: GraphMirror,
     canvas: NodeCanvasState,
     viewer: ViewerPanel,
+    pub dual_viewer_enabled: bool,
+    pub viewer2: ViewerPanel,
+    pub active_viewer_pane: u8,
+    pub viewer2_node: Option<NodeId>,
+    pub last_sent_viewer2_node: Option<NodeId>,
+    pub viewer_split_ratio: f32,
+    dragging_viewer_splitter: bool,
     base_project_format: ProjectFormat,
     /// Width of the Properties pane in logical points. The custom splitter
     /// drives this directly so the Node Graph and Properties always meet
@@ -676,6 +683,13 @@ impl TanovaApp {
             graph: GraphMirror::default(),
             canvas: NodeCanvasState::default(),
             viewer: ViewerPanel::new(),
+            dual_viewer_enabled: false,
+            viewer2: ViewerPanel::with_id(2),
+            active_viewer_pane: 1,
+            viewer2_node: None,
+            last_sent_viewer2_node: None,
+            viewer_split_ratio: 0.5,
+            dragging_viewer_splitter: false,
             base_project_format: ProjectFormat::new(STARTER_SIZE as u32, STARTER_SIZE as u32),
             properties_panel_width: 320.0,
             dragging_properties_splitter: false,
@@ -864,6 +878,20 @@ impl TanovaApp {
             self.viewer.set_frame(&frame);
             self.last_frame = Some(frame);
             frame_received = true;
+        }
+        while let Ok(frame) = self.kernel.secondary_frames().try_recv() {
+            if self.dual_viewer_enabled
+                && frame.node == self.viewer2_node
+                && frame.proxy_scale == self.viewer2.proxy_scale
+            {
+                self.viewer2.set_secondary_frame(
+                    frame.node,
+                    frame.epoch,
+                    frame.proxy_scale,
+                    frame.packet,
+                );
+                frame_received = true;
+            }
         }
         if frame_received || command_acknowledged {
             self.awaiting_kernel = false;
@@ -1194,12 +1222,22 @@ impl TanovaApp {
                 || input.consume_key(egui::Modifiers::CTRL, egui::Key::P)
         });
         if toggle_proxy {
-            let scale = if self.viewer.proxy_scale == 0.5 {
-                1.0
+            if self.dual_viewer_enabled && self.active_viewer_pane == 2 {
+                let scale = if self.viewer2.proxy_scale == 0.5 {
+                    1.0
+                } else {
+                    0.5
+                };
+                self.viewer2.proxy_scale = scale;
+                messages.push(KernelMessage::SetSecondaryViewerProxy(scale));
             } else {
-                0.5
-            };
-            messages.push(KernelMessage::SetProxyScale(scale));
+                let scale = if self.viewer.proxy_scale == 0.5 {
+                    1.0
+                } else {
+                    0.5
+                };
+                messages.push(KernelMessage::SetProxyScale(scale));
+            }
         }
 
         // Consume undo/redo key events first.
@@ -1339,7 +1377,9 @@ impl TanovaApp {
             }
         });
         if let Some(slot) = viewer_slot_key {
-            if let Some(target) = self.canvas.select_viewer_slot(slot, &self.graph) {
+            if self.dual_viewer_enabled && self.active_viewer_pane == 2 {
+                self.bind_selected_to_viewer2();
+            } else if let Some(target) = self.canvas.select_viewer_slot(slot, &self.graph) {
                 messages.push(tanova_ui::viewer_message(
                     &self.graph,
                     self.workflow,
@@ -1415,7 +1455,15 @@ impl TanovaApp {
                 let optimistic = command.clone();
                 self.apply_optimistic_mirror_update(&optimistic);
             }
-            let waits_for_kernel = !matches!(&message, KernelMessage::SetWipeNode(None))
+            let waits_for_kernel = !matches!(
+                &message,
+                KernelMessage::SetWipeNode(None) | KernelMessage::SetSecondaryViewerNode(None)
+            ) && !(self.last_sent_viewer2_node.is_none()
+                && matches!(
+                    &message,
+                    KernelMessage::SetSecondaryViewerRoi(_)
+                        | KernelMessage::SetSecondaryViewerProxy(_)
+                ))
                 && !matches!(&message, KernelMessage::Execute(command) if command.is_layout_only());
             if let Err(error) = self.kernel.send(message) {
                 let message = format!("kernel send failed: {error}");
@@ -1520,6 +1568,10 @@ impl TanovaApp {
 
     fn reset_script_view(&mut self, viewer_target: Option<NodeId>) {
         self.canvas.reset_for_script(&self.graph);
+        self.viewer2_node = None;
+        self.active_viewer_pane = 1;
+        self.dragging_viewer_splitter = false;
+        self.sync_viewer2();
         if self.last_sent_wipe_node.take().is_some() {
             self.dispatch(vec![KernelMessage::SetWipeNode(None)]);
         }
@@ -2304,6 +2356,21 @@ impl TanovaApp {
                     self.open_project_settings();
                 }
                 ui.separator();
+                if ui
+                    .selectable_label(!self.dual_viewer_enabled, "1V")
+                    .on_hover_text("Single Viewer")
+                    .clicked()
+                {
+                    self.set_dual_viewer(false);
+                }
+                if ui
+                    .selectable_label(self.dual_viewer_enabled, "2V")
+                    .on_hover_text("Dual Side-by-Side Viewers")
+                    .clicked()
+                {
+                    self.set_dual_viewer(true);
+                }
+                ui.separator();
                 ui.label("Viewer Mode:");
                 let mut next_workflow = self.workflow;
                 ui.selectable_value(&mut next_workflow, ViewerWorkflow::Nuke, "Viewer Node");
@@ -2390,9 +2457,10 @@ impl TanovaApp {
                     || self.pending_unsaved.is_some()
                     || self.pending_recovery.is_some()
                     || self.canvas.is_search_open();
-                let mut messages = self
-                    .viewer
-                    .show(ui, &self.graph, self.canvas.primary_selected);
+                self.viewer2.current_frame = self.timeline.current;
+                self.viewer2.keyboard_shortcuts_blocked = self.viewer.keyboard_shortcuts_blocked;
+                self.sync_viewer2();
+                let mut messages = self.show_viewer_panes(ui);
                 let previous_frame = self.timeline.current;
                 let was_playing = self.timeline.playing;
                 let timeline = ui.scope(|ui| {
@@ -2421,6 +2489,9 @@ impl TanovaApp {
                 }
                 messages.extend(timeline.inner);
                 self.dispatch(messages);
+                if self.viewer2.take_bind_selected_requested() {
+                    self.bind_selected_to_viewer2();
+                }
                 if render_modal_open || self.edit_modal_open() {
                     self.reset_playback_clock();
                 } else {
@@ -2688,6 +2759,7 @@ impl TanovaApp {
         self.validate_chromakey_pick();
 
         self.sync_wipe();
+        self.sync_viewer2();
         self.draw_edit_modal(ui.ctx());
 
         // Crash-recovery modal: offered before any file or unsaved-changes
@@ -2986,6 +3058,189 @@ impl TanovaApp {
                 )
             });
         }
+    }
+
+    fn set_dual_viewer(&mut self, enabled: bool) {
+        if self.dual_viewer_enabled == enabled {
+            return;
+        }
+        self.dual_viewer_enabled = enabled;
+        if enabled {
+            let displayed = self.viewer.viewer_node().and_then(|id| {
+                if self
+                    .graph
+                    .node(id)
+                    .is_some_and(|node| node.kind == "Viewer")
+                {
+                    self.graph
+                        .incoming_edge(id, PortId(0))
+                        .map(|edge| edge.from_node)
+                } else {
+                    Some(id)
+                }
+            });
+            self.viewer2_node = [self.viewer2_node, self.canvas.viewer_slots[1], displayed]
+                .into_iter()
+                .flatten()
+                .find(|id| self.viewer2_accepts(*id));
+        } else {
+            self.active_viewer_pane = 1;
+            self.dragging_viewer_splitter = false;
+            self.viewer.compact_toolbar = false;
+        }
+        self.sync_viewer2();
+    }
+
+    fn viewer2_accepts(&self, id: NodeId) -> bool {
+        self.graph
+            .node(id)
+            .is_some_and(|node| !matches!(node.kind.as_str(), "StickyNote" | "BackdropNode"))
+    }
+
+    fn bind_selected_to_viewer2(&mut self) {
+        if let Some(id) = self
+            .canvas
+            .primary_selected
+            .filter(|id| self.viewer2_accepts(*id))
+        {
+            self.viewer2_node = Some(id);
+            self.sync_viewer2();
+        }
+    }
+
+    fn sync_viewer2(&mut self) {
+        if self
+            .viewer2_node
+            .is_some_and(|id| !self.viewer2_accepts(id))
+        {
+            self.viewer2_node = None;
+        }
+        let target = if self.dual_viewer_enabled {
+            self.viewer2_node
+        } else {
+            None
+        };
+        if target != self.last_sent_viewer2_node {
+            self.viewer2.bind(target);
+            self.last_sent_viewer2_node = target;
+            // Discard frames already queued for the previous binding.
+            self.kernel.secondary_frames().try_iter().for_each(drop);
+            self.dispatch(vec![KernelMessage::SetSecondaryViewerNode(target)]);
+        }
+        if self.dual_viewer_enabled {
+            self.viewer2.node_display_label = target
+                .and_then(|id| self.graph.node(id))
+                .and_then(|node| node.custom_name())
+                .map(tanova_ui::canvas::printable_node_label);
+        }
+    }
+
+    fn show_viewer_panes(&mut self, ui: &mut egui::Ui) -> Vec<KernelMessage> {
+        let selected = self.canvas.primary_selected;
+        self.viewer.compact_toolbar = self.dual_viewer_enabled;
+        if !self.dual_viewer_enabled {
+            self.viewer.is_active_pane = true;
+            self.viewer.allow_overlays = true;
+            let messages = self.viewer.show(ui, &self.graph, selected);
+            self.viewer.take_activated();
+            return messages;
+        }
+
+        const DIVIDER: f32 = 6.0;
+        let full = ui.available_rect_before_wrap();
+        let width = (full.width() - DIVIDER).max(1.0);
+        self.viewer_split_ratio = self.viewer_split_ratio.clamp(0.25, 0.75);
+        if self.dragging_viewer_splitter {
+            match ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos())) {
+                (true, Some(pos)) => {
+                    self.viewer_split_ratio =
+                        ((pos.x - full.left() - DIVIDER * 0.5) / width).clamp(0.25, 0.75);
+                }
+                _ => self.dragging_viewer_splitter = false,
+            }
+        }
+        let split = full.left() + width * self.viewer_split_ratio;
+        let bottom =
+            (full.bottom() - tanova_ui::viewer::TIMELINE_HEIGHT - ui.spacing().item_spacing.y)
+                .max(full.top());
+        let divider = egui::Rect::from_min_max(
+            egui::pos2(split, full.top()),
+            egui::pos2(split + DIVIDER, bottom),
+        );
+        let response = ui.interact(
+            divider,
+            ui.scope_id().with("viewer_split"),
+            egui::Sense::click_and_drag(),
+        );
+        if response.is_pointer_button_down_on() {
+            self.dragging_viewer_splitter = true;
+        }
+        if response.hovered() || self.dragging_viewer_splitter {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let style = tanova_ui::ModalStyle::for_theme(self.canvas.theme);
+        ui.painter().rect_filled(
+            divider,
+            0.0,
+            if response.hovered() || self.dragging_viewer_splitter {
+                style.accent
+            } else {
+                style.border
+            },
+        );
+
+        let left = egui::Rect::from_min_max(full.min, egui::pos2(split, full.bottom()));
+        let right = egui::Rect::from_min_max(egui::pos2(split + DIVIDER, full.top()), full.max);
+        if !self.viewer.keyboard_shortcuts_blocked
+            && let Some(click) = ui
+                .input(|i| {
+                    i.pointer
+                        .primary_pressed()
+                        .then(|| i.pointer.press_origin())
+                        .flatten()
+                })
+                .filter(|pos| pos.y < bottom)
+        {
+            if left.contains(click) {
+                self.active_viewer_pane = 1;
+            } else if right.contains(click) {
+                self.active_viewer_pane = 2;
+            }
+        }
+        self.viewer.is_active_pane = self.active_viewer_pane == 1;
+        self.viewer2.is_active_pane = self.active_viewer_pane == 2;
+        self.viewer2.compact_toolbar = true;
+        let right_owns_overlays = self.viewer2.is_active_pane
+            && self.viewer2_node.is_some()
+            && self.viewer.overlay.chromakey_pick.is_none();
+        self.viewer.allow_overlays = !right_owns_overlays;
+        self.viewer2.allow_overlays = right_owns_overlays;
+        // Keep one overlay session, including the Properties Roto selection,
+        // while handing its input and image geometry to the active pane.
+        if right_owns_overlays {
+            std::mem::swap(&mut self.viewer.overlay, &mut self.viewer2.overlay);
+        }
+        let mut messages = Vec::new();
+        for (panel, rect) in [(&mut self.viewer, left), (&mut self.viewer2, right)] {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("viewer_column", panel.panel_id))
+                    .max_rect(rect),
+            );
+            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+            messages.extend(panel.show(&mut child, &self.graph, selected));
+            if panel.take_activated() {
+                self.active_viewer_pane = panel.panel_id;
+            }
+        }
+        if right_owns_overlays {
+            std::mem::swap(&mut self.viewer.overlay, &mut self.viewer2.overlay);
+        }
+        ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+            full.min,
+            egui::pos2(full.right(), bottom),
+        ));
+        messages
     }
 
     fn sync_wipe(&mut self) {
@@ -8818,6 +9073,86 @@ mod tests {
             app.graph.node(CONSTANT).expect("Constant").custom_name(),
             Some("Source")
         );
+    }
+
+    #[test]
+    fn dual_viewer_mode_renders_independent_panes_and_channels_and_clears_on_disable() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node_count() == 3 && app.viewer.has_frame()
+        });
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        assert!(!app.dual_viewer_enabled);
+        app.canvas.viewer_slots[1] = Some(GRADE);
+        app.set_dual_viewer(true);
+        wait_for_project_event(&mut app, |app| app.viewer2.has_frame());
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        let right = app.viewer2.last_viewport_rect.expect("Viewer 2 viewport");
+        let left = app.viewer.last_viewport_rect.expect("Viewer 1 viewport");
+        assert!(left.center().x < right.center().x);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                egui::Event::PointerMoved(right.center()),
+                egui::Event::PointerButton {
+                    pos: right.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                edit_key(egui::Key::A, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.active_viewer_pane, 2);
+        assert_eq!(app.viewer.channel, tanova_render::ViewerChannel::Rgba);
+        assert_eq!(app.viewer2.channel, tanova_render::ViewerChannel::Alpha);
+
+        app.canvas.primary_selected = Some(CONSTANT);
+        press_key(&mut app, &ctx, screen, egui::Key::Num1);
+        wait_for_project_event(&mut app, |app| app.viewer2.has_frame());
+        assert_eq!(app.viewer2_node, Some(CONSTANT));
+        assert_eq!(
+            app.graph
+                .incoming_edge(VIEWER, PortId(0))
+                .expect("Viewer 1 input")
+                .from_node,
+            GRADE
+        );
+
+        let note = NodeId(100);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: note,
+            kind: "StickyNote".into(),
+            x: 0.0,
+            y: 0.0,
+        })]);
+        wait_for_project_event(&mut app, |app| app.graph.node(note).is_some());
+        app.canvas.primary_selected = Some(note);
+        press_key(&mut app, &ctx, screen, egui::Key::Num2);
+        assert_eq!(app.viewer2_node, Some(CONSTANT));
+
+        app.set_dual_viewer(false);
+        loop {
+            let frame = app
+                .kernel
+                .secondary_frames()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Viewer 2 clear");
+            if frame.node.is_none() {
+                assert!(frame.is_cleared());
+                break;
+            }
+        }
+        assert_eq!(app.last_sent_viewer2_node, None);
+        assert!(!app.viewer2.has_frame());
+        assert_eq!(app.active_viewer_pane, 1);
+        assert!(!app.viewer.compact_toolbar);
     }
 
     #[test]

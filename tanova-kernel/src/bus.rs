@@ -477,6 +477,9 @@ pub enum KernelMessage {
     },
     /// The optional comparison target, independent of the primary Viewer route.
     SetWipeNode(Option<NodeId>),
+    SetSecondaryViewerNode(Option<NodeId>),
+    SetSecondaryViewerRoi(Option<ViewportRoi>),
+    SetSecondaryViewerProxy(f32),
     /// Changes the project directory used to resolve relative media paths.
     SetProjectDir(Option<PathBuf>),
     SetViewportRoi(Option<ViewportRoi>),
@@ -1379,6 +1382,7 @@ pub struct KernelHandle {
     messages: Sender<KernelMessage>,
     events: Receiver<KernelEvent>,
     frames: Receiver<FrameNotification>,
+    secondary_frames: Receiver<FrameNotification>,
     /// The worker's render epoch, shared so the UI can preempt a stale render.
     epoch: RenderEpoch,
     write_cancel: WriteCancellation,
@@ -1396,6 +1400,7 @@ impl KernelHandle {
         let (message_tx, message_rx) = unbounded();
         let (event_tx, event_rx) = unbounded();
         let (frame_tx, frame_rx) = unbounded();
+        let (secondary_tx, secondary_rx) = unbounded();
 
         let epoch = RenderEpoch::new();
 
@@ -1409,6 +1414,7 @@ impl KernelHandle {
                     message_rx,
                     event_tx,
                     frame_tx,
+                    secondary_tx,
                     governor,
                     worker_epoch,
                     &worker_cancel,
@@ -1419,6 +1425,7 @@ impl KernelHandle {
             messages: message_tx,
             events: event_rx,
             frames: frame_rx,
+            secondary_frames: secondary_rx,
             epoch,
             write_cancel,
             thread: Some(thread),
@@ -1452,6 +1459,11 @@ impl KernelHandle {
     /// Receives off-screen frame notifications on the UI thread.
     pub fn frames(&self) -> &Receiver<FrameNotification> {
         &self.frames
+    }
+
+    /// Receives Viewer 2 frames independently of Viewer 1 and Wipe.
+    pub fn secondary_frames(&self) -> &Receiver<FrameNotification> {
+        &self.secondary_frames
     }
 
     /// Requests cancellation of the active Write, including an in-flight DAG pull.
@@ -2073,10 +2085,89 @@ fn invalidates_playback(message: &KernelMessage) -> bool {
     }
 }
 
+#[derive(Default)]
+struct SecondaryViewer {
+    node: Option<NodeId>,
+    roi: Option<ViewportRoi>,
+    proxy: ProxyScale,
+    dirty: bool,
+}
+
+impl SecondaryViewer {
+    fn clear_frame(&self, epoch: u64, frames: &Sender<FrameNotification>) {
+        let mut frame = FrameNotification::cleared(None, epoch);
+        frame.proxy_scale = self.proxy.0;
+        let _ = frames.send(frame);
+    }
+
+    fn publish(
+        &mut self,
+        dag: &mut Dag,
+        base: &EvalContext,
+        governor: &MemoryGovernor,
+        epoch: &RenderEpoch,
+        primary: Option<&(NodeId, std::sync::Weak<Packet>, u64)>,
+        frames: &Sender<FrameNotification>,
+    ) {
+        let Some(node) = self.node.filter(|_| self.dirty) else {
+            return;
+        };
+        let current = epoch.current();
+        let proxy = self.proxy.0;
+        let shared = primary
+            .filter(|(target, _, primary_epoch)| {
+                *primary_epoch == current
+                    && *target == node
+                    && proxy == base.proxy_scale()
+                    && self.roi == base.viewport_roi()
+            })
+            .and_then(|(_, packet, _)| packet.upgrade());
+        let packet = if let Some(packet) = shared {
+            packet
+        } else {
+            let mut context = base.clone();
+            context.insert(ProxyScale(proxy));
+            context.remove::<ViewportRoi>();
+            if let Some(roi) = self.roi {
+                context.insert(roi);
+            }
+            context.insert(ClipOutputToFormat);
+            let result = dag.evaluate_pull_with_origin(node, &context, governor, epoch, current);
+            // Viewer 2 owns its failures and timings, independently of Viewer 1.
+            dag.take_perf_samples();
+            match result {
+                Ok(packet) => packet,
+                Err((_, NodeError::Preempted)) => return,
+                Err(_) => Arc::new(Packet::new()),
+            }
+        };
+        if epoch.is_current(current) {
+            self.dirty = false;
+            let _ = frames.send(FrameNotification {
+                node: Some(node),
+                epoch: current,
+                proxy_scale: proxy,
+                packet,
+            });
+        }
+    }
+}
+
+fn remember_primary_frame(
+    frame: &FrameNotification,
+    epoch: u64,
+) -> Option<(NodeId, std::sync::Weak<Packet>, u64)> {
+    frame
+        .node
+        .filter(|_| !frame.is_cleared())
+        .map(|node| (node, Arc::downgrade(&frame.packet), epoch))
+}
+
 fn kernel_loop(
     messages: Receiver<KernelMessage>,
     events: Sender<KernelEvent>,
     frames: Sender<FrameNotification>,
+    secondary_frames: Sender<FrameNotification>,
     governor: MemoryGovernor,
     epoch: RenderEpoch,
     write_cancel: &WriteCancellation,
@@ -2087,6 +2178,8 @@ fn kernel_loop(
     let mut viewer_node: Option<NodeId> = None;
     let mut displayed_target: Option<NodeId> = None;
     let mut wipe_node = None;
+    let mut secondary = SecondaryViewer::default();
+    let mut last_primary = None;
     let mut render_dirty = false;
     let mut active_write: Option<ActiveWriteJob> = None;
     let mut viewer_preempted = false;
@@ -2095,17 +2188,46 @@ fn kernel_loop(
     loop {
         // Idle kernels sleep. Export ticks and Viewer retries first poll all
         // queued work without waiting for a new message.
-        let mut pending = if active_write.is_some() || viewer_preempted || render_dirty {
-            Vec::new()
-        } else if let Ok(first) = messages.recv() {
-            vec![first]
-        } else {
-            break;
-        };
+        let mut pending =
+            if active_write.is_some() || viewer_preempted || render_dirty || secondary.dirty {
+                Vec::new()
+            } else if let Ok(first) = messages.recv() {
+                vec![first]
+            } else {
+                break;
+            };
         pending.extend(messages.try_iter());
         let mut shutdown = false;
         while !pending.is_empty() {
             for message in coalesce_batch(std::mem::take(&mut pending)) {
+                match message {
+                    KernelMessage::SetSecondaryViewerNode(node) => {
+                        secondary.node = node;
+                        secondary.roi = None;
+                        secondary.dirty = node.is_some();
+                        if node.is_none() {
+                            secondary.clear_frame(epoch.current(), &secondary_frames);
+                        }
+                        continue;
+                    }
+                    KernelMessage::SetSecondaryViewerRoi(roi) => {
+                        if secondary.roi != roi {
+                            secondary.roi = roi;
+                            secondary.dirty = secondary.node.is_some();
+                        }
+                        continue;
+                    }
+                    KernelMessage::SetSecondaryViewerProxy(scale) => {
+                        let scale = ProxyScale::sanitized(scale);
+                        if secondary.proxy.0 != scale {
+                            secondary.proxy = ProxyScale(scale);
+                            secondary.roi = None;
+                            secondary.dirty = secondary.node.is_some();
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 if let KernelMessage::SetWipeNode(target) = message {
                     if wipe_node != target {
                         wipe_node = target;
@@ -2127,6 +2249,11 @@ fn kernel_loop(
                     KernelMessage::NewScript | KernelMessage::ReplaceDag { .. }
                 ) {
                     wipe_node = None;
+                    if secondary.node.take().is_some() {
+                        secondary.clear_frame(epoch.current(), &secondary_frames);
+                    }
+                    secondary.roi = None;
+                    secondary.dirty = false;
                 }
                 let old_target = viewer_node;
                 let old_roi = base_ctx.viewport_roi();
@@ -2200,11 +2327,22 @@ fn kernel_loop(
 
         if !render_dirty {
             viewer_preempted = false;
+            secondary.publish(
+                &mut dag,
+                &base_ctx,
+                &governor,
+                &epoch,
+                last_primary.as_ref(),
+                &secondary_frames,
+            );
             continue;
         }
+        last_primary = None;
+        secondary.dirty |= secondary.node.is_some();
         render_dirty = false;
         let start = Instant::now();
         // A private epoch on retry avoids starving the Viewer under rapid edits.
+        let shared_epoch = epoch.current();
         let retry_epoch = viewer_preempted.then(RenderEpoch::new);
         let viewer_epoch = retry_epoch.as_ref().unwrap_or(&epoch);
         let key = playback.key(&dag, viewer_node, &base_ctx);
@@ -2230,7 +2368,19 @@ fn kernel_loop(
                 render_dirty |= viewer_preempted;
             }
             if !viewer_preempted {
+                last_primary = remember_primary_frame(
+                    &frame,
+                    retry_epoch.as_ref().map_or(frame.epoch, |_| shared_epoch),
+                );
                 let _ = frames.send(frame);
+                secondary.publish(
+                    &mut dag,
+                    &base_ctx,
+                    &governor,
+                    &epoch,
+                    last_primary.as_ref(),
+                    &secondary_frames,
+                );
             }
             continue;
         }
@@ -2285,8 +2435,20 @@ fn kernel_loop(
             continue;
         }
         if let Some(frame) = frame {
+            last_primary = remember_primary_frame(
+                &frame,
+                retry_epoch.as_ref().map_or(frame.epoch, |_| shared_epoch),
+            );
             let _ = frames.send(frame);
         }
+        secondary.publish(
+            &mut dag,
+            &base_ctx,
+            &governor,
+            &epoch,
+            last_primary.as_ref(),
+            &secondary_frames,
+        );
         viewer_preempted = false;
         let _ = events.send(KernelEvent::MemoryStats {
             allocated_bytes: governor.allocated_bytes(),
@@ -2724,7 +2886,10 @@ fn apply_kernel_message(
                 let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: true });
             }
         }
-        KernelMessage::SetWipeNode(_) => {}
+        KernelMessage::SetWipeNode(_)
+        | KernelMessage::SetSecondaryViewerNode(_)
+        | KernelMessage::SetSecondaryViewerRoi(_)
+        | KernelMessage::SetSecondaryViewerProxy(_) => {}
         KernelMessage::SetViewerNode(node) => {
             base_ctx.remove::<ViewportRoi>();
             *viewer_node = node;
@@ -5345,6 +5510,91 @@ mod tests {
         assert_eq!(frame(), 9);
         kernel.send(KernelMessage::Undo).expect("undo gesture");
         assert_eq!(frame(), 2);
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn secondary_viewer_evaluates_independently_and_shares_primary_packet_when_same_node() {
+        struct Probe(Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::NodeTrait for Probe {
+            fn evaluate(&self, ctx: &EvalContext, _: &[Packet]) -> Result<Packet, NodeError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut packet = Packet::new();
+                packet.insert((ctx.proxy_scale(), ctx.viewport_roi()));
+                Ok(packet)
+            }
+            fn serialize_to_tcl(&self) -> String {
+                String::new()
+            }
+        }
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let primary_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let secondary_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut dag = Dag::new();
+        for (id, kind, calls) in [
+            (1, "PrimaryProbe", &primary_calls),
+            (2, "SecondaryProbe", &secondary_calls),
+        ] {
+            dag.add_node_with_implementation(NodeId(id), kind, Arc::new(Probe(Arc::clone(calls))))
+                .expect("probe node");
+        }
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(NodeId(1)),
+            })
+            .expect("graph");
+        let timeout = Duration::from_secs(5);
+        let primary = kernel.frames().recv_timeout(timeout).expect("primary");
+        let secondary = || {
+            kernel
+                .secondary_frames()
+                .recv_timeout(timeout)
+                .expect("secondary")
+        };
+
+        kernel
+            .send(KernelMessage::SetSecondaryViewerNode(None))
+            .expect("disabled");
+        assert!(secondary().is_cleared());
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 0);
+
+        kernel
+            .send(KernelMessage::SetSecondaryViewerNode(Some(NodeId(1))))
+            .expect("share");
+        assert!(Arc::ptr_eq(&primary.packet, &secondary().packet));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+
+        kernel
+            .send(KernelMessage::SetSecondaryViewerNode(Some(NodeId(2))))
+            .expect("independent");
+        assert_eq!(secondary().node, Some(NodeId(2)));
+        kernel
+            .send(KernelMessage::SetSecondaryViewerProxy(0.5))
+            .expect("proxy");
+        assert_eq!(secondary().proxy_scale, 0.5);
+        let roi = ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+        };
+        kernel
+            .send(KernelMessage::SetSecondaryViewerRoi(Some(roi)))
+            .expect("ROI");
+        let frame = secondary();
+        assert_eq!(
+            frame.packet.get::<(f32, Option<ViewportRoi>)>(),
+            Some(&(0.5, Some(roi)))
+        );
+        assert_eq!(
+            primary.packet.get::<(f32, Option<ViewportRoi>)>(),
+            Some(&(1.0, None))
+        );
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 3);
+        assert!(kernel.frames().is_empty());
         kernel.shutdown();
     }
 

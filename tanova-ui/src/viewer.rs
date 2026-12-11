@@ -57,6 +57,13 @@ type ViewSettings = (u32, u32, DisplayTransform, ViewerChannel);
 
 /// Visual-only viewer state plus the last frame the kernel delivered.
 pub struct ViewerPanel {
+    pub panel_id: u8,
+    pub compact_toolbar: bool,
+    pub is_active_pane: bool,
+    pub allow_wipe: bool,
+    pub allow_overlays: bool,
+    pane_activated: bool,
+    bind_selected_requested: bool,
     viewer_node: Option<NodeId>,
     pub node_display_label: Option<String>,
     pub wipe_enabled: bool,
@@ -134,6 +141,13 @@ fn logical_roi_bounds(roi: ViewportRoi, proxy_height: u32, scale: f32) -> [f32; 
 impl Default for ViewerPanel {
     fn default() -> Self {
         Self {
+            panel_id: 1,
+            compact_toolbar: false,
+            is_active_pane: true,
+            allow_wipe: true,
+            allow_overlays: true,
+            pane_activated: false,
+            bind_selected_requested: false,
             viewer_node: None,
             node_display_label: None,
             wipe_enabled: false,
@@ -245,6 +259,41 @@ impl ViewerPanel {
         Self::default()
     }
 
+    pub fn with_id(panel_id: u8) -> Self {
+        Self {
+            panel_id,
+            allow_wipe: panel_id == 1,
+            ..Self::default()
+        }
+    }
+
+    pub fn take_activated(&mut self) -> bool {
+        std::mem::take(&mut self.pane_activated)
+    }
+
+    pub fn take_bind_selected_requested(&mut self) -> bool {
+        std::mem::take(&mut self.bind_selected_requested)
+    }
+
+    pub fn set_secondary_frame(
+        &mut self,
+        node: Option<NodeId>,
+        epoch: u64,
+        proxy_scale: f32,
+        packet: Arc<Packet>,
+    ) {
+        if node.is_none() {
+            self.clear_frame();
+        } else {
+            self.set_frame(&FrameNotification {
+                node,
+                epoch,
+                proxy_scale,
+                packet,
+            });
+        }
+    }
+
     /// Records that `frame` already reached the kernel from outside the
     /// timeline.
     ///
@@ -319,6 +368,9 @@ impl ViewerPanel {
             && self.frame_proxy_scale == scale
             && self.texture.is_some()
             && self.uploaded_view == Some(self.view_settings());
+        if self.panel_id == 2 && self.frame_proxy_scale != scale {
+            self.last_sent_roi = None;
+        }
         self.frame_epoch = Some(frame.epoch);
         self.last_packet = Some(Arc::clone(&frame.packet));
         self.frame_proxy_scale = scale;
@@ -387,7 +439,8 @@ impl ViewerPanel {
     }
 
     fn wipe_is_paired(&self) -> bool {
-        self.wipe_enabled
+        self.allow_wipe
+            && self.wipe_enabled
             && self.wipe_ready
             && self.wipe_epoch == self.frame_epoch
             && self.wipe_proxy_scale == self.frame_proxy_scale
@@ -404,10 +457,17 @@ impl ViewerPanel {
         desired: Option<ViewportRoi>,
         messages: &mut Vec<KernelMessage>,
     ) {
+        if self.panel_id == 2 && self.has_frame() && self.frame_proxy_scale != self.proxy_scale {
+            return;
+        }
         if self.reset_roi_pending || desired != self.last_sent_roi {
             self.reset_roi_pending = false;
             self.last_sent_roi = desired;
-            messages.push(KernelMessage::SetViewportRoi(desired));
+            messages.push(if self.panel_id == 2 {
+                KernelMessage::SetSecondaryViewerRoi(desired)
+            } else {
+                KernelMessage::SetViewportRoi(desired)
+            });
         }
     }
 
@@ -476,7 +536,20 @@ impl ViewerPanel {
         graph: &GraphMirror,
         selected: Option<NodeId>,
     ) -> Vec<KernelMessage> {
+        ui.push_id(("tanova_viewer_pane", self.panel_id), |ui| {
+            self.show_pane(ui, graph, selected)
+        })
+        .inner
+    }
+
+    fn show_pane(
+        &mut self,
+        ui: &mut Ui,
+        graph: &GraphMirror,
+        selected: Option<NodeId>,
+    ) -> Vec<KernelMessage> {
         let mut messages = Vec::new();
+        let toolbar_top = ui.cursor().top();
         self.show_toolbar(ui, &mut messages);
 
         // Leave room for the timeline strip the app draws below the image.
@@ -489,9 +562,31 @@ impl ViewerPanel {
         let reserved = TIMELINE_HEIGHT + ui.spacing().item_spacing.y;
         let image_size = Vec2::new(available.x, (available.y - reserved).max(1.0));
         let (rect, response) = ui.allocate_exact_size(image_size, Sense::click_and_drag());
+        let pane = Rect::from_min_max(Pos2::new(rect.left(), toolbar_top), rect.max);
+        self.pane_activated |= !self.keyboard_shortcuts_blocked
+            && ui.input(|input| {
+                input.pointer.primary_pressed()
+                    && input
+                        .pointer
+                        .press_origin()
+                        .is_some_and(|pos| pane.contains(pos))
+            });
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0, VIEWER_BG);
         draw_checkerboard(&painter, rect);
+        if self.compact_toolbar {
+            ui.painter().line_segment(
+                [pane.left_top(), pane.right_top()],
+                Stroke::new(
+                    2.0,
+                    if self.is_active_pane {
+                        VIEWER
+                    } else {
+                        FORMAT_LINE
+                    },
+                ),
+            );
+        }
 
         // Pointer-scoped channel soloing: plain `R`/`G`/`B`/`A` toggle a
         // channel solo only while the pointer hovers the viewer viewport and
@@ -510,7 +605,8 @@ impl ViewerPanel {
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
                 }
-                if ui.is_enabled()
+                if self.allow_wipe
+                    && ui.is_enabled()
                     && ui.input_mut(|input| consume_exact_key(input, Modifiers::NONE, Key::W))
                 {
                     self.toggle_wipe();
@@ -535,7 +631,7 @@ impl ViewerPanel {
         let frame = self.last_packet.clone();
         let Some(raster) = frame.as_ref().and_then(|packet| packet.get::<Raster2D>()) else {
             self.overlay.reset_transient_drags();
-            if self.overlay.chromakey_pick.is_some() {
+            if self.allow_overlays && self.overlay.chromakey_pick.is_some() {
                 self.overlay
                     .show_chromakey_picker(ui, &painter, &response, graph, None);
             } else {
@@ -683,7 +779,12 @@ impl ViewerPanel {
             self.draw_error_banner(ui, &painter, rect);
             return messages;
         }
-        if let Some(pick) = &self.overlay.chromakey_pick {
+        if let Some(pick) = self
+            .overlay
+            .chromakey_pick
+            .as_ref()
+            .filter(|_| self.allow_overlays)
+        {
             let frame = (self.viewer_node == Some(pick.upstream_node_id)).then_some((
                 raster,
                 viewport,
@@ -704,9 +805,13 @@ impl ViewerPanel {
             let OverlayResponse {
                 consumed_pointer,
                 commands,
-            } = self
-                .overlay
-                .show_and_handle(ui, &painter, &response, viewport, graph, selected);
+            } = if self.allow_overlays {
+                self.overlay
+                    .show_and_handle(ui, &painter, &response, viewport, graph, selected)
+            } else {
+                self.overlay.reset_transient_drags();
+                OverlayResponse::default()
+            };
             if consumed_pointer || !show_split {
                 self.wipe_dragging = false;
             }
@@ -934,156 +1039,229 @@ impl ViewerPanel {
     }
 
     fn show_toolbar(&mut self, ui: &mut Ui, messages: &mut Vec<KernelMessage>) {
-        ui.horizontal(|ui| {
-            // Tight spacing keeps the whole row inside 1280 px even with the
-            // Wipe button present.
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.colored_label(VIEWER, "VIEWER 1");
-            match self.viewer_node {
-                Some(node) => ui.label(
-                    self.node_display_label
-                        .clone()
-                        .unwrap_or_else(|| format!("#{}", node.0)),
-                ),
-                None => ui.weak("(unbound)"),
-            };
-            if ui
+        if self.compact_toolbar {
+            ui.scope(|ui| {
+                ui.style_mut().override_font_id = Some(FontId::proportional(12.0));
+                ui.spacing_mut().button_padding.x = 4.0;
+                ui.spacing_mut().combo_width = 62.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    self.toolbar_title(ui);
+                    self.toolbar_channels(ui);
+                    if self.panel_id == 2
+                        && ui
+                            .add_enabled(
+                                !self.keyboard_shortcuts_blocked,
+                                egui::Button::new("[Bind]"),
+                            )
+                            .on_hover_text("Bind selected node to Viewer 2")
+                            .clicked()
+                    {
+                        self.bind_selected_requested = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    self.toolbar_levels(ui);
+                    self.toolbar_proxy_and_overlays(ui, messages);
+                    self.toolbar_wipe(ui);
+                    self.toolbar_proxy_badge(ui);
+                });
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                self.toolbar_title(ui);
+                self.toolbar_wipe(ui);
+                self.toolbar_levels(ui);
+                self.toolbar_channels(ui);
+                self.toolbar_proxy_and_overlays(ui, messages);
+                self.toolbar_proxy_badge(ui);
+            });
+        }
+    }
+
+    fn toolbar_title(&self, ui: &mut Ui) {
+        ui.colored_label(
+            if self.is_active_pane {
+                VIEWER
+            } else {
+                FORMAT_LINE
+            },
+            format!("VIEWER {}", self.panel_id),
+        );
+        if let Some(node) = self.viewer_node {
+            let label = self
+                .node_display_label
+                .clone()
+                .unwrap_or_else(|| format!("#{}", node.0));
+            if self.compact_toolbar {
+                ui.add_sized(
+                    [90.0, ui.spacing().interact_size.y],
+                    egui::Label::new(label).truncate(),
+                );
+            } else {
+                ui.label(label);
+            }
+        } else {
+            ui.weak("(unbound)");
+        }
+    }
+
+    fn toolbar_wipe(&mut self, ui: &mut Ui) {
+        if self.allow_wipe
+            && ui
                 .add_enabled(
                     !self.keyboard_shortcuts_blocked,
                     egui::Button::new("Wipe").selected(self.wipe_enabled),
                 )
                 .on_hover_text("Toggle A/B split-screen wipe (W over Viewer)")
                 .clicked()
+        {
+            self.toggle_wipe();
+        }
+        ui.separator();
+    }
+
+    fn toolbar_levels(&mut self, ui: &mut Ui) {
+        // Constrain slider widths so the toolbar row stays inside 1280 px.
+        let gain = ui
+            .scope(|ui| {
+                ui.set_max_width(100.0);
+                if self.compact_toolbar {
+                    ui.spacing_mut().slider_width = 44.0;
+                }
+                ui.add(
+                    egui::Slider::new(&mut self.gain, 0.0..=4.0)
+                        .text("gain")
+                        .fixed_decimals(2),
+                )
+            })
+            .inner;
+        if gain.changed() {
+            self.dirty = true;
+        }
+        let gamma = ui
+            .scope(|ui| {
+                ui.set_max_width(100.0);
+                if self.compact_toolbar {
+                    ui.spacing_mut().slider_width = 53.0;
+                }
+                ui.add(
+                    egui::Slider::new(&mut self.gamma, 0.2..=4.0)
+                        .text("gamma")
+                        .fixed_decimals(2),
+                )
+            })
+            .inner;
+        if gamma.changed() {
+            self.dirty = true;
+        }
+        ui.separator();
+        ui.label(format!("{:.0}%", self.zoom * 100.0));
+        if ui.button("Fit").clicked() {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+        }
+        ui.separator();
+    }
+
+    fn toolbar_channels(&mut self, ui: &mut Ui) {
+        // Channel solo buttons: `[RGBA] [R] [G] [B] [A]`, highlighting
+        // the active channel. Clicking sets the channel; pressing the
+        // same pointer-scoped hotkey again returns to `[RGBA]`.
+        for (label, channel) in [
+            ("[RGBA]", ViewerChannel::Rgba),
+            ("[R]", ViewerChannel::Red),
+            ("[G]", ViewerChannel::Green),
+            ("[B]", ViewerChannel::Blue),
+            ("[A]", ViewerChannel::Alpha),
+        ] {
+            if ui
+                .selectable_label(self.channel == channel, label)
+                .clicked()
             {
-                self.toggle_wipe();
-            }
-            ui.separator();
-
-            // Constrain slider widths so the toolbar row stays inside 1280 px.
-            let gain = ui
-                .scope(|ui| {
-                    ui.set_max_width(100.0);
-                    ui.add(
-                        egui::Slider::new(&mut self.gain, 0.0..=4.0)
-                            .text("gain")
-                            .fixed_decimals(2),
-                    )
-                })
-                .inner;
-            if gain.changed() {
+                self.channel = channel;
                 self.dirty = true;
             }
-            let gamma = ui
-                .scope(|ui| {
-                    ui.set_max_width(100.0);
-                    ui.add(
-                        egui::Slider::new(&mut self.gamma, 0.2..=4.0)
-                            .text("gamma")
-                            .fixed_decimals(2),
-                    )
-                })
-                .inner;
-            if gamma.changed() {
-                self.dirty = true;
-            }
-            ui.separator();
-            ui.label(format!("{:.0}%", self.zoom * 100.0));
-            if ui.button("Fit").clicked() {
-                self.zoom = 1.0;
-                self.pan = Vec2::ZERO;
-            }
-            ui.separator();
+        }
+        ui.separator();
 
-            // Channel solo buttons: `[RGBA] [R] [G] [B] [A]`, highlighting
-            // the active channel. Clicking sets the channel; pressing the
-            // same pointer-scoped hotkey again returns to `[RGBA]`.
-            for (label, channel) in [
-                ("[RGBA]", ViewerChannel::Rgba),
-                ("[R]", ViewerChannel::Red),
-                ("[G]", ViewerChannel::Green),
-                ("[B]", ViewerChannel::Blue),
-                ("[A]", ViewerChannel::Alpha),
-            ] {
-                if ui
-                    .selectable_label(self.channel == channel, label)
-                    .clicked()
-                {
-                    self.channel = channel;
-                    self.dirty = true;
-                }
-            }
-            ui.separator();
-
-            // Display transform combo box. `selected_text` keeps the active
-            // transform visible in the closed button instead of an empty box.
-            let previous_transform = self.display_transform;
-            egui::ComboBox::from_label("View")
-                .selected_text(self.display_transform.label())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.display_transform,
-                        DisplayTransform::Linear,
-                        "Linear",
-                    );
-                    ui.selectable_value(
-                        &mut self.display_transform,
-                        DisplayTransform::Srgb,
-                        "sRGB",
-                    );
-                    ui.selectable_value(
-                        &mut self.display_transform,
-                        DisplayTransform::Rec709,
-                        "Rec.709",
-                    );
-                    ui.selectable_value(
-                        &mut self.display_transform,
-                        DisplayTransform::AcesTonemap,
-                        "ACES",
-                    );
-                });
-            if self.display_transform != previous_transform {
-                self.dirty = true;
-            }
-            ui.separator();
-            ui.label("Proxy:");
-            for (scale, label) in [(1.0, "1:1"), (0.5, "1:2"), (0.25, "1:4")] {
-                if ui
-                    .selectable_label(self.proxy_scale == scale, label)
-                    .clicked()
-                    && self.proxy_scale != scale
-                {
-                    self.proxy_scale = scale;
-                    messages.push(KernelMessage::SetProxyScale(scale));
-                }
-            }
-            ui.menu_button("Overlays", |ui| {
-                ui.checkbox(&mut self.show_bbox_overlay, "Show BBox");
-                ui.checkbox(&mut self.show_roi_overlay, "Show ROI");
-                ui.checkbox(&mut self.show_pixel_hud, "Show Pixel HUD");
+        // Display transform combo box. `selected_text` keeps the active
+        // transform visible in the closed button instead of an empty box.
+        let previous_transform = self.display_transform;
+        egui::ComboBox::from_label("View")
+            .selected_text(self.display_transform.label())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.display_transform,
+                    DisplayTransform::Linear,
+                    "Linear",
+                );
+                ui.selectable_value(&mut self.display_transform, DisplayTransform::Srgb, "sRGB");
+                ui.selectable_value(
+                    &mut self.display_transform,
+                    DisplayTransform::Rec709,
+                    "Rec.709",
+                );
+                ui.selectable_value(
+                    &mut self.display_transform,
+                    DisplayTransform::AcesTonemap,
+                    "ACES",
+                );
             });
-            // Don't drop the warning while proxy pixels are still displayed
-            // after selecting 1:1.
-            let badge_scale = if self.proxy_scale < 0.999 {
-                self.proxy_scale
-            } else {
-                self.frame_proxy_scale
-            };
-            let badge = if badge_scale <= 0.25 {
-                " PROXY 1:4 "
-            } else {
-                " PROXY 1:2 "
-            };
-            ui.add_visible(
-                badge_scale < 0.999,
-                egui::Label::new(
-                    egui::RichText::new(badge)
-                        .monospace()
-                        .strong()
-                        .color(Color32::from_rgb(30, 24, 8))
-                        .background_color(VIEWER),
-                ),
-            );
+        if self.display_transform != previous_transform {
+            self.dirty = true;
+        }
+        ui.separator();
+    }
+
+    fn toolbar_proxy_and_overlays(&mut self, ui: &mut Ui, messages: &mut Vec<KernelMessage>) {
+        ui.label("Proxy:");
+        for (scale, label) in [(1.0, "1:1"), (0.5, "1:2"), (0.25, "1:4")] {
+            if ui
+                .selectable_label(self.proxy_scale == scale, label)
+                .clicked()
+                && self.proxy_scale != scale
+            {
+                self.proxy_scale = scale;
+                messages.push(if self.panel_id == 2 {
+                    KernelMessage::SetSecondaryViewerProxy(scale)
+                } else {
+                    KernelMessage::SetProxyScale(scale)
+                });
+            }
+        }
+        ui.menu_button("Overlays", |ui| {
+            ui.checkbox(&mut self.show_bbox_overlay, "Show BBox");
+            ui.checkbox(&mut self.show_roi_overlay, "Show ROI");
+            ui.checkbox(&mut self.show_pixel_hud, "Show Pixel HUD");
         });
+    }
+
+    fn toolbar_proxy_badge(&self, ui: &mut Ui) {
+        // Don't drop the warning while proxy pixels are still displayed
+        // after selecting 1:1.
+        let badge_scale = if self.proxy_scale < 0.999 {
+            self.proxy_scale
+        } else {
+            self.frame_proxy_scale
+        };
+        let badge = if badge_scale <= 0.25 {
+            " PROXY 1:4 "
+        } else {
+            " PROXY 1:2 "
+        };
+        ui.add_visible(
+            badge_scale < 0.999,
+            egui::Label::new(
+                egui::RichText::new(badge)
+                    .monospace()
+                    .strong()
+                    .color(Color32::from_rgb(30, 24, 8))
+                    .background_color(VIEWER),
+            ),
+        );
     }
 
     fn wipe_split_x(&self, image_rect: Rect) -> f32 {
@@ -1326,8 +1504,11 @@ impl ViewerPanel {
         match &mut self.wipe_texture {
             Some(texture) => texture.set(image, TextureOptions::NEAREST),
             None => {
-                self.wipe_texture =
-                    Some(ctx.load_texture("tanova_viewer_wipe", image, TextureOptions::NEAREST));
+                self.wipe_texture = Some(ctx.load_texture(
+                    format!("tanova_viewer_wipe_{}", self.panel_id),
+                    image,
+                    TextureOptions::NEAREST,
+                ));
             }
         }
         self.wipe_uploaded_view = Some(settings);
@@ -1339,8 +1520,11 @@ impl ViewerPanel {
         match &mut self.texture {
             Some(texture) => texture.set(image, TextureOptions::NEAREST),
             None => {
-                self.texture =
-                    Some(ctx.load_texture("tanova_viewer", image, TextureOptions::NEAREST));
+                self.texture = Some(ctx.load_texture(
+                    format!("tanova_viewer_{}", self.panel_id),
+                    image,
+                    TextureOptions::NEAREST,
+                ));
             }
         }
         self.uploaded_view = Some(self.view_settings());
@@ -2353,6 +2537,66 @@ mod tests {
             Vec2::ZERO,
             "panning must not be driven by the overlay drag"
         );
+    }
+
+    #[test]
+    fn dual_viewer_compact_toolbar_fits_at_630px_width() {
+        let mut viewer = ViewerPanel {
+            compact_toolbar: true,
+            ..ViewerPanel::with_id(2)
+        };
+        viewer.bind(Some(NodeId(2)));
+        viewer.node_display_label = Some("A deliberately long target label for Viewer 2".into());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(630.0, 240.0));
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default()
+                        .show(ui, |ui| viewer.show_toolbar(ui, &mut Vec::new()));
+                });
+            },
+        );
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    Some((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        for label in ["VIEWER 2", "[RGBA]", "[A]", "[Bind]", "Overlays"] {
+            let (_, rect) = labels
+                .iter()
+                .find(|(text, _)| *text == label)
+                .unwrap_or_else(|| panic!("missing {label}: {labels:?}"));
+            assert!(screen.contains_rect(*rect), "{label} clipped: {rect:?}");
+        }
+        let line = |label| {
+            labels
+                .iter()
+                .find(|(text, _)| *text == label)
+                .expect("label")
+                .1
+                .center()
+                .y
+        };
+        assert!(
+            (line("VIEWER 2") - line("[Bind]")).abs() < 4.0,
+            "{labels:?}"
+        );
+        assert!((line("Fit") - line("Overlays")).abs() < 4.0, "{labels:?}");
     }
 
     #[test]
