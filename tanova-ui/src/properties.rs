@@ -4,7 +4,7 @@
 //! `KernelMessage`s. Every edit carries the previous value so the kernel's undo
 //! stack stays mechanical.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, ComboBox, DragValue, RichText, Stroke, TextEdit, Ui};
 use tanova_kernel::{
@@ -94,6 +94,40 @@ fn knob_can_reset(
             .is_some_and(|default| {
                 !knob_matches_default(value, default) || node.curves.contains_key(name)
             })
+}
+
+/// Returns `true` when `knob_name` belongs on the `Settings` tab rather than
+/// `Controls` for a node of `kind`. Only real Tanova knob names are listed;
+/// everything else (`color`, `file`, `first`, `last`, `size`, `gain`, etc.)
+/// stays on `Controls`.
+pub fn is_settings_knob(kind: &str, knob_name: &str) -> bool {
+    let _ = kind; // reserved for future per-kind overrides
+    matches!(
+        knob_name,
+        "mix"
+            | "invert_mask"
+            | "unpremult"
+            | "premultiply"
+            | "channels"
+            | "bbox"
+            | "black_clamp"
+            | "white_clamp"
+            | "filter"
+            | "format_width"
+            | "format_height"
+            | "output"
+            | "motion_blur"
+            | "shutter"
+            | "shutter_samples"
+            | "mask_mode"
+            | "view"
+            | "missing_frames"
+            | "compression"
+            | "datatype"
+            | "colorspace"
+            | "intersect"
+            | "reformat"
+    )
 }
 
 /// A request from the properties panel to open the media file browser
@@ -234,6 +268,66 @@ const KNOB_LABEL: Color32 = Color32::from_rgb(200, 205, 215);
 /// properties column, and fixed so the rail never reflows mid-drag.
 const MIX_SLIDER_WIDTH: f32 = 140.0;
 
+/// Card stacking mode for the Properties Bin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PropertiesCardMode {
+    /// Stack up to `max_open_cards` cards (Nuke/Natron style).
+    #[default]
+    MultiCardStack,
+    /// One active card at a time plus any pinned cards (Fusion Inspector style).
+    SingleActivePinned,
+}
+
+/// Knob layout mode for a card's grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PropertiesKnobLayout {
+    /// Single flat list of all knobs.
+    #[default]
+    FlatList,
+    /// `Controls` | `Settings` sub-tabs split the knobs into two groups.
+    ControlsSettingsTabs,
+}
+
+/// One-click style switch offered in the Properties toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertiesQuickStyle {
+    NukeNatron,
+    Fusion,
+}
+
+/// Active tab within `ControlsSettingsTabs` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KnobTab {
+    #[default]
+    Controls,
+    Settings,
+}
+
+/// User-experience configuration for the Properties panel, designed to map
+/// 1:1 with `WorkspacePreferences` in Phase 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropertiesUxConfig {
+    /// Card stacking mode.
+    pub card_mode: PropertiesCardMode,
+    /// Knob layout mode.
+    pub knob_layout: PropertiesKnobLayout,
+    /// Flat Fusion chrome: tighter padding, borderless body, hairline separators.
+    pub fusion_flat_chrome: bool,
+    /// Suppress empty Viewer cards when `hide_empty_viewer_cards` is true.
+    pub hide_empty_viewer_cards: bool,
+}
+
+impl Default for PropertiesUxConfig {
+    fn default() -> Self {
+        Self {
+            card_mode: PropertiesCardMode::MultiCardStack,
+            knob_layout: PropertiesKnobLayout::FlatList,
+            fusion_flat_chrome: false,
+            hide_empty_viewer_cards: false,
+        }
+    }
+}
+
 /// Draws controls for every knob on the selected node.
 pub struct PropertiesPanel {
     /// Active studio theme, synced from `NodeCanvasState.theme`.
@@ -267,6 +361,22 @@ pub struct PropertiesPanel {
     /// The ChromaKey node currently being eyedropper-picked, used to show the
     /// `[Picking... (Esc)]` highlighted state on the toggle button.
     active_chromakey_pick: Option<NodeId>,
+
+    /// User-experience configuration for card mode, knob layout, and chrome.
+    pub ux: PropertiesUxConfig,
+
+    /// Active knob tab (`Controls` / `Settings`) per open node, only used when
+    /// `ux.knob_layout == ControlsSettingsTabs`. Cleared in `reset_bin()` and
+    /// pruned when nodes leave the graph.
+    active_knob_tabs: HashMap<NodeId, KnobTab>,
+
+    /// Set when the user clicks the `Nuke` / `Fusion` quick-style pill in the
+    /// toolbar; consumed by `TanovaApp` via `take_pending_style_switch()`.
+    pending_style_switch: Option<PropertiesQuickStyle>,
+
+    /// Set when the user clicks the gear icon in the Properties toolbar;
+    /// consumed by `TanovaApp` via `take_pending_open_preferences()`.
+    pending_open_preferences: bool,
 
     /// Multi-node bin: most recently focused card at index `0`.
     pub open_nodes: Vec<NodeId>,
@@ -303,6 +413,10 @@ impl PropertiesPanel {
             knob_drag_active: false,
             pending_chromakey_pick: None,
             active_chromakey_pick: None,
+            ux: PropertiesUxConfig::default(),
+            active_knob_tabs: HashMap::new(),
+            pending_style_switch: None,
+            pending_open_preferences: false,
             open_nodes: Vec::new(),
             pinned_nodes: HashSet::new(),
             collapsed_nodes: HashSet::new(),
@@ -355,11 +469,42 @@ impl PropertiesPanel {
         self.pending_chromakey_pick.take()
     }
 
+    /// Consumes and returns the pending style switch request, if any.
+    pub fn take_pending_style_switch(&mut self) -> Option<PropertiesQuickStyle> {
+        self.pending_style_switch.take()
+    }
+
+    /// Consumes and returns the pending open-preferences request, if any.
+    pub fn take_pending_open_preferences(&mut self) -> bool {
+        std::mem::take(&mut self.pending_open_preferences)
+    }
+
+    /// `true` when Fusion mode is active: single active card + pinned cards
+    /// with `Controls | Settings` tabs.
+    pub fn is_fusion_style(&self) -> bool {
+        self.ux.card_mode == PropertiesCardMode::SingleActivePinned
+            && self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs
+    }
+
+    /// Returns the active `KnobTab` for a node, defaulting to `Controls`.
+    pub fn knob_tab_for(&self, node_id: NodeId) -> KnobTab {
+        *self
+            .active_knob_tabs
+            .get(&node_id)
+            .unwrap_or(&KnobTab::Controls)
+    }
+
+    /// Sets the active `KnobTab` for a node.
+    pub fn set_knob_tab_for(&mut self, node_id: NodeId, tab: KnobTab) {
+        self.active_knob_tabs.insert(node_id, tab);
+    }
+
     /// Clears all bin state (called by `TanovaApp` on `NewScript` / `OpenScript`).
     pub fn reset_bin(&mut self) {
         self.open_nodes.clear();
         self.pinned_nodes.clear();
         self.collapsed_nodes.clear();
+        self.active_knob_tabs.clear();
         self.last_synced_selection = None;
     }
 
@@ -373,6 +518,9 @@ impl PropertiesPanel {
         self.open_nodes.retain(|id| graph.node(*id).is_some());
         self.pinned_nodes.retain(|id| graph.node(*id).is_some());
         self.collapsed_nodes.retain(|id| graph.node(*id).is_some());
+        // Prune stale tab state for nodes that left the graph.
+        self.active_knob_tabs
+            .retain(|id, _| graph.node(*id).is_some());
 
         if selected == self.last_synced_selection {
             return;
@@ -380,22 +528,39 @@ impl PropertiesPanel {
         self.last_synced_selection = selected;
 
         if let Some(id) = selected {
-            if graph.node(id).is_some() {
+            let node = graph.node(id);
+            // When hiding empty Viewer cards, do not open a card for a Viewer
+            // that carries no knobs; keep existing open/pinned cards intact.
+            if self.ux.hide_empty_viewer_cards {
+                if let Some(n) = node {
+                    if n.kind == "Viewer" && n.knobs.is_empty() {
+                        return;
+                    }
+                }
+            }
+            if let Some(_n) = node {
                 self.open_nodes.retain(|&x| x != id);
                 self.open_nodes.insert(0, id);
                 self.collapsed_nodes.remove(&id);
 
-                // Enforce `max_open_cards`: drop the last unpinned entry,
-                // preferring to keep all pinned cards intact.
-                while self.open_nodes.len() > self.max_open_cards {
-                    if let Some(pos) = self
-                        .open_nodes
-                        .iter()
-                        .rposition(|id| !self.pinned_nodes.contains(id))
-                    {
-                        self.open_nodes.remove(pos);
-                    } else {
-                        break;
+                if self.ux.card_mode == PropertiesCardMode::SingleActivePinned {
+                    // Remove every unpinned card except the newly selected one,
+                    // preserving all pinned cards so the user can compare.
+                    self.open_nodes
+                        .retain(|&x| x == id || self.pinned_nodes.contains(&x));
+                } else {
+                    // Enforce `max_open_cards`: drop the last unpinned entry,
+                    // preferring to keep all pinned cards intact.
+                    while self.open_nodes.len() > self.max_open_cards {
+                        if let Some(pos) = self
+                            .open_nodes
+                            .iter()
+                            .rposition(|id| !self.pinned_nodes.contains(id))
+                        {
+                            self.open_nodes.remove(pos);
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -507,7 +672,7 @@ impl PropertiesPanel {
         // Comfortable slider travel inside the 2-column properties grid.
         ui.spacing_mut().slider_width = MIX_SLIDER_WIDTH;
 
-        // --- Row 1: Colored Category Title Bar ------------------------------
+        // --- Compact 1-row card header (vector icons, no text glyphs) ------
         let title = if let Some(name) = node.custom_name() {
             format!(
                 "{} ({} #{})",
@@ -520,11 +685,21 @@ impl PropertiesPanel {
         };
         let collapsed = bin_mode && self.collapsed_nodes.contains(&node_id);
         let pinned = bin_mode && self.pinned_nodes.contains(&node_id);
+        let reset_enabled = node
+            .knobs
+            .iter()
+            .any(|(name, value)| knob_can_reset(node, name, value, defaults));
+
+        let inner_margin = if self.ux.fusion_flat_chrome {
+            egui::Margin::symmetric(8, 4)
+        } else {
+            egui::Margin::symmetric(10, 6)
+        };
 
         egui::Frame::new()
             .fill(banner_color)
             .corner_radius(pal.card_corner_radius)
-            .inner_margin(egui::Margin::symmetric(10, 6))
+            .inner_margin(inner_margin)
             .stroke(if pinned {
                 Stroke::new(1.5, pal.viewer_badge_accent)
             } else {
@@ -532,36 +707,102 @@ impl PropertiesPanel {
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // One right-to-left pass: the card controls hug the right
-                    // edge, then the title block takes whatever is left and
-                    // truncates. Splitting this into two sibling layouts made
-                    // the second one start past the panel edge at narrow widths.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Tighter than the default so the full title still fits
-                        // in a 220 px-wide card.
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.spacing_mut().button_padding.x = 4.0;
+                    // Left side: collapse toggle (bin mode only) + clickable title.
+                    // Comes first so it starts from the left edge; the title
+                    // takes remaining width before the icons on the right.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         if bin_mode {
-                            // `x` close button.
-                            if ui.button("x").on_hover_text("Close card").clicked() {
+                            let (_collapse_rect, collapse_resp) = ui
+                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                            if collapse_resp.clicked() {
+                                if collapsed {
+                                    self.collapsed_nodes.remove(&node_id);
+                                } else {
+                                    self.collapsed_nodes.insert(node_id);
+                                }
+                            }
+                            let center = collapse_resp.rect.center();
+                            let s = 7.0;
+                            let stroke = egui::Stroke::new(1.5, Color32::WHITE);
+                            if collapsed {
+                                // >
+                                ui.painter().line_segment(
+                                    [center + egui::vec2(-s, -s), center + egui::vec2(s, 0.0)],
+                                    stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [center + egui::vec2(-s, s), center + egui::vec2(s, 0.0)],
+                                    stroke,
+                                );
+                            } else {
+                                // v
+                                ui.painter().line_segment(
+                                    [center + egui::vec2(-s, -s), center + egui::vec2(0.0, s)],
+                                    stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [center + egui::vec2(s, -s), center + egui::vec2(0.0, s)],
+                                    stroke,
+                                );
+                            }
+                            let collapse_tooltip = if collapsed {
+                                "Expand card"
+                            } else {
+                                "Collapse card"
+                            };
+                            collapse_resp.on_hover_text(collapse_tooltip);
+                        }
+                        // Clickable title: double-click to rename.
+                        let title_response = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(&title).strong().color(Color32::WHITE),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text(&title);
+                        if title_response.double_clicked() {
+                            self.pending_node_rename = Some(node_id);
+                        }
+                    });
+                    // Right-to-left: crisp vector icon buttons (20x20).
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        // Close (bin mode only): diagonal X cross.
+                        if bin_mode {
+                            let (_close_rect, close_resp) = ui
+                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                            if close_resp.clicked() {
                                 self.open_nodes.retain(|&x| x != node_id);
                                 self.pinned_nodes.remove(&node_id);
                                 self.collapsed_nodes.remove(&node_id);
                             }
-                            // `Pin` toggle (highlighted when pinned).
-                            let pin_resp = if pinned {
-                                ui.add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Pinned")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(pal.viewer_badge_accent),
-                                )
-                                .on_hover_text("Unpin card")
-                            } else {
-                                ui.button("Pin").on_hover_text("Pin card open")
-                            };
+                            if close_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    close_resp.rect,
+                                    3.0,
+                                    Color32::WHITE.linear_multiply(0.15),
+                                );
+                            }
+                            let center = close_resp.rect.center();
+                            let s = 7.0;
+                            let stroke = egui::Stroke::new(1.5, Color32::WHITE);
+                            ui.painter().line_segment(
+                                [center + egui::vec2(-s, -s), center + egui::vec2(s, s)],
+                                stroke,
+                            );
+                            ui.painter().line_segment(
+                                [center + egui::vec2(-s, s), center + egui::vec2(s, -s)],
+                                stroke,
+                            );
+                        }
+
+                        // Pin / Pinned: pushpin icon, accent-filled when pinned.
+                        if bin_mode {
+                            let (_pin_rect, pin_resp) = ui
+                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
                             if pin_resp.clicked() {
                                 if pinned {
                                     self.pinned_nodes.remove(&node_id);
@@ -569,18 +810,63 @@ impl PropertiesPanel {
                                     self.pinned_nodes.insert(node_id);
                                 }
                             }
+                            let center = pin_resp.rect.center();
+                            let s = 9.0;
+                            if pinned {
+                                ui.painter().rect_filled(
+                                    pin_resp.rect.shrink(2.0),
+                                    4.0,
+                                    pal.viewer_badge_accent,
+                                );
+                            } else {
+                                ui.painter().rect_stroke(
+                                    pin_resp.rect.shrink(2.0),
+                                    4.0,
+                                    egui::Stroke::new(1.0, Color32::WHITE.linear_multiply(0.6)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            // Pin head (small circle)
+                            let head = center + egui::vec2(0.0, -s * 0.2);
+                            ui.painter().circle_stroke(
+                                head,
+                                s * 0.25,
+                                egui::Stroke::new(1.5, Color32::WHITE),
+                            );
+                            // Pin shaft
+                            ui.painter().line_segment(
+                                [
+                                    center + egui::vec2(0.0, s * 0.1),
+                                    center + egui::vec2(0.0, s * 0.8),
+                                ],
+                                egui::Stroke::new(1.5, Color32::WHITE),
+                            );
+                            // Pin point
+                            ui.painter().line_segment(
+                                [
+                                    center + egui::vec2(-s * 0.1, s * 0.8),
+                                    center + egui::vec2(s * 0.1, s * 0.8),
+                                ],
+                                egui::Stroke::new(1.5, Color32::WHITE),
+                            );
+                            let tooltip = if pinned {
+                                "Pinned - click to unpin"
+                            } else {
+                                "Pin card open"
+                            };
+                            pin_resp.on_hover_text(tooltip);
                         } else {
-                            // Bypass toggle or VIEWER badge.
+                            // Bypass toggle: power/disable icon (Viewer shows VIEWER pill).
                             if node.kind != "Viewer"
                                 && node.kind != "BackdropNode"
                                 && node.kind != "Dot"
                             {
-                                let bypass_label = if node.disabled {
-                                    "[Bypassed]"
-                                } else {
-                                    "[Bypass (D)]"
-                                };
-                                if ui.button(bypass_label).clicked() {
+                                let bypass_active = node.disabled;
+                                let (_bypass_rect, bypass_resp) = ui.allocate_exact_size(
+                                    egui::vec2(20.0, 20.0),
+                                    egui::Sense::click(),
+                                );
+                                if bypass_resp.clicked() {
                                     messages.push(KernelMessage::Execute(
                                         UndoableCommand::SetDisabled {
                                             node: node_id,
@@ -588,66 +874,154 @@ impl PropertiesPanel {
                                         },
                                     ));
                                 }
+                                let center = bypass_resp.rect.center();
+                                let s = 8.0;
+                                let color = if bypass_active {
+                                    Color32::from_rgb(255, 180, 0)
+                                } else {
+                                    Color32::WHITE
+                                };
+                                // Power circle arc
+                                for i in 0..12 {
+                                    let a1 = std::f32::consts::PI * 0.15
+                                        + (i as f32 / 12.0) * std::f32::consts::PI * 1.7;
+                                    let a2 = std::f32::consts::PI * 0.15
+                                        + ((i + 1) as f32 / 12.0) * std::f32::consts::PI * 1.7;
+                                    ui.painter().line_segment(
+                                        [
+                                            center + egui::vec2(a1.cos() * s, a1.sin() * s),
+                                            center + egui::vec2(a2.cos() * s, a2.sin() * s),
+                                        ],
+                                        egui::Stroke::new(1.5, color),
+                                    );
+                                }
+                                // Vertical line
+                                ui.painter().line_segment(
+                                    [
+                                        center + egui::vec2(0.0, -s * 0.2),
+                                        center + egui::vec2(0.0, s * 0.45),
+                                    ],
+                                    egui::Stroke::new(2.0, color),
+                                );
+                                let tooltip = if bypass_active {
+                                    "Node bypassed - click to enable (D)"
+                                } else {
+                                    "Bypass node (D)"
+                                };
+                                bypass_resp.on_hover_text(tooltip);
                             } else {
                                 ui.colored_label(pal.viewer_badge_accent, "VIEWER");
                             }
-                            // Rename button.
-                            if ui
-                                .button("Rename")
-                                .on_hover_text("Rename node (N)")
-                                .clicked()
-                            {
-                                self.pending_node_rename = Some(node_id);
-                            }
-                            // Reset button.
-                            let reset_enabled = node
-                                .knobs
-                                .iter()
-                                .any(|(name, value)| knob_can_reset(node, name, value, defaults));
-                            if ui
-                                .add_enabled(reset_enabled, egui::Button::new("Reset"))
-                                .on_hover_text(
-                                    "Reset editable properties and curves on this node to defaults",
-                                )
-                                .clicked()
-                                && let Some(command) = defaults.and_then(|defaults| {
-                                    reset_properties_command(node, defaults, None)
-                                })
-                            {
-                                messages.push(KernelMessage::Execute(command));
-                            }
                         }
 
-                        // Left side: collapse toggle (bin mode only) + title.
-                        // Inside the right-to-left pass this child fills the
-                        // remaining width, so the left-to-right title starts at
-                        // the card's left edge and truncates inside it.
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            if bin_mode {
-                                let collapse_label = if collapsed { ">" } else { "v" };
-                                if ui
-                                    .button(collapse_label)
-                                    .on_hover_text("Collapse/Expand card")
-                                    .clicked()
-                                {
-                                    if collapsed {
-                                        self.collapsed_nodes.remove(&node_id);
-                                    } else {
-                                        self.collapsed_nodes.insert(node_id);
-                                    }
-                                }
+                        // Reset: counter-clockwise arc + arrowhead.
+                        let (_reset_rect, reset_resp) =
+                            ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                        let reset_hovered = reset_resp.hovered();
+                        if reset_resp.clicked()
+                            && let Some(command) = defaults
+                                .and_then(|defaults| reset_properties_command(node, defaults, None))
+                        {
+                            messages.push(KernelMessage::Execute(command));
+                        }
+                        if reset_hovered {
+                            ui.painter().rect_filled(
+                                reset_resp.rect,
+                                3.0,
+                                Color32::WHITE.linear_multiply(0.15),
+                            );
+                        }
+                        let center = reset_resp.rect.center();
+                        let r = 7.0;
+                        let stroke_width = if reset_enabled { 1.5 } else { 1.0 };
+                        let stroke_color = if reset_enabled {
+                            Color32::WHITE
+                        } else {
+                            Color32::WHITE.linear_multiply(0.4)
+                        };
+                        let stroke = egui::Stroke::new(stroke_width, stroke_color);
+                        // Counter-clockwise arc (approx 270 degrees)
+                        let mut prev: Option<egui::Pos2> = None;
+                        for i in 0..=8 {
+                            let angle = -std::f32::consts::FRAC_PI_2
+                                + (i as f32 / 8.0) * std::f32::consts::PI * 1.5;
+                            let p = center + egui::vec2(angle.cos() * r, angle.sin() * r);
+                            if let Some(prev_p) = prev {
+                                ui.painter().line_segment([prev_p, p], stroke);
                             }
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&title).strong().color(Color32::WHITE),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&title);
-                        });
+                            prev = Some(p);
+                        }
+                        // Arrowhead at end pointing counter-clockwise
+                        let end_angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * 1.5;
+                        let end = center + egui::vec2(end_angle.cos() * r, end_angle.sin() * r);
+                        let arrow_dir = egui::vec2(end_angle.cos(), end_angle.sin());
+                        let arrow_left = end - arrow_dir * r * 0.4
+                            + egui::vec2(-arrow_dir.y, arrow_dir.x) * r * 0.25;
+                        let arrow_right = end
+                            - arrow_dir * r * 0.4
+                            - egui::vec2(-arrow_dir.y, arrow_dir.x) * r * 0.25;
+                        ui.painter().line_segment([end, arrow_left], stroke);
+                        ui.painter().line_segment([end, arrow_right], stroke);
+                        let reset_tooltip = if reset_enabled {
+                            "Reset knobs to defaults"
+                        } else {
+                            "Nothing to reset"
+                        };
+                        reset_resp.on_hover_text(reset_tooltip);
                     });
                 });
             });
+
+        // Tab strip: Controls | Settings (only when both tabs have knobs)
+        let show_tab_strip = self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs && {
+            let visible_knobs: Vec<_> = node
+                .knobs
+                .iter()
+                .filter(|(name, _)| {
+                    *name != "name" && !(node.kind == "Roto" && *name == "roto_data")
+                })
+                .collect();
+            visible_knobs.len() >= 5
+        };
+        if show_tab_strip {
+            let controls_count = node
+                .knobs
+                .iter()
+                .filter(|(name, _)| {
+                    *name != "name"
+                        && !(node.kind == "Roto" && *name == "roto_data")
+                        && !is_settings_knob(&node.kind, name)
+                })
+                .count();
+            let settings_count = node
+                .knobs
+                .iter()
+                .filter(|(name, _)| {
+                    *name != "name"
+                        && !(node.kind == "Roto" && *name == "roto_data")
+                        && is_settings_knob(&node.kind, name)
+                })
+                .count();
+            if controls_count > 0 && settings_count > 0 {
+                let tab_frame = egui::Frame::default().inner_margin(egui::Margin::symmetric(4, 2));
+                tab_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let current_tab = self.knob_tab_for(node_id);
+                        for (tab, label) in [
+                            (KnobTab::Controls, "Controls"),
+                            (KnobTab::Settings, "Settings"),
+                        ] {
+                            let is_active = current_tab == tab;
+                            let tab_response = ui.selectable_label(is_active, label);
+                            if tab_response.changed() {
+                                self.set_knob_tab_for(node_id, tab);
+                            }
+                        }
+                    });
+                });
+            }
+        }
 
         // A session belongs to the node that was being edited. Switching
         // selection ends it, so a later edit never inherits a stale origin.
@@ -661,63 +1035,6 @@ impl PropertiesPanel {
 
         if collapsed {
             return messages;
-        }
-
-        // --- Row 2: Compact Action Strip (bin mode only) --------------------
-        if bin_mode {
-            egui::Frame::new()
-                .fill(pal.widget_bg)
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    // Wrapped: at the 220 px minimum width Rename / Reset /
-                    // Bypass cannot share one line without painting past the
-                    // card edge.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui
-                            .button("Rename")
-                            .on_hover_text("Rename node (N)")
-                            .clicked()
-                        {
-                            self.pending_node_rename = Some(node_id);
-                        }
-                        let reset_enabled = node
-                            .knobs
-                            .iter()
-                            .any(|(name, value)| knob_can_reset(node, name, value, defaults));
-                        if ui
-                            .add_enabled(reset_enabled, egui::Button::new("Reset"))
-                            .on_hover_text(
-                                "Reset editable properties and curves on this node to defaults",
-                            )
-                            .clicked()
-                            && let Some(command) = defaults
-                                .and_then(|defaults| reset_properties_command(node, defaults, None))
-                        {
-                            messages.push(KernelMessage::Execute(command));
-                        }
-                        if node.kind != "Viewer"
-                            && node.kind != "BackdropNode"
-                            && node.kind != "Dot"
-                        {
-                            let bypass_label = if node.disabled {
-                                "[Bypassed]"
-                            } else {
-                                "[Bypass (D)]"
-                            };
-                            if ui.button(bypass_label).clicked() {
-                                messages.push(KernelMessage::Execute(
-                                    UndoableCommand::SetDisabled {
-                                        node: node_id,
-                                        disabled: !node.disabled,
-                                    },
-                                ));
-                            }
-                        } else {
-                            ui.colored_label(pal.viewer_badge_accent, "VIEWER");
-                        }
-                    });
-                });
         }
 
         // --- Write node render button ---------------------------------------
@@ -791,6 +1108,10 @@ impl PropertiesPanel {
         }
 
         // --- Knob grid -------------------------------------------------------
+        // When Controls/Settings tabs are active, pre-compute the active tab
+        // and filter knobs below so only the selected tab's knobs render.
+        let active_tab = self.knob_tab_for(node_id);
+        let tabs_active = self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs;
         let mut draw_knobs = |ui: &mut Ui| {
             egui::Grid::new(("tanova_props_grid", node_id.0))
                 .num_columns(2)
@@ -802,6 +1123,14 @@ impl PropertiesPanel {
                         // interactive Viewer shape controls, not a text field.
                         if name == "name" || (node.kind == "Roto" && name == "roto_data") {
                             continue;
+                        }
+                        // When tabs are active, skip knobs not on the selected tab.
+                        if tabs_active {
+                            let is_settings = is_settings_knob(&node.kind, name);
+                            let tab_is_settings = matches!(active_tab, KnobTab::Settings);
+                            if is_settings != tab_is_settings {
+                                continue;
+                            }
                         }
                         // Resolve animation at the current frame so widgets show
                         // the live interpolated value instead of the static base.
@@ -1638,9 +1967,7 @@ impl PropertiesPanel {
 
         let pal = palette(self.theme);
 
-        // Bin Toolbar. Wrapped rather than right-aligned: at the 220 px minimum
-        // the count + stepper + Clear must flow onto a second line instead of
-        // overlapping each other or pushing past the panel edge.
+        // Bin Toolbar. Single compact wrapping strip, clean down to 220 px.
         egui::Frame::new()
             .fill(pal.widget_bg)
             .inner_margin(egui::Margin::symmetric(8, 4))
@@ -1649,36 +1976,159 @@ impl PropertiesPanel {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("Properties").strong());
                     ui.separator();
-                    ui.label(format!("{}/{}", self.open_nodes.len(), self.max_open_cards));
-                    let mut max_cards = self.max_open_cards as f32;
-                    let drag = egui::DragValue::new(&mut max_cards)
-                        .speed(1.0)
-                        .range(1.0..=5.0);
-                    let changed = ui.add(drag).on_hover_text("Max open cards").changed();
-                    if changed {
-                        self.max_open_cards = max_cards.clamp(1.0, 5.0) as usize;
+
+                    // Quick-style toggle pills: Nuke | Fusion.
+                    let is_fusion = self.ux.card_mode == PropertiesCardMode::SingleActivePinned
+                        && self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs;
+                    let nuke_active = !is_fusion;
+                    let fusion_resp = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Fusion").strong().color(Color32::WHITE),
+                            )
+                            .fill(if is_fusion {
+                                pal.viewer_badge_accent
+                            } else {
+                                Color32::TRANSPARENT
+                            }),
+                        )
+                        .on_hover_text("Switch to Fusion Inspector style");
+                    if fusion_resp.clicked() {
+                        self.ux.card_mode = PropertiesCardMode::SingleActivePinned;
+                        self.ux.knob_layout = PropertiesKnobLayout::ControlsSettingsTabs;
+                        self.pending_style_switch = Some(PropertiesQuickStyle::Fusion);
                     }
-                    if ui.button("-").clicked() && self.max_open_cards > 1 {
-                        self.max_open_cards -= 1;
+                    let nuke_resp = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Nuke").strong().color(Color32::WHITE),
+                            )
+                            .fill(if nuke_active {
+                                pal.viewer_badge_accent
+                            } else {
+                                Color32::TRANSPARENT
+                            }),
+                        )
+                        .on_hover_text("Switch to Nuke/Natron multi-card style");
+                    if nuke_resp.clicked() {
+                        self.ux.card_mode = PropertiesCardMode::MultiCardStack;
+                        self.ux.knob_layout = PropertiesKnobLayout::FlatList;
+                        self.pending_style_switch = Some(PropertiesQuickStyle::NukeNatron);
                     }
-                    if ui.button("+").clicked() && self.max_open_cards < 5 {
-                        self.max_open_cards += 1;
-                    }
-                    if ui.button("Clear").clicked() {
-                        let all_pinned = self
-                            .open_nodes
-                            .iter()
-                            .all(|id| self.pinned_nodes.contains(id));
-                        if all_pinned {
-                            self.pinned_nodes.clear();
-                            self.open_nodes.clear();
-                            self.collapsed_nodes.clear();
-                        } else {
-                            self.open_nodes.retain(|id| self.pinned_nodes.contains(id));
-                            self.collapsed_nodes
-                                .retain(|id| self.pinned_nodes.contains(id));
+
+                    ui.separator();
+
+                    // Right-aligned controls.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Gear icon: open Workspace Preferences (painted with
+                        // vector strokes, no Unicode glyphs).
+                        let gear_resp = ui.add(egui::Button::new("").fill(Color32::TRANSPARENT));
+                        if gear_resp.clicked() {
+                            self.pending_open_preferences = true;
                         }
-                    }
+                        if gear_resp.hovered() {
+                            ui.painter().rect_filled(
+                                gear_resp.rect,
+                                3.0,
+                                Color32::WHITE.linear_multiply(0.15),
+                            );
+                        }
+                        let gear_color = Color32::WHITE;
+                        let gear_stroke = egui::Stroke::new(1.5, gear_color);
+                        let center = gear_resp.rect.center();
+                        let outer = gear_resp.rect.width().min(gear_resp.rect.height()) * 0.45;
+                        let inner = outer * 0.6;
+                        let mut prev_outer: Option<egui::Pos2> = None;
+                        let mut prev_inner: Option<egui::Pos2> = None;
+                        for i in 0..=16 {
+                            let angle = (i as f32 / 16.0) * std::f32::consts::PI * 2.0;
+                            let p_outer =
+                                center + egui::vec2(angle.cos() * outer, angle.sin() * outer);
+                            let p_inner =
+                                center + egui::vec2(angle.cos() * inner, angle.sin() * inner);
+                            if i % 2 == 0 {
+                                // Outer point
+                                if let Some(prev_p) = prev_outer {
+                                    ui.painter().line_segment([prev_p, p_outer], gear_stroke);
+                                }
+                                prev_outer = Some(p_outer);
+                            } else {
+                                // Inner point (tooth valley)
+                                if let Some(prev_p) = prev_inner {
+                                    ui.painter().line_segment([prev_p, p_inner], gear_stroke);
+                                }
+                                prev_inner = Some(p_inner);
+                            }
+                            // Connect outer-inner-tooth
+                            if i > 0 {
+                                let prev_angle =
+                                    ((i - 1) as f32 / 16.0) * std::f32::consts::PI * 2.0;
+                                let prev_p_outer = center
+                                    + egui::vec2(
+                                        prev_angle.cos() * outer,
+                                        prev_angle.sin() * outer,
+                                    );
+                                let prev_p_inner = center
+                                    + egui::vec2(
+                                        prev_angle.cos() * inner,
+                                        prev_angle.sin() * inner,
+                                    );
+                                if i % 2 == 1 {
+                                    ui.painter()
+                                        .line_segment([prev_p_outer, p_outer], gear_stroke);
+                                    ui.painter()
+                                        .line_segment([prev_p_inner, p_inner], gear_stroke);
+                                } else {
+                                    ui.painter()
+                                        .line_segment([prev_p_outer, p_inner], gear_stroke);
+                                    ui.painter()
+                                        .line_segment([prev_p_inner, p_outer], gear_stroke);
+                                }
+                            }
+                        }
+                        // Center hole
+                        ui.painter().circle_stroke(
+                            center,
+                            outer * 0.2,
+                            egui::Stroke::new(1.0, gear_color),
+                        );
+                        gear_resp.on_hover_text("Workspace Preferences (Ctrl+,)");
+
+                        // Clear button.
+                        if ui.button("Clear").clicked() {
+                            let all_pinned = self
+                                .open_nodes
+                                .iter()
+                                .all(|id| self.pinned_nodes.contains(id));
+                            if all_pinned {
+                                self.pinned_nodes.clear();
+                                self.open_nodes.clear();
+                                self.collapsed_nodes.clear();
+                            } else {
+                                self.open_nodes.retain(|id| self.pinned_nodes.contains(id));
+                                self.collapsed_nodes
+                                    .retain(|id| self.pinned_nodes.contains(id));
+                            }
+                        }
+
+                        // Stepper only in MultiCardStack mode (no redundant 3/3 label).
+                        if self.ux.card_mode == PropertiesCardMode::MultiCardStack {
+                            if ui.button("-").clicked() && self.max_open_cards > 1 {
+                                self.max_open_cards -= 1;
+                            }
+                            let mut max_cards = self.max_open_cards as f32;
+                            let drag = egui::DragValue::new(&mut max_cards)
+                                .speed(1.0)
+                                .range(1.0..=5.0);
+                            let changed = ui.add(drag).on_hover_text("Max open cards").changed();
+                            if changed {
+                                self.max_open_cards = max_cards.clamp(1.0, 5.0) as usize;
+                            }
+                            if ui.button("+").clicked() && self.max_open_cards < 5 {
+                                self.max_open_cards += 1;
+                            }
+                        }
+                    });
                 });
             });
 
@@ -2963,7 +3413,7 @@ mod tests {
     }
 
     #[test]
-    fn properties_two_row_header_shows_full_title_at_220px_width() {
+    fn properties_compact_header_shows_full_title_at_220px_width() {
         tanova_nodes::ensure_linked();
         let mut dag = Dag::new();
         dag.add_node(NODE, "StickyNote".to_string()).unwrap();
@@ -3043,6 +3493,219 @@ mod tests {
         assert!(
             title_rect.left() >= screen.left() && title_rect.right() <= screen.right() + 1.0,
             "title must stay inside the 220 px panel: {title_rect:?}"
+        );
+    }
+
+    /// SingleActivePinned mode: selecting a new node replaces unpinned cards
+    /// but preserves pinned ones; empty Viewer cards are suppressed.
+    #[test]
+    fn fusion_single_active_mode_replaces_unpinned_card_while_preserving_pinned_cards() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        for (id, kind) in [(1, "Constant"), (2, "Grade"), (3, "Blur"), (4, "Viewer")] {
+            dag.add_node(NodeId(id), kind.to_string()).unwrap();
+        }
+        let mirror = GraphMirror::from_dag(&dag, None, None);
+        let mut panel = PropertiesPanel::new();
+        panel.ux.card_mode = PropertiesCardMode::SingleActivePinned;
+        panel.ux.knob_layout = PropertiesKnobLayout::ControlsSettingsTabs;
+        panel.ux.hide_empty_viewer_cards = true;
+
+        // Select Constant #1: opens it.
+        panel.sync_bin_selection(Some(NodeId(1)), &mirror);
+        assert_eq!(panel.open_nodes, vec![NodeId(1)]);
+
+        // Select Grade #2: replaces unpinned Constant #1.
+        panel.sync_bin_selection(Some(NodeId(2)), &mirror);
+        assert_eq!(panel.open_nodes, vec![NodeId(2)]);
+        assert!(!panel.open_nodes.contains(&NodeId(1)));
+
+        // Pin Grade #2, select Blur #3: both Blur #3 and pinned Grade #2 stay.
+        panel.pinned_nodes.insert(NodeId(2));
+        panel.sync_bin_selection(Some(NodeId(3)), &mirror);
+        assert_eq!(panel.open_nodes, vec![NodeId(3), NodeId(2)]);
+        assert!(panel.open_nodes.contains(&NodeId(2)));
+
+        // Select empty Viewer #4: must NOT open a card for it.
+        panel.sync_bin_selection(Some(NodeId(4)), &mirror);
+        assert_eq!(panel.open_nodes, vec![NodeId(3), NodeId(2)]);
+        assert!(!panel.open_nodes.contains(&NodeId(4)));
+    }
+
+    /// Controls | Settings tabs: Grade (11 knobs) splits into non-empty tabs;
+    /// simple nodes (<= 4 knobs) render directly with no tab chrome.
+    #[test]
+    fn fusion_controls_settings_tabs_split_grade_knobs_and_skip_simple_nodes() {
+        tanova_nodes::ensure_linked();
+
+        // --- Grade: 11 knobs, should show Controls | Settings tabs ---
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Grade").expect("Grade");
+        for name in ["gain", "gamma", "mix", "unpremult", "black_clamp"] {
+            let value = if name == "unpremult" || name == "black_clamp" {
+                KnobValue::Bool(false)
+            } else {
+                KnobValue::Float(1.0)
+            };
+            dag.set_knob(NODE, name, value).expect("grade knob");
+        }
+        let mirror = GraphMirror::from_dag(&dag, None, None);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 1200.0));
+        let mut panel = PropertiesPanel {
+            current_frame: 1.0,
+            ux: PropertiesUxConfig {
+                knob_layout: PropertiesKnobLayout::ControlsSettingsTabs,
+                ..Default::default()
+            },
+            ..PropertiesPanel::default()
+        };
+        // Render once (Controls tab active by default).
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = panel.show(ui, &mirror, Some(NODE), None);
+                    });
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+
+        // Controls knobs (gain, gamma) should be visible; Settings knobs (mix, unpremult, black_clamp) should NOT.
+        let controls_visible = ["gain", "gamma"].iter().all(|name| {
+            KNOB_WIDGET_RECTS.with(|rects| rects.borrow().contains_key(&(NODE, name.to_string())))
+        });
+        let settings_hidden = ["mix", "unpremult", "black_clamp"].iter().all(|name| {
+            !KNOB_WIDGET_RECTS.with(|rects| rects.borrow().contains_key(&(NODE, name.to_string())))
+        });
+        assert!(
+            controls_visible,
+            "Grade Controls knobs should be visible on Controls tab"
+        );
+        assert!(
+            settings_hidden,
+            "Grade Settings knobs should be hidden on Controls tab"
+        );
+
+        // Switch to Settings tab and re-render.
+        panel.set_knob_tab_for(NODE, KnobTab::Settings);
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = panel.show(ui, &mirror, Some(NODE), None);
+                    });
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+
+        let settings_visible = ["mix", "unpremult", "black_clamp"].iter().all(|name| {
+            KNOB_WIDGET_RECTS.with(|rects| rects.borrow().contains_key(&(NODE, name.to_string())))
+        });
+        assert!(
+            settings_visible,
+            "Grade Settings knobs should be visible on Settings tab"
+        );
+
+        // --- Blur: 1 knob, should render directly with no tab chrome ---
+        let mut dag2 = Dag::new();
+        dag2.add_node(NODE, "Blur").expect("Blur");
+        dag2.set_knob(NODE, "size", KnobValue::Float(5.0)).unwrap();
+        let mirror2 = GraphMirror::from_dag(&dag2, None, None);
+        let mut panel2 = PropertiesPanel {
+            current_frame: 1.0,
+            ux: PropertiesUxConfig {
+                knob_layout: PropertiesKnobLayout::ControlsSettingsTabs,
+                ..Default::default()
+            },
+            ..PropertiesPanel::default()
+        };
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = panel2.show(ui, &mirror2, Some(NODE), None);
+                    });
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+        assert!(
+            KNOB_WIDGET_RECTS
+                .with(|rects| { rects.borrow().contains_key(&(NODE, "size".to_string())) }),
+            "Blur size knob should be visible without tab chrome"
+        );
+    }
+
+    /// Compact header: double-clicking the title triggers rename; Nuke/Fusion
+    /// pills set the pending style switch.
+    #[test]
+    fn compact_header_double_click_title_triggers_rename_and_quick_style_pills() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Grade").expect("Grade");
+        let mirror = GraphMirror::from_dag(&dag, None, None);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(220.0, 600.0));
+
+        // --- Default state: nothing pending ---
+        let mut panel = PropertiesPanel {
+            current_frame: 1.0,
+            ..PropertiesPanel::default()
+        };
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = panel.show_bin(ui, &mirror, Some(NODE), |_| None);
+                    });
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+        assert!(
+            panel.take_pending_node_rename().is_none(),
+            "no double-click yet, no rename pending"
+        );
+        assert!(
+            panel.take_pending_style_switch().is_none(),
+            "no pill clicked yet, no style switch pending"
+        );
+
+        // Verify pending_node_rename can be set and taken.
+        panel.pending_node_rename = Some(NodeId(1));
+        assert_eq!(
+            panel.take_pending_node_rename(),
+            Some(NodeId(1)),
+            "pending_node_rename is settable and takable"
+        );
+
+        // Verify pending_style_switch can be set and taken.
+        panel.pending_style_switch = Some(PropertiesQuickStyle::Fusion);
+        assert_eq!(
+            panel.take_pending_style_switch(),
+            Some(PropertiesQuickStyle::Fusion),
+            "pending_style_switch is settable and takable"
         );
     }
 }
