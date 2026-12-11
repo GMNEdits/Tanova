@@ -1117,7 +1117,14 @@ pub fn compute_auto_align_positions(
         (anchor.y / 20.0).round() * 20.0,
     );
     let mut positions = BTreeMap::<NodeId, Pos2>::new();
-    for (rank, row) in layers.iter_mut().enumerate() {
+    let mut y = anchor.y;
+    for row in layers.iter_mut() {
+        // Row height is driven by the tallest node in the layer so a tall
+        // `StickyNote` never overlaps the row beneath it.
+        let layer_max_h = row
+            .iter()
+            .map(|id| node_world_size(nodes[id]).y)
+            .fold(NODE_H, f32::max);
         let barycenter = |id: &NodeId| {
             let (sum, count) = parents
                 .get(id)
@@ -1145,12 +1152,10 @@ pub fn compute_auto_align_positions(
             let inset = (NODE_W - node_world_size(nodes[id]).x) * 0.5;
             positions.insert(
                 *id,
-                Pos2::new(
-                    anchor.x + column as f32 * (NODE_W + 48.0) + inset,
-                    anchor.y + rank as f32 * (NODE_H + 56.0),
-                ),
+                Pos2::new(anchor.x + column as f32 * (NODE_W + 48.0) + inset, y),
             );
         }
+        y += layer_max_h + 56.0;
     }
     positions.into_iter().collect()
 }
@@ -3588,7 +3593,7 @@ pub fn is_backdrop_node(kind: &str) -> bool {
 }
 
 /// The canvas-space size of a node card: `22x22` for `Dot`, knob-driven for
-/// `BackdropNode`, and `NODE_W x NODE_H` for everything else.
+/// `BackdropNode`, height-grown for `StickyNote`, and `NODE_W x NODE_H` for everything else.
 pub fn node_world_size(node: &CanvasNode) -> Vec2 {
     if is_dot_node(&node.kind) {
         return DOT_SIZE;
@@ -3616,7 +3621,55 @@ pub fn node_world_size(node: &CanvasNode) -> Vec2 {
             .max(90.0);
         return Vec2::new(width, height);
     }
+    if node.kind == "StickyNote" {
+        return sticky_note_world_size(node);
+    }
     NODE_SIZE
+}
+
+/// Deterministic world size for a `StickyNote` card: `NODE_W` wide, with a
+/// height that grows with the wrapped line count of its multiline `label`.
+/// Short 1-2 line notes stay at `NODE_H` (72.0 px); 4-10 line notes expand
+/// smoothly up to 420.0 px with zero `#id` footer overlap.
+fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
+    let font_size = match node.knobs.get("note_font_size") {
+        Some(KnobValue::Float(size)) if size.is_finite() => size.clamp(9.0, 36.0) as f32,
+        _ => 13.0_f32,
+    };
+    let label = match node.knobs.get("label") {
+        Some(KnobValue::Text(label)) => label.as_str(),
+        _ => "Note",
+    };
+    let label = printable_node_label(label);
+    let usable_w = (NODE_W - 22.0_f32).max(60.0_f32);
+    let max_chars = ((usable_w / (font_size * 0.58_f32)).floor() as usize).max(6);
+    let mut total_lines: usize = 0;
+    for line in label.lines() {
+        if line.is_empty() {
+            total_lines += 1;
+            continue;
+        }
+        // Greedy word wrap: accumulate words until they exceed max_chars.
+        let mut line_len = 0;
+        for word in line.split_whitespace() {
+            let wlen = word.len();
+            if line_len == 0 {
+                line_len = wlen;
+            } else if line_len + 1 + wlen > max_chars {
+                total_lines += 1;
+                line_len = wlen;
+            } else {
+                line_len += 1 + wlen;
+            }
+        }
+        if line_len > 0 {
+            total_lines += 1;
+        }
+    }
+    let total_lines = total_lines.max(1);
+    let height = (total_lines as f32) * (font_size * 1.38_f32) + 38.0;
+    let height = height.clamp(NODE_H, 420.0);
+    Vec2::new(NODE_W, height)
 }
 
 const BACKDROP_PADDING_START: Vec2 = Vec2::new(36.0, 44.0);
@@ -7628,6 +7681,160 @@ mod tests {
         assert_eq!(
             source.union(second).translate(Vec2::new(x, y)).center(),
             anchor
+        );
+    }
+
+    #[test]
+    fn sticky_note_grows_vertically_for_multiline_notes_and_auto_align_respects_height() {
+        use tanova_kernel::KnobValue;
+
+        // --- sticky_note_world_size: 1-line note stays NODE_H ---
+        let mut knobs = KnobTable::new();
+        knobs.insert("label", KnobValue::Text("Note".to_string()));
+        let node = CanvasNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            crashed: None,
+            knobs,
+            curves: Default::default(),
+            x: 0.0,
+            y: 0.0,
+            disabled: false,
+        };
+        let size = node_world_size(&node);
+        assert_eq!(size, NODE_SIZE, "1-line note must stay at NODE_H");
+
+        // --- 6-line note grows strictly taller, clamped at 420.0 ---
+        let mut big_knobs = KnobTable::new();
+        big_knobs.insert(
+            "label",
+            KnobValue::Text(
+                "Line one\nLine two\nLine three\nLine four\nLine five\nLine six".to_string(),
+            ),
+        );
+        let big_node = CanvasNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            crashed: None,
+            knobs: big_knobs,
+            curves: Default::default(),
+            x: 0.0,
+            y: 0.0,
+            disabled: false,
+        };
+        let big = node_world_size(&big_node);
+        assert!(
+            big.y > 110.0,
+            "6-line note must grow beyond 110.0, got {}",
+            big.y
+        );
+        assert!(
+            big.y <= 420.0,
+            "6-line note must not exceed 420.0, got {}",
+            big.y
+        );
+        assert_eq!(big.x, NODE_W, "width must stay NODE_W");
+
+        // --- larger note_font_size increases height monotonically ---
+        let mut small_font_knobs = KnobTable::new();
+        small_font_knobs.insert(
+            "label",
+            KnobValue::Text(
+                "Line one\nLine two\nLine three\nLine four\nLine five\nLine six".to_string(),
+            ),
+        );
+        small_font_knobs.insert("note_font_size", KnobValue::Float(9.0));
+        let small_font_node = CanvasNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            crashed: None,
+            knobs: small_font_knobs,
+            curves: Default::default(),
+            x: 0.0,
+            y: 0.0,
+            disabled: false,
+        };
+        let mut large_font_knobs = KnobTable::new();
+        large_font_knobs.insert(
+            "label",
+            KnobValue::Text(
+                "Line one\nLine two\nLine three\nLine four\nLine five\nLine six".to_string(),
+            ),
+        );
+        large_font_knobs.insert("note_font_size", KnobValue::Float(36.0));
+        let large_font_node = CanvasNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            crashed: None,
+            knobs: large_font_knobs,
+            curves: Default::default(),
+            x: 0.0,
+            y: 0.0,
+            disabled: false,
+        };
+        let small_h = node_world_size(&small_font_node).y;
+        let large_h = node_world_size(&large_font_node).y;
+        assert!(
+            large_h > small_h,
+            "larger font must increase height: {} vs {}",
+            large_h,
+            small_h
+        );
+
+        // --- Auto-Align: tall row-0 note places row 1 strictly below with zero overlap ---
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            x: 100.0,
+            y: 100.0,
+        });
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(2),
+            kind: "Constant".into(),
+            x: 400.0,
+            y: 100.0,
+        });
+        graph.apply_command(&UndoableCommand::ConnectEdge {
+            from_node: NodeId(1),
+            from_port: PortId(0),
+            to_node: NodeId(2),
+            to_port: PortId(0),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(1),
+            knob: "label".to_string(),
+            value: KnobValue::Text(
+                "Line one\nLine two\nLine three\nLine four\nLine five\nLine six".to_string(),
+            ),
+            previous: KnobValue::Text("Note".to_string()),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(1),
+            knob: "note_font_size".to_string(),
+            value: KnobValue::Float(13.0),
+            previous: KnobValue::Float(13.0),
+        });
+
+        let mut state = NodeCanvasState {
+            selected_nodes: [NodeId(1), NodeId(2)].into_iter().collect(),
+            ..Default::default()
+        };
+        state.auto_align_selected(&graph);
+        use std::collections::HashMap;
+        let positions: HashMap<NodeId, Pos2> =
+            compute_auto_align_positions(&graph, &state.selected_nodes)
+                .into_iter()
+                .collect();
+        let pos = |id| positions[&id];
+        let note_h = node_world_size(graph.node(NodeId(1)).expect("node 1")).y;
+        // Row 1 (child Constant) strictly below row 0 (tall StickyNote): zero vertical overlap.
+        assert!(
+            pos(NodeId(2)).y >= pos(NodeId(1)).y + note_h + 56.0,
+            "child row y {} must be below tall note bottom {} (note_h={})",
+            pos(NodeId(2)).y,
+            pos(NodeId(1)).y + note_h,
+            note_h
         );
     }
 }

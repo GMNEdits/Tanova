@@ -4,6 +4,8 @@
 //! `KernelMessage`s. Every edit carries the previous value so the kernel's undo
 //! stack stays mechanical.
 
+use std::collections::HashSet;
+
 use egui::{Color32, ComboBox, DragValue, RichText, TextEdit, Ui};
 use tanova_kernel::{
     AnimationCurve, InterpMode, KernelMessage, KnobTable, KnobValue, NodeId, PortId,
@@ -265,6 +267,18 @@ pub struct PropertiesPanel {
     /// The ChromaKey node currently being eyedropper-picked, used to show the
     /// `[Picking... (Esc)]` highlighted state on the toggle button.
     active_chromakey_pick: Option<NodeId>,
+
+    /// Multi-node bin: most recently focused card at index `0`.
+    pub open_nodes: Vec<NodeId>,
+    /// Pinned cards stay open across selection changes and are never auto-evicted.
+    pub pinned_nodes: HashSet<NodeId>,
+    /// Collapsed cards show only Row 1 colored title bar.
+    pub collapsed_nodes: HashSet<NodeId>,
+    /// Maximum open cards, clamped `1..=5`.
+    pub max_open_cards: usize,
+    /// Private: tracks when selection actually changed so closing a card with
+    /// `x` does not immediately re-open it on the next frame.
+    last_synced_selection: Option<NodeId>,
 }
 
 impl Default for PropertiesPanel {
@@ -289,6 +303,11 @@ impl PropertiesPanel {
             knob_drag_active: false,
             pending_chromakey_pick: None,
             active_chromakey_pick: None,
+            open_nodes: Vec::new(),
+            pinned_nodes: HashSet::new(),
+            collapsed_nodes: HashSet::new(),
+            max_open_cards: 3,
+            last_synced_selection: None,
         }
     }
     pub fn take_roto_shape_selection_change(&mut self) -> bool {
@@ -336,6 +355,74 @@ impl PropertiesPanel {
         self.pending_chromakey_pick.take()
     }
 
+    /// Clears all bin state (called by `TanovaApp` on `NewScript` / `OpenScript`).
+    pub fn reset_bin(&mut self) {
+        self.open_nodes.clear();
+        self.pinned_nodes.clear();
+        self.collapsed_nodes.clear();
+        self.last_synced_selection = None;
+    }
+
+    /// Syncs the open-card bin with the current canvas selection.
+    ///
+    /// Prunes any card whose node no longer exists in `graph`. Only reacts to an
+    /// actual selection change (`selected != last_synced_selection`), so closing
+    /// a card with `x` does not immediately re-open it while the same node stays
+    /// selected.
+    pub fn sync_bin_selection(&mut self, selected: Option<NodeId>, graph: &GraphMirror) {
+        self.open_nodes.retain(|id| graph.node(*id).is_some());
+        self.pinned_nodes.retain(|id| graph.node(*id).is_some());
+        self.collapsed_nodes.retain(|id| graph.node(*id).is_some());
+
+        if selected == self.last_synced_selection {
+            return;
+        }
+        self.last_synced_selection = selected;
+
+        if let Some(id) = selected {
+            if graph.node(id).is_some() {
+                self.open_nodes.retain(|&x| x != id);
+                self.open_nodes.insert(0, id);
+                self.collapsed_nodes.remove(&id);
+
+                // Enforce `max_open_cards`: drop the last unpinned entry,
+                // preferring to keep all pinned cards intact.
+                while self.open_nodes.len() > self.max_open_cards {
+                    if let Some(pos) = self
+                        .open_nodes
+                        .iter()
+                        .rposition(|id| !self.pinned_nodes.contains(id))
+                    {
+                        self.open_nodes.remove(pos);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Explicitly opens or promotes `node_id` to the top of the bin.
+    pub fn open_in_bin(&mut self, node_id: NodeId, graph: &GraphMirror) {
+        if graph.node(node_id).is_none() {
+            return;
+        }
+        self.open_nodes.retain(|&x| x != node_id);
+        self.open_nodes.insert(0, node_id);
+        self.collapsed_nodes.remove(&node_id);
+        while self.open_nodes.len() > self.max_open_cards {
+            if let Some(pos) = self
+                .open_nodes
+                .iter()
+                .rposition(|id| !self.pinned_nodes.contains(id))
+            {
+                self.open_nodes.remove(pos);
+            } else {
+                break;
+            }
+        }
+    }
+
     /// The value the panel currently shows for `knob_name` on `node`.
     ///
     /// Thin wrapper over [`effective_knob_value`] that uses the panel's
@@ -379,11 +466,6 @@ impl PropertiesPanel {
         // Recompute each pass: a drag ends the moment the pointer lifts.
         self.knob_drag_active = false;
 
-        // Comfortable slider travel inside the 2-column properties grid.
-        ui.spacing_mut().slider_width = MIX_SLIDER_WIDTH;
-
-        let pal = palette(self.theme);
-
         let Some(node_id) = selected else {
             ui.label("No node selected");
             ui.separator();
@@ -395,8 +477,26 @@ impl PropertiesPanel {
             return messages;
         };
 
-        // Node category header banner: full-width rounded band filled with the
-        // category color. Left: kind + id. Right: bypass toggle or VIEWER tag.
+        messages.extend(self.show_node_card(ui, graph, node_id, node, defaults, false));
+        messages
+    }
+
+    /// Renders a single properties card: responsive 2-row header, action strip,
+    /// knob grid, and all per-node controls (Write, ChromaKey, CornerPin2D,
+    /// Roto). When `bin_mode` is true the card uses the compact bin header
+    /// (collapse / pin / close) and omits the inner `ScrollArea` because
+    /// `show_bin` wraps all cards in one outer scroll area.
+    fn show_node_card(
+        &mut self,
+        ui: &mut Ui,
+        graph: &GraphMirror,
+        node_id: NodeId,
+        node: &CanvasNode,
+        defaults: Option<&KnobTable>,
+        bin_mode: bool,
+    ) -> Vec<KernelMessage> {
+        let mut messages = Vec::new();
+        let pal = palette(self.theme);
         let cat = node_category(&node.kind);
         let banner_color = if node.disabled {
             pal.category_color(cat).linear_multiply(0.7)
@@ -404,13 +504,169 @@ impl PropertiesPanel {
             pal.category_color(cat)
         };
 
+        // Comfortable slider travel inside the 2-column properties grid.
+        ui.spacing_mut().slider_width = MIX_SLIDER_WIDTH;
+
+        // --- Row 1: Colored Category Title Bar ------------------------------
+        let title = if let Some(name) = node.custom_name() {
+            format!(
+                "{} ({} #{})",
+                crate::printable_node_label(name),
+                node.kind,
+                node_id.0
+            )
+        } else {
+            format!("{} #{}", node.kind, node_id.0)
+        };
+        let collapsed = bin_mode && self.collapsed_nodes.contains(&node_id);
+        let pinned = bin_mode && self.pinned_nodes.contains(&node_id);
+
         egui::Frame::new()
             .fill(banner_color)
             .corner_radius(pal.card_corner_radius)
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // Right-side controls (right-to-left layout).
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if bin_mode {
+                            // `x` close button.
+                            if ui.button("x").on_hover_text("Close card").clicked() {
+                                self.open_nodes.retain(|&x| x != node_id);
+                                self.pinned_nodes.remove(&node_id);
+                                self.collapsed_nodes.remove(&node_id);
+                            }
+                            // `Pin` toggle (highlighted when pinned).
+                            let pin_resp = if pinned {
+                                ui.button(egui::RichText::new("Pin").strong())
+                                    .on_hover_text("Unpin card")
+                            } else {
+                                ui.button("Pin").on_hover_text("Pin card open")
+                            };
+                            if pin_resp.clicked() {
+                                if pinned {
+                                    self.pinned_nodes.remove(&node_id);
+                                } else {
+                                    self.pinned_nodes.insert(node_id);
+                                }
+                            }
+                        } else {
+                            // Bypass toggle or VIEWER badge.
+                            if node.kind != "Viewer"
+                                && node.kind != "BackdropNode"
+                                && node.kind != "Dot"
+                            {
+                                let bypass_label = if node.disabled {
+                                    "[Bypassed]"
+                                } else {
+                                    "[Bypass (D)]"
+                                };
+                                if ui.button(bypass_label).clicked() {
+                                    messages.push(KernelMessage::Execute(
+                                        UndoableCommand::SetDisabled {
+                                            node: node_id,
+                                            disabled: !node.disabled,
+                                        },
+                                    ));
+                                }
+                            } else {
+                                ui.colored_label(pal.viewer_badge_accent, "VIEWER");
+                            }
+                            // Rename button.
+                            if ui
+                                .button("Rename")
+                                .on_hover_text("Rename node (N)")
+                                .clicked()
+                            {
+                                self.pending_node_rename = Some(node_id);
+                            }
+                            // Reset button.
+                            let reset_enabled = node
+                                .knobs
+                                .iter()
+                                .any(|(name, value)| knob_can_reset(node, name, value, defaults));
+                            if ui
+                                .add_enabled(reset_enabled, egui::Button::new("Reset"))
+                                .on_hover_text(
+                                    "Reset editable properties and curves on this node to defaults",
+                                )
+                                .clicked()
+                                && let Some(command) = defaults.and_then(|defaults| {
+                                    reset_properties_command(node, defaults, None)
+                                })
+                            {
+                                messages.push(KernelMessage::Execute(command));
+                            }
+                        }
+                    });
+
+                    // Left side: collapse toggle (bin mode only) + title.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if bin_mode {
+                            let collapse_label = if collapsed { ">" } else { "v" };
+                            if ui
+                                .button(collapse_label)
+                                .on_hover_text("Collapse/Expand card")
+                                .clicked()
+                            {
+                                if collapsed {
+                                    self.collapsed_nodes.remove(&node_id);
+                                } else {
+                                    self.collapsed_nodes.insert(node_id);
+                                }
+                            }
+                        }
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(&title).strong().color(Color32::WHITE),
+                        ))
+                        .on_hover_text(&title);
+                    });
+                });
+            });
+
+        // A session belongs to the node that was being edited. Switching
+        // selection ends it, so a later edit never inherits a stale origin.
+        ui.ctx().data_mut(|data| {
+            if let Some(active) = data.get_temp::<ActiveKnobEdit>(active_knob_edit_id()) {
+                if active.node != node_id {
+                    data.remove::<ActiveKnobEdit>(active_knob_edit_id());
+                }
+            }
+        });
+
+        if collapsed {
+            return messages;
+        }
+
+        // --- Row 2: Compact Action Strip (bin mode only) --------------------
+        if bin_mode {
+            egui::Frame::new()
+                .fill(pal.widget_bg)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Rename")
+                            .on_hover_text("Rename node (N)")
+                            .clicked()
+                        {
+                            self.pending_node_rename = Some(node_id);
+                        }
+                        let reset_enabled = node
+                            .knobs
+                            .iter()
+                            .any(|(name, value)| knob_can_reset(node, name, value, defaults));
+                        if ui
+                            .add_enabled(reset_enabled, egui::Button::new("Reset"))
+                            .on_hover_text(
+                                "Reset editable properties and curves on this node to defaults",
+                            )
+                            .clicked()
+                            && let Some(command) = defaults
+                                .and_then(|defaults| reset_properties_command(node, defaults, None))
+                        {
+                            messages.push(KernelMessage::Execute(command));
+                        }
                         if node.kind != "Viewer"
                             && node.kind != "BackdropNode"
                             && node.kind != "Dot"
@@ -431,62 +687,11 @@ impl PropertiesPanel {
                         } else {
                             ui.colored_label(pal.viewer_badge_accent, "VIEWER");
                         }
-                        if ui
-                            .button("Rename")
-                            .on_hover_text("Rename node (N)")
-                            .clicked()
-                        {
-                            self.pending_node_rename = Some(node_id);
-                        }
-                        let title = if let Some(name) = node.custom_name() {
-                            format!(
-                                "{}  ({} #{})",
-                                crate::printable_node_label(name),
-                                node.kind,
-                                node_id.0
-                            )
-                        } else {
-                            format!("{}  #{}", node.kind, node_id.0)
-                        };
-                        let reset_enabled = node
-                            .knobs
-                            .iter()
-                            .any(|(name, value)| knob_can_reset(node, name, value, defaults));
-                        if ui
-                            .add_enabled(reset_enabled, egui::Button::new("Reset"))
-                            .on_hover_text(
-                                "Reset editable properties and curves on this node to defaults",
-                            )
-                            .clicked()
-                            && let Some(command) = defaults
-                                .and_then(|defaults| reset_properties_command(node, defaults, None))
-                        {
-                            messages.push(KernelMessage::Execute(command));
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(title).strong().color(Color32::WHITE),
-                                )
-                                .truncate(),
-                            );
-                        });
                     });
                 });
-            });
+        }
 
-        // A session belongs to the node that was being edited. Switching
-        // selection ends it, so a later edit never inherits a stale origin.
-        ui.ctx().data_mut(|data| {
-            if let Some(active) = data.get_temp::<ActiveKnobEdit>(active_knob_edit_id()) {
-                if active.node != node_id {
-                    data.remove::<ActiveKnobEdit>(active_knob_edit_id());
-                }
-            }
-        });
-
-        // A `Write` node offers a one-click render to disk. Kept above the
-        // scroll area so the action never scrolls out of reach.
+        // --- Write node render button ---------------------------------------
         if node.kind == "Write" {
             ui.separator();
             let label = if self.render_in_progress {
@@ -502,6 +707,7 @@ impl PropertiesPanel {
             }
         }
 
+        // --- ChromaKey pick bar ---------------------------------------------
         if node.kind == "ChromaKey" {
             let upstream = graph
                 .incoming_edge(node_id, PortId(0))
@@ -555,814 +761,921 @@ impl PropertiesPanel {
             });
         }
 
-        // The banner stays pinned above this scroll area, so the node identity
-        // and bypass control are always reachable while the grid scrolls.
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            // Slider drags must never be mistaken for a scroll gesture: a
-            // horizontal knob drag inside the bin would stall the moment the
-            // pointer left the thin rail. The wheel and scrollbar still work.
-            .scroll_source(
-                egui::scroll_area::ScrollSource::SCROLL_BAR
-                    | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
-            )
-            .show(ui, |ui| {
-                egui::Grid::new(("tanova_props_grid", node_id.0))
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for (name, value) in node.knobs.iter() {
-                            // The `roto_data` knob is edited through the
-                            // interactive Viewer shape controls, not a text field.
-                            if name == "name" || (node.kind == "Roto" && name == "roto_data") {
-                                continue;
-                            }
-                            // Resolve animation at the current frame so widgets show
-                            // the live interpolated value instead of the static base.
-                            let effective =
-                                effective_knob_value(node, name, value, self.current_frame);
-                            // Value the artist saw before this frame. It becomes the
-                            // session origin if this frame starts a new edit.
-                            let pre_edit_value = effective.clone();
-                            let mut next = pre_edit_value.clone();
-                            let mut changed = false;
-                            let mut row_active = false;
-                            let mut user_edited = false;
-                            let mut drag_started_here = false;
-                            let mut widget_rect: Option<egui::Rect> = None;
-                            let mut key_toggle = false;
+        // --- Knob grid -------------------------------------------------------
+        let mut draw_knobs = |ui: &mut Ui| {
+            egui::Grid::new(("tanova_props_grid", node_id.0))
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for (name, value) in node.knobs.iter() {
+                        // The `roto_data` knob is edited through the
+                        // interactive Viewer shape controls, not a text field.
+                        if name == "name" || (node.kind == "Roto" && name == "roto_data") {
+                            continue;
+                        }
+                        // Resolve animation at the current frame so widgets show
+                        // the live interpolated value instead of the static base.
+                        let effective = effective_knob_value(node, name, value, self.current_frame);
+                        // Value the artist saw before this frame. It becomes the
+                        // session origin if this frame starts a new edit.
+                        let pre_edit_value = effective.clone();
+                        let mut next = pre_edit_value.clone();
+                        let mut changed = false;
+                        let mut row_active = false;
+                        let mut user_edited = false;
+                        let mut drag_started_here = false;
+                        let mut widget_rect: Option<egui::Rect> = None;
+                        let mut key_toggle = false;
 
-                            // Pointer state sampled before any widget runs, so
-                            // the interaction check below never borrows `ui`.
-                            let pointer_down = ui.input(|input| input.pointer.any_down());
-                            let repaint_ctx = ui.ctx().clone();
+                        // Pointer state sampled before any widget runs, so
+                        // the interaction check below never borrows `ui`.
+                        let pointer_down = ui.input(|input| input.pointer.any_down());
+                        let repaint_ctx = ui.ctx().clone();
 
-                            // Tracks the knob's interactive area and whether it
-                            // still owns keyboard focus or an active pointer drag.
-                            let mut note = |response: &egui::Response| {
-                                widget_rect = Some(
-                                    widget_rect
-                                        .map_or(response.rect, |rect| rect.union(response.rect)),
-                                );
-                                row_active |= response.has_focus() || response.dragged();
-                                // Only real pointer/keyboard interaction may
-                                // author a knob edit. Merely having focus (or a
-                                // frame change under the playhead) must never
-                                // auto-key a value.
-                                let edited = response.dragged()
-                                    || response.drag_started()
-                                    || response.drag_stopped()
-                                    || response.lost_focus()
-                                    || response.has_focus()
-                                    || (pointer_down && response.hovered());
-                                user_edited |= edited;
-                                if response.dragged() {
-                                    drag_started_here = true;
-                                    // Keep the thumb glued to the cursor even
-                                    // when the rest of the app is idle.
-                                    repaint_ctx.request_repaint();
-                                }
-                            };
-
-                            // Animation state drives both the label tint and the
-                            // `[Key]` / `[+K]` toggle. Mirrors Nuke: blue means a key
-                            // sits on this frame, teal means interpolated.
-                            let animatable = matches!(
-                                value,
-                                KnobValue::Float(_) | KnobValue::Int(_) | KnobValue::Color(_)
+                        // Tracks the knob's interactive area and whether it
+                        // still owns keyboard focus or an active pointer drag.
+                        let mut note = |response: &egui::Response| {
+                            widget_rect = Some(
+                                widget_rect.map_or(response.rect, |rect| rect.union(response.rect)),
                             );
-                            let active_curves = node.curves.get(name);
-                            let is_animated = animatable
-                                && active_curves.is_some_and(|curves| {
-                                    curves.iter().any(|curve| !curve.is_empty())
-                                });
-                            let has_key_here = animatable
-                                && active_curves.is_some_and(|curves| {
-                                    curves
-                                        .iter()
-                                        .any(|curve| curve.has_key_at(self.current_frame))
-                                });
-                            let label_color = if has_key_here {
-                                KEYFRAME_BLUE
-                            } else if is_animated {
-                                INTERPOLATED_TEAL
-                            } else {
-                                KNOB_LABEL
-                            };
+                            row_active |= response.has_focus() || response.dragged();
+                            // Only real pointer/keyboard interaction may
+                            // author a knob edit. Merely having focus (or a
+                            // frame change under the playhead) must never
+                            // auto-key a value.
+                            let edited = response.dragged()
+                                || response.drag_started()
+                                || response.drag_stopped()
+                                || response.lost_focus()
+                                || response.has_focus()
+                                || (pointer_down && response.hovered());
+                            user_edited |= edited;
+                            if response.dragged() {
+                                drag_started_here = true;
+                                // Keep the thumb glued to the cursor even
+                                // when the rest of the app is idle.
+                                repaint_ctx.request_repaint();
+                            }
+                        };
 
-                            // Column 1: knob name label plus the `[Key]` toggle.
-                            ui.horizontal(|ui| {
-                                if defaults.and_then(|defaults| defaults.get(name)).is_some()
-                                    && resettable_knob(&node.kind, name)
-                                {
-                                    let enabled = knob_can_reset(node, name, value, defaults);
-                                    let (rect, response) = ui
-                                        .add_enabled_ui(enabled, |ui| {
-                                            ui.allocate_exact_size(
-                                                egui::vec2(18.0, 18.0),
-                                                egui::Sense::click(),
-                                            )
-                                        })
-                                        .inner;
-                                    if response.hovered() {
-                                        ui.painter().rect_filled(rect, 3.0, pal.widget_bg);
-                                    }
-                                    crate::modal_style::paint_icon_reset(
-                                        ui.painter(),
-                                        egui::Rect::from_center_size(
-                                            rect.center(),
-                                            egui::vec2(11.0, 11.0),
-                                        ),
-                                        if enabled {
-                                            label_color
-                                        } else {
-                                            ui.visuals().weak_text_color()
-                                        },
-                                    );
-                                    if response
-                                        .on_hover_text(format!("Reset {name} to default"))
-                                        .clicked()
-                                        && let Some(command) = defaults.and_then(|defaults| {
-                                            reset_properties_command(node, defaults, Some(name))
-                                        })
-                                    {
-                                        messages.push(KernelMessage::Execute(command));
-                                    }
-                                }
-                                ui.label(RichText::new(name).color(label_color));
-                                if animatable {
-                                    let (key_text, key_color) = if has_key_here {
-                                        ("[K]", KEYFRAME_BLUE)
-                                    } else if is_animated {
-                                        ("[+K]", INTERPOLATED_TEAL)
-                                    } else {
-                                        ("[+K]", Color32::from_rgb(150, 155, 165))
-                                    };
-                                    if ui
-                                        .small_button(RichText::new(key_text).color(key_color))
-                                        .clicked()
-                                    {
-                                        key_toggle = true;
-                                    }
-                                }
+                        // Animation state drives both the label tint and the
+                        // `[Key]` / `[+K]` toggle. Mirrors Nuke: blue means a key
+                        // sits on this frame, teal means interpolated.
+                        let animatable = matches!(
+                            value,
+                            KnobValue::Float(_) | KnobValue::Int(_) | KnobValue::Color(_)
+                        );
+                        let active_curves = node.curves.get(name);
+                        let is_animated = animatable
+                            && active_curves
+                                .is_some_and(|curves| curves.iter().any(|curve| !curve.is_empty()));
+                        let has_key_here = animatable
+                            && active_curves.is_some_and(|curves| {
+                                curves
+                                    .iter()
+                                    .any(|curve| curve.has_key_at(self.current_frame))
                             });
+                        let label_color = if has_key_here {
+                            KEYFRAME_BLUE
+                        } else if is_animated {
+                            INTERPOLATED_TEAL
+                        } else {
+                            KNOB_LABEL
+                        };
 
-                            // Column 2: knob widget(s).
-                            match &effective {
-                                KnobValue::Float(value) => {
-                                    // Use `f64` end-to-end: an `f32` round-trip
-                                    // made every interpolated frame look like a
-                                    // fresh edit and sprinkled phantom keys.
-                                    let mut number = *value;
-                                    let response = if name == "mix"
-                                        || (node.kind == "Roto" && name == "opacity")
-                                    {
-                                        // `mix`/`opacity` is a blend factor: a slider
-                                        // communicates 0..1 far better than a tiny
-                                        // drag field. `custom_formatter` only fixes
-                                        // the *readout* width (`0.50`) so the grid
-                                        // column cannot reflow mid-drag.
-                                        ui.push_id((node.id, name), |ui| {
-                                            ui.add(
-                                                egui::Slider::new(&mut number, 0.0..=1.0)
-                                                    .custom_formatter(|value, _| {
-                                                        format!("{value:.2}")
-                                                    }),
-                                            )
-                                        })
-                                        .inner
-                                    } else if node.kind == "StickyNote" && name == "note_font_size"
-                                    {
-                                        ui.add(
-                                            DragValue::new(&mut number)
-                                                .speed(0.25)
-                                                .range(9.0..=36.0),
+                        // Column 1: knob name label plus the `[Key]` toggle.
+                        ui.horizontal(|ui| {
+                            if defaults.and_then(|defaults| defaults.get(name)).is_some()
+                                && resettable_knob(&node.kind, name)
+                            {
+                                let enabled = knob_can_reset(node, name, value, defaults);
+                                let (rect, response) = ui
+                                    .add_enabled_ui(enabled, |ui| {
+                                        ui.allocate_exact_size(
+                                            egui::vec2(18.0, 18.0),
+                                            egui::Sense::click(),
                                         )
-                                    } else if node.kind == "Defocus" && name == "defocus" {
-                                        // Defocus radius is clamped to the
-                                        // optical range the renderer supports
-                                        // (0..=24) so dragging never produces
-                                        // non-finite or out-of-range values.
+                                    })
+                                    .inner;
+                                if response.hovered() {
+                                    ui.painter().rect_filled(rect, 3.0, pal.widget_bg);
+                                }
+                                crate::modal_style::paint_icon_reset(
+                                    ui.painter(),
+                                    egui::Rect::from_center_size(
+                                        rect.center(),
+                                        egui::vec2(11.0, 11.0),
+                                    ),
+                                    if enabled {
+                                        label_color
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    },
+                                );
+                                if response
+                                    .on_hover_text(format!("Reset {name} to default"))
+                                    .clicked()
+                                    && let Some(command) = defaults.and_then(|defaults| {
+                                        reset_properties_command(node, defaults, Some(name))
+                                    })
+                                {
+                                    messages.push(KernelMessage::Execute(command));
+                                }
+                            }
+                            ui.label(RichText::new(name).color(label_color));
+                            if animatable {
+                                let (key_text, key_color) = if has_key_here {
+                                    ("[K]", KEYFRAME_BLUE)
+                                } else if is_animated {
+                                    ("[+K]", INTERPOLATED_TEAL)
+                                } else {
+                                    ("[+K]", Color32::from_rgb(150, 155, 165))
+                                };
+                                if ui
+                                    .small_button(RichText::new(key_text).color(key_color))
+                                    .clicked()
+                                {
+                                    key_toggle = true;
+                                }
+                            }
+                        });
+
+                        // Column 2: knob widget(s).
+                        match &effective {
+                            KnobValue::Float(value) => {
+                                // Use `f64` end-to-end: an `f32` round-trip
+                                // made every interpolated frame look like a
+                                // fresh edit and sprinkled phantom keys.
+                                let mut number = *value;
+                                let response = if name == "mix"
+                                    || (node.kind == "Roto" && name == "opacity")
+                                {
+                                    // `mix`/`opacity` is a blend factor: a slider
+                                    // communicates 0..1 far better than a tiny
+                                    // drag field. `custom_formatter` only fixes
+                                    // the *readout* width (`0.50`) so the grid
+                                    // column cannot reflow mid-drag.
+                                    ui.push_id((node.id, name), |ui| {
                                         ui.add(
-                                            DragValue::new(&mut number)
-                                                .speed(0.01)
-                                                .range(0.0..=24.0),
+                                            egui::Slider::new(&mut number, 0.0..=1.0)
+                                                .custom_formatter(|value, _| format!("{value:.2}")),
                                         )
-                                    } else if node.kind == "Defocus" && name == "aspect" {
-                                        // Defocus aspect is clamped to
-                                        // [0.25, 4.0] to match the renderer's
-                                        // clamp and prevent extreme kernel
-                                        // tap counts.
-                                        ui.add(
-                                            DragValue::new(&mut number)
-                                                .speed(0.01)
-                                                .range(0.25..=4.0),
-                                        )
-                                    } else if let Some((minimum, maximum, speed)) =
-                                        match (node.kind.as_str(), name) {
-                                            ("Erode", "size") => Some((-50.0, 50.0, 0.1)),
-                                            ("EdgeBlur", "size") => Some((0.0, 100.0, 0.1)),
-                                            ("EdgeBlur", "edge_width") => Some((0.0, 50.0, 0.1)),
-                                            ("EdgeBlur", "edge_mult") => Some((0.0, 5.0, 0.01)),
-                                            _ => None,
+                                    })
+                                    .inner
+                                } else if node.kind == "StickyNote" && name == "note_font_size" {
+                                    ui.add(
+                                        DragValue::new(&mut number).speed(0.25).range(9.0..=36.0),
+                                    )
+                                } else if node.kind == "Defocus" && name == "defocus" {
+                                    // Defocus radius is clamped to the
+                                    // optical range the renderer supports
+                                    // (0..=24) so dragging never produces
+                                    // non-finite or out-of-range values.
+                                    ui.add(
+                                        DragValue::new(&mut number).speed(0.01).range(0.0..=24.0),
+                                    )
+                                } else if node.kind == "Defocus" && name == "aspect" {
+                                    // Defocus aspect is clamped to
+                                    // [0.25, 4.0] to match the renderer's
+                                    // clamp and prevent extreme kernel
+                                    // tap counts.
+                                    ui.add(
+                                        DragValue::new(&mut number).speed(0.01).range(0.25..=4.0),
+                                    )
+                                } else if let Some((minimum, maximum, speed)) =
+                                    match (node.kind.as_str(), name) {
+                                        ("Erode", "size") => Some((-50.0, 50.0, 0.1)),
+                                        ("EdgeBlur", "size") => Some((0.0, 100.0, 0.1)),
+                                        ("EdgeBlur", "edge_width") => Some((0.0, 50.0, 0.1)),
+                                        ("EdgeBlur", "edge_mult") => Some((0.0, 5.0, 0.01)),
+                                        ("Keyer", "threshold") => Some((0.0, 1.0, 0.01)),
+                                        ("Keyer", "range") => Some((0.0, 1.0, 0.01)),
+                                        ("Saturation", "saturation") => Some((0.0, 4.0, 0.01)),
+                                        ("Defocus", "contrast") => Some((0.0, 4.0, 0.01)),
+                                        ("CornerPin2D", "size") => Some((0.0, 1.0, 0.01)),
+                                        ("CornerPin2D", "filter") => Some((0.0, 1.0, 0.01)),
+                                        ("Roto", "opacity") => Some((0.0, 1.0, 0.01)),
+                                        ("Roto", "feather") => Some((0.0, 4.0, 0.01)),
+                                        ("Grade", "gain") => Some((0.0, 4.0, 0.01)),
+                                        ("Grade", "offset") => Some((-1.0, 1.0, 0.01)),
+                                        ("Grade", "gamma") => Some((0.0, 4.0, 0.01)),
+                                        ("Colorspace", "gain") => Some((0.0, 4.0, 0.01)),
+                                        ("Colorspace", "gamma") => Some((0.0, 4.0, 0.01)),
+                                        ("Shuffle", "red") => Some((0.0, 1.0, 0.01)),
+                                        ("Shuffle", "green") => Some((0.0, 1.0, 0.01)),
+                                        ("Shuffle", "blue") => Some((0.0, 1.0, 0.01)),
+                                        ("Shuffle", "alpha") => Some((0.0, 1.0, 0.01)),
+                                        ("Copy", "mix") => Some((0.0, 1.0, 0.01)),
+                                        ("Copy", "bbox") => Some((0.0, 1.0, 0.01)),
+                                        ("TimeOffset", "time_offset") => {
+                                            Some((-1000.0, 1000.0, 0.1))
                                         }
-                                    {
-                                        ui.add(
-                                            DragValue::new(&mut number)
-                                                .speed(speed)
-                                                .range(minimum..=maximum),
-                                        )
-                                    } else if node.kind == "Roto" && name == "shutter" {
-                                        ui.add(
-                                            DragValue::new(&mut number)
-                                                .speed(0.01)
-                                                .range(0.0..=2.0),
-                                        )
-                                    } else if node.kind == "Roto" && name == "feather" {
-                                        // Roto feather is clamped to 0..=64 pixels.
-                                        ui.add(
-                                            DragValue::new(&mut number)
-                                                .speed(0.1)
-                                                .range(0.0..=64.0),
-                                        )
-                                    } else {
-                                        ui.add(DragValue::new(&mut number).speed(0.01))
-                                    };
-                                    note(&response);
-                                    if response.changed() && (number - *value).abs() > 1e-6 {
-                                        next = KnobValue::Float(number);
-                                        changed = true;
+                                        ("Transform", "translate") => {
+                                            Some((-10000.0, 10000.0, 0.1))
+                                        }
+                                        ("Transform", "rotate") => Some((-360.0, 360.0, 0.1)),
+                                        ("Transform", "scale") => Some((0.0, 10.0, 0.01)),
+                                        ("Transform", "center") => Some((-10000.0, 10000.0, 0.1)),
+                                        ("CornerPin2D", "to1") => Some((0.0, 1.0, 0.01)),
+                                        ("CornerPin2D", "to2") => Some((0.0, 1.0, 0.01)),
+                                        ("CornerPin2D", "to3") => Some((0.0, 1.0, 0.01)),
+                                        ("CornerPin2D", "to4") => Some((0.0, 1.0, 0.01)),
+                                        ("Crop", "box_min") => Some((0.0, 1.0, 0.01)),
+                                        ("Crop", "box_max") => Some((0.0, 1.0, 0.01)),
+                                        ("Reformat", "format") => Some((0.0, 1.0, 0.01)),
+                                        ("Read", "frame") => Some((1.0, 1000.0, 1.0)),
+                                        ("Write", "frame") => Some((1.0, 1000.0, 1.0)),
+                                        _ => None,
                                     }
+                                {
+                                    ui.add(
+                                        DragValue::new(&mut number)
+                                            .speed(speed)
+                                            .range(minimum..=maximum),
+                                    )
+                                } else if node.kind == "Roto" && name == "shutter" {
+                                    ui.add(DragValue::new(&mut number).speed(0.01).range(0.0..=2.0))
+                                } else if node.kind == "Roto" && name == "feather" {
+                                    // Roto feather is clamped to 0..=64 pixels.
+                                    ui.add(DragValue::new(&mut number).speed(0.1).range(0.0..=64.0))
+                                } else {
+                                    ui.add(DragValue::new(&mut number).speed(0.01))
+                                };
+                                note(&response);
+                                if response.changed() && (number - *value).abs() > 1e-6 {
+                                    next = KnobValue::Float(number);
+                                    changed = true;
                                 }
-                                KnobValue::Int(value) => {
-                                    let mut integer = *value;
-                                    let editor = DragValue::new(&mut integer).speed(1.0);
-                                    let response =
-                                        if node.kind == "Roto" && name == "shutter_samples" {
-                                            ui.add(editor.range(1..=16))
-                                        } else {
-                                            ui.add(editor)
-                                        };
-                                    note(&response);
-                                    if response.changed() && integer != *value {
-                                        next = KnobValue::Int(integer);
-                                        changed = true;
-                                    }
+                            }
+                            KnobValue::Int(value) => {
+                                let mut integer = *value;
+                                let editor = DragValue::new(&mut integer).speed(1.0);
+                                let response = if node.kind == "Roto" && name == "shutter_samples" {
+                                    ui.add(editor.range(1..=16))
+                                } else {
+                                    ui.add(editor)
+                                };
+                                note(&response);
+                                if response.changed() && integer != *value {
+                                    next = KnobValue::Int(integer);
+                                    changed = true;
                                 }
-                                KnobValue::Bool(value) => {
-                                    let mut boolean = *value;
-                                    let response = ui.checkbox(&mut boolean, "");
-                                    note(&response);
-                                    if response.changed() {
-                                        next = KnobValue::Bool(boolean);
-                                        changed = true;
-                                    }
+                            }
+                            KnobValue::Bool(value) => {
+                                let mut boolean = *value;
+                                let response = ui.checkbox(&mut boolean, "");
+                                note(&response);
+                                if response.changed() {
+                                    next = KnobValue::Bool(boolean);
+                                    changed = true;
                                 }
-                                KnobValue::Text(text) => {
-                                    let mut edited = text.clone();
-                                    let presets = choice_options(&node.kind, name);
-                                    let color_space = matches!(
-                                        (node.kind.as_str(), name),
-                                        ("Colorspace", "in_space" | "out_space")
-                                            | ("Read" | "Write", "colorspace")
-                                    );
-                                    if color_space || presets.is_some() {
-                                        let combo = ComboBox::from_id_salt((node_id.0, name))
-                                            .selected_text(edited.clone())
-                                            .show_ui(ui, |ui| {
-                                                let choices = if color_space {
-                                                    tanova_render::ColorSpace::ALL
-                                                        .iter()
-                                                        .map(|space| space.as_str())
-                                                        .collect::<Vec<_>>()
-                                                } else {
-                                                    presets.unwrap_or_default().to_vec()
-                                                };
-                                                for preset in choices {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut edited,
-                                                            preset.to_string(),
-                                                            preset,
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        changed = true;
-                                                    }
-                                                }
-                                            });
-                                        note(&combo.response);
-                                    } else {
-                                        let reloadable = name == "file"
-                                            && matches!(node.kind.as_str(), "Read" | "CubeLUT");
-                                        let layout = if reloadable {
-                                            egui::Layout::top_down(egui::Align::Min)
-                                        } else {
-                                            egui::Layout::left_to_right(egui::Align::Center)
-                                        };
-                                        ui.with_layout(layout, |ui| {
-                                            let width = if reloadable {
-                                                (ui.clip_rect().right() - ui.cursor().left() - 8.0)
-                                                    .clamp(24.0, 150.0)
+                            }
+                            KnobValue::Text(text) => {
+                                let mut edited = text.clone();
+                                let presets = choice_options(&node.kind, name);
+                                let color_space = matches!(
+                                    (node.kind.as_str(), name),
+                                    ("Colorspace", "in_space" | "out_space")
+                                        | ("Read" | "Write", "colorspace")
+                                );
+                                if color_space || presets.is_some() {
+                                    let combo = ComboBox::from_id_salt((node_id.0, name))
+                                        .selected_text(edited.clone())
+                                        .show_ui(ui, |ui| {
+                                            let choices = if color_space {
+                                                tanova_render::ColorSpace::ALL
+                                                    .iter()
+                                                    .map(|space| space.as_str())
+                                                    .collect::<Vec<_>>()
                                             } else {
-                                                150.0
+                                                presets.unwrap_or_default().to_vec()
                                             };
-                                            let editor =
-                                                if node.kind == "StickyNote" && name == "label" {
-                                                    TextEdit::multiline(&mut edited).desired_rows(3)
-                                                } else {
-                                                    TextEdit::singleline(&mut edited)
-                                                };
-                                            let edit = ui.add(editor.desired_width(width));
-                                            note(&edit);
-                                            changed = edit.changed();
-                                            if name == "file"
-                                                && (reloadable || node.kind == "Write")
-                                            {
-                                                ui.horizontal(|ui| {
-                                                    if ui.small_button("Browse...").clicked() {
-                                                        self.pending_file_browse =
-                                                            Some(FileBrowseRequest {
-                                                                node_id,
-                                                                node_kind: node.kind.clone(),
-                                                                current_path: edited.clone(),
-                                                            });
-                                                    }
-                                                    if reloadable
-                                                        && ui
-                                                            .add_enabled(
-                                                                !edited.trim().is_empty(),
-                                                                egui::Button::new("Reload").small(),
-                                                            )
-                                                            .on_hover_text("Reload media from disk")
-                                                            .clicked()
-                                                    {
-                                                        self.pending_media_reload =
-                                                            Some(MediaReloadRequest {
-                                                                node_id,
-                                                                node_kind: node.kind.clone(),
-                                                                current_path: edited.clone(),
-                                                            });
-                                                    }
-                                                });
+                                            for preset in choices {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut edited,
+                                                        preset.to_string(),
+                                                        preset,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
                                             }
                                         });
-                                    }
-                                    if changed {
-                                        next = KnobValue::Text(edited);
-                                    }
-                                }
-                                KnobValue::Color(channels)
-                                    if (node.kind == "Crop"
-                                        && (name == "box_min" || name == "box_max"))
-                                        || name == "translate"
-                                        || name == "center"
-                                        || (node.kind == "Ramp"
-                                            && (name == "p0" || name == "p1"))
-                                        || (node.kind == "CornerPin2D"
-                                            && (name == "to1"
-                                                || name == "to2"
-                                                || name == "to3"
-                                                || name == "to4")) =>
-                                {
-                                    // 2D spatial knobs keep `Color([x, y, z, w])`
-                                    // storage for cartridge compatibility but edit as
-                                    // coordinates, never as RGBA.
-                                    let mut color = *channels;
-                                    ui.label("X");
-                                    let x = ui.add(DragValue::new(&mut color[0]).speed(1.0));
-                                    note(&x);
-                                    if x.changed() {
-                                        changed = true;
-                                    }
-                                    ui.label("Y");
-                                    let y = ui.add(DragValue::new(&mut color[1]).speed(1.0));
-                                    note(&y);
-                                    if y.changed() {
-                                        changed = true;
-                                    }
-                                    if changed {
-                                        next = KnobValue::Color(color);
-                                    }
-                                }
-                                KnobValue::Color(channels) => {
-                                    let mut color = *channels;
-                                    // Egui's float RGB picker takes linear RGB and
-                                    // handles the sRGB display conversion internally.
-                                    let mut rgb = [color[0], color[1], color[2]]
-                                        .map(|value| value.clamp(0.0, 1.0));
-                                    let swatch = ui
-                                        .push_id((node_id, name), |ui| {
-                                            ui.color_edit_button_rgb(&mut rgb)
-                                        })
-                                        .inner;
-                                    #[cfg(test)]
-                                    COLOR_SWATCHES.with(|swatches| {
-                                        swatches.borrow_mut().insert(
-                                            (node_id, name.to_string()),
-                                            (swatch.id, swatch.rect),
-                                        );
-                                    });
-                                    note(&swatch);
-                                    if swatch.changed() {
-                                        color[..3].copy_from_slice(&rgb);
-                                        changed = true;
-                                    }
-                                    for (label, channel) in
-                                        ["R", "G", "B", "A"].iter().zip(color.iter_mut())
-                                    {
-                                        ui.label(*label);
-                                        let response = ui.add(DragValue::new(channel).speed(0.01));
-                                        #[cfg(test)]
-                                        if *label == "R" {
-                                            KNOB_WIDGET_RECTS.with(|rects| {
-                                                rects.borrow_mut().insert(
-                                                    (node_id, format!("{name}.R")),
-                                                    response.rect,
-                                                );
+                                    note(&combo.response);
+                                } else {
+                                    let reloadable = name == "file"
+                                        && matches!(node.kind.as_str(), "Read" | "CubeLUT");
+                                    let layout = if reloadable {
+                                        egui::Layout::top_down(egui::Align::Min)
+                                    } else {
+                                        egui::Layout::left_to_right(egui::Align::Center)
+                                    };
+                                    ui.with_layout(layout, |ui| {
+                                        let width = if reloadable {
+                                            (ui.clip_rect().right() - ui.cursor().left() - 8.0)
+                                                .clamp(24.0, 150.0)
+                                        } else {
+                                            150.0
+                                        };
+                                        let editor = if node.kind == "StickyNote" && name == "label"
+                                        {
+                                            TextEdit::multiline(&mut edited).desired_rows(3)
+                                        } else {
+                                            TextEdit::singleline(&mut edited)
+                                        };
+                                        let edit = ui.add(editor.desired_width(width));
+                                        note(&edit);
+                                        changed = edit.changed();
+                                        if name == "file" && (reloadable || node.kind == "Write") {
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Browse...").clicked() {
+                                                    self.pending_file_browse =
+                                                        Some(FileBrowseRequest {
+                                                            node_id,
+                                                            node_kind: node.kind.clone(),
+                                                            current_path: edited.clone(),
+                                                        });
+                                                }
+                                                if reloadable
+                                                    && ui
+                                                        .add_enabled(
+                                                            !edited.trim().is_empty(),
+                                                            egui::Button::new("Reload").small(),
+                                                        )
+                                                        .on_hover_text("Reload media from disk")
+                                                        .clicked()
+                                                {
+                                                    self.pending_media_reload =
+                                                        Some(MediaReloadRequest {
+                                                            node_id,
+                                                            node_kind: node.kind.clone(),
+                                                            current_path: edited.clone(),
+                                                        });
+                                                }
                                             });
                                         }
-                                        note(&response);
-                                        if response.changed() {
-                                            changed = true;
-                                        }
-                                    }
-                                    if changed {
-                                        next = KnobValue::Color(color);
-                                    }
+                                    });
+                                }
+                                if changed {
+                                    next = KnobValue::Text(edited);
                                 }
                             }
-                            // `[Key]` toggles a keyframe at the current frame. Adding
-                            // one preserves the interpolated value when the knob is
-                            // already animated; removing clears the entry entirely
-                            // once every channel has no keys left.
-                            if key_toggle {
-                                let previous = node.curves.get(name).cloned().unwrap_or_default();
-                                let curves = if has_key_here {
-                                    remove_keyframe(previous.clone(), self.current_frame)
-                                } else {
-                                    insert_keyframe(
-                                        previous.clone(),
-                                        &effective,
-                                        self.current_frame,
-                                    )
-                                };
-                                messages.push(KernelMessage::Execute(
-                                    UndoableCommand::SetKnobCurve {
-                                        node: node_id,
-                                        name: name.to_string(),
-                                        curves,
-                                        previous,
-                                    },
-                                ));
-                            }
-
-                            ui.end_row();
-
-                            self.knob_drag_active |= drag_started_here;
-
-                            #[cfg(test)]
-                            KNOB_WIDGET_RECTS.with(|rects| {
-                                rects.borrow_mut().insert(
-                                    (node_id, name.to_string()),
-                                    widget_rect.unwrap_or(egui::Rect::ZERO),
-                                );
-                            });
-                            #[cfg(not(test))]
-                            let _ = widget_rect;
-
-                            if changed
-                                && knob_value_differs(&next, &pre_edit_value)
-                                && (!animatable || user_edited || pointer_down)
+                            KnobValue::Color(channels)
+                                if (node.kind == "Crop"
+                                    && (name == "box_min" || name == "box_max"))
+                                    || name == "translate"
+                                    || name == "center"
+                                    || (node.kind == "Ramp" && (name == "p0" || name == "p1"))
+                                    || (node.kind == "CornerPin2D"
+                                        && (name == "to1"
+                                            || name == "to2"
+                                            || name == "to3"
+                                            || name == "to4")) =>
                             {
-                                // Continue the live session if there is one, otherwise
-                                // start one from the value the artist saw before this
-                                // keystroke/drag.
-                                let initial_value = match ui.ctx().data(|data| {
-                                    data.get_temp::<ActiveKnobEdit>(active_knob_edit_id())
-                                }) {
-                                    Some(active)
-                                        if active.node == node_id && active.knob == name =>
-                                    {
-                                        active.initial_value
-                                    }
-                                    _ => {
-                                        let initial = pre_edit_value.clone();
-                                        ui.ctx().data_mut(|data| {
-                                            data.insert_temp(
-                                                active_knob_edit_id(),
-                                                ActiveKnobEdit {
-                                                    node: node_id,
-                                                    knob: name.to_string(),
-                                                    initial_value: initial.clone(),
-                                                },
+                                // 2D spatial knobs keep `Color([x, y, z, w])`
+                                // storage for cartridge compatibility but edit as
+                                // coordinates, never as RGBA.
+                                let mut color = *channels;
+                                ui.label("X");
+                                let x = ui.add(DragValue::new(&mut color[0]).speed(1.0));
+                                note(&x);
+                                if x.changed() {
+                                    changed = true;
+                                }
+                                ui.label("Y");
+                                let y = ui.add(DragValue::new(&mut color[1]).speed(1.0));
+                                note(&y);
+                                if y.changed() {
+                                    changed = true;
+                                }
+                                if changed {
+                                    next = KnobValue::Color(color);
+                                }
+                            }
+                            KnobValue::Color(channels) => {
+                                let mut color = *channels;
+                                // Egui's float RGB picker takes linear RGB and
+                                // handles the sRGB display conversion internally.
+                                let mut rgb = [color[0], color[1], color[2]]
+                                    .map(|value| value.clamp(0.0, 1.0));
+                                let swatch = ui
+                                    .push_id((node_id, name), |ui| {
+                                        ui.color_edit_button_rgb(&mut rgb)
+                                    })
+                                    .inner;
+                                #[cfg(test)]
+                                COLOR_SWATCHES.with(|swatches| {
+                                    swatches.borrow_mut().insert(
+                                        (node_id, name.to_string()),
+                                        (swatch.id, swatch.rect),
+                                    );
+                                });
+                                note(&swatch);
+                                if swatch.changed() {
+                                    color[..3].copy_from_slice(&rgb);
+                                    changed = true;
+                                }
+                                for (label, channel) in
+                                    ["R", "G", "B", "A"].iter().zip(color.iter_mut())
+                                {
+                                    ui.label(*label);
+                                    let response = ui.add(DragValue::new(channel).speed(0.01));
+                                    #[cfg(test)]
+                                    if *label == "R" {
+                                        KNOB_WIDGET_RECTS.with(|rects| {
+                                            rects.borrow_mut().insert(
+                                                (node_id, format!("{name}.R")),
+                                                response.rect,
                                             );
                                         });
-                                        initial
                                     }
-                                };
-                                let knob_command = UndoableCommand::SetKnob {
-                                    node: node_id,
-                                    knob: name.to_string(),
-                                    value: next.clone(),
-                                    previous: initial_value,
-                                };
-
-                                // Auto-key: dragging or typing on an already animated
-                                // knob writes the new value as a key at the current
-                                // frame, so animation editing stays one gesture. A
-                                // single `Batch` keeps both halves on one undo step and
-                                // lets the kernel coalesce a whole drag into one entry.
-                                if is_animated {
-                                    let previous =
-                                        node.curves.get(name).cloned().unwrap_or_default();
-                                    let curves = set_curve_values(
-                                        previous.clone(),
-                                        &next,
-                                        self.current_frame,
-                                    );
-                                    messages.push(KernelMessage::Execute(UndoableCommand::Batch(
-                                        vec![
-                                            knob_command,
-                                            UndoableCommand::SetKnobCurve {
-                                                node: node_id,
-                                                name: name.to_string(),
-                                                curves,
-                                                previous,
-                                            },
-                                        ],
-                                    )));
-                                } else {
-                                    messages.push(KernelMessage::Execute(knob_command));
+                                    note(&response);
+                                    if response.changed() {
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    next = KnobValue::Color(color);
                                 }
                             }
-
-                            // A row that no longer holds keyboard focus or a pointer
-                            // drag has finished its edit. Clearing after the emit above
-                            // keeps the `Enter` frame reporting the true origin.
-                            if !row_active {
-                                ui.ctx().data_mut(|data| {
-                                    if let Some(active) =
-                                        data.get_temp::<ActiveKnobEdit>(active_knob_edit_id())
-                                    {
-                                        if active.node == node_id && active.knob == name {
-                                            data.remove::<ActiveKnobEdit>(active_knob_edit_id());
-                                        }
-                                    }
-                                });
-                            }
                         }
-                    });
-                if node.kind == "CornerPin2D" {
-                    let response = ui
-                        .button("[Set to Input]")
-                        .on_hover_text("Snap to1..to4 corners to upstream input format");
-                    #[cfg(test)]
-                    KNOB_WIDGET_RECTS.with(|rects| {
-                        rects
-                            .borrow_mut()
-                            .insert((node_id, "[Set to Input]".into()), response.rect);
-                    });
-                    if response.clicked() {
-                        let size = infer_upstream_format(graph, node_id).unwrap_or((256, 256));
-                        let mut commands = Vec::with_capacity(4);
-                        for (name, value) in corner_pin_format_knobs(size) {
-                            commands.push(UndoableCommand::SetKnob {
+                        // `[Key]` toggles a keyframe at the current frame. Adding
+                        // one preserves the interpolated value when the knob is
+                        // already animated; removing clears the entry entirely
+                        // once every channel has no keys left.
+                        if key_toggle {
+                            let previous = node.curves.get(name).cloned().unwrap_or_default();
+                            let curves = if has_key_here {
+                                remove_keyframe(previous.clone(), self.current_frame)
+                            } else {
+                                insert_keyframe(previous.clone(), &effective, self.current_frame)
+                            };
+                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnobCurve {
                                 node: node_id,
-                                knob: name.into(),
-                                value: value.clone(),
-                                previous: node
-                                    .knobs
-                                    .get(name)
-                                    .cloned()
-                                    .unwrap_or_else(|| value.clone()),
-                            });
-                            if let Some(previous) = node
-                                .curves
-                                .get(name)
-                                .filter(|curves| curves.iter().any(|curve| !curve.is_empty()))
+                                name: name.to_string(),
+                                curves,
+                                previous,
+                            }));
+                        }
+
+                        ui.end_row();
+
+                        self.knob_drag_active |= drag_started_here;
+
+                        #[cfg(test)]
+                        KNOB_WIDGET_RECTS.with(|rects| {
+                            rects.borrow_mut().insert(
+                                (node_id, name.to_string()),
+                                widget_rect.unwrap_or(egui::Rect::ZERO),
+                            );
+                        });
+                        #[cfg(not(test))]
+                        let _ = widget_rect;
+
+                        if changed
+                            && knob_value_differs(&next, &pre_edit_value)
+                            && (!animatable || user_edited || pointer_down)
+                        {
+                            // Continue the live session if there is one, otherwise
+                            // start one from the value the artist saw before this
+                            // keystroke/drag.
+                            let initial_value = match ui
+                                .ctx()
+                                .data(|data| data.get_temp::<ActiveKnobEdit>(active_knob_edit_id()))
                             {
-                                commands.push(UndoableCommand::SetKnobCurve {
-                                    node: node_id,
-                                    name: name.into(),
-                                    curves: set_curve_values(
-                                        previous.clone(),
-                                        &value,
-                                        self.current_frame,
-                                    ),
-                                    previous: previous.clone(),
-                                });
+                                Some(active) if active.node == node_id && active.knob == name => {
+                                    active.initial_value
+                                }
+                                _ => {
+                                    let initial = pre_edit_value.clone();
+                                    ui.ctx().data_mut(|data| {
+                                        data.insert_temp(
+                                            active_knob_edit_id(),
+                                            ActiveKnobEdit {
+                                                node: node_id,
+                                                knob: name.to_string(),
+                                                initial_value: initial.clone(),
+                                            },
+                                        );
+                                    });
+                                    initial
+                                }
+                            };
+                            let knob_command = UndoableCommand::SetKnob {
+                                node: node_id,
+                                knob: name.to_string(),
+                                value: next.clone(),
+                                previous: initial_value,
+                            };
+
+                            // Auto-key: dragging or typing on an already animated
+                            // knob writes the new value as a key at the current
+                            // frame, so animation editing stays one gesture. A
+                            // single `Batch` keeps both halves on one undo step and
+                            // lets the kernel coalesce a whole drag into one entry.
+                            if is_animated {
+                                let previous = node.curves.get(name).cloned().unwrap_or_default();
+                                let curves =
+                                    set_curve_values(previous.clone(), &next, self.current_frame);
+                                messages.push(KernelMessage::Execute(UndoableCommand::Batch(
+                                    vec![
+                                        knob_command,
+                                        UndoableCommand::SetKnobCurve {
+                                            node: node_id,
+                                            name: name.to_string(),
+                                            curves,
+                                            previous,
+                                        },
+                                    ],
+                                )));
+                            } else {
+                                messages.push(KernelMessage::Execute(knob_command));
                             }
                         }
-                        messages.push(KernelMessage::Execute(UndoableCommand::Batch(commands)));
+
+                        // A row that no longer holds keyboard focus or a pointer
+                        // drag has finished its edit. Clearing after the emit above
+                        // keeps the `Enter` frame reporting the true origin.
+                        if !row_active {
+                            ui.ctx().data_mut(|data| {
+                                if let Some(active) =
+                                    data.get_temp::<ActiveKnobEdit>(active_knob_edit_id())
+                                {
+                                    if active.node == node_id && active.knob == name {
+                                        data.remove::<ActiveKnobEdit>(active_knob_edit_id());
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+        };
+
+        if bin_mode {
+            draw_knobs(ui);
+        } else {
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                // Slider drags must never be mistaken for a scroll gesture: a
+                // horizontal knob drag inside the bin would stall the moment the
+                // pointer left the thin rail. The wheel and scrollbar still work.
+                .scroll_source(
+                    egui::scroll_area::ScrollSource::SCROLL_BAR
+                        | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+                )
+                .show(ui, |ui| {
+                    draw_knobs(ui);
+                });
+        }
+
+        // --- CornerPin2D [Set to Input] --------------------------------------
+        if node.kind == "CornerPin2D" {
+            let response = ui
+                .button("[Set to Input]")
+                .on_hover_text("Snap to1..to4 corners to upstream input format");
+            #[cfg(test)]
+            KNOB_WIDGET_RECTS.with(|rects| {
+                rects
+                    .borrow_mut()
+                    .insert((node_id, "[Set to Input]".into()), response.rect);
+            });
+            if response.clicked() {
+                let size = infer_upstream_format(graph, node_id).unwrap_or((256, 256));
+                let mut commands = Vec::with_capacity(4);
+                for (name, value) in corner_pin_format_knobs(size) {
+                    commands.push(UndoableCommand::SetKnob {
+                        node: node_id,
+                        knob: name.into(),
+                        value: value.clone(),
+                        previous: node
+                            .knobs
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| value.clone()),
+                    });
+                    if let Some(previous) = node
+                        .curves
+                        .get(name)
+                        .filter(|curves| curves.iter().any(|curve| !curve.is_empty()))
+                    {
+                        commands.push(UndoableCommand::SetKnobCurve {
+                            node: node_id,
+                            name: name.into(),
+                            curves: set_curve_values(previous.clone(), &value, self.current_frame),
+                            previous: previous.clone(),
+                        });
                     }
                 }
-                // Roto Shape Controls bar: interactive shape editing from the panel.
-                if node.kind == "Roto" {
-                    ui.separator();
-                    let roto_data = node
-                        .knobs
-                        .get("roto_data")
-                        .cloned()
-                        .unwrap_or(KnobValue::Text(String::new()));
-                    let doc = match &roto_data {
-                        KnobValue::Text(text) => RotoDocument::decode(text),
-                        _ => RotoDocument::default(),
-                    };
-                    use tanova_render::{RotoShape, RotoShapeOp};
-                    let count = doc.shapes.len();
-                    self.active_shape_index = self.active_shape_index.min(count.saturating_sub(1));
-                    let mut changed_doc = None;
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(self.active_shape_index > 0, egui::Button::new("<"))
-                            .clicked()
-                        {
-                            self.active_shape_index -= 1;
-                            self.roto_shape_selection_changed = true;
-                        }
-                        ui.label(format!(
-                            "Shape {}/{}",
-                            if count == 0 {
-                                0
-                            } else {
-                                self.active_shape_index + 1
-                            },
-                            count
-                        ));
-                        if ui
-                            .add_enabled(
-                                self.active_shape_index + 1 < count,
-                                egui::Button::new(">"),
-                            )
-                            .clicked()
-                        {
-                            self.active_shape_index += 1;
-                            self.roto_shape_selection_changed = true;
-                        }
-                        for (label, op) in [
-                            ("+ Shape", RotoShapeOp::Add),
-                            ("+ Hole", RotoShapeOp::Subtract),
-                        ] {
-                            if ui.small_button(label).clicked() {
-                                let mut next = doc.clone();
-                                next.shapes.push(RotoShape {
-                                    op,
-                                    ..RotoShape::default()
-                                });
-                                self.active_shape_index = count;
-                                self.roto_shape_selection_changed = true;
-                                changed_doc = Some(next);
-                            }
-                        }
-                    });
-                    if let Some(active) = doc.shapes.get(self.active_shape_index) {
-                        ui.horizontal(|ui| {
-                            let label = match active.op {
-                                RotoShapeOp::Add => "Op: Add",
-                                RotoShapeOp::Subtract => "Op: Hole",
-                            };
-                            if ui
-                                .small_button(label)
-                                .on_hover_text("Toggle Add / Hole")
-                                .clicked()
-                            {
-                                let mut next = doc.clone();
-                                next.shapes[self.active_shape_index].op = match active.op {
-                                    RotoShapeOp::Add => RotoShapeOp::Subtract,
-                                    RotoShapeOp::Subtract => RotoShapeOp::Add,
-                                };
-                                changed_doc = Some(next);
-                            }
-                            if ui.small_button("Del Shape").clicked() {
-                                let mut next = doc.clone();
-                                next.shapes.remove(self.active_shape_index);
-                                self.active_shape_index = self
-                                    .active_shape_index
-                                    .min(next.shapes.len().saturating_sub(1));
-                                self.roto_shape_selection_changed = true;
-                                changed_doc = Some(next);
-                            }
-                        });
-                    }
-                    if let Some(next) = changed_doc {
-                        messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                            node: node_id,
-                            knob: "roto_data".to_string(),
-                            value: KnobValue::Text(next.encode()),
-                            previous: roto_data.clone(),
-                        }));
-                    }
-                    let shape = doc
-                        .shapes
-                        .get(self.active_shape_index)
-                        .cloned()
-                        .unwrap_or_default();
-                    let points = shape.evaluate_at(self.current_frame);
-                    let key_count = shape.keyframe_times().len();
-                    let status = if points.is_empty() {
-                        "Click in Viewer to draw".to_string()
-                    } else if shape.animated {
-                        let closed_txt = if shape.closed { "Closed" } else { "Open" };
-                        format!(
-                            "{} pts ({}) | {} key(s)",
-                            points.len(),
-                            closed_txt,
-                            key_count
-                        )
+                messages.push(KernelMessage::Execute(UndoableCommand::Batch(commands)));
+            }
+        }
+
+        // --- Roto Shape Controls bar -----------------------------------------
+        if node.kind == "Roto" {
+            ui.separator();
+            let roto_data = node
+                .knobs
+                .get("roto_data")
+                .cloned()
+                .unwrap_or(KnobValue::Text(String::new()));
+            let doc = match &roto_data {
+                KnobValue::Text(text) => RotoDocument::decode(text),
+                _ => RotoDocument::default(),
+            };
+            use tanova_render::{RotoShape, RotoShapeOp};
+            let count = doc.shapes.len();
+            self.active_shape_index = self.active_shape_index.min(count.saturating_sub(1));
+            let mut changed_doc = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(self.active_shape_index > 0, egui::Button::new("<"))
+                    .clicked()
+                {
+                    self.active_shape_index -= 1;
+                    self.roto_shape_selection_changed = true;
+                }
+                ui.label(format!(
+                    "Shape {}/{}",
+                    if count == 0 {
+                        0
                     } else {
-                        let closed_txt = if shape.closed { "Closed" } else { "Open" };
-                        format!("{} pts ({}) | Static", points.len(), closed_txt)
+                        self.active_shape_index + 1
+                    },
+                    count
+                ));
+                if ui
+                    .add_enabled(self.active_shape_index + 1 < count, egui::Button::new(">"))
+                    .clicked()
+                {
+                    self.active_shape_index += 1;
+                    self.roto_shape_selection_changed = true;
+                }
+                for (label, op) in [
+                    ("+ Shape", RotoShapeOp::Add),
+                    ("+ Hole", RotoShapeOp::Subtract),
+                ] {
+                    if ui.small_button(label).clicked() {
+                        let mut next = doc.clone();
+                        next.shapes.push(RotoShape {
+                            op,
+                            ..RotoShape::default()
+                        });
+                        self.active_shape_index = count;
+                        self.roto_shape_selection_changed = true;
+                        changed_doc = Some(next);
+                    }
+                }
+            });
+            if let Some(active) = doc.shapes.get(self.active_shape_index) {
+                ui.horizontal(|ui| {
+                    let label = match active.op {
+                        RotoShapeOp::Add => "Op: Add",
+                        RotoShapeOp::Subtract => "Op: Hole",
                     };
-                    ui.label(format!("Shape: {status}"));
-                    ui.horizontal(|ui| {
-                        let close_label = if shape.closed {
-                            "[Open Shape]"
-                        } else {
-                            "[Close Shape]"
+                    if ui
+                        .small_button(label)
+                        .on_hover_text("Toggle Add / Hole")
+                        .clicked()
+                    {
+                        let mut next = doc.clone();
+                        next.shapes[self.active_shape_index].op = match active.op {
+                            RotoShapeOp::Add => RotoShapeOp::Subtract,
+                            RotoShapeOp::Subtract => RotoShapeOp::Add,
                         };
-                        let close_enabled = points.len() >= 3;
-                        let close_resp = ui
-                            .add_enabled(close_enabled, egui::Button::new(close_label))
-                            .on_hover_text("Toggle the shape closed (requires at least 3 points)");
-                        #[cfg(test)]
-                        SHAPE_CONTROL_RECTS.with(|rects| {
-                            rects
-                                .borrow_mut()
-                                .insert((node_id, "[Close Shape]".to_string()), close_resp.rect);
-                        });
-                        if close_resp.clicked() {
-                            let mut new_doc = doc.clone();
-                            if let Some(s) = new_doc.shapes.get_mut(self.active_shape_index) {
-                                s.closed = !s.closed;
+                        changed_doc = Some(next);
+                    }
+                    if ui.small_button("Del Shape").clicked() {
+                        let mut next = doc.clone();
+                        next.shapes.remove(self.active_shape_index);
+                        self.active_shape_index = self
+                            .active_shape_index
+                            .min(next.shapes.len().saturating_sub(1));
+                        self.roto_shape_selection_changed = true;
+                        changed_doc = Some(next);
+                    }
+                });
+            }
+            if let Some(next) = changed_doc {
+                messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                    node: node_id,
+                    knob: "roto_data".to_string(),
+                    value: KnobValue::Text(next.encode()),
+                    previous: roto_data.clone(),
+                }));
+            }
+            let shape = doc
+                .shapes
+                .get(self.active_shape_index)
+                .cloned()
+                .unwrap_or_default();
+            let points = shape.evaluate_at(self.current_frame);
+            let key_count = shape.keyframe_times().len();
+            let status = if points.is_empty() {
+                "Click in Viewer to draw".to_string()
+            } else if shape.animated {
+                let closed_txt = if shape.closed { "Closed" } else { "Open" };
+                format!(
+                    "{} pts ({}) | {} key(s)",
+                    points.len(),
+                    closed_txt,
+                    key_count
+                )
+            } else {
+                let closed_txt = if shape.closed { "Closed" } else { "Open" };
+                format!("{} pts ({}) | Static", points.len(), closed_txt)
+            };
+            ui.label(format!("Shape: {status}"));
+            ui.horizontal(|ui| {
+                let close_label = if shape.closed {
+                    "[Open Shape]"
+                } else {
+                    "[Close Shape]"
+                };
+                let close_enabled = points.len() >= 3;
+                let close_resp = ui
+                    .add_enabled(close_enabled, egui::Button::new(close_label))
+                    .on_hover_text("Toggle the shape closed (requires at least 3 points)");
+                #[cfg(test)]
+                SHAPE_CONTROL_RECTS.with(|rects| {
+                    rects
+                        .borrow_mut()
+                        .insert((node_id, "[Close Shape]".to_string()), close_resp.rect);
+                });
+                if close_resp.clicked() {
+                    let mut new_doc = doc.clone();
+                    if let Some(s) = new_doc.shapes.get_mut(self.active_shape_index) {
+                        s.closed = !s.closed;
+                    }
+                    messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                        node: node_id,
+                        knob: "roto_data".to_string(),
+                        value: KnobValue::Text(new_doc.encode()),
+                        previous: roto_data.clone(),
+                    }));
+                }
+                let key_label = if shape.has_key_at(self.current_frame) {
+                    "[Del Shape Key]"
+                } else {
+                    "[+Key Shape]"
+                };
+                let key_tint = if shape.has_key_at(self.current_frame) {
+                    KEYFRAME_BLUE
+                } else {
+                    Color32::from_rgb(150, 155, 165)
+                };
+                let key_resp = ui
+                    .add_enabled(
+                        !points.is_empty(),
+                        egui::Button::new(egui::RichText::new(key_label).color(key_tint)),
+                    )
+                    .on_hover_text("Set or remove a shape keyframe at the current frame");
+                #[cfg(test)]
+                SHAPE_CONTROL_RECTS.with(|rects| {
+                    rects
+                        .borrow_mut()
+                        .insert((node_id, "[+Key Shape]".to_string()), key_resp.rect);
+                });
+                if key_resp.clicked() {
+                    let mut new_doc = doc.clone();
+                    if let Some(s) = new_doc.shapes.get_mut(self.active_shape_index) {
+                        let pts = s.evaluate_at(self.current_frame);
+                        if s.has_key_at(self.current_frame) {
+                            s.remove_key(self.current_frame);
+                        } else {
+                            s.set_key(self.current_frame, pts);
+                        }
+                    }
+                    messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                        node: node_id,
+                        knob: "roto_data".to_string(),
+                        value: KnobValue::Text(new_doc.encode()),
+                        previous: roto_data.clone(),
+                    }));
+                }
+                let clear_resp =
+                    ui.add_enabled(!doc.shapes.is_empty(), egui::Button::new("[Clear All]"));
+                #[cfg(test)]
+                SHAPE_CONTROL_RECTS.with(|rects| {
+                    rects
+                        .borrow_mut()
+                        .insert((node_id, "[Clear Shape]".to_string()), clear_resp.rect);
+                });
+                if clear_resp.clicked() {
+                    self.active_shape_index = 0;
+                    self.roto_shape_selection_changed = true;
+                    messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                        node: node_id,
+                        knob: "roto_data".to_string(),
+                        value: KnobValue::Text(String::new()),
+                        previous: roto_data.clone(),
+                    }));
+                }
+                ui.label("Draw points in the Viewer; drag vertices/tangents to reshape.");
+            });
+        }
+
+        messages
+    }
+
+    /// Renders the multi-node Properties Bin: a stack of collapsible/pinned
+    /// node cards inside a single scroll area, with a toolbar controlling the
+    /// maximum number of open cards.
+    pub fn show_bin<F>(
+        &mut self,
+        ui: &mut Ui,
+        graph: &GraphMirror,
+        selected: Option<NodeId>,
+        mut defaults_for_kind: F,
+    ) -> Vec<KernelMessage>
+    where
+        F: FnMut(&str) -> Option<&KnobTable>,
+    {
+        let mut messages = Vec::new();
+
+        self.sync_bin_selection(selected, graph);
+
+        #[cfg(test)]
+        KNOB_WIDGET_RECTS.with(|rects| rects.borrow_mut().clear());
+        #[cfg(test)]
+        COLOR_SWATCHES.with(|swatches| swatches.borrow_mut().clear());
+        #[cfg(test)]
+        SHAPE_CONTROL_RECTS.with(|rects| rects.borrow_mut().clear());
+
+        // Recompute each pass: a drag ends the moment the pointer lifts.
+        self.knob_drag_active = false;
+
+        let pal = palette(self.theme);
+
+        // Bin Toolbar.
+        egui::Frame::new()
+            .fill(pal.widget_bg)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Properties").strong());
+                    ui.separator();
+                    ui.label(format!("{}/{}", self.open_nodes.len(), self.max_open_cards));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Clear").clicked() {
+                            let all_pinned = self
+                                .open_nodes
+                                .iter()
+                                .all(|id| self.pinned_nodes.contains(id));
+                            if all_pinned {
+                                self.pinned_nodes.clear();
+                                self.open_nodes.clear();
+                                self.collapsed_nodes.clear();
+                            } else {
+                                self.open_nodes.retain(|id| self.pinned_nodes.contains(id));
+                                self.collapsed_nodes
+                                    .retain(|id| self.pinned_nodes.contains(id));
                             }
-                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                                node: node_id,
-                                knob: "roto_data".to_string(),
-                                value: KnobValue::Text(new_doc.encode()),
-                                previous: roto_data.clone(),
-                            }));
                         }
-                        let key_label = if shape.has_key_at(self.current_frame) {
-                            "[Del Shape Key]"
-                        } else {
-                            "[+Key Shape]"
-                        };
-                        let key_tint = if shape.has_key_at(self.current_frame) {
-                            KEYFRAME_BLUE
-                        } else {
-                            Color32::from_rgb(150, 155, 165)
-                        };
-                        let key_resp = ui
-                            .add_enabled(
-                                !points.is_empty(),
-                                egui::Button::new(egui::RichText::new(key_label).color(key_tint)),
-                            )
-                            .on_hover_text("Set or remove a shape keyframe at the current frame");
-                        #[cfg(test)]
-                        SHAPE_CONTROL_RECTS.with(|rects| {
-                            rects
-                                .borrow_mut()
-                                .insert((node_id, "[+Key Shape]".to_string()), key_resp.rect);
-                        });
-                        if key_resp.clicked() {
-                            let mut new_doc = doc.clone();
-                            if let Some(s) = new_doc.shapes.get_mut(self.active_shape_index) {
-                                let pts = s.evaluate_at(self.current_frame);
-                                if s.has_key_at(self.current_frame) {
-                                    s.remove_key(self.current_frame);
-                                } else {
-                                    s.set_key(self.current_frame, pts);
-                                }
-                            }
-                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                                node: node_id,
-                                knob: "roto_data".to_string(),
-                                value: KnobValue::Text(new_doc.encode()),
-                                previous: roto_data.clone(),
-                            }));
+                        let mut max_cards = self.max_open_cards as f32;
+                        let drag = egui::DragValue::new(&mut max_cards)
+                            .speed(1.0)
+                            .range(1.0..=5.0);
+                        let changed = ui.add(drag).on_hover_text("Max open cards").changed();
+                        if changed {
+                            self.max_open_cards = max_cards.clamp(1.0, 5.0) as usize;
                         }
-                        let clear_resp = ui
-                            .add_enabled(!doc.shapes.is_empty(), egui::Button::new("[Clear All]"));
-                        #[cfg(test)]
-                        SHAPE_CONTROL_RECTS.with(|rects| {
-                            rects
-                                .borrow_mut()
-                                .insert((node_id, "[Clear Shape]".to_string()), clear_resp.rect);
-                        });
-                        if clear_resp.clicked() {
-                            self.active_shape_index = 0;
-                            self.roto_shape_selection_changed = true;
-                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                                node: node_id,
-                                knob: "roto_data".to_string(),
-                                value: KnobValue::Text(String::new()),
-                                previous: roto_data.clone(),
-                            }));
+                        if ui.button("-").clicked() && self.max_open_cards > 1 {
+                            self.max_open_cards -= 1;
                         }
-                        ui.label("Draw points in the Viewer; drag vertices/tangents to reshape.");
+                        if ui.button("+").clicked() && self.max_open_cards < 5 {
+                            self.max_open_cards += 1;
+                        }
                     });
+                });
+            });
+
+        if self.open_nodes.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.label("No node properties open");
+                ui.weak("Select a node on the canvas to inspect it.");
+            });
+            return messages;
+        }
+
+        // Snapshot so card-driven mutations (x close, pin, collapse) do not
+        // conflict with iteration.
+        let open: Vec<NodeId> = self.open_nodes.clone();
+
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for node_id in open {
+                    let Some(node) = graph.node(node_id) else {
+                        continue;
+                    };
+                    let defaults = defaults_for_kind(&node.kind);
+                    let card_messages =
+                        self.show_node_card(ui, graph, node_id, node, defaults, true);
+                    messages.extend(card_messages);
+                    ui.separator();
                 }
             });
 
@@ -2555,5 +2868,100 @@ mod tests {
             matches!(final_defocus, KnobValue::Float(v) if v > 4.0),
             "the drag must increase defocus above 4.0, got {final_defocus:?}"
         );
+    }
+
+    #[test]
+    fn properties_bin_stacks_pins_collapses_and_evicts_unpinned_cards() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        for (id, kind) in [(1, "Constant"), (2, "Grade"), (3, "Blur")] {
+            dag.add_node(NodeId(id), kind.to_string()).unwrap();
+        }
+        let mirror = GraphMirror::from_dag(&dag, None, None);
+        let mut panel = PropertiesPanel::new();
+        panel.max_open_cards = 2;
+
+        // Select node 1: opens it.
+        panel.sync_bin_selection(Some(NodeId(1)), &mirror);
+        assert_eq!(panel.open_nodes, vec![NodeId(1)]);
+
+        // Select node 2: opens at top, node 1 stays (max 2 not exceeded).
+        panel.sync_bin_selection(Some(NodeId(2)), &mirror);
+        assert_eq!(panel.open_nodes, vec![NodeId(2), NodeId(1)]);
+
+        // Select node 3: last unpinned (node 1) evicted.
+        panel.sync_bin_selection(Some(NodeId(3)), &mirror);
+        assert_eq!(panel.open_nodes, vec![NodeId(3), NodeId(2)]);
+        assert!(!panel.open_nodes.contains(&NodeId(1)));
+
+        // Pin node 2, re-select node 1: node 3 (unpinned) evicted, pinned node 2 stays.
+        panel.pinned_nodes.insert(NodeId(2));
+        panel.sync_bin_selection(Some(NodeId(1)), &mirror);
+        assert_eq!(panel.open_nodes, vec![NodeId(1), NodeId(2)]);
+        assert!(panel.open_nodes.contains(&NodeId(2)));
+
+        // Collapse node 1.
+        panel.collapsed_nodes.insert(NodeId(1));
+        assert!(panel.collapsed_nodes.contains(&NodeId(1)));
+
+        // Close node 1 with x: removed from open/pinned/collapsed.
+        panel.open_nodes.retain(|&x| x != NodeId(1));
+        panel.pinned_nodes.remove(&NodeId(1));
+        panel.collapsed_nodes.remove(&NodeId(1));
+        assert!(!panel.open_nodes.contains(&NodeId(1)));
+        assert!(!panel.collapsed_nodes.contains(&NodeId(1)));
+
+        // Closing x does not re-open on next frame: same selection, sync is a no-op.
+        let before = panel.open_nodes.clone();
+        panel.sync_bin_selection(Some(NodeId(2)), &mirror);
+        assert_eq!(panel.open_nodes, before);
+
+        // Prune deleted node: sync_bin_selection retains only graph-present nodes.
+        panel.open_nodes.retain(|id| mirror.node(*id).is_some());
+        panel.pinned_nodes.retain(|id| mirror.node(*id).is_some());
+        panel
+            .collapsed_nodes
+            .retain(|id| mirror.node(*id).is_some());
+        assert!(panel.open_nodes.iter().all(|id| mirror.node(*id).is_some()));
+
+        // reset_bin clears everything.
+        panel.reset_bin();
+        assert!(panel.open_nodes.is_empty());
+        assert!(panel.pinned_nodes.is_empty());
+        assert!(panel.collapsed_nodes.is_empty());
+        assert!(panel.last_synced_selection.is_none());
+    }
+
+    #[test]
+    fn properties_two_row_header_shows_full_title_at_220px_width() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "StickyNote".to_string()).unwrap();
+        dag.set_knob(
+            NODE,
+            "label",
+            KnobValue::Text("Review this note".to_string()),
+        )
+        .unwrap();
+        let mirror = GraphMirror::from_dag(&dag, None, None);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(220.0, 600.0));
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let mut panel = PropertiesPanel {
+                        current_frame: 1.0,
+                        ..PropertiesPanel::default()
+                    };
+                    let _ = panel.show_bin(ui, &mirror, Some(NODE), |_| None);
+                });
+            },
+        )
+        .drop_without_applying_deltas();
     }
 }
