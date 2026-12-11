@@ -33,8 +33,8 @@ macro_rules! preference_enum {
 
 preference_enum!(PropertiesStylePreset {
     FollowTheme => "follow_theme",
-    NukeNatron => "nuke_natron",
-    Fusion => "fusion",
+    Stack => "stack",
+    Focus => "focus",
     Custom => "custom",
 });
 preference_enum!(PropertiesDockPosition {
@@ -89,8 +89,8 @@ impl WorkspacePreferences {
     pub fn resolve(&self, is_midnight_theme: bool) -> ResolvedPropertiesLayout {
         let values = match self.style_preset {
             PropertiesStylePreset::FollowTheme => Self::preset_values(is_midnight_theme),
-            PropertiesStylePreset::NukeNatron => Self::preset_values(false),
-            PropertiesStylePreset::Fusion => Self::preset_values(true),
+            PropertiesStylePreset::Stack => Self::preset_values(false),
+            PropertiesStylePreset::Focus => Self::preset_values(true),
             PropertiesStylePreset::Custom => *self,
         };
         ResolvedPropertiesLayout {
@@ -103,8 +103,8 @@ impl WorkspacePreferences {
         }
     }
 
-    fn preset_values(fusion: bool) -> Self {
-        if fusion {
+    fn preset_values(focus: bool) -> Self {
+        if focus {
             Self {
                 card_mode: PropertiesCardMode::SingleActivePinned,
                 knob_layout: PropertiesKnobLayout::ControlsSettingsTabs,
@@ -118,8 +118,8 @@ impl WorkspacePreferences {
 
     pub fn apply_preset(&mut self, preset: PropertiesStylePreset) {
         match preset {
-            PropertiesStylePreset::NukeNatron => *self = Self::preset_values(false),
-            PropertiesStylePreset::Fusion => *self = Self::preset_values(true),
+            PropertiesStylePreset::Stack => *self = Self::preset_values(false),
+            PropertiesStylePreset::Focus => *self = Self::preset_values(true),
             _ => {}
         }
         self.style_preset = preset;
@@ -147,8 +147,11 @@ impl WorkspacePreferences {
             let value = value.trim();
             match key.trim() {
                 "style_preset" => {
-                    prefs.style_preset =
-                        PropertiesStylePreset::parse(value).unwrap_or(prefs.style_preset);
+                    prefs.style_preset = match value {
+                        "nuke_natron" => PropertiesStylePreset::Stack,
+                        "fusion" => PropertiesStylePreset::Focus,
+                        _ => PropertiesStylePreset::parse(value).unwrap_or(prefs.style_preset),
+                    };
                 }
                 "dock_position" => {
                     prefs.dock_position =
@@ -203,7 +206,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preferences_follow_theme_resolves_nuke_for_classic_and_fusion_for_midnight_and_supports_overrides()
+    fn preferences_follow_theme_resolves_stack_for_classic_and_focus_for_midnight_and_supports_overrides()
      {
         let mut prefs = WorkspacePreferences::default();
         let nuke = prefs.resolve(false);
@@ -222,10 +225,10 @@ mod tests {
             assert_eq!(layout.max_open_cards, 3);
             assert!(layout.hide_empty_viewer_cards);
         }
-        prefs.apply_preset(PropertiesStylePreset::Fusion);
+        prefs.apply_preset(PropertiesStylePreset::Focus);
         assert_eq!(prefs.resolve(false), fusion);
         assert_eq!(prefs.card_mode, fusion.card_mode);
-        prefs.apply_preset(PropertiesStylePreset::NukeNatron);
+        prefs.apply_preset(PropertiesStylePreset::Stack);
         assert_eq!(prefs.resolve(true), nuke);
         prefs.apply_preset(PropertiesStylePreset::FollowTheme);
         prefs.customize_from(true);
@@ -270,6 +273,16 @@ mod tests {
                     ..WorkspacePreferences::default()
                 }
             );
+        }
+        for (legacy, preset, current) in [
+            ("nuke_natron", PropertiesStylePreset::Stack, "stack"),
+            ("fusion", PropertiesStylePreset::Focus, "focus"),
+        ] {
+            std::fs::write(&path, format!("style_preset={legacy}\n"))?;
+            let prefs = WorkspacePreferences::load_from_file(&path);
+            assert_eq!(prefs.style_preset, preset);
+            prefs.save_to_file(&path)?;
+            assert!(std::fs::read_to_string(&path)?.contains(&format!("style_preset={current}\n")));
         }
         std::fs::write(&path, [0xff])?;
         assert_eq!(

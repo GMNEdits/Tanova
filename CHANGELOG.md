@@ -35,6 +35,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows `.exe` installer and binaries are unsigned. SmartScreen may show an unknown-publisher warning on first launch.
 - Direct `std::fs::rename` overwrite behavior on Windows will be verified on `windows-latest` during the `v0.8.5` GitHub Actions release build (verified on Linux locally).
 
+**Milestone 46B — Workspace Preferences, Full-Height Collapsible Properties Rail & Responsive Multi-Style Inspector**
+
+### Added
+
+- **Persistent `WorkspacePreferences` & `File -> Preferences...` (`Ctrl+,`) Modal (`tanova-io/src/{recent.rs,preferences.rs,lib.rs}`, `tanova-app/src/main.rs`):**
+  - Added atomic line-based `workspace_preferences.txt` persistence alongside `recent_projects.txt` (zero new crates, graceful fallback on corrupt/missing files, legacy key compatibility).
+  - Added live Preferences modal (`File -> Preferences...`, `Ctrl+,`, or Properties toolbar gear icon) decoupling active Theme colors from Properties layout: `Follow Theme` (default: `Classic`/`Slate` -> `Stack`, `Midnight` -> `Focus`), `Stack`, `Focus`, and `Custom`, with independent controls for Dock Position (`Full-Height Right Rail` vs. `Bottom-Right Corner`), Card Mode (`Multi-Card Stack` `1..=5` vs. `Single Active + Pinned`), Knob Layout (`Flat List` vs. `Controls | Settings Tabs`), compact flat card styling, and empty `Viewer` card suppression.
+
+- **Full-Height Collapsible Properties Rail & `Props` (`Ctrl+I`) Toggle (`tanova-app/src/main.rs`):**
+  - Moved the default Properties dock to a full-height right rail beside both Viewers and Node Graph (retaining `Bottom-Right Corner` as a live Preferences option) and added a far-right top-bar `Props` button (`Ctrl+I`) to fold/restore the rail in one click for full-width Dual Viewers.
+
+- **Compact 1-Row Vector-Icon Card Headers, Quick `Stack` / `Focus` Switcher & `Controls | Settings` Sub-Tabs (`tanova-ui/src/properties.rs`):**
+  - Replaced double-row card chrome with a single `26 px` colored title bar featuring double-click title rename and centered vector-painted icons (Collapse chevron, Bypass power symbol, Reset arc, Pin/Pinned pushpin badge + `1.5 px` accent border, and Close `x`).
+  - Added a streamlined Properties toolbar with one-click `Stack` / `Focus` style pills (independent of Theme colors), left-to-right `- N +` max-cards stepper (persisting directly to `WorkspacePreferences`), `Clear`, and Preferences gear icon.
+  - Added `Single Active + Pinned` focus mode, empty `Viewer` card suppression, compact flat card styling, and `Controls | Settings` sub-tabs for complex multi-knob nodes (while keeping simple `<= 4`-knob nodes tab-free).
+
+### Fixed
+
+- **Responsive Properties & Dual-View Alignment Across Rail Widths (`tanova-ui/src/properties.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):**
+  - Made color knobs adapt cleanly across rail widths (2×2 RGBA grid at `220 px`, single RGBA line beneath label/swatch at `260–399 px`, full single row at `>= 400 px`), extended alternating row shading edge-to-edge on wide drags, and dynamically capped `egui::Slider` rail width (`(remaining_row_width - 56.0).clamp(48.0, 140.0)`) so `mix` readouts never clip at narrow widths.
+  - Synchronized Dual View (`2V`) toolbar heights before drawing either viewport so `VIEWER 1` and `VIEWER 2` canvases stay vertically aligned at every Properties rail width, and tightened `1V` / `2V` toolbars to prevent orphaned wrapping.
+
+### Known issues and limitations
+
+- The Milestone 46 Properties panel UX polish note is resolved — shipped in Milestone 46B.
+
 **Milestone 41 — 4K Stability, `[Reload]`, Atomic Windows Safety, Multi-Part EXR & `.nk` Fidelity**
 
 ### Added

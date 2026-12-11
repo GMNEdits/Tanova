@@ -537,20 +537,24 @@ impl ViewerPanel {
         selected: Option<NodeId>,
     ) -> Vec<KernelMessage> {
         ui.push_id(("tanova_viewer_pane", self.panel_id), |ui| {
-            self.show_pane(ui, graph, selected)
+            let toolbar_top = ui.cursor().top();
+            let mut messages = Vec::new();
+            self.show_toolbar(ui, &mut messages);
+            messages.extend(self.show_viewport(ui, graph, selected, toolbar_top));
+            messages
         })
         .inner
     }
 
-    fn show_pane(
+    /// Draws the canvas after the caller has placed the toolbar.
+    pub fn show_viewport(
         &mut self,
         ui: &mut Ui,
         graph: &GraphMirror,
         selected: Option<NodeId>,
+        toolbar_top: f32,
     ) -> Vec<KernelMessage> {
         let mut messages = Vec::new();
-        let toolbar_top = ui.cursor().top();
-        self.show_toolbar(ui, &mut messages);
 
         // Leave room for the timeline strip the app draws below the image.
         //
@@ -664,6 +668,7 @@ impl ViewerPanel {
             // can reach the artist.
             self.draw_wipe_hint(&painter, rect);
             self.draw_error_banner(ui, &painter, rect);
+            self.paint_proxy_badge(&painter, rect);
             return messages;
         };
 
@@ -764,6 +769,8 @@ impl ViewerPanel {
         if self.show_pixel_hud {
             self.draw_hud(ui, &painter, rect, image_rect, format, raster);
         }
+
+        self.paint_proxy_badge(&painter, rect);
 
         // Every 2D handle shares one input pass. It must run before the
         // pan/zoom navigation so a live handle owns the pointer.
@@ -1038,14 +1045,15 @@ impl ViewerPanel {
         messages
     }
 
-    fn show_toolbar(&mut self, ui: &mut Ui, messages: &mut Vec<KernelMessage>) {
+    /// Draws the toolbar independently so adjacent panes can share a canvas top edge.
+    pub fn show_toolbar(&mut self, ui: &mut Ui, messages: &mut Vec<KernelMessage>) {
         if self.compact_toolbar {
             ui.scope(|ui| {
                 ui.style_mut().override_font_id = Some(FontId::proportional(12.0));
-                ui.spacing_mut().button_padding.x = 4.0;
-                ui.spacing_mut().combo_width = 62.0;
+                ui.spacing_mut().button_padding.x = 3.0;
+                ui.spacing_mut().combo_width = 56.0;
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     self.toolbar_title(ui);
                     self.toolbar_channels(ui);
                     if self.panel_id == 2
@@ -1061,24 +1069,26 @@ impl ViewerPanel {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     self.toolbar_levels(ui);
-                    self.toolbar_proxy_and_overlays(ui, messages);
+                    self.toolbar_proxy(ui, messages);
                     self.toolbar_wipe(ui);
-                    self.toolbar_proxy_badge(ui);
+                    self.toolbar_overlays(ui);
                 });
             });
         } else {
             // Wrapped: a narrow single-viewer pane must never clip the trailing
             // Proxy/Overlays controls off the right edge.
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().button_padding.x = 3.0;
+                ui.spacing_mut().combo_width = 58.0;
                 self.toolbar_title(ui);
                 self.toolbar_wipe(ui);
                 self.toolbar_levels(ui);
                 self.toolbar_channels(ui);
-                self.toolbar_proxy_and_overlays(ui, messages);
-                self.toolbar_proxy_badge(ui);
+                self.toolbar_proxy(ui, messages);
+                self.toolbar_overlays(ui);
             });
         }
     }
@@ -1099,7 +1109,7 @@ impl ViewerPanel {
                 .unwrap_or_else(|| format!("#{}", node.0));
             if self.compact_toolbar {
                 ui.add_sized(
-                    [90.0, ui.spacing().interact_size.y],
+                    [64.0, ui.spacing().interact_size.y],
                     egui::Label::new(label).truncate(),
                 );
             } else {
@@ -1122,50 +1132,34 @@ impl ViewerPanel {
         {
             self.toggle_wipe();
         }
-        ui.separator();
     }
 
     fn toolbar_levels(&mut self, ui: &mut Ui) {
-        // Constrain slider widths so the toolbar row stays inside 1280 px.
-        let gain = ui
-            .scope(|ui| {
-                ui.set_max_width(100.0);
-                if self.compact_toolbar {
-                    ui.spacing_mut().slider_width = 44.0;
-                }
-                ui.add(
-                    egui::Slider::new(&mut self.gain, 0.0..=4.0)
-                        .text("gain")
-                        .fixed_decimals(2),
-                )
-            })
-            .inner;
-        if gain.changed() {
-            self.dirty = true;
+        let slider_width = if self.compact_toolbar { 44.0 } else { 58.0 };
+        for (label, value, range) in [
+            ("gain", &mut self.gain, 0.0..=4.0),
+            ("gamma", &mut self.gamma, 0.2..=4.0),
+        ] {
+            let response = ui
+                .scope(|ui| {
+                    ui.spacing_mut().slider_width = slider_width;
+                    ui.spacing_mut().interact_size.x = 28.0;
+                    let mut slider = egui::Slider::new(value, range).fixed_decimals(2);
+                    if !self.compact_toolbar {
+                        slider = slider.text(label);
+                    }
+                    ui.add(slider).on_hover_text(label)
+                })
+                .inner;
+            self.dirty |= response.changed();
         }
-        let gamma = ui
-            .scope(|ui| {
-                ui.set_max_width(100.0);
-                if self.compact_toolbar {
-                    ui.spacing_mut().slider_width = 53.0;
-                }
-                ui.add(
-                    egui::Slider::new(&mut self.gamma, 0.2..=4.0)
-                        .text("gamma")
-                        .fixed_decimals(2),
-                )
-            })
-            .inner;
-        if gamma.changed() {
-            self.dirty = true;
-        }
-        ui.separator();
-        ui.label(format!("{:.0}%", self.zoom * 100.0));
-        if ui.button("Fit").clicked() {
-            self.zoom = 1.0;
-            self.pan = Vec2::ZERO;
-        }
-        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(format!("{:.0}%", self.zoom * 100.0));
+            if ui.button("Fit").clicked() {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+            }
+        });
     }
 
     fn toolbar_channels(&mut self, ui: &mut Ui) {
@@ -1187,12 +1181,19 @@ impl ViewerPanel {
                 self.dirty = true;
             }
         }
-        ui.separator();
+        if !self.compact_toolbar {
+            ui.separator();
+        }
 
         // Display transform combo box. `selected_text` keeps the active
         // transform visible in the closed button instead of an empty box.
         let previous_transform = self.display_transform;
-        egui::ComboBox::from_label("View")
+        let transform = if self.compact_toolbar {
+            egui::ComboBox::from_id_salt("viewer_display_transform")
+        } else {
+            egui::ComboBox::from_label("View")
+        };
+        transform
             .selected_text(self.display_transform.label())
             .show_ui(ui, |ui| {
                 ui.selectable_value(
@@ -1215,25 +1216,34 @@ impl ViewerPanel {
         if self.display_transform != previous_transform {
             self.dirty = true;
         }
-        ui.separator();
+        if !self.compact_toolbar {
+            ui.separator();
+        }
     }
 
-    fn toolbar_proxy_and_overlays(&mut self, ui: &mut Ui, messages: &mut Vec<KernelMessage>) {
-        ui.label("Proxy:");
-        for (scale, label) in [(1.0, "1:1"), (0.5, "1:2"), (0.25, "1:4")] {
-            if ui
-                .selectable_label(self.proxy_scale == scale, label)
-                .clicked()
-                && self.proxy_scale != scale
-            {
-                self.proxy_scale = scale;
-                messages.push(if self.panel_id == 2 {
-                    KernelMessage::SetSecondaryViewerProxy(scale)
-                } else {
-                    KernelMessage::SetProxyScale(scale)
-                });
+    fn toolbar_proxy(&mut self, ui: &mut Ui, messages: &mut Vec<KernelMessage>) {
+        ui.horizontal(|ui| {
+            if !self.compact_toolbar {
+                ui.label("Proxy:");
             }
-        }
+            for (scale, label) in [(1.0, "1:1"), (0.5, "1:2"), (0.25, "1:4")] {
+                if ui
+                    .selectable_label(self.proxy_scale == scale, label)
+                    .clicked()
+                    && self.proxy_scale != scale
+                {
+                    self.proxy_scale = scale;
+                    messages.push(if self.panel_id == 2 {
+                        KernelMessage::SetSecondaryViewerProxy(scale)
+                    } else {
+                        KernelMessage::SetProxyScale(scale)
+                    });
+                }
+            }
+        });
+    }
+
+    fn toolbar_overlays(&mut self, ui: &mut Ui) {
         ui.menu_button("Overlays", |ui| {
             ui.checkbox(&mut self.show_bbox_overlay, "Show BBox");
             ui.checkbox(&mut self.show_roi_overlay, "Show ROI");
@@ -1241,7 +1251,7 @@ impl ViewerPanel {
         });
     }
 
-    fn toolbar_proxy_badge(&self, ui: &mut Ui) {
+    fn proxy_badge_text(&self) -> Option<&'static str> {
         // Don't drop the warning while proxy pixels are still displayed
         // after selecting 1:1.
         let badge_scale = if self.proxy_scale < 0.999 {
@@ -1249,21 +1259,28 @@ impl ViewerPanel {
         } else {
             self.frame_proxy_scale
         };
-        let badge = if badge_scale <= 0.25 {
+        (badge_scale < 0.999).then_some(if badge_scale <= 0.25 {
             " PROXY 1:4 "
         } else {
             " PROXY 1:2 "
-        };
-        ui.add_visible(
-            badge_scale < 0.999,
-            egui::Label::new(
-                egui::RichText::new(badge)
-                    .monospace()
-                    .strong()
-                    .color(Color32::from_rgb(30, 24, 8))
-                    .background_color(VIEWER),
-            ),
-        );
+        })
+    }
+
+    fn paint_proxy_badge(&self, painter: &egui::Painter, rect: Rect) {
+        if let Some(badge) = self.proxy_badge_text() {
+            let text = painter.layout_no_wrap(
+                badge.to_owned(),
+                FontId::monospace(11.0),
+                Color32::from_rgb(30, 24, 8),
+            );
+            let pos = rect.right_bottom() - text.size() - Vec2::splat(5.0);
+            painter.rect_filled(
+                Rect::from_min_size(pos, text.size()).expand(2.0),
+                3.0,
+                VIEWER,
+            );
+            painter.galley(pos, text, Color32::from_rgb(30, 24, 8));
+        }
     }
 
     fn wipe_split_x(&self, image_rect: Rect) -> f32 {
@@ -2542,15 +2559,17 @@ mod tests {
     }
 
     #[test]
-    fn dual_viewer_compact_toolbar_fits_at_630px_width() {
+    fn dual_viewer_compact_toolbar_fits_in_two_rows_at_475px_width() {
         let mut viewer = ViewerPanel {
             compact_toolbar: true,
+            allow_wipe: true,
+            proxy_scale: 0.5,
             ..ViewerPanel::with_id(2)
         };
         viewer.bind(Some(NodeId(2)));
         viewer.node_display_label = Some("A deliberately long target label for Viewer 2".into());
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(630.0, 240.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(475.0, 240.0));
         let output = ctx.run_pass(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2578,7 +2597,7 @@ mod tests {
             })
             .collect();
         output.drop_without_applying_deltas();
-        for label in ["VIEWER 2", "[RGBA]", "[A]", "[Bind]", "Overlays"] {
+        for label in ["VIEWER 2", "[RGBA]", "[A]", "[Bind]", "Overlays", "Wipe"] {
             let (_, rect) = labels
                 .iter()
                 .find(|(text, _)| *text == label)
@@ -2598,15 +2617,24 @@ mod tests {
             (line("VIEWER 2") - line("[Bind]")).abs() < 4.0,
             "{labels:?}"
         );
-        assert!((line("Fit") - line("Overlays")).abs() < 4.0, "{labels:?}");
+        for label in ["1:1", "1:2", "1:4", "Overlays", "Wipe"] {
+            assert!((line("Fit") - line(label)).abs() < 4.0, "{labels:?}");
+        }
     }
 
     #[test]
     fn viewer_toolbar_wipe_and_overlays_fit_at_1280x720() {
+        for width in [1280.0, 960.0] {
+            assert_single_viewer_toolbar_fits(width);
+        }
+    }
+
+    fn assert_single_viewer_toolbar_fits(width: f32) {
         let mut viewer = ViewerPanel::new();
-        let _graph = GraphMirror::default();
+        viewer.bind(Some(NodeId(3)));
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        crate::install_studio_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 720.0));
         let mut messages = Vec::new();
         let output = ctx.run_pass(
             egui::RawInput {
@@ -2641,24 +2669,23 @@ mod tests {
         }
         output.drop_without_applying_deltas();
 
-        let wipe = labels
-            .iter()
-            .find(|(text, _)| text == "Wipe")
-            .expect("Wipe button must be visible in toolbar");
-        let overlays = labels
-            .iter()
-            .find(|(text, _)| text == "Overlays")
-            .expect("Overlays button must be visible in toolbar");
-
-        assert!(
-            wipe.1.right() <= screen.right(),
-            "Wipe must fit inside 1280 px: {:?}",
-            wipe.1
-        );
-        assert!(
-            overlays.1.right() <= screen.right(),
-            "Overlays must fit inside 1280 px: {:?}",
-            overlays.1
-        );
+        let rect = |label| {
+            let (_, rect) = labels
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("missing {label}: {labels:?}"));
+            assert!(
+                screen.contains_rect(*rect),
+                "{label} clipped at {width}: {rect:?}"
+            );
+            *rect
+        };
+        let y = rect("Wipe").center().y;
+        for label in ["Fit", "View", "Proxy:", "1:1", "1:2", "1:4", "Overlays"] {
+            assert!(
+                (rect(label).center().y - y).abs() < 4.0,
+                "{label} wrapped at {width}: {labels:?}"
+            );
+        }
     }
 }

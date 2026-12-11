@@ -96,6 +96,16 @@ fn knob_can_reset(
             })
 }
 
+fn is_xy_knob(kind: &str, name: &str) -> bool {
+    matches!(name, "translate" | "center")
+        || matches!(
+            (kind, name),
+            ("Crop", "box_min" | "box_max")
+                | ("Ramp", "p0" | "p1")
+                | ("CornerPin2D", "to1" | "to2" | "to3" | "to4")
+        )
+}
+
 /// Returns `true` when `knob_name` belongs on the `Settings` tab rather than
 /// `Controls` for a node of `kind`. Only real Tanova knob names are listed;
 /// everything else (`color`, `file`, `first`, `last`, `size`, `gain`, etc.)
@@ -267,6 +277,7 @@ const KNOB_LABEL: Color32 = Color32::from_rgb(200, 205, 215);
 /// Wide enough that a 0..1 blend can be set precisely inside the narrow
 /// properties column, and fixed so the rail never reflows mid-drag.
 const MIX_SLIDER_WIDTH: f32 = 140.0;
+const SLIDER_READOUT_SPACE: f32 = 56.0;
 
 /// Card stacking mode for the Properties Bin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -274,7 +285,7 @@ pub enum PropertiesCardMode {
     /// Stack up to `max_open_cards` cards (Nuke/Natron style).
     #[default]
     MultiCardStack,
-    /// One active card at a time plus any pinned cards (Fusion Inspector style).
+    /// One active card at a time plus any pinned cards (Focus mode).
     SingleActivePinned,
 }
 
@@ -291,8 +302,8 @@ pub enum PropertiesKnobLayout {
 /// One-click style switch offered in the Properties toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropertiesQuickStyle {
-    NukeNatron,
-    Fusion,
+    Stack,
+    Focus,
 }
 
 /// Active tab within `ControlsSettingsTabs` mode.
@@ -311,7 +322,7 @@ pub struct PropertiesUxConfig {
     pub card_mode: PropertiesCardMode,
     /// Knob layout mode.
     pub knob_layout: PropertiesKnobLayout,
-    /// Flat Fusion chrome: tighter padding, borderless body, hairline separators.
+    /// Flat Focus chrome: tighter padding, borderless body, hairline separators.
     pub fusion_flat_chrome: bool,
     /// Suppress empty Viewer cards when `hide_empty_viewer_cards` is true.
     pub hide_empty_viewer_cards: bool,
@@ -370,7 +381,7 @@ pub struct PropertiesPanel {
     /// pruned when nodes leave the graph.
     active_knob_tabs: HashMap<NodeId, KnobTab>,
 
-    /// Set when the user clicks the `Nuke` / `Fusion` quick-style pill in the
+    /// Set when the user clicks the `Stack` / `Focus` quick-style pill in the
     /// toolbar; consumed by `TanovaApp` via `take_pending_style_switch()`.
     pending_style_switch: Option<PropertiesQuickStyle>,
 
@@ -479,7 +490,7 @@ impl PropertiesPanel {
         std::mem::take(&mut self.pending_open_preferences)
     }
 
-    /// `true` when Fusion mode is active: single active card + pinned cards
+    /// `true` when Focus mode is active: single active card + pinned cards
     /// with `Controls | Settings` tabs.
     pub fn is_fusion_style(&self) -> bool {
         self.ux.card_mode == PropertiesCardMode::SingleActivePinned
@@ -522,6 +533,11 @@ impl PropertiesPanel {
         self.active_knob_tabs
             .retain(|id, _| graph.node(*id).is_some());
 
+        // Enforce UX invariants immediately, even when selection is unchanged,
+        // so live switches (Focus/Stack pill, Preferences toggle, max_cards
+        // stepper) take visible effect on the same frame.
+        self.enforce_ux_invariants(graph);
+
         if selected == self.last_synced_selection {
             return;
         }
@@ -563,6 +579,45 @@ impl PropertiesPanel {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Immediately enforce `SingleActivePinned`, `hide_empty_viewer_cards`, and
+    /// `max_open_cards` invariants on the open-card bin, regardless of whether
+    /// the selection changed. Called at the start of `sync_bin_selection` so
+    /// live UX switches take visible effect on the same frame.
+    fn enforce_ux_invariants(&mut self, graph: &GraphMirror) {
+        // SingleActivePinned: keep at most one unpinned card (index 0) plus
+        // all pinned cards; drop any extra unpinned cards.
+        if self.ux.card_mode == PropertiesCardMode::SingleActivePinned
+            && !self.open_nodes.is_empty()
+        {
+            let first = self.open_nodes[0];
+            self.open_nodes
+                .retain(|&x| x == first || self.pinned_nodes.contains(&x));
+        }
+
+        // hide_empty_viewer_cards: prune unpinned empty Viewer cards.
+        if self.ux.hide_empty_viewer_cards {
+            self.open_nodes.retain(|&id| match graph.node(id) {
+                Some(n) => {
+                    !(n.kind == "Viewer" && n.knobs.is_empty() && !self.pinned_nodes.contains(&id))
+                }
+                None => false,
+            });
+        }
+
+        // max_open_cards: trim excess trailing unpinned cards.
+        while self.open_nodes.len() > self.max_open_cards {
+            if let Some(pos) = self
+                .open_nodes
+                .iter()
+                .rposition(|id| !self.pinned_nodes.contains(id))
+            {
+                self.open_nodes.remove(pos);
+            } else {
+                break;
             }
         }
     }
@@ -669,9 +724,6 @@ impl PropertiesPanel {
             pal.category_color(cat)
         };
 
-        // Comfortable slider travel inside the 2-column properties grid.
-        ui.spacing_mut().slider_width = MIX_SLIDER_WIDTH;
-
         // --- Compact 1-row card header (vector icons, no text glyphs) ------
         let title = if let Some(name) = node.custom_name() {
             format!(
@@ -690,7 +742,10 @@ impl PropertiesPanel {
             .iter()
             .any(|(name, value)| knob_can_reset(node, name, value, defaults));
 
-        let inner_margin = if self.ux.fusion_flat_chrome {
+        let narrow_header = ui.clip_rect().width() < 260.0;
+        let inner_margin = if narrow_header {
+            egui::Margin::symmetric(4, 4)
+        } else if self.ux.fusion_flat_chrome {
             egui::Margin::symmetric(8, 4)
         } else {
             egui::Margin::symmetric(10, 6)
@@ -707,320 +762,145 @@ impl PropertiesPanel {
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Left side: collapse toggle (bin mode only) + clickable title.
-                    // Comes first so it starts from the left edge; the title
-                    // takes remaining width before the icons on the right.
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        if bin_mode {
-                            let (_collapse_rect, collapse_resp) = ui
-                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
-                            if collapse_resp.clicked() {
-                                if collapsed {
-                                    self.collapsed_nodes.remove(&node_id);
-                                } else {
-                                    self.collapsed_nodes.insert(node_id);
-                                }
-                            }
-                            let center = collapse_resp.rect.center();
-                            let s = 7.0;
-                            let stroke = egui::Stroke::new(1.5, Color32::WHITE);
-                            if collapsed {
-                                // >
-                                ui.painter().line_segment(
-                                    [center + egui::vec2(-s, -s), center + egui::vec2(s, 0.0)],
-                                    stroke,
-                                );
-                                ui.painter().line_segment(
-                                    [center + egui::vec2(-s, s), center + egui::vec2(s, 0.0)],
-                                    stroke,
-                                );
-                            } else {
-                                // v
-                                ui.painter().line_segment(
-                                    [center + egui::vec2(-s, -s), center + egui::vec2(0.0, s)],
-                                    stroke,
-                                );
-                                ui.painter().line_segment(
-                                    [center + egui::vec2(s, -s), center + egui::vec2(0.0, s)],
-                                    stroke,
-                                );
-                            }
-                            let collapse_tooltip = if collapsed {
-                                "Expand card"
-                            } else {
-                                "Collapse card"
-                            };
-                            collapse_resp.on_hover_text(collapse_tooltip);
-                        }
-                        // Clickable title: double-click to rename.
-                        let title_response = ui
-                            .add(
-                                egui::Label::new(
-                                    egui::RichText::new(&title).strong().color(Color32::WHITE),
-                                )
-                                .truncate()
-                                .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text(&title);
-                        if title_response.double_clicked() {
-                            self.pending_node_rename = Some(node_id);
-                        }
-                    });
-                    // Right-to-left: crisp vector icon buttons (20x20).
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-
-                        // Close (bin mode only): diagonal X cross.
+                        ui.spacing_mut().item_spacing.x = if narrow_header { 1.0 } else { 2.0 };
                         if bin_mode {
-                            let (_close_rect, close_resp) = ui
-                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
-                            if close_resp.clicked() {
-                                self.open_nodes.retain(|&x| x != node_id);
+                            if icon_button(ui, PropertiesIcon::Close, None, true, "Close card")
+                                .clicked()
+                            {
+                                self.open_nodes.retain(|&id| id != node_id);
                                 self.pinned_nodes.remove(&node_id);
                                 self.collapsed_nodes.remove(&node_id);
                             }
-                            if close_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    close_resp.rect,
-                                    3.0,
-                                    Color32::WHITE.linear_multiply(0.15),
-                                );
-                            }
-                            let center = close_resp.rect.center();
-                            let s = 7.0;
-                            let stroke = egui::Stroke::new(1.5, Color32::WHITE);
-                            ui.painter().line_segment(
-                                [center + egui::vec2(-s, -s), center + egui::vec2(s, s)],
-                                stroke,
-                            );
-                            ui.painter().line_segment(
-                                [center + egui::vec2(-s, s), center + egui::vec2(s, -s)],
-                                stroke,
-                            );
-                        }
-
-                        // Pin / Pinned: pushpin icon, accent-filled when pinned.
-                        if bin_mode {
-                            let (_pin_rect, pin_resp) = ui
-                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
-                            if pin_resp.clicked() {
+                            if icon_button(
+                                ui,
+                                PropertiesIcon::Pin,
+                                pinned.then_some(pal.viewer_badge_accent),
+                                true,
+                                if pinned {
+                                    "Unpin card"
+                                } else {
+                                    "Pin card open"
+                                },
+                            )
+                            .clicked()
+                            {
                                 if pinned {
                                     self.pinned_nodes.remove(&node_id);
                                 } else {
                                     self.pinned_nodes.insert(node_id);
                                 }
                             }
-                            let center = pin_resp.rect.center();
-                            let s = 9.0;
-                            if pinned {
-                                ui.painter().rect_filled(
-                                    pin_resp.rect.shrink(2.0),
-                                    4.0,
-                                    pal.viewer_badge_accent,
-                                );
-                            } else {
-                                ui.painter().rect_stroke(
-                                    pin_resp.rect.shrink(2.0),
-                                    4.0,
-                                    egui::Stroke::new(1.0, Color32::WHITE.linear_multiply(0.6)),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            // Pin head (small circle)
-                            let head = center + egui::vec2(0.0, -s * 0.2);
-                            ui.painter().circle_stroke(
-                                head,
-                                s * 0.25,
-                                egui::Stroke::new(1.5, Color32::WHITE),
-                            );
-                            // Pin shaft
-                            ui.painter().line_segment(
-                                [
-                                    center + egui::vec2(0.0, s * 0.1),
-                                    center + egui::vec2(0.0, s * 0.8),
-                                ],
-                                egui::Stroke::new(1.5, Color32::WHITE),
-                            );
-                            // Pin point
-                            ui.painter().line_segment(
-                                [
-                                    center + egui::vec2(-s * 0.1, s * 0.8),
-                                    center + egui::vec2(s * 0.1, s * 0.8),
-                                ],
-                                egui::Stroke::new(1.5, Color32::WHITE),
-                            );
-                            let tooltip = if pinned {
-                                "Pinned - click to unpin"
-                            } else {
-                                "Pin card open"
-                            };
-                            pin_resp.on_hover_text(tooltip);
-                        } else {
-                            // Bypass toggle: power/disable icon (Viewer shows VIEWER pill).
-                            if node.kind != "Viewer"
-                                && node.kind != "BackdropNode"
-                                && node.kind != "Dot"
-                            {
-                                let bypass_active = node.disabled;
-                                let (_bypass_rect, bypass_resp) = ui.allocate_exact_size(
-                                    egui::vec2(20.0, 20.0),
-                                    egui::Sense::click(),
-                                );
-                                if bypass_resp.clicked() {
-                                    messages.push(KernelMessage::Execute(
-                                        UndoableCommand::SetDisabled {
-                                            node: node_id,
-                                            disabled: !node.disabled,
-                                        },
-                                    ));
-                                }
-                                let center = bypass_resp.rect.center();
-                                let s = 8.0;
-                                let color = if bypass_active {
-                                    Color32::from_rgb(255, 180, 0)
-                                } else {
-                                    Color32::WHITE
-                                };
-                                // Power circle arc
-                                for i in 0..12 {
-                                    let a1 = std::f32::consts::PI * 0.15
-                                        + (i as f32 / 12.0) * std::f32::consts::PI * 1.7;
-                                    let a2 = std::f32::consts::PI * 0.15
-                                        + ((i + 1) as f32 / 12.0) * std::f32::consts::PI * 1.7;
-                                    ui.painter().line_segment(
-                                        [
-                                            center + egui::vec2(a1.cos() * s, a1.sin() * s),
-                                            center + egui::vec2(a2.cos() * s, a2.sin() * s),
-                                        ],
-                                        egui::Stroke::new(1.5, color),
-                                    );
-                                }
-                                // Vertical line
-                                ui.painter().line_segment(
-                                    [
-                                        center + egui::vec2(0.0, -s * 0.2),
-                                        center + egui::vec2(0.0, s * 0.45),
-                                    ],
-                                    egui::Stroke::new(2.0, color),
-                                );
-                                let tooltip = if bypass_active {
-                                    "Node bypassed - click to enable (D)"
-                                } else {
-                                    "Bypass node (D)"
-                                };
-                                bypass_resp.on_hover_text(tooltip);
-                            } else {
-                                ui.colored_label(pal.viewer_badge_accent, "VIEWER");
-                            }
                         }
-
-                        // Reset: counter-clockwise arc + arrowhead.
-                        let (_reset_rect, reset_resp) =
-                            ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
-                        let reset_hovered = reset_resp.hovered();
-                        if reset_resp.clicked()
+                        if icon_button(
+                            ui,
+                            PropertiesIcon::Reset,
+                            None,
+                            reset_enabled,
+                            if reset_enabled {
+                                "Reset knobs to defaults"
+                            } else {
+                                "Nothing to reset"
+                            },
+                        )
+                        .clicked()
                             && let Some(command) = defaults
                                 .and_then(|defaults| reset_properties_command(node, defaults, None))
                         {
                             messages.push(KernelMessage::Execute(command));
                         }
-                        if reset_hovered {
-                            ui.painter().rect_filled(
-                                reset_resp.rect,
-                                3.0,
-                                Color32::WHITE.linear_multiply(0.15),
-                            );
-                        }
-                        let center = reset_resp.rect.center();
-                        let r = 7.0;
-                        let stroke_width = if reset_enabled { 1.5 } else { 1.0 };
-                        let stroke_color = if reset_enabled {
-                            Color32::WHITE
-                        } else {
-                            Color32::WHITE.linear_multiply(0.4)
-                        };
-                        let stroke = egui::Stroke::new(stroke_width, stroke_color);
-                        // Counter-clockwise arc (approx 270 degrees)
-                        let mut prev: Option<egui::Pos2> = None;
-                        for i in 0..=8 {
-                            let angle = -std::f32::consts::FRAC_PI_2
-                                + (i as f32 / 8.0) * std::f32::consts::PI * 1.5;
-                            let p = center + egui::vec2(angle.cos() * r, angle.sin() * r);
-                            if let Some(prev_p) = prev {
-                                ui.painter().line_segment([prev_p, p], stroke);
+                        if node.kind != "Viewer" {
+                            if icon_button(
+                                ui,
+                                PropertiesIcon::Power,
+                                node.disabled.then_some(Color32::from_rgb(255, 185, 70)),
+                                true,
+                                if node.disabled {
+                                    "Node bypassed - click to enable (D)"
+                                } else {
+                                    "Bypass node (D)"
+                                },
+                            )
+                            .clicked()
+                            {
+                                messages.push(KernelMessage::Execute(
+                                    UndoableCommand::SetDisabled {
+                                        node: node_id,
+                                        disabled: !node.disabled,
+                                    },
+                                ));
                             }
-                            prev = Some(p);
-                        }
-                        // Arrowhead at end pointing counter-clockwise
-                        let end_angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * 1.5;
-                        let end = center + egui::vec2(end_angle.cos() * r, end_angle.sin() * r);
-                        let arrow_dir = egui::vec2(end_angle.cos(), end_angle.sin());
-                        let arrow_left = end - arrow_dir * r * 0.4
-                            + egui::vec2(-arrow_dir.y, arrow_dir.x) * r * 0.25;
-                        let arrow_right = end
-                            - arrow_dir * r * 0.4
-                            - egui::vec2(-arrow_dir.y, arrow_dir.x) * r * 0.25;
-                        ui.painter().line_segment([end, arrow_left], stroke);
-                        ui.painter().line_segment([end, arrow_right], stroke);
-                        let reset_tooltip = if reset_enabled {
-                            "Reset knobs to defaults"
                         } else {
-                            "Nothing to reset"
-                        };
-                        reset_resp.on_hover_text(reset_tooltip);
+                            ui.colored_label(pal.viewer_badge_accent, "VIEWER");
+                        }
+
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if bin_mode
+                                && icon_button(
+                                    ui,
+                                    PropertiesIcon::Chevron(collapsed),
+                                    None,
+                                    true,
+                                    if collapsed {
+                                        "Expand card"
+                                    } else {
+                                        "Collapse card"
+                                    },
+                                )
+                                .clicked()
+                            {
+                                if collapsed {
+                                    self.collapsed_nodes.remove(&node_id);
+                                } else {
+                                    self.collapsed_nodes.insert(node_id);
+                                }
+                            }
+                            let mut title_text =
+                                RichText::new(&title).strong().color(Color32::WHITE);
+                            if narrow_header {
+                                title_text = title_text.size(12.0);
+                            }
+                            let title_response = ui
+                                .add(
+                                    egui::Label::new(title_text)
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(&title);
+                            if title_response.double_clicked() {
+                                self.pending_node_rename = Some(node_id);
+                            }
+                        });
                     });
                 });
             });
 
         // Tab strip: Controls | Settings (only when both tabs have knobs)
         let show_tab_strip = self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs && {
-            let visible_knobs: Vec<_> = node
-                .knobs
-                .iter()
-                .filter(|(name, _)| {
-                    *name != "name" && !(node.kind == "Roto" && *name == "roto_data")
-                })
-                .collect();
-            visible_knobs.len() >= 5
+            let mut counts = [0, 0];
+            for (name, _) in node.knobs.iter() {
+                if name != "name" && !(node.kind == "Roto" && name == "roto_data") {
+                    counts[usize::from(is_settings_knob(&node.kind, name))] += 1;
+                }
+            }
+            counts[0] > 0 && counts[1] > 0 && counts[0] + counts[1] >= 5
         };
-        if show_tab_strip {
-            let controls_count = node
-                .knobs
-                .iter()
-                .filter(|(name, _)| {
-                    *name != "name"
-                        && !(node.kind == "Roto" && *name == "roto_data")
-                        && !is_settings_knob(&node.kind, name)
-                })
-                .count();
-            let settings_count = node
-                .knobs
-                .iter()
-                .filter(|(name, _)| {
-                    *name != "name"
-                        && !(node.kind == "Roto" && *name == "roto_data")
-                        && is_settings_knob(&node.kind, name)
-                })
-                .count();
-            if controls_count > 0 && settings_count > 0 {
-                let tab_frame = egui::Frame::default().inner_margin(egui::Margin::symmetric(4, 2));
-                tab_frame.show(ui, |ui| {
+        if show_tab_strip && !collapsed {
+            egui::Frame::default()
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
                         let current_tab = self.knob_tab_for(node_id);
                         for (tab, label) in [
                             (KnobTab::Controls, "Controls"),
                             (KnobTab::Settings, "Settings"),
                         ] {
-                            let is_active = current_tab == tab;
-                            let tab_response = ui.selectable_label(is_active, label);
-                            if tab_response.changed() {
+                            if ui.selectable_label(current_tab == tab, label).clicked() {
                                 self.set_knob_tab_for(node_id, tab);
                             }
                         }
                     });
                 });
-            }
         }
 
         // A session belongs to the node that was being edited. Switching
@@ -1111,99 +991,120 @@ impl PropertiesPanel {
         // When Controls/Settings tabs are active, pre-compute the active tab
         // and filter knobs below so only the selected tab's knobs render.
         let active_tab = self.knob_tab_for(node_id);
-        let tabs_active = self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs;
         let mut draw_knobs = |ui: &mut Ui| {
-            egui::Grid::new(("tanova_props_grid", node_id.0))
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    for (name, value) in node.knobs.iter() {
-                        // The `roto_data` knob is edited through the
-                        // interactive Viewer shape controls, not a text field.
-                        if name == "name" || (node.kind == "Roto" && name == "roto_data") {
+            let card_width = ui.available_width();
+            let label_width = (card_width * 0.43).clamp(96.0, 146.0);
+            let mut striped = false;
+            ui.push_id(("tanova_props_knobs", node_id.0), |ui| {
+                for (name, value) in node.knobs.iter() {
+                    // The `roto_data` knob is edited through the
+                    // interactive Viewer shape controls, not a text field.
+                    if name == "name" || (node.kind == "Roto" && name == "roto_data") {
+                        continue;
+                    }
+                    // When tabs are active, skip knobs not on the selected tab.
+                    if show_tab_strip {
+                        let is_settings = is_settings_knob(&node.kind, name);
+                        let tab_is_settings = matches!(active_tab, KnobTab::Settings);
+                        if is_settings != tab_is_settings {
                             continue;
                         }
-                        // When tabs are active, skip knobs not on the selected tab.
-                        if tabs_active {
-                            let is_settings = is_settings_knob(&node.kind, name);
-                            let tab_is_settings = matches!(active_tab, KnobTab::Settings);
-                            if is_settings != tab_is_settings {
-                                continue;
-                            }
-                        }
-                        // Resolve animation at the current frame so widgets show
-                        // the live interpolated value instead of the static base.
-                        let effective = effective_knob_value(node, name, value, self.current_frame);
-                        // Value the artist saw before this frame. It becomes the
-                        // session origin if this frame starts a new edit.
-                        let pre_edit_value = effective.clone();
-                        let mut next = pre_edit_value.clone();
-                        let mut changed = false;
-                        let mut row_active = false;
-                        let mut user_edited = false;
-                        let mut drag_started_here = false;
-                        let mut widget_rect: Option<egui::Rect> = None;
-                        let mut key_toggle = false;
+                    }
+                    // Resolve animation at the current frame so widgets show
+                    // the live interpolated value instead of the static base.
+                    let effective = effective_knob_value(node, name, value, self.current_frame);
+                    // Value the artist saw before this frame. It becomes the
+                    // session origin if this frame starts a new edit.
+                    let pre_edit_value = effective.clone();
+                    let mut next = pre_edit_value.clone();
+                    let mut changed = false;
+                    let mut row_active = false;
+                    let mut user_edited = false;
+                    let mut drag_started_here = false;
+                    let mut widget_rect: Option<egui::Rect> = None;
+                    let mut key_toggle = false;
 
-                        // Pointer state sampled before any widget runs, so
-                        // the interaction check below never borrows `ui`.
-                        let pointer_down = ui.input(|input| input.pointer.any_down());
-                        let repaint_ctx = ui.ctx().clone();
+                    // Pointer state sampled before any widget runs, so
+                    // the interaction check below never borrows `ui`.
+                    let pointer_down = ui.input(|input| input.pointer.any_down());
+                    let repaint_ctx = ui.ctx().clone();
 
-                        // Tracks the knob's interactive area and whether it
-                        // still owns keyboard focus or an active pointer drag.
-                        let mut note = |response: &egui::Response| {
-                            widget_rect = Some(
-                                widget_rect.map_or(response.rect, |rect| rect.union(response.rect)),
-                            );
-                            row_active |= response.has_focus() || response.dragged();
-                            // Only real pointer/keyboard interaction may
-                            // author a knob edit. Merely having focus (or a
-                            // frame change under the playhead) must never
-                            // auto-key a value.
-                            let edited = response.dragged()
-                                || response.drag_started()
-                                || response.drag_stopped()
-                                || response.lost_focus()
-                                || response.has_focus()
-                                || (pointer_down && response.hovered());
-                            user_edited |= edited;
-                            if response.dragged() {
-                                drag_started_here = true;
-                                // Keep the thumb glued to the cursor even
-                                // when the rest of the app is idle.
-                                repaint_ctx.request_repaint();
-                            }
-                        };
-
-                        // Animation state drives both the label tint and the
-                        // `[Key]` / `[+K]` toggle. Mirrors Nuke: blue means a key
-                        // sits on this frame, teal means interpolated.
-                        let animatable = matches!(
-                            value,
-                            KnobValue::Float(_) | KnobValue::Int(_) | KnobValue::Color(_)
+                    // Tracks the knob's interactive area and whether it
+                    // still owns keyboard focus or an active pointer drag.
+                    let mut note = |response: &egui::Response| {
+                        widget_rect = Some(
+                            widget_rect.map_or(response.rect, |rect| rect.union(response.rect)),
                         );
-                        let active_curves = node.curves.get(name);
-                        let is_animated = animatable
-                            && active_curves
-                                .is_some_and(|curves| curves.iter().any(|curve| !curve.is_empty()));
-                        let has_key_here = animatable
-                            && active_curves.is_some_and(|curves| {
-                                curves
-                                    .iter()
-                                    .any(|curve| curve.has_key_at(self.current_frame))
-                            });
-                        let label_color = if has_key_here {
-                            KEYFRAME_BLUE
-                        } else if is_animated {
-                            INTERPOLATED_TEAL
-                        } else {
-                            KNOB_LABEL
-                        };
+                        row_active |= response.has_focus() || response.dragged();
+                        // Only real pointer/keyboard interaction may
+                        // author a knob edit. Merely having focus (or a
+                        // frame change under the playhead) must never
+                        // auto-key a value.
+                        let edited = response.dragged()
+                            || response.drag_started()
+                            || response.drag_stopped()
+                            || response.lost_focus()
+                            || response.has_focus()
+                            || (pointer_down && response.hovered());
+                        user_edited |= edited;
+                        if response.dragged() {
+                            drag_started_here = true;
+                            // Keep the thumb glued to the cursor even
+                            // when the rest of the app is idle.
+                            repaint_ctx.request_repaint();
+                        }
+                    };
 
-                        // Column 1: knob name label plus the `[Key]` toggle.
+                    // Animation state drives both the label tint and the
+                    // `[Key]` / `[+K]` toggle. Mirrors Nuke: blue means a key
+                    // sits on this frame, teal means interpolated.
+                    let animatable = matches!(
+                        value,
+                        KnobValue::Float(_) | KnobValue::Int(_) | KnobValue::Color(_)
+                    );
+                    let active_curves = node.curves.get(name);
+                    let is_animated = animatable
+                        && active_curves
+                            .is_some_and(|curves| curves.iter().any(|curve| !curve.is_empty()));
+                    let has_key_here = animatable
+                        && active_curves.is_some_and(|curves| {
+                            curves
+                                .iter()
+                                .any(|curve| curve.has_key_at(self.current_frame))
+                        });
+                    let label_color = if has_key_here {
+                        KEYFRAME_BLUE
+                    } else if is_animated {
+                        INTERPOLATED_TEAL
+                    } else {
+                        KNOB_LABEL
+                    };
+
+                    let xy_knob = is_xy_knob(&node.kind, name);
+                    let rgba_knob = matches!(effective, KnobValue::Color(_)) && !xy_knob;
+                    let compact_color = rgba_knob && card_width < 400.0;
+                    let blend_slider = name == "mix" || (node.kind == "Roto" && name == "opacity");
+                    let row_fill = if striped {
+                        ui.visuals().faint_bg_color
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    striped = !striped;
+                    let draw_row = |ui: &mut Ui| {
+                        if rgba_knob {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().button_padding.x = 3.0;
+                        }
                         ui.horizontal(|ui| {
+                            if !compact_color {
+                                ui.set_min_width(if rgba_knob {
+                                    label_width.min(126.0)
+                                } else if blend_slider {
+                                    96.0
+                                } else {
+                                    label_width
+                                });
+                            }
                             if defaults.and_then(|defaults| defaults.get(name)).is_some()
                                 && resettable_knob(&node.kind, name)
                             {
@@ -1259,26 +1160,39 @@ impl PropertiesPanel {
                             }
                         });
 
-                        // Column 2: knob widget(s).
+                        // Value controls.
+
                         match &effective {
                             KnobValue::Float(value) => {
                                 // Use `f64` end-to-end: an `f32` round-trip
                                 // made every interpolated frame look like a
                                 // fresh edit and sprinkled phantom keys.
                                 let mut number = *value;
-                                let response = if name == "mix"
-                                    || (node.kind == "Roto" && name == "opacity")
-                                {
-                                    // `mix`/`opacity` is a blend factor: a slider
-                                    // communicates 0..1 far better than a tiny
-                                    // drag field. `custom_formatter` only fixes
-                                    // the *readout* width (`0.50`) so the grid
-                                    // column cannot reflow mid-drag.
+                                let response = if blend_slider {
+                                    // Leave a stable slot for the numeric edit field as the rail resizes.
+                                    let slider_width = (ui.available_size_before_wrap().x
+                                        - SLIDER_READOUT_SPACE)
+                                        .clamp(48.0, MIX_SLIDER_WIDTH);
                                     ui.push_id((node.id, name), |ui| {
-                                        ui.add(
+                                        ui.spacing_mut().slider_width = slider_width;
+                                        let response = ui.add(
                                             egui::Slider::new(&mut number, 0.0..=1.0)
                                                 .custom_formatter(|value, _| format!("{value:.2}")),
-                                        )
+                                        );
+                                        #[cfg(test)]
+                                        KNOB_WIDGET_RECTS.with(|rects| {
+                                            rects.borrow_mut().insert(
+                                                (node_id, format!("{name}.rail")),
+                                                egui::Rect::from_min_size(
+                                                    response.rect.min,
+                                                    egui::vec2(
+                                                        slider_width,
+                                                        response.rect.height(),
+                                                    ),
+                                                ),
+                                            );
+                                        });
+                                        response
                                     })
                                     .inner
                                 } else if node.kind == "StickyNote" && name == "note_font_size" {
@@ -1481,18 +1395,7 @@ impl PropertiesPanel {
                                     next = KnobValue::Text(edited);
                                 }
                             }
-                            KnobValue::Color(channels)
-                                if (node.kind == "Crop"
-                                    && (name == "box_min" || name == "box_max"))
-                                    || name == "translate"
-                                    || name == "center"
-                                    || (node.kind == "Ramp" && (name == "p0" || name == "p1"))
-                                    || (node.kind == "CornerPin2D"
-                                        && (name == "to1"
-                                            || name == "to2"
-                                            || name == "to3"
-                                            || name == "to4")) =>
-                            {
+                            KnobValue::Color(channels) if xy_knob => {
                                 // 2D spatial knobs keep `Color([x, y, z, w])`
                                 // storage for cartridge compatibility but edit as
                                 // coordinates, never as RGBA.
@@ -1515,15 +1418,10 @@ impl PropertiesPanel {
                             }
                             KnobValue::Color(channels) => {
                                 let mut color = *channels;
-                                // Egui's float RGB picker takes linear RGB and
-                                // handles the sRGB display conversion internally.
+                                // The RGB picker converts linear RGB to sRGB for display.
                                 let mut rgb = [color[0], color[1], color[2]]
                                     .map(|value| value.clamp(0.0, 1.0));
-                                let swatch = ui
-                                    .push_id((node_id, name), |ui| {
-                                        ui.color_edit_button_rgb(&mut rgb)
-                                    })
-                                    .inner;
+                                let swatch = ui.color_edit_button_rgb(&mut rgb);
                                 #[cfg(test)]
                                 COLOR_SWATCHES.with(|swatches| {
                                     swatches.borrow_mut().insert(
@@ -1536,13 +1434,35 @@ impl PropertiesPanel {
                                     color[..3].copy_from_slice(&rgb);
                                     changed = true;
                                 }
-                                for (label, channel) in
-                                    ["R", "G", "B", "A"].iter().zip(color.iter_mut())
+
+                                let columns = if card_width < 234.0 { 2 } else { 4 };
+                                let field_width = if compact_color {
+                                    ui.end_row();
+                                    (card_width
+                                        - ui.spacing().item_spacing.x * (columns - 1) as f32)
+                                        / columns as f32
+                                } else {
+                                    34.0
+                                };
+                                for (index, (prefix, channel)) in ["R ", "G ", "B ", "A "]
+                                    .into_iter()
+                                    .zip(color.iter_mut())
+                                    .enumerate()
                                 {
-                                    ui.label(*label);
-                                    let response = ui.add(DragValue::new(channel).speed(0.01));
+                                    if compact_color && index == columns {
+                                        ui.end_row();
+                                    }
+                                    let response = ui.add(
+                                        DragValue::new(channel)
+                                            .prefix(prefix)
+                                            .min_size(egui::vec2(
+                                                field_width,
+                                                ui.spacing().interact_size.y,
+                                            ))
+                                            .speed(0.01),
+                                    );
                                     #[cfg(test)]
-                                    if *label == "R" {
+                                    if index == 0 {
                                         KNOB_WIDGET_RECTS.with(|rects| {
                                             rects.borrow_mut().insert(
                                                 (node_id, format!("{name}.R")),
@@ -1560,116 +1480,120 @@ impl PropertiesPanel {
                                 }
                             }
                         }
-                        // `[Key]` toggles a keyframe at the current frame. Adding
-                        // one preserves the interpolated value when the knob is
-                        // already animated; removing clears the entry entirely
-                        // once every channel has no keys left.
-                        if key_toggle {
-                            let previous = node.curves.get(name).cloned().unwrap_or_default();
-                            let curves = if has_key_here {
-                                remove_keyframe(previous.clone(), self.current_frame)
-                            } else {
-                                insert_keyframe(previous.clone(), &effective, self.current_frame)
-                            };
-                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnobCurve {
-                                node: node_id,
-                                name: name.to_string(),
-                                curves,
-                                previous,
-                            }));
-                        }
-
-                        ui.end_row();
-
-                        self.knob_drag_active |= drag_started_here;
-
-                        #[cfg(test)]
-                        KNOB_WIDGET_RECTS.with(|rects| {
-                            rects.borrow_mut().insert(
-                                (node_id, name.to_string()),
-                                widget_rect.unwrap_or(egui::Rect::ZERO),
-                            );
+                    };
+                    egui::Frame::new()
+                        .fill(row_fill)
+                        .inner_margin(egui::Margin::symmetric(0, 2))
+                        .show(ui, |ui| {
+                            ui.set_min_width(card_width);
+                            ui.push_id(name, |ui| ui.horizontal_wrapped(draw_row));
                         });
-                        #[cfg(not(test))]
-                        let _ = widget_rect;
+                    // `[Key]` toggles a keyframe at the current frame. Adding
+                    // one preserves the interpolated value when the knob is
+                    // already animated; removing clears the entry entirely
+                    // once every channel has no keys left.
+                    if key_toggle {
+                        let previous = node.curves.get(name).cloned().unwrap_or_default();
+                        let curves = if has_key_here {
+                            remove_keyframe(previous.clone(), self.current_frame)
+                        } else {
+                            insert_keyframe(previous.clone(), &effective, self.current_frame)
+                        };
+                        messages.push(KernelMessage::Execute(UndoableCommand::SetKnobCurve {
+                            node: node_id,
+                            name: name.to_string(),
+                            curves,
+                            previous,
+                        }));
+                    }
 
-                        if changed
-                            && knob_value_differs(&next, &pre_edit_value)
-                            && (!animatable || user_edited || pointer_down)
+                    self.knob_drag_active |= drag_started_here;
+
+                    #[cfg(test)]
+                    KNOB_WIDGET_RECTS.with(|rects| {
+                        rects.borrow_mut().insert(
+                            (node_id, name.to_string()),
+                            widget_rect.unwrap_or(egui::Rect::ZERO),
+                        );
+                    });
+                    #[cfg(not(test))]
+                    let _ = widget_rect;
+
+                    if changed
+                        && knob_value_differs(&next, &pre_edit_value)
+                        && (!animatable || user_edited || pointer_down)
+                    {
+                        // Continue the live session if there is one, otherwise
+                        // start one from the value the artist saw before this
+                        // keystroke/drag.
+                        let initial_value = match ui
+                            .ctx()
+                            .data(|data| data.get_temp::<ActiveKnobEdit>(active_knob_edit_id()))
                         {
-                            // Continue the live session if there is one, otherwise
-                            // start one from the value the artist saw before this
-                            // keystroke/drag.
-                            let initial_value = match ui
-                                .ctx()
-                                .data(|data| data.get_temp::<ActiveKnobEdit>(active_knob_edit_id()))
-                            {
-                                Some(active) if active.node == node_id && active.knob == name => {
-                                    active.initial_value
-                                }
-                                _ => {
-                                    let initial = pre_edit_value.clone();
-                                    ui.ctx().data_mut(|data| {
-                                        data.insert_temp(
-                                            active_knob_edit_id(),
-                                            ActiveKnobEdit {
-                                                node: node_id,
-                                                knob: name.to_string(),
-                                                initial_value: initial.clone(),
-                                            },
-                                        );
-                                    });
-                                    initial
-                                }
-                            };
-                            let knob_command = UndoableCommand::SetKnob {
-                                node: node_id,
-                                knob: name.to_string(),
-                                value: next.clone(),
-                                previous: initial_value,
-                            };
-
-                            // Auto-key: dragging or typing on an already animated
-                            // knob writes the new value as a key at the current
-                            // frame, so animation editing stays one gesture. A
-                            // single `Batch` keeps both halves on one undo step and
-                            // lets the kernel coalesce a whole drag into one entry.
-                            if is_animated {
-                                let previous = node.curves.get(name).cloned().unwrap_or_default();
-                                let curves =
-                                    set_curve_values(previous.clone(), &next, self.current_frame);
-                                messages.push(KernelMessage::Execute(UndoableCommand::Batch(
-                                    vec![
-                                        knob_command,
-                                        UndoableCommand::SetKnobCurve {
-                                            node: node_id,
-                                            name: name.to_string(),
-                                            curves,
-                                            previous,
-                                        },
-                                    ],
-                                )));
-                            } else {
-                                messages.push(KernelMessage::Execute(knob_command));
+                            Some(active) if active.node == node_id && active.knob == name => {
+                                active.initial_value
                             }
-                        }
+                            _ => {
+                                let initial = pre_edit_value.clone();
+                                ui.ctx().data_mut(|data| {
+                                    data.insert_temp(
+                                        active_knob_edit_id(),
+                                        ActiveKnobEdit {
+                                            node: node_id,
+                                            knob: name.to_string(),
+                                            initial_value: initial.clone(),
+                                        },
+                                    );
+                                });
+                                initial
+                            }
+                        };
+                        let knob_command = UndoableCommand::SetKnob {
+                            node: node_id,
+                            knob: name.to_string(),
+                            value: next.clone(),
+                            previous: initial_value,
+                        };
 
-                        // A row that no longer holds keyboard focus or a pointer
-                        // drag has finished its edit. Clearing after the emit above
-                        // keeps the `Enter` frame reporting the true origin.
-                        if !row_active {
-                            ui.ctx().data_mut(|data| {
-                                if let Some(active) =
-                                    data.get_temp::<ActiveKnobEdit>(active_knob_edit_id())
-                                {
-                                    if active.node == node_id && active.knob == name {
-                                        data.remove::<ActiveKnobEdit>(active_knob_edit_id());
-                                    }
-                                }
-                            });
+                        // Auto-key: dragging or typing on an already animated
+                        // knob writes the new value as a key at the current
+                        // frame, so animation editing stays one gesture. A
+                        // single `Batch` keeps both halves on one undo step and
+                        // lets the kernel coalesce a whole drag into one entry.
+                        if is_animated {
+                            let previous = node.curves.get(name).cloned().unwrap_or_default();
+                            let curves =
+                                set_curve_values(previous.clone(), &next, self.current_frame);
+                            messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
+                                knob_command,
+                                UndoableCommand::SetKnobCurve {
+                                    node: node_id,
+                                    name: name.to_string(),
+                                    curves,
+                                    previous,
+                                },
+                            ])));
+                        } else {
+                            messages.push(KernelMessage::Execute(knob_command));
                         }
                     }
-                });
+
+                    // A row that no longer holds keyboard focus or a pointer
+                    // drag has finished its edit. Clearing after the emit above
+                    // keeps the `Enter` frame reporting the true origin.
+                    if !row_active {
+                        ui.ctx().data_mut(|data| {
+                            if let Some(active) =
+                                data.get_temp::<ActiveKnobEdit>(active_knob_edit_id())
+                            {
+                                if active.node == node_id && active.knob == name {
+                                    data.remove::<ActiveKnobEdit>(active_knob_edit_id());
+                                }
+                            }
+                        });
+                    }
+                }
+            });
         };
 
         if bin_mode {
@@ -1938,6 +1862,76 @@ impl PropertiesPanel {
         messages
     }
 
+    fn show_style_buttons(&mut self, ui: &mut Ui) {
+        let focus = self.ux.card_mode == PropertiesCardMode::SingleActivePinned
+            && self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs;
+        for (style, label, selected, tooltip) in [
+            (
+                PropertiesQuickStyle::Stack,
+                "Stack",
+                !focus,
+                "Stack mode: multi-card properties with flat knob lists",
+            ),
+            (
+                PropertiesQuickStyle::Focus,
+                "Focus",
+                focus,
+                "Focus mode: single active card + pinned cards with Controls/Settings tabs",
+            ),
+        ] {
+            if ui
+                .selectable_label(selected, label)
+                .on_hover_text(tooltip)
+                .clicked()
+            {
+                self.pending_style_switch = Some(style);
+            }
+        }
+    }
+
+    fn show_bin_actions(&mut self, ui: &mut Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if icon_button(
+                ui,
+                PropertiesIcon::Gear,
+                None,
+                true,
+                "Workspace Preferences (Ctrl+,)",
+            )
+            .clicked()
+            {
+                self.pending_open_preferences = true;
+            }
+            if ui.button("Clear").clicked() {
+                if self
+                    .open_nodes
+                    .iter()
+                    .all(|id| self.pinned_nodes.contains(id))
+                {
+                    self.pinned_nodes.clear();
+                }
+                self.open_nodes.retain(|id| self.pinned_nodes.contains(id));
+                self.collapsed_nodes
+                    .retain(|id| self.pinned_nodes.contains(id));
+            }
+            if self.ux.card_mode == PropertiesCardMode::MultiCardStack {
+                if ui.button("+").clicked() {
+                    self.max_open_cards = (self.max_open_cards + 1).min(5);
+                }
+                ui.add(
+                    DragValue::new(&mut self.max_open_cards)
+                        .range(1..=5)
+                        .min_size(egui::vec2(24.0, 18.0)),
+                )
+                .on_hover_text("Max open cards");
+                if ui.button("-").clicked() {
+                    self.max_open_cards = self.max_open_cards.saturating_sub(1).max(1);
+                }
+            }
+        });
+    }
+
     /// Renders the multi-node Properties Bin: a stack of collapsible/pinned
     /// node cards inside a single scroll area, with a toolbar controlling the
     /// maximum number of open cards.
@@ -1967,170 +1961,23 @@ impl PropertiesPanel {
 
         let pal = palette(self.theme);
 
-        // Bin Toolbar. Single compact wrapping strip, clean down to 220 px.
         egui::Frame::new()
             .fill(pal.widget_bg)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new("Properties").strong());
-                    ui.separator();
-
-                    // Quick-style toggle pills: Nuke | Fusion.
-                    let is_fusion = self.ux.card_mode == PropertiesCardMode::SingleActivePinned
-                        && self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs;
-                    let nuke_active = !is_fusion;
-                    let fusion_resp = ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Fusion").strong().color(Color32::WHITE),
-                            )
-                            .fill(if is_fusion {
-                                pal.viewer_badge_accent
-                            } else {
-                                Color32::TRANSPARENT
-                            }),
-                        )
-                        .on_hover_text("Switch to Fusion Inspector style");
-                    if fusion_resp.clicked() {
-                        self.ux.card_mode = PropertiesCardMode::SingleActivePinned;
-                        self.ux.knob_layout = PropertiesKnobLayout::ControlsSettingsTabs;
-                        self.pending_style_switch = Some(PropertiesQuickStyle::Fusion);
-                    }
-                    let nuke_resp = ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Nuke").strong().color(Color32::WHITE),
-                            )
-                            .fill(if nuke_active {
-                                pal.viewer_badge_accent
-                            } else {
-                                Color32::TRANSPARENT
-                            }),
-                        )
-                        .on_hover_text("Switch to Nuke/Natron multi-card style");
-                    if nuke_resp.clicked() {
-                        self.ux.card_mode = PropertiesCardMode::MultiCardStack;
-                        self.ux.knob_layout = PropertiesKnobLayout::FlatList;
-                        self.pending_style_switch = Some(PropertiesQuickStyle::NukeNatron);
-                    }
-
-                    ui.separator();
-
-                    // Right-aligned controls.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Gear icon: open Workspace Preferences (painted with
-                        // vector strokes, no Unicode glyphs).
-                        let gear_resp = ui.add(egui::Button::new("").fill(Color32::TRANSPARENT));
-                        if gear_resp.clicked() {
-                            self.pending_open_preferences = true;
-                        }
-                        if gear_resp.hovered() {
-                            ui.painter().rect_filled(
-                                gear_resp.rect,
-                                3.0,
-                                Color32::WHITE.linear_multiply(0.15),
-                            );
-                        }
-                        let gear_color = Color32::WHITE;
-                        let gear_stroke = egui::Stroke::new(1.5, gear_color);
-                        let center = gear_resp.rect.center();
-                        let outer = gear_resp.rect.width().min(gear_resp.rect.height()) * 0.45;
-                        let inner = outer * 0.6;
-                        let mut prev_outer: Option<egui::Pos2> = None;
-                        let mut prev_inner: Option<egui::Pos2> = None;
-                        for i in 0..=16 {
-                            let angle = (i as f32 / 16.0) * std::f32::consts::PI * 2.0;
-                            let p_outer =
-                                center + egui::vec2(angle.cos() * outer, angle.sin() * outer);
-                            let p_inner =
-                                center + egui::vec2(angle.cos() * inner, angle.sin() * inner);
-                            if i % 2 == 0 {
-                                // Outer point
-                                if let Some(prev_p) = prev_outer {
-                                    ui.painter().line_segment([prev_p, p_outer], gear_stroke);
-                                }
-                                prev_outer = Some(p_outer);
-                            } else {
-                                // Inner point (tooth valley)
-                                if let Some(prev_p) = prev_inner {
-                                    ui.painter().line_segment([prev_p, p_inner], gear_stroke);
-                                }
-                                prev_inner = Some(p_inner);
-                            }
-                            // Connect outer-inner-tooth
-                            if i > 0 {
-                                let prev_angle =
-                                    ((i - 1) as f32 / 16.0) * std::f32::consts::PI * 2.0;
-                                let prev_p_outer = center
-                                    + egui::vec2(
-                                        prev_angle.cos() * outer,
-                                        prev_angle.sin() * outer,
-                                    );
-                                let prev_p_inner = center
-                                    + egui::vec2(
-                                        prev_angle.cos() * inner,
-                                        prev_angle.sin() * inner,
-                                    );
-                                if i % 2 == 1 {
-                                    ui.painter()
-                                        .line_segment([prev_p_outer, p_outer], gear_stroke);
-                                    ui.painter()
-                                        .line_segment([prev_p_inner, p_inner], gear_stroke);
-                                } else {
-                                    ui.painter()
-                                        .line_segment([prev_p_outer, p_inner], gear_stroke);
-                                    ui.painter()
-                                        .line_segment([prev_p_inner, p_outer], gear_stroke);
-                                }
-                            }
-                        }
-                        // Center hole
-                        ui.painter().circle_stroke(
-                            center,
-                            outer * 0.2,
-                            egui::Stroke::new(1.0, gear_color),
-                        );
-                        gear_resp.on_hover_text("Workspace Preferences (Ctrl+,)");
-
-                        // Clear button.
-                        if ui.button("Clear").clicked() {
-                            let all_pinned = self
-                                .open_nodes
-                                .iter()
-                                .all(|id| self.pinned_nodes.contains(id));
-                            if all_pinned {
-                                self.pinned_nodes.clear();
-                                self.open_nodes.clear();
-                                self.collapsed_nodes.clear();
-                            } else {
-                                self.open_nodes.retain(|id| self.pinned_nodes.contains(id));
-                                self.collapsed_nodes
-                                    .retain(|id| self.pinned_nodes.contains(id));
-                            }
-                        }
-
-                        // Stepper only in MultiCardStack mode (no redundant 3/3 label).
-                        if self.ux.card_mode == PropertiesCardMode::MultiCardStack {
-                            if ui.button("-").clicked() && self.max_open_cards > 1 {
-                                self.max_open_cards -= 1;
-                            }
-                            let mut max_cards = self.max_open_cards as f32;
-                            let drag = egui::DragValue::new(&mut max_cards)
-                                .speed(1.0)
-                                .range(1.0..=5.0);
-                            let changed = ui.add(drag).on_hover_text("Max open cards").changed();
-                            if changed {
-                                self.max_open_cards = max_cards.clamp(1.0, 5.0) as usize;
-                            }
-                            if ui.button("+").clicked() && self.max_open_cards < 5 {
-                                self.max_open_cards += 1;
-                            }
-                        }
+                let two_rows = ui.available_width() < 264.0;
+                if two_rows {
+                    ui.horizontal(|ui| self.show_style_buttons(ui));
+                    ui.horizontal(|ui| self.show_bin_actions(ui));
+                } else {
+                    ui.horizontal(|ui| {
+                        self.show_style_buttons(ui);
+                        self.show_bin_actions(ui);
                     });
-                });
+                }
             });
+
+        self.enforce_ux_invariants(graph);
 
         if self.open_nodes.is_empty() {
             ui.vertical_centered(|ui| {
@@ -2146,6 +1993,10 @@ impl PropertiesPanel {
 
         egui::ScrollArea::both()
             .auto_shrink([false, false])
+            .scroll_source(
+                egui::scroll_area::ScrollSource::SCROLL_BAR
+                    | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+            )
             .show(ui, |ui| {
                 for node_id in open {
                     let Some(node) = graph.node(node_id) else {
@@ -2161,6 +2012,123 @@ impl PropertiesPanel {
 
         messages
     }
+}
+
+#[derive(Clone, Copy)]
+enum PropertiesIcon {
+    Chevron(bool),
+    Power,
+    Reset,
+    Pin,
+    Close,
+    Gear,
+}
+
+fn icon_button(
+    ui: &mut Ui,
+    icon: PropertiesIcon,
+    fill: Option<Color32>,
+    enabled: bool,
+    tooltip: &'static str,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), sense);
+    let painter = ui.painter();
+    let fg = match (icon, enabled, fill.is_some()) {
+        (_, false, _) => Color32::from_white_alpha(85),
+        (PropertiesIcon::Power, true, true) => Color32::from_gray(34),
+        _ => Color32::WHITE,
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(
+            rect,
+            3.0,
+            if response.hovered() {
+                fill.lerp_to_gamma(Color32::WHITE, 0.15)
+            } else {
+                fill
+            },
+        );
+    } else if enabled && response.hovered() {
+        let hover = if matches!(icon, PropertiesIcon::Close) {
+            Color32::from_rgb(155, 48, 55)
+        } else {
+            Color32::from_white_alpha(38)
+        };
+        painter.rect_filled(rect, 3.0, hover);
+    }
+
+    let stroke = Stroke::new(1.5, fg);
+    let center = rect.center();
+    let point = |x, y| center + egui::vec2(x, y);
+    let polyline = |points: &[(f32, f32)]| {
+        painter.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| point(x, y)).collect(),
+            stroke,
+        ));
+    };
+    let radial = |r, angle: f32| point(r * angle.cos(), r * angle.sin());
+    let arc = |start, sweep| {
+        painter.add(egui::Shape::line(
+            (0..=18)
+                .map(|i| radial(4.2, start + sweep * i as f32 / 18.0))
+                .collect(),
+            stroke,
+        ));
+    };
+    use std::f32::consts::{FRAC_PI_4, PI, TAU};
+
+    match icon {
+        PropertiesIcon::Chevron(false) => polyline(&[(-4.0, -2.0), (0.0, 2.5), (4.0, -2.0)]),
+        PropertiesIcon::Chevron(true) => polyline(&[(-2.0, -4.0), (2.5, 0.0), (-2.0, 4.0)]),
+        PropertiesIcon::Power => {
+            arc(-FRAC_PI_4, 1.5 * PI);
+            polyline(&[(0.0, -5.0), (0.0, 0.0)]);
+        }
+        PropertiesIcon::Reset => {
+            arc(-3.0 * FRAC_PI_4, -1.5 * PI);
+            let tip = radial(4.2, -FRAC_PI_4);
+            let tangent = egui::vec2(1.0, 1.0).normalized();
+            let normal = egui::vec2(-1.0, 1.0).normalized();
+            painter.add(egui::Shape::line(
+                vec![
+                    tip + tangent * 2.8 + normal * 1.6,
+                    tip,
+                    tip + tangent * 2.8 - normal * 1.6,
+                ],
+                stroke,
+            ));
+        }
+        PropertiesIcon::Pin => {
+            polyline(&[(-3.0, -4.5), (3.0, -4.5)]);
+            polyline(&[
+                (-2.0, -4.5),
+                (-1.5, -1.5),
+                (-3.5, 1.0),
+                (3.5, 1.0),
+                (1.5, -1.5),
+                (2.0, -4.5),
+            ]);
+            polyline(&[(0.0, 1.0), (0.0, 5.0)]);
+        }
+        PropertiesIcon::Close => {
+            polyline(&[(-4.0, -4.0), (4.0, 4.0)]);
+            polyline(&[(-4.0, 4.0), (4.0, -4.0)]);
+        }
+        PropertiesIcon::Gear => {
+            painter.circle_stroke(center, 3.3, stroke);
+            painter.circle_stroke(center, 1.25, Stroke::new(1.0, fg));
+            for i in 0..8 {
+                let angle = i as f32 * TAU / 8.0;
+                painter.line_segment([radial(3.3, angle), radial(5.0, angle)], stroke);
+            }
+        }
+    }
+    response.on_hover_text(tooltip)
 }
 
 /// Resolves the value a knob widget should display at `frame`.
@@ -2424,6 +2392,376 @@ mod tests {
                 .copied()
                 .unwrap_or_else(|| panic!("no widget rect captured for {name}"))
         })
+    }
+
+    fn painted_labels(output: &egui::FullOutput) -> Vec<(String, egui::Rect, egui::Rect)> {
+        fn collect(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            labels: &mut Vec<(String, egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) => labels.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    clip,
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, clip, labels);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            collect(&shape.shape, shape.clip_rect, &mut labels);
+        }
+        labels
+    }
+
+    fn properties_frame(
+        ctx: &egui::Context,
+        width: f32,
+        panel: &mut PropertiesPanel,
+        graph: &GraphMirror,
+        events: Vec<Event>,
+    ) -> Vec<(String, egui::Rect, egui::Rect)> {
+        let output = draw_properties_frame(ctx, width, panel, graph, events);
+        let labels = painted_labels(&output);
+        output.drop_without_applying_deltas();
+        labels
+    }
+
+    fn draw_properties_frame(
+        ctx: &egui::Context,
+        width: f32,
+        panel: &mut PropertiesPanel,
+        graph: &GraphMirror,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        crate::install_studio_fonts(ctx);
+        ctx.run_pass(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(width, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            let _ = panel.show_bin(ui, graph, Some(NODE), |_| None);
+                        });
+                });
+            },
+        )
+    }
+
+    #[test]
+    fn grade_mix_slider_and_readout_fit_in_a_narrow_rail() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Grade").expect("Grade");
+        let defaults = (tanova_kernel::find_cartridge("Grade")
+            .expect("Grade cartridge")
+            .default_knobs)();
+        for (name, value) in defaults.iter() {
+            dag.set_knob(NODE, name, value.clone()).expect("Grade knob");
+        }
+        let graph = GraphMirror::from_dag(&dag, None, None);
+        for width in [220.0, 280.0, 340.0] {
+            let ctx = egui::Context::default();
+            crate::install_studio_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 720.0));
+            let mut panel = PropertiesPanel {
+                ux: PropertiesUxConfig {
+                    knob_layout: PropertiesKnobLayout::ControlsSettingsTabs,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            panel.set_knob_tab_for(NODE, KnobTab::Settings);
+            let mut draw = || {
+                ctx.run_pass(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        ctx.root_ui(|ui| {
+                            egui::Panel::right("properties_test_rail")
+                                .exact_size(width)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().interact_size.x = 34.0;
+                                    ui.spacing_mut().button_padding.x = 4.0;
+                                    let _ =
+                                        panel.show_bin(ui, &graph, Some(NODE), |_| Some(&defaults));
+                                });
+                        })
+                    },
+                )
+            };
+            draw().drop_without_applying_deltas();
+            let output = draw();
+            let row = knob_rect("mix");
+            let rail = knob_rect("mix.rail");
+            let labels = painted_labels(&output);
+            let (_, readout, clip) = labels
+                .iter()
+                .find(|(text, rect, _)| text == "1.00" && row.contains(rect.center()))
+                .expect("Grade mix numeric readout");
+            assert!(
+                clip.contains_rect(*readout) && screen.contains_rect(*readout),
+                "{width}: {readout:?} clipped by {clip:?}"
+            );
+            assert!(
+                clip.contains_rect(rail) && screen.contains_rect(rail),
+                "{width}: {rail:?} clipped by {clip:?}"
+            );
+            assert!(
+                rail.right() <= readout.left(),
+                "{width}: {rail:?} overlaps {readout:?}"
+            );
+            if width >= 340.0 {
+                assert_eq!(rail.width(), MIX_SLIDER_WIDTH);
+            }
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn color_knob_at_220px_stays_compact_without_five_row_stack() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Grade").expect("Grade");
+        let defaults = tanova_kernel::find_cartridge("Grade")
+            .expect("Grade cartridge")
+            .default_knobs;
+        for (name, value) in defaults().iter() {
+            dag.set_knob(NODE, name, value.clone()).expect("Grade knob");
+        }
+        let graph = GraphMirror::from_dag(&dag, None, None);
+        let colors = [
+            "blackpoint",
+            "whitepoint",
+            "lift",
+            "gain",
+            "multiply",
+            "offset",
+            "gamma",
+        ];
+
+        for (width, max_pitch, channel_lines) in [
+            (220.0, 78.0, 2),
+            (260.0, 60.0, 1),
+            (320.0, 60.0, 1),
+            (400.0, 35.0, 1),
+            (460.0, 35.0, 1),
+            (580.0, 35.0, 1),
+        ] {
+            let ctx = egui::Context::default();
+            let mut panel = PropertiesPanel {
+                ux: PropertiesUxConfig {
+                    card_mode: PropertiesCardMode::SingleActivePinned,
+                    knob_layout: PropertiesKnobLayout::ControlsSettingsTabs,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+            let output = draw_properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+            let labels = painted_labels(&output);
+            let mut tops = Vec::new();
+            for name in colors {
+                let bounds = knob_rect(name);
+                assert!(
+                    bounds.height() < max_pitch && bounds.right() <= width + 0.5,
+                    "{name} at {width}: {bounds:?}, {:?}",
+                    labels
+                        .iter()
+                        .filter(|(_, rect, _)| bounds.y_range().contains(rect.center().y))
+                        .collect::<Vec<_>>()
+                );
+                tops.push(bounds.top());
+                let fields: Vec<_> = labels
+                    .iter()
+                    .filter(|(text, rect, _)| {
+                        ["R ", "G ", "B ", "A "]
+                            .iter()
+                            .any(|prefix| text.starts_with(prefix))
+                            && bounds.contains(rect.center())
+                    })
+                    .collect();
+                assert_eq!(fields.len(), 4, "{name} at {width}: {fields:?}");
+                let mut rows: Vec<_> = fields
+                    .iter()
+                    .map(|(_, rect, _)| rect.center().y.round() as i32)
+                    .collect();
+                rows.sort_unstable();
+                rows.dedup();
+                assert_eq!(rows.len(), channel_lines, "{name} at {width}: {fields:?}");
+                for (text, rect, clip) in fields {
+                    assert!(
+                        rect.right() <= width && rect.right() <= clip.right(),
+                        "{text} clips at {width}: {rect:?}"
+                    );
+                }
+            }
+            tops.sort_by(f32::total_cmp);
+            for pair in tops.windows(2) {
+                assert!(
+                    pair[1] - pair[0] < max_pitch,
+                    "color row pitch at {width}: {tops:?}"
+                );
+            }
+
+            let faint = ctx.style_of(ctx.theme()).visuals.faint_bg_color;
+            let stripes: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == faint => {
+                        Some(rect.rect.intersect(shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                stripes.len() >= 3,
+                "missing stripes at {width}: {stripes:?}"
+            );
+            for stripe in stripes {
+                assert!(
+                    stripe.right() >= width - 2.0 && stripe.left() <= 2.0,
+                    "stripe at {width} stops at {stripe:?}"
+                );
+            }
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn focus_mode_clicking_settings_tab_switches_visible_knobs() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Grade").expect("Grade");
+        let defaults = tanova_kernel::find_cartridge("Grade")
+            .expect("Grade cartridge")
+            .default_knobs;
+        for (name, value) in defaults().iter() {
+            dag.set_knob(NODE, name, value.clone()).expect("Grade knob");
+        }
+        let graph = GraphMirror::from_dag(&dag, None, None);
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            ux: PropertiesUxConfig {
+                card_mode: PropertiesCardMode::SingleActivePinned,
+                knob_layout: PropertiesKnobLayout::ControlsSettingsTabs,
+                fusion_flat_chrome: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let visible = |labels: &[(String, egui::Rect, egui::Rect)], label: &str| {
+            labels.iter().find_map(|(text, rect, clip)| {
+                (text == label && clip.contains(rect.center())).then_some(rect.center())
+            })
+        };
+        let frame = |panel: &mut PropertiesPanel, events| {
+            properties_frame(&ctx, 320.0, panel, &graph, events)
+        };
+        frame(&mut panel, vec![]);
+        let mut labels = frame(&mut panel, vec![]);
+        assert!(visible(&labels, "blackpoint").is_some(), "{labels:?}");
+        assert!(visible(&labels, "mix").is_none());
+
+        for (label, tab) in [
+            ("Settings", KnobTab::Settings),
+            ("Controls", KnobTab::Controls),
+        ] {
+            let pos = visible(&labels, label).expect("tab painted inside the panel");
+            frame(&mut panel, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                labels = frame(
+                    &mut panel,
+                    vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(panel.knob_tab_for(NODE), tab);
+            let settings = tab == KnobTab::Settings;
+            for knob in ["mix", "unpremult", "black_clamp", "white_clamp"] {
+                assert_eq!(visible(&labels, knob).is_some(), settings, "{knob}");
+            }
+            for knob in ["blackpoint", "gamma"] {
+                assert_eq!(visible(&labels, knob).is_some(), !settings, "{knob}");
+            }
+        }
+
+        for (width, layout) in [
+            (320.0, PropertiesKnobLayout::ControlsSettingsTabs),
+            (220.0, PropertiesKnobLayout::ControlsSettingsTabs),
+            (320.0, PropertiesKnobLayout::FlatList),
+            (220.0, PropertiesKnobLayout::FlatList),
+        ] {
+            let ctx = egui::Context::default();
+            panel.ux.knob_layout = layout;
+            properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+            let labels = properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+            for channel in ["R ", "G ", "B ", "A "] {
+                let fields: Vec<_> = labels
+                    .iter()
+                    .filter(|(text, _, _)| text.starts_with(channel))
+                    .collect();
+                assert!(!fields.is_empty(), "{channel} at {width}: {labels:?}");
+                for (text, rect, clip) in fields {
+                    assert!(
+                        rect.right() <= width && rect.right() <= clip.right(),
+                        "{text} clipped at {width}: {rect:?}, {clip:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn properties_toolbar_keeps_stepper_in_order_at_wide_and_narrow_widths() {
+        for width in [320.0, 220.0] {
+            let ctx = egui::Context::default();
+            let mut panel = PropertiesPanel::default();
+            let labels = properties_frame(&ctx, width, &mut panel, &GraphMirror::default(), vec![]);
+            let rect = |label| {
+                let (_, rect, clip) = labels
+                    .iter()
+                    .find(|(text, _, _)| text == label)
+                    .unwrap_or_else(|| panic!("missing {label}: {labels:?}"));
+                assert!(clip.contains_rect(*rect), "{label} clipped at {width}");
+                *rect
+            };
+            let pills = [rect("Stack"), rect("Focus")];
+            let actions = [rect("-"), rect("3"), rect("+"), rect("Clear")];
+            for pair in actions.windows(2).chain(pills.windows(2)) {
+                assert!(pair[0].right() < pair[1].left(), "{labels:?}");
+            }
+            if width == 320.0 {
+                assert!(pills[1].right() < actions[0].left());
+                assert!((pills[0].center().y - actions[0].center().y).abs() < 4.0);
+            } else {
+                assert!(pills[0].bottom() < actions[0].top());
+            }
+        }
     }
 
     #[test]
@@ -3028,9 +3366,9 @@ mod tests {
 
         // Warm-up pass: the panel must lay out once before it can be aimed at.
         let _ = run_panel_sized(&ctx, &mirror, vec![], 1.0, narrow);
-        let rect = knob_rect("mix");
-        let y = rect.center().y;
-        let x_at = |t: f32| rect.left() + t * MIX_SLIDER_WIDTH;
+        let rail = knob_rect("mix.rail");
+        let y = rail.center().y;
+        let x_at = |t: f32| rail.left() + t * rail.width();
 
         // 1. Press on the rail at 25% and walk right in five steps.
         let press = Pos2::new(x_at(0.25), y);
@@ -3652,7 +3990,7 @@ mod tests {
         );
     }
 
-    /// Compact header: double-clicking the title triggers rename; Nuke/Fusion
+    /// Compact header: double-clicking the title triggers rename; Stack/Focus
     /// pills set the pending style switch.
     #[test]
     fn compact_header_double_click_title_triggers_rename_and_quick_style_pills() {
@@ -3701,10 +4039,10 @@ mod tests {
         );
 
         // Verify pending_style_switch can be set and taken.
-        panel.pending_style_switch = Some(PropertiesQuickStyle::Fusion);
+        panel.pending_style_switch = Some(PropertiesQuickStyle::Focus);
         assert_eq!(
             panel.take_pending_style_switch(),
-            Some(PropertiesQuickStyle::Fusion),
+            Some(PropertiesQuickStyle::Focus),
             "pending_style_switch is settable and takable"
         );
     }

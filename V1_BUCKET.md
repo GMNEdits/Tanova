@@ -376,7 +376,7 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [ ] **`Group` / Gizmo Sub-Graphs** — create, enter, expose user knobs, and save/load reusable sub-graphs.
 - [ ] **Dope Sheet Tab** — keyframe timing bar alongside the Curve Editor, surfacing both numeric `K` keys and `Roto` shape keys.
 - [x] **Dual Side-by-Side Viewer Panels (`Viewer 1 | Viewer 2`)** — simultaneous dual Viewer panes (Nuke/Natron workflow) with independent channels (`RGB`/`Alpha`), zoom/pan, and active slot bindings (Milestone 46).
-- [ ] **Properties Panel UI/UX Overhaul** — cleaner compact header (no truncated titles at narrow widths), collapsible/stacked multi-node properties bin, and refined knob row ergonomics (`Milestone 46` landed the functional bin and 2-row headers; final dock/layout refinement scheduled before `v0.8.5` release).
+- [x] **Properties Panel UI/UX Overhaul** — full-height collapsible right rail + `Props`/`Ctrl+I`, persistent `WorkspacePreferences` + `Ctrl+,` modal, trademark-free `Stack`/`Focus` switcher, 1-row vector-icon headers, `Single Active + Pinned`, `Controls | Settings` sub-tabs, and responsive narrow-to-wide knob layout (Milestone 46B).
 
 ---
 
