@@ -414,6 +414,8 @@ fn run_desktop(project: Option<PathBuf>) -> Result<(), AppError> {
             ))
             .map_err(kernel_error)?;
             let mut app = TanovaApp::new(kernel, gpu);
+            // eframe 0.37 sets theme preference on the egui context, not NativeOptions.
+            apply_theme_visuals(&cc.egui_ctx, app.canvas.theme);
             app.recovery_dir = TanovaApp::default_recovery_dir();
             app.preferences_path = tanova_io::default_workspace_preferences_path();
             if let Some(path) = &app.preferences_path {
@@ -2334,9 +2336,9 @@ impl TanovaApp {
         // never on passive mouse movement or idle frames.
         self.maybe_trigger_autosave(ui.ctx(), Instant::now());
 
-        // Apply studio theme visuals to the egui context (cache-safe: only
-        // updates when panel_fill actually changes).
         apply_theme_visuals(ui.ctx(), self.canvas.theme);
+        // eframe has already created this frame's root Ui and its style snapshot.
+        ui.set_style(ui.ctx().global_style());
         tanova_ui::install_studio_fonts(ui.ctx());
 
         let render_modal_open = self.render_dialog.is_some();
@@ -5680,6 +5682,66 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn windows_light_mode_system_theme_still_renders_dark_studio_visuals_and_bright_text() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::ThemePreference::Light);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let bright = |color: egui::Color32| {
+            u16::from(color.r()) + u16::from(color.g()) + u16::from(color.b()) >= 450
+        };
+        fn text_color(shape: &egui::Shape, label: &str) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.override_text_color.unwrap_or(text.fallback_color))
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| text_color(shape, label))
+                }
+                _ => None,
+            }
+        }
+
+        let mut previous_colors = None;
+        for system_theme in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    system_theme: Some(system_theme),
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            assert_eq!(ctx.theme(), egui::Theme::Dark);
+            let style = ctx.global_style();
+            let visuals = &style.visuals;
+            assert!(visuals.dark_mode);
+            assert!(bright(visuals.widgets.inactive.fg_stroke.color));
+            assert!(bright(visuals.widgets.noninteractive.fg_stroke.color));
+            assert_eq!(&ctx.style_of(egui::Theme::Light).visuals, visuals);
+            let colors = ["File", "Purge", "Focus", "Classic", "1V", "Props"].map(|label| {
+                let color = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| text_color(&shape.shape, label))
+                    .unwrap_or_else(|| panic!("missing {label} text"));
+                assert!(
+                    bright(color),
+                    "{label} painted with {color:?} on {system_theme:?}"
+                );
+                color
+            });
+            if let Some(previous) = previous_colors.replace(colors) {
+                assert_eq!(colors, previous);
+            }
+            output.drop_without_applying_deltas();
+        }
+        app.shutdown();
     }
 
     #[test]

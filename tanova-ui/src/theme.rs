@@ -201,31 +201,37 @@ pub fn backdrop_tint_color(color: &str) -> Color32 {
     }
 }
 
-/// Applies theme-derived `egui` visuals to the context.
-///
-/// Only calls `ctx.set_visuals(...)` when `panel_fill` actually changes, so
-/// we never thrash egui's layout/style cache on every 60 FPS frame.
+/// Applies the studio palette to both egui styles and pins the active theme to dark.
 pub fn apply_theme_visuals(ctx: &egui::Context, theme: StudioTheme) {
+    ctx.set_theme(egui::ThemePreference::Dark);
     let pal = palette(theme);
-    let egui_theme = ctx.theme();
-    if ctx.style_of(egui_theme).visuals.panel_fill != pal.panel_bg {
-        let mut visuals = ctx.style_of(egui_theme).visuals.clone();
-        visuals.panel_fill = pal.panel_bg;
-        visuals.window_fill = pal.panel_bg;
-        // Interactive fills must read as recessed tracks against the panel.
-        // Setting this to `panel_bg` (the old behavior) erased every slider
-        // rail, leaving only a floating thumb on `mix`, `gain`, and `gamma`.
-        visuals.widgets.inactive.bg_fill = pal.widget_bg;
-        visuals.widgets.inactive.weak_bg_fill = pal.widget_bg;
-        // Hover/press step brighter so the thumb and buttons still respond.
-        visuals.widgets.hovered.bg_fill = pal.widget_bg.gamma_multiply(1.25);
-        visuals.widgets.hovered.weak_bg_fill = pal.widget_bg.gamma_multiply(1.25);
-        visuals.widgets.active.bg_fill = pal.widget_bg.gamma_multiply(1.5);
-        visuals.widgets.active.weak_bg_fill = pal.widget_bg.gamma_multiply(1.5);
-        // Light the filled portion of a slider rail behind the thumb.
-        visuals.selection.bg_fill = pal.selected_rim;
-        visuals.slider_trailing_fill = true;
-        ctx.set_visuals(visuals);
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = pal.panel_bg;
+    visuals.window_fill = pal.panel_bg;
+    // Keep slider rails and other controls distinct from their panels.
+    visuals.widgets.inactive.bg_fill = pal.widget_bg;
+    visuals.widgets.inactive.weak_bg_fill = pal.widget_bg;
+    visuals.widgets.hovered.bg_fill = pal.widget_bg.gamma_multiply(1.25);
+    visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
+    visuals.widgets.active.bg_fill = pal.widget_bg.gamma_multiply(1.5);
+    visuals.widgets.active.weak_bg_fill = visuals.widgets.active.bg_fill;
+    visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(200);
+    visuals.widgets.noninteractive.bg_stroke.color = pal.grid_line;
+    visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(225);
+    visuals.widgets.hovered.fg_stroke.color = Color32::from_gray(245);
+    visuals.widgets.active.fg_stroke.color = Color32::WHITE;
+    visuals.widgets.open.fg_stroke.color = Color32::from_gray(225);
+
+    // The same selection fill is used by accent pills and slider progress.
+    // Mix it toward the panel so bright text stays legible on every accent.
+    visuals.selection.bg_fill = pal.selected_rim.lerp_to_gamma(pal.panel_bg, 0.48);
+    visuals.selection.stroke.color = Color32::WHITE;
+    visuals.slider_trailing_fill = true;
+
+    for mode in [egui::Theme::Dark, egui::Theme::Light] {
+        if ctx.style_of(mode).visuals != visuals {
+            ctx.set_visuals_of(mode, visuals.clone());
+        }
     }
 }
 
