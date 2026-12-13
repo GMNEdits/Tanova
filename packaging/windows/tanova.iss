@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.7.5"
+  #define AppVersion "0.8.0"
 #endif
 #ifndef DistDir
   #define DistDir "..\..\dist"
@@ -25,7 +25,7 @@ ChangesEnvironment=yes
 Compression=lzma2/max
 SolidCompression=yes
 SetupIconFile=..\..\assets\icons\tanova.ico
-UninstallDisplayIcon={app}\tanova-app.exe
+UninstallDisplayIcon={app}\tanova-app.exe,0
 OutputDir={#DistDir}
 OutputBaseFilename=tanova-v{#AppVersion}-windows-x86_64-setup
 

@@ -58,7 +58,7 @@ jobs:
         if: ${{ !inputs.skip_tests }}
         run: |
           $env:RUST_TEST_THREADS = '1'
-          cargo test --locked --workspace --no-fail-fast
+          cargo test --locked --workspace --no-fail-fast -- --test-threads=1
       - name: Build and verify release binaries
         run: |
           cargo build --locked --release -p tanova-app -p tanova-cli
@@ -73,13 +73,45 @@ jobs:
               & $exe --check-headless
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Ensure Inno Setup is installed
+      - name: Verify embedded Windows icon
         run: |
-          $standard = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
-          if (!(Get-Command iscc.exe -ErrorAction SilentlyContinue) -and !(Test-Path -LiteralPath $standard)) {
-              choco install innosetup -y
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $path = './target/release/tanova-app.exe'
+          if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
+          # Check the PE resource directory directly to avoid shell fallback icons.
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $path).Path)
+          function Read-U16($offset) { [BitConverter]::ToUInt16($bytes, $offset) }
+          function Read-U32($offset) { [BitConverter]::ToUInt32($bytes, $offset) }
+          $pe = Read-U32 0x3c
+          if ((Read-U32 $pe) -ne 0x4550) { throw "Invalid PE signature in $path" }
+          $optional = $pe + 24
+          $magic = Read-U16 $optional
+          if ($magic -eq 0x20b) { $directories = $optional + 112 }
+          elseif ($magic -eq 0x10b) { $directories = $optional + 96 }
+          else { throw "Unrecognized PE optional header in $path" }
+          $resourceRva = Read-U32 ($directories + 16)
+          if ($resourceRva -eq 0) { throw "Missing PE resource directory in $path" }
+          $sectionCount = Read-U16 ($pe + 6)
+          $section = $optional + (Read-U16 ($pe + 20))
+          $resourceOffset = $null
+          for ($i = 0; $i -lt $sectionCount; $i++) {
+              $start = Read-U32 ($section + 12)
+              $rawSize = Read-U32 ($section + 16)
+              if ($resourceRva -ge $start -and ($resourceRva - $start) -lt $rawSize) {
+                  $resourceOffset = (Read-U32 ($section + 20)) + ($resourceRva - $start)
+                  break
+              }
+              $section += 40
           }
+          if ($null -eq $resourceOffset) { throw "Unmapped PE resource directory in $path" }
+          $named = Read-U16 ($resourceOffset + 12)
+          $ids = Read-U16 ($resourceOffset + 14)
+          $types = for ($i = $named; $i -lt ($named + $ids); $i++) {
+              Read-U32 ($resourceOffset + 16 + 8 * $i)
+          }
+          if (3 -notin $types -or 14 -notin $types) { throw "Missing embedded icon resources in $path" }
+          Write-Host "$path carries embedded RT_ICON and RT_GROUP_ICON resources."
+      - name: Ensure Inno Setup is installed
+        run: pwsh -File scripts/package-windows.ps1 -EnsureInstaller
       - name: Build Windows packages
         run: pwsh -File scripts/package-windows.ps1 -SkipBuild -RequireInstaller
       - uses: actions/upload-artifact@v4

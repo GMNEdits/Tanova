@@ -347,9 +347,44 @@ fn app_window_icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icons/tanova-256.png")).ok()
 }
 
+fn title_bar_icon_image() -> Option<egui::ColorImage> {
+    let icon = app_window_icon()?;
+    let width = icon.width as usize;
+    let height = icon.height as usize;
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (index, pixel) in icon.rgba.chunks_exact(4).enumerate() {
+        if pixel[3] != 0 {
+            let (x, y) = (index % width, index / width);
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    if left >= right || top >= bottom {
+        return None;
+    }
+
+    // Keep about 4% total breathing room around the visible artwork.
+    let padding = (right - left).max(bottom - top).div_ceil(50);
+    let left = left.saturating_sub(padding);
+    let top = top.saturating_sub(padding);
+    let right = (right + padding).min(width);
+    let bottom = (bottom + padding).min(height);
+    let mut rgba = Vec::with_capacity((right - left) * (bottom - top) * 4);
+    for y in top..bottom {
+        rgba.extend_from_slice(&icon.rgba[(y * width + left) * 4..(y * width + right) * 4]);
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [right - left, bottom - top],
+        &rgba,
+    ))
+}
+
 fn desktop_options() -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Tanova")
+        .with_app_id("tanova")
         .with_decorations(false)
         .with_inner_size([1280.0, 720.0])
         .with_min_inner_size([720.0, 480.0])
@@ -570,6 +605,7 @@ struct RenameModalState {
 }
 
 struct TanovaApp {
+    title_bar_icon: Option<egui::TextureHandle>,
     kernel: KernelHandle,
     disk_cache: DiskCache,
     graph: GraphMirror,
@@ -693,6 +729,7 @@ struct TanovaApp {
 impl TanovaApp {
     fn new(kernel: KernelHandle, gpu: GpuContext) -> Self {
         let mut app = Self {
+            title_bar_icon: None,
             disk_cache: DiskCache::new(kernel.sender()),
             kernel,
             graph: GraphMirror::default(),
@@ -2043,6 +2080,28 @@ impl TanovaApp {
                 }
                 if drag.drag_started_by(egui::PointerButton::Primary) && !near_resize_edge {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                if self.title_bar_icon.is_none()
+                    && let Some(image) = title_bar_icon_image()
+                {
+                    self.title_bar_icon = Some(ctx.load_texture(
+                        "tanova-title-bar-icon",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                if let Some(icon) = &self.title_bar_icon {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(bar_rect.left() + 6.0, center_y - 11.0),
+                        egui::vec2(22.0, 22.0),
+                    );
+                    ui.painter().image(
+                        icon.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
                 }
 
                 // Centered product title, painted rather than laid out so it
@@ -5606,6 +5665,10 @@ pub fn is_supported_exr_file(path: &std::path::Path) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../build.rs"]
+mod windows_icon_resource;
+
+#[cfg(test)]
 mod tests {
 
     #[test]
@@ -5630,6 +5693,154 @@ mod tests {
             assert_eq!(icon.rgba[corner * 4 + 3], 0);
         }
         assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn windows_icon_resource_contains_all_seven_images_and_group() {
+        let ico = include_bytes!("../../assets/icons/tanova.ico");
+        let res = super::windows_icon_resource::build_icon_resource(ico).expect("valid resource");
+        assert_eq!(
+            &res[..32],
+            &[
+                0, 0, 0, 0, 32, 0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 7, 0]);
+        let u32_at = |bytes: &[u8], offset| {
+            u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("u32")) as usize
+        };
+        let mut cursor = 32;
+        let mut group = ico[..6].to_vec();
+        for id in 1..=8u8 {
+            let size = u32_at(&res, cursor);
+            assert_eq!(cursor % 4, 0);
+            assert_eq!(u32_at(&res, cursor + 4), 32);
+            let body = cursor + 32;
+            let payload = &res[body..body + size];
+            if id <= 7 {
+                assert_eq!(
+                    &res[cursor + 8..cursor + 16],
+                    &[255, 255, 3, 0, 255, 255, id, 0]
+                );
+                assert_eq!(&res[cursor + 20..cursor + 24], &[0x10, 0x10, 9, 4]);
+                let entry = &ico[6 + (id as usize - 1) * 16..][..16];
+                let offset = u32_at(entry, 12);
+                assert_eq!(size, u32_at(entry, 8));
+                assert_eq!(payload, &ico[offset..offset + size]);
+                group.extend_from_slice(&entry[..12]);
+                group.extend_from_slice(&[id, 0]);
+            } else {
+                assert_eq!(
+                    &res[cursor + 8..cursor + 16],
+                    &[255, 255, 14, 0, 255, 255, 1, 0]
+                );
+                assert_eq!(&res[cursor + 20..cursor + 24], &[0x30, 0x10, 9, 4]);
+                assert_eq!(payload, group);
+            }
+            cursor = (body + size).next_multiple_of(4);
+            assert!(res[body + size..cursor].iter().all(|byte| *byte == 0));
+        }
+        assert_eq!(cursor, res.len());
+        assert!(super::windows_icon_resource::build_icon_resource(&ico[..22]).is_err());
+        assert!(super::windows_icon_resource::build_icon_resource(&ico[..ico.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn title_bar_paints_icon_and_centered_title_and_keeps_window_hit_targets() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let ctx = egui::Context::default();
+        tanova_ui::install_studio_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0));
+        let mut draw = |events| {
+            ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw_title_bar(ui)),
+            )
+        };
+        let first = draw(vec![]);
+        let icon = first
+            .textures_delta
+            .set
+            .iter()
+            .find(|(_, deltas)| deltas.iter().any(|delta| delta.image.size() == [230, 230]))
+            .map(|(id, _)| *id)
+            .expect("title icon uploaded");
+        first.drop_without_applying_deltas();
+        let frame = draw(vec![]);
+        assert!(!frame.textures_delta.set.iter().any(|(id, _)| *id == icon));
+        let icon_rect = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == icon => {
+                    let rect = mesh.calc_bounds();
+                    assert!(shape.clip_rect.contains_rect(rect));
+                    Some(rect)
+                }
+                _ => None,
+            })
+            .expect("title icon painted");
+        assert_eq!(icon_rect.size(), Vec2::splat(22.0));
+        let bar = Rect::from_min_size(screen.min, Vec2::new(screen.width(), 28.0));
+        assert!(bar.contains_rect(icon_rect));
+        assert_eq!(icon_rect.center().y, bar.center().y);
+        let title = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Tanova" => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .expect("centered title");
+        assert!((title.center().x - screen.center().x).abs() < 1.0);
+        assert!((icon_rect.center().y - title.center().y).abs() < 1.0);
+        assert!(icon_rect.right() < title.left());
+        frame.drop_without_applying_deltas();
+
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let center = icon_rect.center();
+        draw(vec![
+            egui::Event::PointerMoved(center),
+            pointer(center, true),
+        ])
+        .drop_without_applying_deltas();
+        let moved = center + Vec2::new(20.0, 0.0);
+        let frame = draw(vec![egui::Event::PointerMoved(moved)]);
+        assert!(
+            frame.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::StartDrag))
+        );
+        frame.drop_without_applying_deltas();
+        draw(vec![pointer(moved, false)]).drop_without_applying_deltas();
+
+        let minimize = Pos2::new(screen.right() - 6.0 - 85.0, center.y);
+        draw(vec![egui::Event::PointerMoved(minimize)]).drop_without_applying_deltas();
+        draw(vec![pointer(minimize, true)]).drop_without_applying_deltas();
+        let frame = draw(vec![pointer(minimize, false)]);
+        assert!(
+            frame.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Minimized(true)))
+        );
+        frame.drop_without_applying_deltas();
+        app.shutdown();
     }
 
     use super::*;

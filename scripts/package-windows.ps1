@@ -1,10 +1,36 @@
 param(
     [string]$Version,
     [switch]$SkipBuild,
-    [switch]$RequireInstaller
+    [switch]$RequireInstaller,
+    [switch]$EnsureInstaller
 )
 
 $ErrorActionPreference = 'Stop'
+function Find-InnoSetup {
+    $command = Get-Command iscc.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+        if (!$base) { continue }
+        foreach ($dir in @('Inno Setup 6', 'Programs/Inno Setup 6')) {
+            $candidate = Join-Path $base "$dir/ISCC.exe"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+    }
+}
+
+if ($EnsureInstaller) {
+    $iscc = Find-InnoSetup
+    if (!$iscc) {
+        choco install innosetup -y --no-progress
+        if ($LASTEXITCODE -ne 0) { throw "Chocolatey Inno Setup installation failed (exit $LASTEXITCODE)." }
+        $iscc = Find-InnoSetup
+    }
+    if (!$iscc) { throw 'Inno Setup 6 (iscc.exe) was not found after installation.' }
+    Write-Host "ISCC.exe: $iscc"
+    return
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
@@ -19,7 +45,12 @@ try {
         cargo build --locked --release -p tanova-app -p tanova-cli
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
     }
-    $release = Join-Path $root 'target/release'
+    $target = if ($env:CARGO_TARGET_DIR) {
+        [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $root)
+    } else {
+        Join-Path $root 'target'
+    }
+    $release = Join-Path $target 'release'
     $dist = Join-Path $root 'dist'
     $name = "tanova-v$Version-windows-x86_64"
     New-Item -ItemType Directory -Force $dist | Out-Null
@@ -35,24 +66,18 @@ try {
     )
     Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
     $created = @($zip)
-    $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
-    if (!$iscc) {
-        foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
-            if (!$base) { continue }
-            foreach ($dir in @('Inno Setup 6', 'Programs/Inno Setup 6')) {
-                $candidate = Join-Path $base "$dir/ISCC.exe"
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                    $iscc = $candidate
-                    break
-                }
-            }
-            if ($iscc) { break }
-        }
-    }
+    $iscc = Find-InnoSetup
     if ($iscc) {
+        Write-Host "ISCC.exe: $iscc"
+        $installer = Join-Path $dist "$name-setup.exe"
         & $iscc "/DAppVersion=$Version" "/DDistDir=$dist" "/DReleaseDir=$release" 'packaging/windows/tanova.iss'
-        if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
-        $created += Join-Path $dist "$name-setup.exe"
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed (exit $LASTEXITCODE)." }
+        if (!(Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "ISCC.exe succeeded but did not create $installer"
+        }
+        $size = (Get-Item -LiteralPath $installer).Length
+        Write-Host "Installer: $installer ($size bytes)"
+        $created += $installer
     } elseif ($RequireInstaller) {
         throw 'Inno Setup 6 (iscc.exe) is required but was not found.'
     } else {
