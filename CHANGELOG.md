@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-13
+
+**Pre-release Packaging, Desktop Icons & Windows Release Hardening**
+
+### Added
+
+- **Title-Bar App Icon & Desktop Dock Matching (`tanova-app/src/main.rs`, `tanova-app/build.rs`, `packaging/linux/{tanova.desktop,install.sh}`):**
+  - Added a crisp `22x22` vector-cropped app icon to the left of the centered `Tanova` title in the custom title bar, sampled from the existing `assets/icons/tanova-256.png` with zero new crates.
+  - Set the Wayland `app_id` and `.desktop` `StartupWMClass=tanova` so Linux docks and taskbars match the running window, and hardened `install.sh` with an absolute `Exec=` and `gtk-update-icon-cache` refresh.
+  - Added pure-Rust Windows PE `.ico` resource embedding via `tanova-app/build.rs` (no external tooling), so the Windows executable and shortcuts show the Tanova icon.
+
+### Fixed
+
+- **Windows Release Packaging & PE Icon Verification (`.github/workflows/release.yml`, `scripts/package-windows.ps1`, `packaging/windows/tanova.iss`):**
+  - Hardened the Windows package pipeline to verify the embedded PE icon before publishing and to pass the release version through the installer cleanly.
+
 **Milestone 46 — Dual Side-by-Side Viewers (`Viewer 1 | Viewer 2`), Multi-Node Properties Bin & Auto-Growing `StickyNote`**
 
 ### Added

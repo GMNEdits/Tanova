@@ -1,6 +1,6 @@
 # Tanova V1 Feature and Architecture Plan
 
-Current release: `v0.8.0` (tag `v0.8.0` → `5f56e0f`, Milestones 37–40), shipped 2026-12-08. Post-release branding and theme-aware README work is on `main` and ships in `v0.8.5` (Phase 13). See [the roadmap](ROADMAP.md#phase-12-v080-core-completeness-stability-1080p-performance--artist-tooling-depth) and [release notes](CHANGELOG.md#080---2026-12-08).
+Current release: `v0.8.5` (Phase 13, Milestones 41–46B), shipping 2026-12-13. See [the roadmap](ROADMAP.md#phase-13-v085-stability-4k-hardening-daily-io--core-workspace) and [release notes](CHANGELOG.md#085---2026-12-13).
 
 \> \*\*Purpose:\*\* A flexible master checklist of features, architectural upgrades, performance budgets, and known traps between \*\*\`v0.6.0\`\*\* and a rock-solid \*\*\`v1.0.0\`\*\*.
 

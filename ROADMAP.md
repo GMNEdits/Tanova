@@ -150,11 +150,13 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 
 # Phase 13 (v0.8.5): Stability, 4K Hardening, Daily I/O & Core Workspace
 
-- **Milestone 41 (Stability and 4K hardening).** Byte-budgeted EXR frame cache with cooperative eviction, transient failure recovery, Read/CubeLUT Reload, and atomic Windows saves.
-- **Milestone 42 (EXR fidelity).** Multi-part EXR input and overscan preservation.
-- **Milestone 43 (Daily I/O).** PNG, JPEG, and TIFF still I/O, plus EXR half-float and ZIP/PIZ/DWAA export controls.
-- **Milestone 44 (Core workspace).** Project Settings (`S`), persisted in `Root`, Node Rename (`N`), and Viewer A/B Wipe (`W`).
-- **Milestone 45 (Daily workspace depth).** `PlaybackRamCache` byte budgeting, Windows disk-space preflight, `Auto-Align (L)`, `StickyNote` and `NoOp`, and the `perf_parity` debug speedup.
-- **Milestone 46 (Dual Viewers and Properties overhaul).** Dual side-by-side Viewer panes (`Viewer 1 | Viewer 2`) with independent channels, zoom/pan, and active slot bindings, plus a Properties panel UI/UX overhaul (compact header, collapsible/stacked multi-node bin, refined knob row ergonomics).
+**Complete (Milestones 41–46 and 46B).**
 
-**Release gate:** Tag and ship `v0.8.5` only after Milestone 46 passes the verification gates and live GUI sign-off.
+- [x] **Milestone 41 (Stability and 4K hardening).** Shipped a byte-budgeted EXR frame cache with cooperative eviction, transient failure recovery, Read/CubeLUT Reload, and atomic Windows saves.
+- [x] **Milestone 42 (EXR fidelity).** Shipped multi-part EXR input and overscan preservation.
+- [x] **Milestone 43 (Daily I/O).** Shipped PNG, JPEG, and TIFF still I/O, plus EXR half-float and ZIP/PIZ/DWAA export controls.
+- [x] **Milestone 44 (Core workspace).** Shipped Project Settings (`S`), persisted in `Root`, Node Rename (`N`), and Viewer A/B Wipe (`W`).
+- [x] **Milestone 45 (Daily workspace depth).** Shipped `PlaybackRamCache` byte budgeting, Windows disk-space preflight, `Auto-Align (L)`, `StickyNote` and `NoOp`, and the `perf_parity` debug speedup.
+- [x] **Milestone 46 (Dual Viewers and Properties overhaul).** Shipped dual side-by-side Viewer panes (`Viewer 1 | Viewer 2`) with independent channels, zoom/pan, and active slot bindings, plus the Milestone 46B full-height collapsible Properties rail, persistent `WorkspacePreferences`, `Stack` / `Focus` styles, 1-row icon headers, and responsive knob layout.
+
+**Release status:** All Phase 13 verification gates pass and live GUI sign-off is complete; `v0.8.5` is ready to tag.

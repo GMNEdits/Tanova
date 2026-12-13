@@ -1,13 +1,13 @@
 <img alt="Tanova" src="assets/icons/tanova-logo-dark.svg#gh-dark-mode-only" width="320">
 <img alt="Tanova" src="assets/icons/tanova-logo-light.svg#gh-light-mode-only" width="320">
 
-**v0.8.0 · Node-based compositing in Rust**
+**v0.8.5 · Node-based compositing in Rust**
 
 Tanova is a lightweight, open-source, node-based 2D VFX compositor built in Rust, made for Windows and Linux. It runs on everyday laptops—not just high-end studio workstations—so solo artists, freelancers, and hobbyists can build compositing graphs, preview them live, and render to disk without a heavy studio stack. Everything is built in plain Rust with no bundled Python, Qt, or browser engine, so the binary stays small and startup stays fast.
 
-Tanova is in active pre-1.0 development (`v0.8.0`). Pre-built installers and portable bundles are available for Windows and Linux on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest), or you can build it once with Rust from source.
+Tanova is in active pre-1.0 development (`v0.8.5`). Pre-built installers and portable bundles are available for Windows and Linux on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest), or you can build it once with Rust from source.
 
-[Highlights](#highlights) · [Available nodes](#available-nodes-32) · [Download & install](#download--install-v080) · [Build from source](#build-from-source) · [Command-line render & benchmark](#command-line-render--benchmark) · [Current limitations](#current-limitations-v080) · [License](#license--trademark-notice) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
+[Highlights](#highlights) · [Available nodes](#available-nodes-32) · [Download & install](#download--install-v085) · [Build from source](#build-from-source) · [Command-line render & benchmark](#command-line-render--benchmark) · [Current limitations](#current-limitations-v085) · [License](#license--trademark-notice) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 ## Highlights
 
@@ -59,30 +59,30 @@ Tanova is an 8-crate workspace:
 
 For deep technical rules, see [`ARCHITECTURE.md`](ARCHITECTURE.md). For the rolling feature plan, see [`V1_BUCKET.md`](V1_BUCKET.md) and [`ROADMAP.md`](ROADMAP.md). For release notes, see [`CHANGELOG.md`](CHANGELOG.md).
 
-## What's New in v0.8.0
+## What's New in v0.8.5
 
-- **Compositing controls.** `Merge2` offers 28 blend and Porter-Duff operations, mask inversion, and bounds modes. `Transform` and `CornerPin2D` offer five spatial filters from Impulse through Lanczos4.
-- **Roto and Viewer.** Draw multiple splines and subtract holes, render shutter-sampled motion blur, and inspect linear and displayed pixels with the new pixel HUD and BBox/ROI overlays.
-- **Playback and animation.** The timeline follows a wall-clock frame rate with capped catch-up. The Curve Editor overlays the selected node's animated curves and lets you click a curve to activate it.
-- **Faster 1080p rendering.** In the reference benchmark, full-resolution Blur and Glow fell from about 366 and 818 ms to 62 and 147 ms. CornerPin2D fell from about 177 to 110 ms. GPU dispatches reuse scratch buffers, and the Viewer reuses its upload scratch storage.
-- **Project and export polish.** Pasting into a backdrop expands it in the same Undo step. Save As rebases media paths, edited CubeLUT files reload on the next frame evaluation, and Write resume validates EXR files before skipping them.
-- **Regression coverage.** The workspace suite has 573 tests, including golden `.nk` pixel comparisons, all 32 artist-facing node round trips, and parallel GPU dispatch coverage.
+- **Dual Viewers.** A `1V` / `2V` toggle hosts two independent Viewer panes with per-pane channels, zoom/pan, proxy, ROI, and active slot bindings, while a single shared timeline keeps playback in sync.
+- **Properties overhaul.** A full-height collapsible right rail plus `Props` (`Ctrl+I`), persistent `WorkspacePreferences` with a `Ctrl+,` modal, trademark-free `Stack` / `Focus` layouts, 1-row vector-icon card headers, `Single Active + Pinned`, and `Controls | Settings` sub-tabs.
+- **Daily workspace.** Project Settings (`S`), Node Rename (`N`), Viewer A/B Wipe (`W`), `Auto-Align` (`L`), and auto-growing `StickyNote` / `NoOp` organization nodes.
+- **Daily I/O and nodes.** PNG, JPEG, and TIFF still-image I/O, EXR half-float plus ZIP/PIZ/DWAA export controls, and the `Copy`, `Erode`, `Keyer`, and `EdgeBlur` daily compositing nodes.
+- **Stability and performance.** A byte-budgeted EXR frame cache with cooperative eviction, 4K multi-part and overscan fidelity, `PlaybackRamCache` budgeting, Windows disk-space preflight, and faster render paths.
+- **Desktop packaging.** A native title-bar app icon, Linux dock matching via `app_id` / `StartupWMClass`, and verified pure-Rust Windows PE `.ico` embedding for the executable and shortcuts.
 
-## Download & Install (v0.8.0)
+## Download & Install (v0.8.5)
 
 Pre-built packages are available on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest):
 
 **Windows**
-- `tanova-v0.8.0-windows-x86_64-setup.exe` — Guided installer (Start Menu/Desktop shortcuts, `.tnv` file association, uninstaller).
-- `tanova-v0.8.0-windows-x86_64.zip` — Portable archive (extract and run `tanova-app.exe` or `tanova-cli.exe`).
+- `tanova-v0.8.5-windows-x86_64-setup.exe` — Guided installer (Start Menu/Desktop shortcuts, `.tnv` file association, uninstaller).
+- `tanova-v0.8.5-windows-x86_64.zip` — Portable archive (extract and run `tanova-app.exe` or `tanova-cli.exe`).
 
 **Linux**
-- `tanova-v0.8.0-linux-x86_64.AppImage` — Single-file portable app:
+- `tanova-v0.8.5-linux-x86_64.AppImage` — Single-file portable app:
   ```bash
-  chmod +x tanova-v0.8.0-linux-x86_64.AppImage
-  ./tanova-v0.8.0-linux-x86_64.AppImage
+  chmod +x tanova-v0.8.5-linux-x86_64.AppImage
+  ./tanova-v0.8.5-linux-x86_64.AppImage
   ```
-- `tanova-v0.8.0-linux-x86_64.tar.gz` — Portable tarball including `install.sh` / `uninstall.sh`, `.desktop` entry, and `.tnv` MIME registration.
+- `tanova-v0.8.5-linux-x86_64.tar.gz` — Portable tarball including `install.sh` / `uninstall.sh`, `.desktop` entry, and `.tnv` MIME registration.
 
 **Verification**
 - `SHA256SUMS.txt` is published with every release. Verify with `sha256sum -c SHA256SUMS.txt` on Linux or `Get-FileHash -Algorithm SHA256` on Windows.
@@ -163,7 +163,7 @@ Pre-built packages are the easiest way to run Tanova, but you can also build fro
   RUST_TEST_THREADS=1 cargo test --workspace
   ```
 
-## Current Limitations (v0.8.0)
+## Current Limitations (v0.8.5)
 
 - **Unsigned Windows binaries:** Windows SmartScreen may show an unknown-publisher warning on first launch (click "More info → Run anyway").
 - **OpenEXR image sequences only:** No MP4, MOV, or ProRes video import/export yet.
