@@ -181,11 +181,29 @@ impl NodeTrait for RotoNode {
             // Standalone: generate the format.
             let (width, height) = op.dimensions(ctx);
             let format = Format::new("Roto", width, height, 1.0).scaled(scale);
-            let bbox = format.to_bbox();
+            let frame = ctx.time().unwrap_or(1.0);
+            // A shape drawn over a larger downstream plate (for example on a
+            // 4000x3000 photo while this node keeps its default 1920x1080
+            // format) must still rasterize at its true world pixels. Grow the
+            // data window to cover the closed shapes, keeping empty tiles
+            // sparse, and clamp it against degenerate coordinates.
+            let mut bbox = format.to_bbox();
+            let sample_frames: Vec<f64> = if op.motion_blur {
+                let half = f64::from(op.shutter.clamp(0.0, 2.0)) * 0.5;
+                vec![frame - half, frame, frame + half]
+            } else {
+                vec![frame]
+            };
+            if let Some(bounds) =
+                tanova_render::roto_shapes_bounds(&doc, &sample_frames, scale, op.feather)
+            {
+                bbox = bbox.union(&bounds);
+            }
+            let bbox = tanova_render::clamp_roto_bounds(bbox);
             let matte_params = RotoRenderParams {
                 format: format.clone(),
                 bbox,
-                frame: ctx.time().unwrap_or(1.0),
+                frame,
                 proxy_scale: scale,
                 feather: op.feather,
                 opacity: op.opacity,
@@ -294,5 +312,108 @@ mod tests {
         node.knobs.insert("shutter_samples", KnobValue::Int(8));
         let authored = node.serialize_to_tcl();
         assert!(authored.contains(" motion_blur true\n shutter 1.0\n shutter_samples 8\n"));
+    }
+
+    /// A shape drawn over a 4000x3000 plate must keep the plate inside it
+    /// even though the standalone `Roto` node keeps its default 1920x1080
+    /// format: the matte data window grows to cover the closed shape, and the
+    /// `Merge2` mask therefore stays aligned instead of clipping at 1920x1080.
+    #[test]
+    fn standalone_roto_mask_keeps_a_larger_plate_inside_the_shape() {
+        use tanova_render::{
+            BBox, Channel, ChannelPlane, Format, Raster2D, RotoDocument, RotoKeyframe, RotoPoint,
+            RotoShape, TileBuffer,
+        };
+
+        let point = |x: f32, y: f32| RotoPoint {
+            x,
+            y,
+            in_dx: 0.0,
+            in_dy: 0.0,
+            out_dx: 0.0,
+            out_dy: 0.0,
+        };
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                op: Default::default(),
+                closed: true,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        point(2200.0, 1500.0),
+                        point(3000.0, 1500.0),
+                        point(3000.0, 2200.0),
+                        point(2200.0, 2200.0),
+                    ],
+                }],
+            }],
+        };
+
+        let mut roto_knobs = default_knobs();
+        roto_knobs.insert("roto_data", KnobValue::Text(doc.encode()));
+        roto_knobs.insert("output", KnobValue::Text("alpha".into()));
+        let mut roto_ctx = EvalContext::new();
+        roto_ctx.insert(tanova_kernel::Time(1.0));
+        let roto_packet = RotoNode::from_knobs(roto_knobs)
+            .evaluate(&roto_ctx, &[])
+            .expect("standalone roto should evaluate");
+        let matte = roto_packet.get::<Raster2D>().expect("matte raster");
+        assert_eq!(
+            matte.sample(&Channel::RgbaAlpha, 2600, 1800),
+            1.0,
+            "alpha must be opaque well outside the node's own 1920x1080 format"
+        );
+        assert_eq!(
+            matte.sample(&Channel::RgbaAlpha, 400, 400),
+            0.0,
+            "the matte must stay transparent outside the closed shape"
+        );
+
+        // Build a uniform 4000x3000 gray plate with collapsed uniform tiles.
+        let format = Format::new("plate", 4000, 3000, 1.0);
+        let mut plate = Raster2D::new(format.clone(), format.to_bbox(), Default::default());
+        for channel in [
+            Channel::RgbaRed,
+            Channel::RgbaGreen,
+            Channel::RgbaBlue,
+            Channel::RgbaAlpha,
+        ] {
+            let mut plane = ChannelPlane::new();
+            for tile in format.to_bbox().tile_coords() {
+                plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.5)));
+            }
+            plate.insert_channel(channel, plane);
+        }
+        // Restore opaque alpha on the plate.
+        let mut alpha = ChannelPlane::new();
+        for tile in format.to_bbox().tile_coords() {
+            alpha.insert(tile, Arc::new(TileBuffer::new_uniform(1.0)));
+        }
+        plate.insert_channel(Channel::RgbaAlpha, alpha);
+        let mut plate_packet = Packet::new();
+        plate_packet.insert(plate);
+
+        let mut merge_knobs = crate::merge::default_knobs();
+        merge_knobs.insert("operation", KnobValue::Text("mask".into()));
+        let merged = crate::Merge2Node::from_knobs(merge_knobs)
+            .evaluate(&EvalContext::new(), &[plate_packet, roto_packet])
+            .expect("mask merge should evaluate");
+        let raster = merged.get::<Raster2D>().expect("merged raster");
+        assert_eq!(
+            raster.bbox,
+            BBox::new(0, 0, 4000, 3000),
+            "the mask merge must keep the plate's full data window"
+        );
+        assert_eq!(
+            raster.sample_rgba(2600, 1800),
+            [0.5, 0.5, 0.5, 1.0],
+            "the plate must survive inside the shape beyond 1920x1080"
+        );
+        assert_eq!(
+            raster.sample_rgba(400, 400),
+            [0.0, 0.0, 0.0, 0.0],
+            "the plate must be masked out outside the shape"
+        );
     }
 }

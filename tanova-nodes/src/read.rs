@@ -172,19 +172,31 @@ impl NodeTrait for ReadNode {
 }
 
 /// Resolves the requested frame, optionally searching for the nearest file.
+///
+/// A sequence pattern is held inside `first..=last` for every
+/// `missing_frames` mode, matching compositor first/last frame hold: playing
+/// past `last` repeats the last frame instead of resolving to a nonexistent
+/// padded filename. Literal still paths carry no frame token and always
+/// resolve to the exact same file.
 fn resolve_frame_path(file: &str, time: f64, first: i64, last: i64, missing: &str) -> String {
-    if missing != "nearest" {
-        return resolve_sequence_path(file, time);
+    if !tanova_io::contains_frame_token(file) {
+        return file.to_string();
     }
 
-    let clamped = (time.round() as i64).clamp(first, last);
-    let span = last.saturating_sub(first);
+    let lo = first.min(last);
+    let hi = first.max(last);
+    let clamped = (time.round() as i64).clamp(lo, hi);
+    if missing != "nearest" {
+        return resolve_sequence_path(file, clamped as f64);
+    }
+
+    let span = hi.saturating_sub(lo);
     for offset in 0..=span {
         for candidate in [
             clamped.saturating_sub(offset),
             clamped.saturating_add(offset),
         ] {
-            if candidate < first || candidate > last {
+            if candidate < lo || candidate > hi {
                 continue;
             }
             let path = resolve_sequence_path(file, candidate as f64);
@@ -397,6 +409,81 @@ mod tests {
         // Frame 5 is one step away from frame 6; frame 7 is also one step away.
         // The search checks the lower frame first.
         assert_eq!(pixel, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn frames_outside_first_last_hold_the_nearest_range_edge() {
+        let dir = temp_dir("range-hold");
+        let template = dir.join("hold.%04d.exr");
+        for (frame, color) in [(5_i32, (1.0_f32, 0.0, 0.0, 1.0)), (7, (0.0, 1.0, 0.0, 1.0))] {
+            let path = resolve_sequence_path(template.to_str().expect("utf-8 path"), frame as f64);
+            write_rgba_file(&path, 2, 2, |_, _| color).expect("write test EXR");
+        }
+
+        // Frame 1 is before `first`, frame 12 is past `last`: both hold the
+        // range edge instead of resolving to a nonexistent padded filename.
+        for (time, expected) in [(1.0, [1.0, 0.0, 0.0, 1.0]), (12.0, [0.0, 1.0, 0.0, 1.0])] {
+            let ctx = context(
+                read_knobs(template.to_str().expect("utf-8 path"), 5, 7, "error"),
+                time,
+            );
+            let packet = ReadNode::new()
+                .evaluate(&ctx, &[])
+                .expect("range hold should load a real frame");
+            let raster = packet.get::<Raster2D>().expect("raster");
+            assert_eq!(
+                raster.sample_rgba(0, 0),
+                expected,
+                "timeline frame {time} must hold a first/last edge"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_frame_inside_first_last_still_errors() {
+        let dir = temp_dir("in-range-missing");
+        let template = dir.join("gap.%04d.exr");
+        for frame in [5_i32, 7] {
+            let path = resolve_sequence_path(template.to_str().expect("utf-8 path"), frame as f64);
+            write_rgba_file(&path, 2, 2, |_, _| (1.0_f32, 1.0, 1.0, 1.0)).expect("write test EXR");
+        }
+
+        let ctx = context(
+            read_knobs(template.to_str().expect("utf-8 path"), 5, 7, "error"),
+            6.0,
+        );
+        let result = ReadNode::new().evaluate(&ctx, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        match result {
+            Err(NodeError::Other(message)) => assert!(
+                message.contains("gap.0006.exr"),
+                "in-range gaps must still name the resolved frame, got {message:?}"
+            ),
+            Err(other) => panic!("expected a plain NodeError, got {other:?}"),
+            Ok(_) => panic!("a missing frame inside first..last must fail in `error` mode"),
+        }
+    }
+
+    #[test]
+    fn a_literal_still_path_ignores_the_timeline_position() {
+        let dir = temp_dir("literal-still");
+        let path = dir.join("plate.exr");
+        write_rgba_file(&path, 2, 2, |_, _| (0.25_f32, 0.5, 0.75, 1.0)).expect("write test EXR");
+
+        let ctx = context(
+            read_knobs(path.to_str().expect("utf-8 path"), 1, 10, "error"),
+            42.0,
+        );
+        let packet = ReadNode::new()
+            .evaluate(&ctx, &[])
+            .expect("a still must load at any timeline frame");
+        let raster = packet.get::<Raster2D>().expect("raster");
+        let pixel = raster.sample_rgba(0, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(pixel, [0.25, 0.5, 0.75, 1.0]);
     }
 
     #[test]

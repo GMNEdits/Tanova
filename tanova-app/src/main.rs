@@ -1504,6 +1504,10 @@ impl TanovaApp {
                 self.kernel.render_epoch().bump();
             }
             if let KernelMessage::Execute(command) = &message {
+                // A fresh `file` path retires cached failures before the
+                // kernel evaluates it, so `[Browse]`, `[Reload]` and a typed
+                // path all recover on the very next render.
+                self.invalidate_command_file_edits(command);
                 // Track every knob edit until its echo returns, and preempt a
                 // render the worker already started for an older drag step.
                 if Self::command_touches_knob(command) {
@@ -3668,11 +3672,14 @@ impl TanovaApp {
                 Self::detect_media_sequence_in_dir(&path, tanova_io::is_supported_media_file)
             };
             if let Some((pattern_path, first, last)) = sequence {
+                let file_value = self.format_exr_knob_path(&pattern_path);
+                // A previously failed load must not block the fresh pattern.
+                self.invalidate_read_cache(&file_value);
                 let cmds: Vec<UndoableCommand> = vec![
                     UndoableCommand::SetKnob {
                         node: node_id,
                         knob: "file".to_string(),
-                        value: KnobValue::Text(self.format_exr_knob_path(&pattern_path)),
+                        value: KnobValue::Text(file_value),
                         previous: previous_file.clone(),
                     },
                     UndoableCommand::SetKnob {
@@ -3714,11 +3721,15 @@ impl TanovaApp {
             })
             .unwrap_or(1);
 
+        let file_value = self.format_exr_knob_path(&path);
+        // A still has no frame token, so it resolves to the same file at every
+        // timeline frame; drop any cached failure from a previous attempt.
+        self.invalidate_read_cache(&file_value);
         self.dispatch(vec![KernelMessage::Execute(UndoableCommand::Batch(vec![
             UndoableCommand::SetKnob {
                 node: node_id,
                 knob: "file".to_string(),
-                value: KnobValue::Text(self.format_exr_knob_path(&path)),
+                value: KnobValue::Text(file_value),
                 previous: previous_file,
             },
             UndoableCommand::SetKnob {
@@ -3818,18 +3829,33 @@ impl TanovaApp {
             .take_while(|c| c.is_ascii_digit())
             .count();
 
-        let prefix: String = if digit_count > 0 {
+        let has_trailing_digits = digit_count > 0;
+        let selected_digits = &stem[stem.len() - digit_count..];
+        let prefix: String = if has_trailing_digits {
             let split_at = stem.len() - digit_count;
             stem[..split_at].to_string()
         } else {
             // No trailing digits: look for `<stem>.<digits>.{ext}`.
             format!("{stem}.")
         };
+        let selected_frame = if has_trailing_digits {
+            selected_digits.parse::<i32>().ok()
+        } else {
+            None
+        };
+        // A purely numeric stem has no separating prefix, so every all-digit
+        // sibling would otherwise match (`2026121301.jpg` next to
+        // `0000000001.jpg`). In that case only the same padding width can be
+        // reproduced by one sequence token.
+        let required_width = if prefix.is_empty() {
+            Some(digit_count)
+        } else {
+            None
+        };
 
         // Match the selected extension exactly so the sequence path also works
         // on case-sensitive filesystems.
-        let mut min_frame: Option<i32> = None;
-        let mut max_frame: Option<i32> = None;
+        let mut frames: Vec<i32> = Vec::new();
         let mut max_digit_len: usize = digit_count;
         for entry in std::fs::read_dir(parent).ok()? {
             let Ok(entry) = entry else { continue };
@@ -3848,27 +3874,57 @@ impl TanovaApp {
             if remainder.is_empty() {
                 continue;
             }
-            let remainder_digits: bool = remainder.chars().all(|c| c.is_ascii_digit());
-            if !remainder_digits {
+            if !remainder.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if required_width.is_some_and(|width| remainder.len() != width) {
                 continue;
             }
             let Ok(frame) = remainder.parse::<i32>() else {
                 continue;
             };
             max_digit_len = max_digit_len.max(remainder.len());
-            min_frame = Some(min_frame.unwrap_or(frame).min(frame));
-            max_frame = Some(max_frame.unwrap_or(frame).max(frame));
+            frames.push(frame);
         }
 
-        let min_frame = min_frame?;
-        let max_frame = max_frame?;
+        frames.sort_unstable();
+        frames.dedup();
+        let (first, last) = if prefix.is_empty() {
+            // Numeric-only directory: keep only the connected cluster around
+            // the selected frame and require an immediate neighbor. A lone
+            // still, or a still plus distant date-stamped photos, is never
+            // turned into a sequence.
+            let selected_frame = selected_frame?;
+            let index = frames.binary_search(&selected_frame).ok()?;
+            let has_prev = index > 0 && frames[index - 1] == selected_frame - 1;
+            let has_next = index + 1 < frames.len() && frames[index + 1] == selected_frame + 1;
+            if !has_prev && !has_next {
+                return None;
+            }
+            let mut lo = index;
+            while lo > 0 && frames[lo] - frames[lo - 1] <= 10 {
+                lo -= 1;
+            }
+            let mut hi = index;
+            while hi + 1 < frames.len() && frames[hi + 1] - frames[hi] <= 10 {
+                hi += 1;
+            }
+            (frames[lo], frames[hi])
+        } else {
+            (*frames.first()?, *frames.last()?)
+        };
+
+        // A single still is not a sequence: keep it as a literal file path.
+        if first >= last {
+            return None;
+        }
         let token = if max_digit_len > 1 {
             format!("%0{max_digit_len}d")
         } else {
             "%d".to_string()
         };
         let pattern_path = parent.join(format!("{prefix}{token}.{ext}"));
-        Some((pattern_path, min_frame, max_frame))
+        Some((pattern_path, first, last))
     }
 
     /// Returns the display name for the current script: the file name, or
@@ -4123,6 +4179,51 @@ impl TanovaApp {
         });
     }
 
+    /// Drops cached loads for every `Read` `file` knob written by `command`.
+    ///
+    /// Typing a path must never inherit the previous attempt's cached failure:
+    /// the disk cache suppresses retries for its two-second cooldown, so the
+    /// kernel would keep reporting the old error and leave the viewer blank
+    /// even though the file is now fixed.
+    fn invalidate_command_file_edits(&self, command: &UndoableCommand) {
+        match command {
+            UndoableCommand::SetKnob {
+                node, knob, value, ..
+            } if knob == "file" => {
+                let KnobValue::Text(path) = value else {
+                    return;
+                };
+                let is_read = self.graph.node(*node).is_some_and(|n| n.kind == "Read");
+                if !is_read {
+                    return;
+                }
+                self.invalidate_read_cache(path);
+            }
+            UndoableCommand::Batch(commands) => {
+                for command in commands {
+                    self.invalidate_command_file_edits(command);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Drops disk-cache entries for one `Read` file or sequence pattern.
+    ///
+    /// Removing an `Entry::Failed` is what makes `[Browse]` / `[Reload]`
+    /// recover instantly: the cache otherwise suppresses retries for its
+    /// two-second failure cooldown, so a freshly fixed file would keep
+    /// reporting the old error until the cooldown expired.
+    fn invalidate_read_cache(&self, file: &str) {
+        if file.trim().is_empty() {
+            return;
+        }
+        let resolved = resolve_project_path(file, self.active_project_dir().as_deref());
+        let template = resolved.to_string_lossy().to_string();
+        self.disk_cache
+            .invalidate_matching(|key| read_cache_key_matches(&template, key));
+    }
+
     /// Opens an EXR file browse modal for a `Read` or `Write` node's `file`
     /// knob, seeded with the current path.
     fn reload_media(&mut self, req: tanova_ui::MediaReloadRequest) {
@@ -4136,21 +4237,7 @@ impl TanovaApp {
         };
         let resolved = resolve_project_path(path, self.active_project_dir().as_deref());
         match req.node_kind.as_str() {
-            "Read" => {
-                let template = resolved.to_string_lossy();
-                let current = resolve_sequence_path(&template, self.timeline.current);
-                let token_start = template
-                    .bytes()
-                    .zip(current.bytes())
-                    .position(|(template, expanded)| template != expanded);
-                self.disk_cache.invalidate_matching(|key| {
-                    key == current
-                        || token_start.is_some_and(|start| {
-                            key.starts_with(&template[..start])
-                                && matches_sequence_frame(&template, &key[start..], key)
-                        })
-                });
-            }
+            "Read" => self.invalidate_read_cache(path),
             "CubeLUT" => tanova_nodes::invalidate_cube_lut_path(&resolved),
             _ => return,
         }
@@ -5583,6 +5670,21 @@ impl TanovaApp {
 
         Ok(new_ids)
     }
+}
+
+/// Returns `true` when a disk-cache key belongs to `template`.
+///
+/// Literal still paths must match exactly. A sequence pattern matches every
+/// key it can expand to, so purging a pattern also drops cached failures for
+/// the frames that were already attempted.
+fn read_cache_key_matches(template: &str, key: &str) -> bool {
+    if !tanova_io::contains_frame_token(template) {
+        return key == template;
+    }
+    let Some(start) = template.bytes().zip(key.bytes()).position(|(a, b)| a != b) else {
+        return key == template;
+    };
+    key.starts_with(&template[..start]) && matches_sequence_frame(template, &key[start..], key)
 }
 
 // Use the first expanded token to recover a candidate frame, then verify the
@@ -8736,6 +8838,171 @@ mod tests {
 
         // Clean up.
         let _ = std::fs::remove_dir_all(&seq_dir);
+    }
+
+    /// Unique scratch directory for sequence-detection tests.
+    fn sequence_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tanova-seq-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn detect_media_sequence_leaves_a_lone_still_literal() {
+        tanova_nodes::ensure_linked();
+        let dir = sequence_test_dir("lone-still");
+        // A numeric-only stem next to nothing else must stay one file.
+        let numeric = dir.join("2026121301.jpg");
+        std::fs::write(&numeric, b"still").unwrap();
+        let still = dir.join("plate.png");
+        std::fs::write(&still, b"still").unwrap();
+
+        let numeric_result =
+            TanovaApp::detect_media_sequence_in_dir(&numeric, tanova_io::is_supported_media_file);
+        let still_result =
+            TanovaApp::detect_media_sequence_in_dir(&still, tanova_io::is_supported_media_file);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            numeric_result.is_none(),
+            "one all-digit still must not become a sequence"
+        );
+        assert!(still_result.is_none(), "a bare still must stay literal");
+    }
+
+    #[test]
+    fn detect_media_sequence_ignores_unrelated_numeric_siblings() {
+        tanova_nodes::ensure_linked();
+        let dir = sequence_test_dir("unrelated");
+        let shot = dir.join("0000000001.jpg");
+        let date = dir.join("2026121301.jpg");
+        std::fs::write(&shot, b"shot").unwrap();
+        std::fs::write(&date, b"date").unwrap();
+
+        let detected =
+            TanovaApp::detect_media_sequence_in_dir(&shot, tanova_io::is_supported_media_file);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            detected.is_none(),
+            "a date-stamped photo is not the next frame of shot 1"
+        );
+    }
+
+    #[test]
+    fn detect_media_sequence_clusters_contiguous_numeric_frames() {
+        tanova_nodes::ensure_linked();
+        let dir = sequence_test_dir("numeric-cluster");
+        for frame in 1..=3 {
+            std::fs::write(dir.join(format!("{frame:010}.jpg")), b"frame").unwrap();
+        }
+        // Far away in frame number: must not stretch the cluster.
+        std::fs::write(dir.join("2026121301.jpg"), b"date").unwrap();
+
+        let detected = TanovaApp::detect_media_sequence_in_dir(
+            &dir.join("0000000001.jpg"),
+            tanova_io::is_supported_media_file,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (pattern, first, last) = detected.expect("contiguous frames must be detected");
+        assert_eq!(pattern, dir.join("%010d.jpg"));
+        assert_eq!((first, last), (1, 3));
+    }
+
+    #[test]
+    fn detect_media_sequence_keeps_prefixed_frames_with_gaps() {
+        tanova_nodes::ensure_linked();
+        let dir = sequence_test_dir("prefixed");
+        for frame in [1, 2, 5] {
+            std::fs::write(dir.join(format!("shot.{frame:04}.png")), b"frame").unwrap();
+        }
+        std::fs::write(dir.join("take2.0001.png"), b"other").unwrap();
+
+        let detected = TanovaApp::detect_media_sequence_in_dir(
+            &dir.join("shot.0001.png"),
+            tanova_io::is_supported_media_file,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (pattern, first, last) = detected.expect("a named sequence must be detected");
+        assert_eq!(pattern, dir.join("shot.%04d.png"));
+        assert_eq!((first, last), (1, 5));
+    }
+
+    #[test]
+    fn read_cache_purge_retries_a_failed_sequence_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tanova_io::CacheStatus;
+
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let loader_attempts = Arc::clone(&attempts);
+        let cache = DiskCache::with_loader(kernel.sender(), move |_path, _governor| {
+            if loader_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(tanova_kernel::NodeError::Other("missing".to_string()));
+            }
+            let mut raster = Raster2D::for_format(tanova_render::Format::new("cache", 2, 2, 1.0));
+            raster
+                .set_pixel(tanova_render::Channel::RgbaAlpha, 0, 0, 1.0, None)
+                .expect("alpha pixel");
+            Ok(raster)
+        });
+
+        let template = "/virtual/cache-recovery/shot.%04d.exr";
+        let key = "/virtual/cache-recovery/shot.0001.exr";
+        let _ = cache.get_or_load(key.to_string(), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !matches!(cache.status(key), CacheStatus::Failed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            matches!(cache.status(key), CacheStatus::Failed),
+            "the first load must fail"
+        );
+
+        assert_eq!(
+            cache.invalidate_matching(|key| read_cache_key_matches(template, key)),
+            1,
+            "purging the pattern must drop the cached failure"
+        );
+        assert!(matches!(cache.status(key), CacheStatus::Missing));
+
+        let _ = cache.get_or_load(key.to_string(), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !matches!(cache.status(key), CacheStatus::Ready(_)) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let recovered = matches!(cache.status(key), CacheStatus::Ready(_));
+        kernel.shutdown();
+        assert!(recovered, "the purged pattern must retry immediately");
+    }
+
+    #[test]
+    fn read_cache_matching_keeps_literals_and_sequences_separate() {
+        assert!(read_cache_key_matches(
+            "/virtual/still.exr",
+            "/virtual/still.exr"
+        ));
+        assert!(!read_cache_key_matches(
+            "/virtual/still.exr",
+            "/virtual/still.0001.exr"
+        ));
+        assert!(read_cache_key_matches(
+            "/virtual/shot.%04d.exr",
+            "/virtual/shot.0012.exr"
+        ));
+        assert!(!read_cache_key_matches(
+            "/virtual/shot.%04d.exr",
+            "/virtual/take2.0012.exr"
+        ));
     }
 
     /// Write and Read browse modals: create folder, confirm path, render
@@ -13597,6 +13864,10 @@ mod tests {
                 .expect("set pixel");
         }
         tanova_io::write_exr_to_path(&plate, &raster, "rgba").expect("write plate");
+        // A second frame makes this a real sequence: a lone still now stays a
+        // literal path, so the browse below must detect at least two frames.
+        tanova_io::write_exr_to_path(&original.join("plates/shot.0002.exr"), &raster, "rgba")
+            .expect("write second plate");
         std::fs::write(
             &script,
             "Read {\n name Plate\n}\nViewer {\n name Viewer1\n}\n",

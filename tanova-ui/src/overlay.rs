@@ -70,7 +70,11 @@ const ROTO_TANGENT_HIT_RADIUS: f32 = 9.0;
 /// Screen-space hit radius for Roto vertex handles.
 const ROTO_VERTEX_HIT_RADIUS: f32 = 10.0;
 /// Screen-space click-to-close snap radius around vertex 0 on an open shape.
-const ROTO_VERTEX_CLOSE_RADIUS: f32 = 12.0;
+const ROTO_VERTEX_CLOSE_RADIUS: f32 = 14.0;
+/// Maximum time between the two presses of a closing double-click.
+const ROTO_DOUBLE_PRESS_SECS: f64 = 0.35;
+/// Maximum screen travel between the two presses of a closing double-click.
+const ROTO_DOUBLE_PRESS_SLOP: f32 = 6.0;
 /// Open spline color (Natron cyan-green).
 const ROTO_SPLINE_OPEN: Color32 = Color32::from_rgb(75, 220, 155);
 /// Closed spline color (Natron rose-magenta).
@@ -213,6 +217,9 @@ pub struct OverlayState {
     pub roto_drag_value: Option<[f32; 2]>,
     /// Origin screen position for NewPointTangent drag (3px deadzone).
     pub roto_drag_origin: Option<Pos2>,
+    /// Last primary press time/position, used to close a Roto shape on
+    /// double-click without adding a duplicate control point.
+    pub roto_last_press: Option<(f64, Pos2)>,
 
     /// In-flight ChromaKey eyedropper pick state.
     ///
@@ -313,6 +320,7 @@ impl OverlayState {
         self.roto_drag_target = None;
         self.roto_drag_value = None;
         self.roto_drag_origin = None;
+        self.roto_last_press = None;
     }
 
     /// Handles input for, and paints, the selected node's overlay.
@@ -1004,6 +1012,34 @@ impl OverlayState {
             previous,
         });
     }
+
+    /// Closes the active Roto shape, emitting exactly one `roto_data` edit.
+    ///
+    /// Returns `false` when there is nothing to close (no shape, already
+    /// closed), so callers never add a duplicate control point in that case.
+    fn close_active_roto_shape(
+        &mut self,
+        node_id: NodeId,
+        roto_data: &KnobValue,
+        doc: &RotoDocument,
+        out: &mut OverlayResponse,
+    ) -> bool {
+        let mut new_doc = doc.clone();
+        let Some(shape) = new_doc.shapes.get_mut(self.active_shape_index) else {
+            return false;
+        };
+        if shape.closed {
+            return false;
+        }
+        shape.closed = true;
+        self.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
+        self.roto_node_id = Some(node_id);
+        self.roto_selected_point = Some(0);
+        self.roto_drag_target = None;
+        self.roto_drag_origin = None;
+        self.roto_last_press = None;
+        true
+    }
 }
 
 fn linear_swatch([r, g, b, _]: [f32; 4]) -> Color32 {
@@ -1050,10 +1086,22 @@ pub fn sample_linear_patch_3x3(
     Some([r, g, b, 1.0])
 }
 
+/// Returns `true` when `now`/`pos` are the second press of a double-click.
+///
+/// Used to close an open Roto shape on double-click: the second press would
+/// otherwise drop a duplicate control point on top of the first one.
+fn roto_is_double_press(previous: Option<(f64, Pos2)>, now: f64, pos: Pos2) -> bool {
+    previous.is_some_and(|(last_time, last_pos)| {
+        let elapsed = now - last_time;
+        (0.0..=ROTO_DOUBLE_PRESS_SECS).contains(&elapsed)
+            && last_pos.distance(pos) <= ROTO_DOUBLE_PRESS_SLOP
+    })
+}
+
 /// Pure, read-only hit test for the Roto overlay. Zero mutation.
 ///
 /// Tested in strict priority order:
-/// 1. CloseStart — vertex 0 on open shape with >= 3 points within 12px
+/// 1. CloseStart - vertex 0 on open shape with >= 3 points within 14px
 /// 2. TangentIn/TangentOut — only on selected point, tangent length > 1e-3, within 9px
 /// 3. Vertex — nearest vertex within 10px
 /// 4. CurveEdge — only when ctrl_held && closed && points.len() >= 3, within 8px of Bezier span
@@ -1184,6 +1232,23 @@ fn roto_handle_pointer(
         return;
     }
 
+    // Rule 1.5 (double-press): the second press of a double-click closes an
+    // open shape with >= 3 points instead of adding a duplicate control point
+    // on top of the first one. Exact timing is tracked here (egui reports
+    // `button_double_clicked` on release, after the press already landed).
+    let now = ui.input(|input| input.time);
+    let double_press = roto_is_double_press(state.roto_last_press, now, press_pos);
+    state.roto_last_press = Some((now, press_pos));
+    if double_press
+        && !closed
+        && points.len() >= 3
+        && state.close_active_roto_shape(node_id, roto_data, doc, out)
+    {
+        ui.ctx().request_repaint();
+        out.consumed_pointer = true;
+        return;
+    }
+
     match roto_hit_test(
         press_pos,
         viewport,
@@ -1193,17 +1258,10 @@ fn roto_handle_pointer(
         ctrl_held,
     ) {
         RotoHit::CloseStart => {
-            let mut new_doc = doc.clone();
-            if let Some(s) = new_doc.shapes.get_mut(state.active_shape_index) {
-                s.closed = true;
+            if state.close_active_roto_shape(node_id, roto_data, doc, out) {
+                ui.ctx().request_repaint();
+                out.consumed_pointer = true;
             }
-            state.emit_roto_doc(node_id, roto_data.clone(), &new_doc, out);
-            state.roto_node_id = Some(node_id);
-            state.roto_selected_point = Some(0);
-            state.roto_drag_target = None;
-            state.roto_drag_origin = None;
-            ui.ctx().request_repaint();
-            out.consumed_pointer = true;
         }
         RotoHit::TangentIn(i) => {
             state.roto_node_id = Some(node_id);
@@ -1737,6 +1795,12 @@ fn roto_paint(
             && hover_pos
                 .is_some_and(|pointer| pointer.distance(screen) <= ROTO_VERTEX_CLOSE_RADIUS);
         if hovered {
+            // Snap ring: a clear target when vertex 0 is in click-to-close range.
+            painter.circle_stroke(
+                screen,
+                ROTO_VERTEX_CLOSE_RADIUS,
+                Stroke::new(1.5, ROTO_VERTEX_0_HOVER),
+            );
             painter.circle_filled(screen, 3.8, ROTO_VERTEX_0_HOVER);
             painter.circle_stroke(screen, 3.8, Stroke::new(1.0, Color32::WHITE));
         }
@@ -2740,5 +2804,200 @@ mod tests {
         let overlay = OverlayState::default();
         assert_eq!(overlay.ramp_points(node, 1.0).map(|p| p[0]), [0.0, 10.0]);
         assert_eq!(overlay.ramp_points(node, 6.0).map(|p| p[0]), [50.0, 60.0]);
+    }
+
+    /// The click-to-close snap ring is 14 screen pixels around vertex 0.
+    #[test]
+    fn roto_close_start_hit_uses_a_fourteen_pixel_snap_radius() {
+        let viewport = OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0)),
+            1000.0,
+            1000.0,
+            1.0,
+        );
+        let points = [
+            RotoPoint {
+                x: 100.0,
+                y: 100.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 300.0,
+                y: 100.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 300.0,
+                y: 300.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+        ];
+        let start = viewport.image_to_screen(points[0].x, points[0].y);
+        assert!(matches!(
+            roto_hit_test(
+                start + Vec2::new(13.0, 0.0),
+                &viewport,
+                &points,
+                false,
+                None,
+                false
+            ),
+            RotoHit::CloseStart
+        ));
+        assert!(matches!(
+            roto_hit_test(
+                start + Vec2::new(24.0, 0.0),
+                &viewport,
+                &points,
+                false,
+                None,
+                false
+            ),
+            RotoHit::Empty
+        ));
+    }
+
+    /// A second press inside the double-click window closes the open spline
+    /// instead of adding a duplicate control point on top of the first one.
+    #[test]
+    fn roto_double_click_closes_open_shape_without_duplicate_vertex() {
+        let node_id = NodeId(7);
+        let open_doc = RotoDocument {
+            shapes: vec![RotoShape {
+                op: Default::default(),
+                closed: false,
+                animated: false,
+                keyframes: vec![RotoKeyframe {
+                    frame: 1.0,
+                    points: vec![
+                        RotoPoint {
+                            x: 100.0,
+                            y: 100.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 300.0,
+                            y: 100.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                        RotoPoint {
+                            x: 300.0,
+                            y: 300.0,
+                            in_dx: 0.0,
+                            in_dy: 0.0,
+                            out_dx: 0.0,
+                            out_dy: 0.0,
+                        },
+                    ],
+                }],
+            }],
+        };
+        let viewport = OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0)),
+            1000.0,
+            1000.0,
+            1.0,
+        );
+        // Empty canvas away from the three vertices and the open spline.
+        let press = viewport.image_to_screen(200.0, 600.0);
+        let mut state = OverlayState::default();
+        let mut current = open_doc.clone();
+        let mut outputs: Vec<OverlayResponse> = Vec::new();
+        let ctx = egui::Context::default();
+        // press, release, press again inside the double-click window.
+        for (time, pressed) in [(0.0_f64, true), (0.05, false), (0.12, true)] {
+            let roto_data = KnobValue::Text(current.encode());
+            let shape = current.shapes.first().cloned().unwrap_or_default();
+            let points = shape.evaluate_at(1.0);
+            let mut doc = current.clone();
+            let mut out = OverlayResponse::default();
+            let events = if pressed {
+                vec![egui::Event::PointerButton {
+                    pos: press,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                }]
+            } else {
+                vec![egui::Event::PointerButton {
+                    pos: press,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                }]
+            };
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click());
+                        roto_handle_pointer(
+                            &mut state,
+                            ui,
+                            &viewport,
+                            &response,
+                            node_id,
+                            &roto_data,
+                            &mut doc,
+                            &shape,
+                            &points,
+                            false,
+                            pressed,
+                            pressed,
+                            Some(press),
+                            true,
+                            &mut out,
+                        );
+                    });
+                },
+            );
+            output.drop_without_applying_deltas();
+            if let Some(UndoableCommand::SetKnob {
+                value: KnobValue::Text(text),
+                ..
+            }) = out.commands.last()
+            {
+                current = RotoDocument::decode(text);
+            }
+            outputs.push(out);
+        }
+
+        // The first press added one control point at the click position.
+        assert_eq!(current.shapes[0].evaluate_at(1.0).len(), 4);
+        // The second press closed the shape with a single knob edit.
+        assert!(
+            current.shapes[0].closed,
+            "second press must close the open spline"
+        );
+        assert_eq!(
+            outputs[2].commands.len(),
+            1,
+            "closing must emit exactly one roto_data edit"
+        );
+        assert_eq!(
+            current.shapes[0].evaluate_at(1.0).len(),
+            4,
+            "closing must not add a duplicate control point"
+        );
     }
 }

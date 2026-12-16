@@ -483,6 +483,82 @@ pub struct RotoRenderParams {
     pub invert: bool,
 }
 
+/// Hard world-space limit for standalone `Roto` bounds.
+///
+/// Protects the rasterizer from corrupt or extreme control points: without a
+/// cap a shape authored at a huge coordinate would make the data window (and
+/// the downstream merge) unbounded.
+pub const ROTO_WORLD_LIMIT: i32 = 16384;
+
+/// Clamps a data window to [`ROTO_WORLD_LIMIT`] on every side.
+pub fn clamp_roto_bounds(bbox: BBox) -> BBox {
+    BBox::new(
+        bbox.min_x.max(-ROTO_WORLD_LIMIT),
+        bbox.min_y.max(-ROTO_WORLD_LIMIT),
+        bbox.max_x.min(ROTO_WORLD_LIMIT),
+        bbox.max_y.min(ROTO_WORLD_LIMIT),
+    )
+}
+
+/// World-space pixel bounds covered by every fillable closed shape.
+///
+/// Only closed shapes with at least three points contribute a matte, so only
+/// those are measured (`rasterize_roto_frames` ignores everything else). The
+/// bounds include tangent extents (the Bezier curve stays inside the hull of
+/// its control points), feather padding and antialiasing padding, and are
+/// scaled by `proxy_scale`.
+///
+/// Returns `None` when no closed shape can contribute.
+pub fn roto_shapes_bounds(
+    doc: &RotoDocument,
+    frames: &[f64],
+    proxy_scale: f32,
+    feather: f32,
+) -> Option<BBox> {
+    let scale = proxy_scale.max(1e-6);
+    let pad = (feather.clamp(0.0, 64.0) * scale).ceil() + 2.0;
+    let limit = ROTO_WORLD_LIMIT as f32;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for shape in doc.shapes.iter().filter(|shape| shape.closed) {
+        for &frame in frames {
+            let points = shape.evaluate_at(frame);
+            if points.len() < 3 {
+                continue;
+            }
+            for point in &points {
+                if !point.x.is_finite() || !point.y.is_finite() {
+                    continue;
+                }
+                let tangent = (point.in_dx.abs().max(point.in_dy.abs()))
+                    .max(point.out_dx.abs().max(point.out_dy.abs()));
+                let tangent = if tangent.is_finite() {
+                    (tangent * scale).min(limit)
+                } else {
+                    0.0
+                };
+                let x = (point.x * scale).clamp(-limit, limit);
+                let y = (point.y * scale).clamp(-limit, limit);
+                min_x = min_x.min(x - tangent);
+                min_y = min_y.min(y - tangent);
+                max_x = max_x.max(x + tangent);
+                max_y = max_y.max(y + tangent);
+            }
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    Some(clamp_roto_bounds(BBox::new(
+        (min_x - pad).floor() as i32,
+        (min_y - pad).floor() as i32,
+        (max_x + pad).ceil() as i32,
+        (max_y + pad).ceil() as i32,
+    )))
+}
+
 /// Rasterizes the `RotoDocument` into an antialiased alpha matte `ChannelPlane`.
 ///
 /// 3-step pipeline:

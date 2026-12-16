@@ -21,8 +21,8 @@ pub use image_io::{
     write_image_to_path_with_exr_options,
 };
 pub use path::{
-    format_portable_path, normalize_lexical_path, rebase_relative_media_path, resolve_project_path,
-    resolve_sequence_path, try_make_project_relative,
+    contains_frame_token, format_portable_path, normalize_lexical_path, rebase_relative_media_path,
+    resolve_project_path, resolve_sequence_path, try_make_project_relative,
 };
 pub use preferences::{
     PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout, PropertiesStylePreset,

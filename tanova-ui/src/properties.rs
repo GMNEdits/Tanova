@@ -1770,6 +1770,23 @@ impl PropertiesPanel {
                 format!("{} pts ({}) | Static", points.len(), closed_txt)
             };
             ui.label(format!("Shape: {status}"));
+            if !shape.closed && !points.is_empty() {
+                // An open spline contributes no matte, so spell out the three
+                // ways to close it instead of leaving a blank Roto.
+                let hint = if points.len() < 3 {
+                    format!("Open shape ({} pts) - click to add points", points.len())
+                } else {
+                    format!(
+                        "Open shape ({} pts) - click start point, double-click, or press Enter to close",
+                        points.len()
+                    )
+                };
+                ui.label(
+                    egui::RichText::new(hint)
+                        .small()
+                        .color(Color32::from_rgb(214, 174, 96)),
+                );
+            }
             ui.horizontal(|ui| {
                 let close_label = if shape.closed {
                     "[Open Shape]"

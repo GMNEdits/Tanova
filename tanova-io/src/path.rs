@@ -43,6 +43,32 @@ pub fn resolve_sequence_path(path: &str, frame: f64) -> String {
     resolved
 }
 
+/// Returns `true` when `path` contains a frame token understood by
+/// [`resolve_sequence_path`] (`%d`, `%0Nd`, or a `####` run).
+///
+/// Used to tell a real sequence pattern from a literal still path: a still has
+/// no token, so it must resolve to the same file at every timeline frame.
+pub fn contains_frame_token(path: &str) -> bool {
+    let mut rest = path;
+    while let Some(index) = rest.find(['%', '#']) {
+        rest = &rest[index..];
+        if rest.starts_with('#') {
+            return true;
+        }
+        if rest.starts_with("%d") {
+            return true;
+        }
+        if let Some(spec) = rest.strip_prefix("%0") {
+            let digits = spec.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && spec[digits..].starts_with('d') {
+                return true;
+            }
+        }
+        rest = &rest[1..];
+    }
+    false
+}
+
 /// Lexically normalizes `.` and `..` components without touching the filesystem.
 /// Works on missing files, uncreated Write paths, and paths containing
 /// `%04d` / `####` tokens.
@@ -564,6 +590,31 @@ mod tests {
                 normalize_lexical_path(Path::new(&saved)),
                 drive,
                 "drive-root separator must survive a save/load round trip"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_token_detection_accepts_every_supported_spelling() {
+        for path in [
+            "shot.%04d.exr",
+            "shot.%d.exr",
+            "shot.%02d.exr",
+            "shot.####.exr",
+            "a%04d/b%04d.exr",
+        ] {
+            assert!(super::contains_frame_token(path), "{path} carries a token");
+        }
+        for path in [
+            "shot.exr",
+            "shot_v02.exr",
+            "date.20261213.jpg",
+            "100%_done.jpg",
+            "shot.%04.exr",
+        ] {
+            assert!(
+                !super::contains_frame_token(path),
+                "{path} must stay a literal path"
             );
         }
     }

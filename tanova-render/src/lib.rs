@@ -37,8 +37,9 @@ pub use ops::{
     transform_gathered_rgba_with_filter, transform_gathered_tile,
 };
 pub use roto::{
-    RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape, RotoShapeOp,
-    flatten_roto_shape, rasterize_roto_matte, rasterize_roto_matte_motion_blur,
+    ROTO_WORLD_LIMIT, RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape,
+    RotoShapeOp, clamp_roto_bounds, flatten_roto_shape, rasterize_roto_matte,
+    rasterize_roto_matte_motion_blur, roto_shapes_bounds,
 };
 pub use shader::{
     BlurParams, DISPATCH_SIZE, EvalContextGpu, GpuComputeEngine, GradeParams, MergeParams,
