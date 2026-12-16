@@ -2358,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "tanova-app"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "arboard",
  "eframe",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "tanova-cli"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "tanova-io",
  "tanova-kernel",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "tanova-io"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "crossbeam-channel",
  "exr",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "tanova-kernel"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "tanova-nodes"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "crossbeam-channel",
  "exr",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "tanova-parse"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "tanova-kernel",
  "tanova-nodes",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "tanova-render"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "bytemuck",
  "indexmap",
@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "tanova-ui"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "egui",
  "tanova-kernel",

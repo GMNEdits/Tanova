@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-16
+
+**Windows Light Mode Theme Pinning, Read Sequence/Recovery Hardening & Standalone Roto Mask Bounds**
+
+### Fixed
+
+- **Windows Light Mode Dark-Studio Visuals Pinning (`tanova-app/src/main.rs`, `tanova-ui/src/theme.rs`):**
+  - Pinned `egui` to the Dark theme and rebuilt both theme slots from fresh dark visuals with explicit foreground and separator colors, so Windows OS Light Mode no longer leaks charcoal text or bright separators onto dark studio panels.
+
+- **`Read` Numeric Still Detection, Out-of-Range Frame Hold & Error Recovery (`tanova-app/src/main.rs`, `tanova-io/src/path.rs`, `tanova-nodes/src/read.rs`):**
+  - Required at least two distinct frames for sequence detection, so a lone still (including numeric-only stems) stays a literal path.
+  - Restricted empty-prefix numeric clusters to same-extension, same-padded-width contiguous neighbors and walked gaps up to 10 frames, preventing unrelated date-stamped siblings from stretching `first..last`.
+  - Clamped sequence playback to `first..=last` across every `missing_frames` mode (`error`, `black`, `nearest`) while keeping literal paths and in-range missing-frame handling unchanged.
+  - Purged cached failed `DiskCache` entries on `[Browse]`, `[Reload]`, and `file` knob edits so stale node errors and viewer banners clear on a clean render.
+
+- **`Roto -> Merge2 (mask)` Standalone Bounds & Shape-Closing UX (`tanova-nodes/src/roto.rs`, `tanova-render/src/roto.rs`, `tanova-ui/src/{overlay,properties}.rs`):**
+  - Expanded the standalone `Roto` data window to union closed-shape bounds (with tangent, feather, AA, proxy, and motion-blur padding, clamped safely to `16384`) so shapes outside the default `1920x1080` format are no longer clipped when masking larger plates.
+  - Added double-click shape closing for open shapes with at least three points without duplicate vertices, widened the vertex-0 close snap radius to `14 px` with a hover ring, and added open-shape status hints in Properties.
+
 ## [0.8.5] - 2026-12-13
 
 **Pre-release Packaging, Desktop Icons & Windows Release Hardening**

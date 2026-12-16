@@ -159,4 +159,4 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 - [x] **Milestone 45 (Daily workspace depth).** Shipped `PlaybackRamCache` byte budgeting, Windows disk-space preflight, `Auto-Align (L)`, `StickyNote` and `NoOp`, and the `perf_parity` debug speedup.
 - [x] **Milestone 46 (Dual Viewers and Properties overhaul).** Shipped dual side-by-side Viewer panes (`Viewer 1 | Viewer 2`) with independent channels, zoom/pan, and active slot bindings, plus the Milestone 46B full-height collapsible Properties rail, persistent `WorkspacePreferences`, `Stack` / `Focus` styles, 1-row icon headers, and responsive knob layout.
 
-**Release status:** All Phase 13 verification gates pass and live GUI sign-off is complete; `v0.8.5` is ready to tag.
+**Release status:** All Phase 13 verification gates pass and live GUI sign-off is complete; `v0.8.5` shipped, and the `v0.8.6` patch release adds Windows Light Mode theme pinning, `Read` sequence/frame-hold/recovery hardening, and standalone `Roto` mask bounds with shape-closing UX.
