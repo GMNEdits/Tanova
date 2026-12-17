@@ -12892,6 +12892,302 @@ mod tests {
         app.kernel.shutdown();
     }
 
+    /// Copy/paste a Grade carrying a live `frame / 10.0` expression: the pasted
+    /// node keeps its expression, renders different pixels at frame 1 vs 10,
+    /// and the whole paste vanishes in one `Undo`.
+    #[test]
+    fn clipboard_live_expression_round_trip_and_undo() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+
+        // Grade #2 gains a live per-frame expression.
+        app.dispatch(vec![KernelMessage::Execute(
+            UndoableCommand::SetKnobExpression {
+                node: GRADE,
+                knob: "gain".into(),
+                expression: Some("frame / 10.0".into()),
+                previous: None,
+            },
+        )]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph
+                .node(GRADE)
+                .unwrap()
+                .expressions
+                .get("gain")
+                .is_some_and(|text| text == "frame / 10.0")
+        });
+
+        // Copy Constant #1 + Grade #2 so the pasted Grade keeps its input.
+        app.canvas.selected_nodes = [CONSTANT, GRADE].into_iter().collect();
+        app.canvas.primary_selected = Some(GRADE);
+        let tcl = app.export_selection_to_tcl().expect("clipboard data");
+        assert!(tcl.contains("{{frame / 10.0}}"), "{tcl}");
+
+        // Paste at an offset: Constant then Grade (sorted by old id).
+        let pasted = app.paste_tcl_snippet(&tcl, (300.0, 0.0)).expect("paste");
+        assert_eq!(pasted.len(), 2);
+        let pasted_constant = pasted[0];
+        let pasted_grade = pasted[1];
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(pasted_grade).is_some() && app.graph.node(pasted_constant).is_some()
+        });
+
+        // The pasted Grade preserves its expression.
+        assert_eq!(
+            app.graph
+                .node(pasted_grade)
+                .unwrap()
+                .expressions
+                .get("gain"),
+            Some(&"frame / 10.0".to_string())
+        );
+
+        // Distinct pixels across frames (gain 0.1 at frame 1, 1.0 at frame 10).
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(pasted_grade))]);
+        let low = settle_viewer_pixel(&mut app, 1.0);
+        let high = settle_viewer_pixel(&mut app, 10.0);
+        assert!(high[0] > low[0], "{low:?} -> {high:?}");
+
+        // One Undo removes the whole paste.
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(pasted_grade).is_none() && app.graph.node(pasted_constant).is_none()
+        });
+        assert_eq!(app.graph.node_count(), 3);
+        app.kernel.shutdown();
+    }
+
+    /// Copy/paste a source Grade and its Alt+K clone: the pasted clone links to
+    /// the newly pasted source (not the original), editing the pasted source
+    /// updates the pasted clone, and one `Undo` removes both.
+    #[test]
+    fn clipboard_clone_pair_links_to_pasted_source_and_undo() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Grade #2 gets a live expression, then an Alt+K clone.
+        app.dispatch(vec![KernelMessage::Execute(
+            UndoableCommand::SetKnobExpression {
+                node: GRADE,
+                knob: "gain".into(),
+                expression: Some("frame / 10.0".into()),
+                previous: None,
+            },
+        )]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph
+                .node(GRADE)
+                .unwrap()
+                .expressions
+                .contains_key("gain")
+        });
+        app.canvas.selected_nodes = [GRADE].into_iter().collect();
+        app.canvas.primary_selected = Some(GRADE);
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::K, egui::Modifiers::ALT);
+        let original_clone = app.canvas.primary_selected.expect("clone selected");
+        assert_ne!(original_clone, GRADE);
+        assert_eq!(app.graph.resolve_clone_root(original_clone), Some(GRADE));
+
+        // Copy Constant #1 + source + clone so the pasted Grade keeps its input.
+        app.canvas.selected_nodes = [CONSTANT, GRADE, original_clone].into_iter().collect();
+        app.canvas.primary_selected = Some(GRADE);
+        let tcl = app.export_selection_to_tcl().expect("clipboard data");
+        assert!(tcl.contains("tanova_clone"), "{tcl}");
+
+        // Paste: Constant, source, then clone (sorted by old id).
+        let pasted = app.paste_tcl_snippet(&tcl, (400.0, 0.0)).expect("paste");
+        assert_eq!(pasted.len(), 3);
+        let pasted_source = pasted[1];
+        let pasted_clone = pasted[2];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.pump();
+            if app.graph.node(pasted_source).is_some() && app.graph.node(pasted_clone).is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "paste did not land: failure={:?}",
+                app.failure
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // The pasted clone links to the newly pasted source, not the original.
+        assert_eq!(
+            app.graph.resolve_clone_root(pasted_clone),
+            Some(pasted_source)
+        );
+        assert_ne!(pasted_source, GRADE);
+        assert_ne!(pasted_clone, original_clone);
+
+        // Editing the pasted source updates the pasted clone (inheritance).
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(pasted_clone))]);
+        let inherited = settle_viewer_pixel(&mut app, 10.0); // gain 1.0 -> passthrough
+        app.dispatch(vec![KernelMessage::Execute(
+            UndoableCommand::SetKnobExpression {
+                node: pasted_source,
+                knob: "gain".into(),
+                expression: Some("0.2".into()),
+                previous: Some("frame / 10.0".into()),
+            },
+        )]);
+        let overridden = settle_viewer_pixel(&mut app, 10.0); // gain 0.2 -> darker
+        assert!(
+            (overridden[0] - inherited[0]).abs() > 1e-4,
+            "{inherited:?} -> {overridden:?}"
+        );
+
+        // Undo the expression edit, then the paste batch: both pasted nodes
+        // are removed cleanly (the edit is a separate undo step above the
+        // paste batch). The originally Alt+K-cloned node remains, as it was
+        // created before the paste.
+        app.dispatch(vec![KernelMessage::Undo]);
+        app.dispatch(vec![KernelMessage::Undo]);
+        let undo_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.pump();
+            if app.graph.node(pasted_source).is_none() && app.graph.node(pasted_clone).is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < undo_deadline,
+                "undo did not remove the paste batch: failure={:?}",
+                app.failure
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.graph.node(pasted_source).is_none());
+        assert!(app.graph.node(pasted_clone).is_none());
+        app.kernel.shutdown();
+    }
+
+    /// Save a `.tnv` with a live expression, a cross-node `[value ...]`
+    /// expression and an Alt+K clone, then New + Open and verify everything
+    /// round-trips including multi-frame rendered pixels.
+    #[test]
+    fn save_new_script_open_tnv_expression_clone_round_trip() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+
+        // Grade #2: live per-frame expression + cross-node [value ...] expr.
+        app.dispatch(vec![
+            KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                node: GRADE,
+                knob: "gain".into(),
+                expression: Some("frame / 10.0".into()),
+                previous: None,
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                node: GRADE,
+                knob: "mix".into(),
+                expression: Some("[value Constant1.color]".into()),
+                previous: None,
+            }),
+        ]);
+        wait_for_project_event(&mut app, |app| {
+            let g = app.graph.node(GRADE).unwrap();
+            g.expressions
+                .get("gain")
+                .is_some_and(|t| t == "frame / 10.0")
+                && g.expressions
+                    .get("mix")
+                    .is_some_and(|t| t == "[value Constant1.color]")
+        });
+
+        // Alt+K clone Grade #2.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        app.canvas.selected_nodes = [GRADE].into_iter().collect();
+        app.canvas.primary_selected = Some(GRADE);
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::K, egui::Modifiers::ALT);
+        let clone = app.canvas.primary_selected.expect("clone selected");
+        assert_eq!(app.graph.resolve_clone_root(clone), Some(GRADE));
+
+        // Capture pre-save multi-frame pixels (bound to Grade #2).
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(GRADE))]);
+        let pre_one = settle_viewer_pixel(&mut app, 1.0);
+        let pre_ten = settle_viewer_pixel(&mut app, 10.0);
+        assert_ne!(pre_one, pre_ten, "live expression must change per frame");
+
+        // Save to a temp .tnv.
+        let temp_path =
+            std::env::temp_dir().join(format!("tanova_m49_roundtrip_{}.tnv", std::process::id()));
+        app.execute_save_to_path(temp_path.clone(), None);
+        let save_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < save_deadline && !temp_path.exists() {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(temp_path.exists(), "saved .tnv must exist");
+        let clean_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < clean_deadline && app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.is_dirty, "after save, app must be clean");
+
+        // New Script clears everything.
+        app.execute_new_script();
+        let new_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < new_deadline && app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.graph.node_count(),
+            0,
+            "mirror must be empty after new script"
+        );
+
+        // Reopen the .tnv.
+        app.execute_open_path(temp_path.clone())
+            .expect("open should succeed");
+        let open_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < open_deadline && app.graph.node_count() != 4 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.graph.node_count(),
+            4,
+            "must load Constant, Grade, Viewer, clone"
+        );
+
+        // Expressions and clone link survive the round trip.
+        assert_eq!(
+            app.graph.node(GRADE).unwrap().expressions.get("gain"),
+            Some(&"frame / 10.0".to_string())
+        );
+        assert_eq!(
+            app.graph.node(GRADE).unwrap().expressions.get("mix"),
+            Some(&"[value Constant1.color]".to_string())
+        );
+        assert_eq!(app.graph.resolve_clone_root(clone), Some(GRADE));
+        assert!(app.graph.node(clone).is_some(), "clone must survive");
+        assert!(!app.is_dirty, "after open, app must be clean");
+
+        // Multi-frame rendered pixels match after the round trip.
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(GRADE))]);
+        let post_one = settle_viewer_pixel(&mut app, 1.0);
+        let post_ten = settle_viewer_pixel(&mut app, 10.0);
+        assert_eq!(post_one, pre_one, "frame 1 pixel must round-trip");
+        assert_eq!(post_ten, pre_ten, "frame 10 pixel must round-trip");
+
+        let _ = std::fs::remove_file(&temp_path);
+        app.kernel.shutdown();
+    }
+
     #[test]
     fn live_app_keyframe_animation_changes_rendered_viewer_pixels_across_frames() {
         use tanova_kernel::{AnimationCurve, InterpMode};
