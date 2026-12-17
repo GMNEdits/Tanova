@@ -47,6 +47,13 @@ pub struct GroupSource {
     pub input_count: usize,
 }
 
+/// Group state captured before a metadata edit so undo can restore it exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupMetadata {
+    pub raw_group_body: Option<String>,
+    pub input_count: usize,
+}
+
 /// Everything needed to recreate a node exactly as it was.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeSnapshot {

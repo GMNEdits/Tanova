@@ -13,7 +13,7 @@ use std::time::Instant;
 use indexmap::IndexMap;
 
 use crate::bus::{NodeId, NodePerfSample, PortId, UndoableCommand};
-use crate::command::{EdgeSnapshot, GroupSource, NodeSnapshot};
+use crate::command::{EdgeSnapshot, GroupMetadata, GroupSource, NodeSnapshot};
 use crate::governor::{MemoryGovernor, RenderEpoch, evaluate_with_airbag};
 use crate::knobs::{KnobTable, KnobValue, canonical_f64};
 use crate::registry::find_cartridge;
@@ -1215,6 +1215,38 @@ impl Dag {
                     knobs,
                     edges,
                     group_source,
+                })
+            }
+            UndoableCommand::SetGroupMetadata {
+                id,
+                raw_group_body,
+                group_input_count,
+            }
+            | UndoableCommand::GroupMetadataChanged {
+                id,
+                current:
+                    GroupMetadata {
+                        raw_group_body,
+                        input_count: group_input_count,
+                    },
+                ..
+            } => {
+                let node = self.node_mut(id).ok_or(NodeError::UnknownNode(id.0))?;
+                let previous = GroupMetadata {
+                    raw_group_body: std::mem::replace(
+                        &mut node.raw_group_body,
+                        raw_group_body.clone(),
+                    ),
+                    input_count: std::mem::replace(&mut node.group_input_count, group_input_count),
+                };
+                self.invalidate_downstream(id);
+                Ok(UndoableCommand::GroupMetadataChanged {
+                    id,
+                    current: GroupMetadata {
+                        raw_group_body,
+                        input_count: group_input_count,
+                    },
+                    previous,
                 })
             }
             UndoableCommand::ConnectEdge {

@@ -391,6 +391,7 @@ impl GraphMirror {
             | KernelEvent::ViewerChanged(_)
             | KernelEvent::WipeFrameReady { .. }
             | KernelEvent::DirtyStateChanged { .. }
+            | KernelEvent::AutoSaveFinished { .. }
             | KernelEvent::ScriptSaved { .. }
             | KernelEvent::ScriptError { .. }
             | KernelEvent::WriteStarted { .. }
@@ -568,6 +569,8 @@ impl GraphMirror {
                     node.y = *to_y;
                 }
             }
+            UndoableCommand::SetGroupMetadata { .. }
+            | UndoableCommand::GroupMetadataChanged { .. } => {}
             UndoableCommand::Batch(cmds) => {
                 for cmd in cmds {
                     self.apply_command(cmd);

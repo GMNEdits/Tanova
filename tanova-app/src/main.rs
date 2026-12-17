@@ -17,6 +17,7 @@ use tanova_io::{
     PropertiesStylePreset, ResolvedPropertiesLayout, RotoWorkflowPreset, WorkspacePreferences,
     resolve_project_path, resolve_sequence_path,
 };
+use tanova_kernel::command::GroupMetadata;
 use tanova_kernel::dag::ProjectSettings;
 use tanova_kernel::{
     Dag, Edge, EvalContext, FrameNotification, KernelEvent, KernelHandle, KernelMessage, KnobTable,
@@ -611,6 +612,7 @@ struct TanovaApp {
     kernel: KernelHandle,
     disk_cache: DiskCache,
     graph: GraphMirror,
+    group_sources: HashMap<NodeId, GroupMetadata>,
     canvas: NodeCanvasState,
     viewer: ViewerPanel,
     pub dual_viewer_enabled: bool,
@@ -718,6 +720,10 @@ struct TanovaApp {
     /// True when there are unsaved changes since the last auto-save.
     /// Prevents repeated auto-saves of the same state.
     pub autosave_dirty: bool,
+    autosave_in_flight: bool,
+    autosave_generation: u64,
+    autosave_retry_after: Option<Instant>,
+    discard_autosave_completion: bool,
     /// Bytes currently reserved by live `MemoryPermit`s (from `MemoryStats`).
     pub allocated_bytes: usize,
     /// The governor's configured cap (from `MemoryStats`).
@@ -735,6 +741,7 @@ impl TanovaApp {
             disk_cache: DiskCache::new(kernel.sender()),
             kernel,
             graph: GraphMirror::default(),
+            group_sources: HashMap::new(),
             canvas: NodeCanvasState::default(),
             viewer: ViewerPanel::new(),
             dual_viewer_enabled: false,
@@ -794,6 +801,10 @@ impl TanovaApp {
             last_user_action: None,
             last_auto_save: None,
             autosave_dirty: false,
+            autosave_in_flight: false,
+            autosave_generation: 0,
+            autosave_retry_after: None,
+            discard_autosave_completion: false,
             allocated_bytes: 0,
             max_bytes: 0,
             recovery_snapshot_path: None,
@@ -991,6 +1002,32 @@ impl TanovaApp {
                 // `pending_post_save` is executed in `draw()` where `ctx` is
                 // available (needed for save-then-quit).
             }
+            KernelEvent::AutoSaveFinished {
+                path,
+                generation,
+                ok,
+                error,
+            } => {
+                self.autosave_in_flight = false;
+                if std::mem::take(&mut self.discard_autosave_completion) {
+                    if *ok {
+                        let _ = std::fs::remove_file(path);
+                    }
+                } else if *ok {
+                    self.last_auto_save = Some(Instant::now());
+                    self.recovery_snapshot_path = Some(path.clone());
+                    self.autosave_retry_after = None;
+                    if *generation == self.autosave_generation {
+                        self.autosave_dirty = false;
+                    }
+                } else {
+                    self.autosave_dirty = true;
+                    self.autosave_retry_after = Some(Instant::now() + Duration::from_secs(30));
+                    if let Some(error) = error {
+                        self.last_script_error = Some(format!("auto-save failed: {error}"));
+                    }
+                }
+            }
             KernelEvent::ScriptError { message } => {
                 if let Some(dialog) = &mut self.render_dialog
                     && dialog.is_starting()
@@ -1118,6 +1155,16 @@ impl TanovaApp {
             }
             KernelEvent::CommandFailed { message, .. } => {
                 self.failure = Some(format!("command failed: {message}"));
+            }
+            _ => {}
+        }
+
+        match &event {
+            KernelEvent::Applied(command) | KernelEvent::Redone(command) => {
+                self.update_group_sources(command);
+            }
+            KernelEvent::Undone(command) => {
+                self.update_group_sources(&command.inverse());
             }
             _ => {}
         }
@@ -1480,8 +1527,7 @@ impl TanovaApp {
                     | KernelMessage::Redo
                     | KernelMessage::RouteNukeViewer { .. }
             ) {
-                self.last_user_action = Some(Instant::now());
-                self.autosave_dirty = true;
+                self.mark_autosave_dirty();
             }
             if let KernelMessage::SetViewerNode(node) = &message {
                 self.viewer.bind(*node);
@@ -1515,6 +1561,7 @@ impl TanovaApp {
                     self.kernel.render_epoch().bump();
                 }
                 let optimistic = command.clone();
+                self.update_group_sources(&optimistic);
                 self.apply_optimistic_mirror_update(&optimistic);
             }
             let waits_for_kernel = !matches!(
@@ -1538,6 +1585,55 @@ impl TanovaApp {
             } else if waits_for_kernel {
                 self.awaiting_kernel = true;
             }
+        }
+    }
+
+    fn update_group_sources(&mut self, command: &UndoableCommand) {
+        match command {
+            UndoableCommand::RemoveNode { id, .. } => {
+                self.group_sources.remove(id);
+            }
+            UndoableCommand::RestoreNode {
+                id,
+                group_source: Some(source),
+                ..
+            } => {
+                self.group_sources.insert(
+                    *id,
+                    GroupMetadata {
+                        raw_group_body: Some(source.raw_group_body.clone()),
+                        input_count: source.input_count,
+                    },
+                );
+            }
+            UndoableCommand::SetGroupMetadata {
+                id,
+                raw_group_body,
+                group_input_count,
+            }
+            | UndoableCommand::GroupMetadataChanged {
+                id,
+                current:
+                    GroupMetadata {
+                        raw_group_body,
+                        input_count: group_input_count,
+                    },
+                ..
+            } => {
+                self.group_sources.insert(
+                    *id,
+                    GroupMetadata {
+                        raw_group_body: raw_group_body.clone(),
+                        input_count: *group_input_count,
+                    },
+                );
+            }
+            UndoableCommand::Batch(commands) => {
+                for command in commands {
+                    self.update_group_sources(command);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1677,6 +1773,7 @@ impl TanovaApp {
         self.timeline = TimelineState::default();
         self.reset_playback_clock();
         self.graph.clear();
+        self.group_sources.clear();
         self.graph.set_project_format(self.base_project_format);
         self.reset_script_view(None);
         let _ = self.kernel.send(KernelMessage::SetProjectDir(None));
@@ -1706,16 +1803,34 @@ impl TanovaApp {
         let parsed = load_nk_into_dag(&content, &mut dag)
             .map_err(|e| format!("failed to parse {path:?}: {e}"))?;
 
-        let viewer_target = match self.workflow {
-            ViewerWorkflow::Nuke => dag
-                .nodes()
-                .find(|node| node.kind == "Viewer")
-                .map(|node| node.id),
-            ViewerWorkflow::Fusion => None,
-        };
+        let viewer_target = parsed
+            .viewer_target
+            .filter(|id| dag.node(*id).is_some())
+            .or_else(|| {
+                (self.workflow == ViewerWorkflow::Nuke)
+                    .then(|| {
+                        dag.nodes()
+                            .find(|node| node.kind == "Viewer")
+                            .map(|node| node.id)
+                    })
+                    .flatten()
+            });
+
+        let graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
+        let group_sources = collect_group_sources(&dag);
+        self.kernel
+            .send(KernelMessage::SetProjectDir(project_directory(&path)))
+            .map_err(|error| format!("kernel send failed: {error}"))?;
+        self.kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target,
+            })
+            .map_err(|e| format!("kernel send failed: {e}"))?;
 
         self.clear_render_dialog();
-        self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
+        self.graph = graph;
+        self.group_sources = group_sources;
         self.reset_script_view(viewer_target);
         let clamped_frame = parsed
             .project_settings
@@ -1727,15 +1842,6 @@ impl TanovaApp {
         self.autosave_dirty = false;
         self.clear_recovery_snapshot();
 
-        self.kernel
-            .send(KernelMessage::SetProjectDir(project_directory(&path)))
-            .map_err(|error| format!("kernel send failed: {error}"))?;
-        self.kernel
-            .send(KernelMessage::ReplaceDag {
-                dag: Box::new(dag),
-                viewer_target,
-            })
-            .map_err(|e| format!("kernel send failed: {e}"))?;
         if let Some(frame) = clamped_frame {
             self.dispatch(vec![KernelMessage::SetTime(frame)]);
         }
@@ -1839,6 +1945,15 @@ impl eframe::App for TanovaApp {
     /// so it does not linger after the user has saved or quit cleanly.
     fn on_exit(&mut self) {
         self.clear_recovery_snapshot();
+        // A clean exit also removes a snapshot the worker was still writing.
+        if self.autosave_in_flight {
+            while let Ok(event) = self.kernel.events().recv() {
+                if matches!(event, KernelEvent::AutoSaveFinished { .. }) {
+                    self.fold_event(event);
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -3246,8 +3361,7 @@ impl TanovaApp {
             messages.push(KernelMessage::SetTime(frame));
         }
         self.is_dirty = true;
-        self.autosave_dirty = true;
-        self.last_user_action = Some(Instant::now());
+        self.mark_autosave_dirty();
         self.dispatch(messages);
         Ok(())
     }
@@ -5238,6 +5352,12 @@ impl TanovaApp {
         base.map(|base| base.join("tanova").join("recovery"))
     }
 
+    fn mark_autosave_dirty(&mut self) {
+        self.autosave_dirty = true;
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        self.last_user_action = Some(Instant::now());
+    }
+
     /// Returns how long to wait before the next idle auto-save, or `None` if
     /// auto-save is gated off. Pure helper — no side effects, no repaints.
     pub fn next_autosave_delay(&self, now: Instant) -> Option<Duration> {
@@ -5253,6 +5373,7 @@ impl TanovaApp {
             || self.file_modal.is_some()
             || self.pending_unsaved.is_some()
             || !self.autosave_dirty
+            || self.autosave_in_flight
         {
             return None;
         }
@@ -5268,7 +5389,12 @@ impl TanovaApp {
         let interval_rem = self.last_auto_save.map_or(Duration::ZERO, |t| {
             MIN_INTERVAL.saturating_sub(now.saturating_duration_since(t))
         });
-        Some(idle_rem.max(interval_rem))
+        let retry_rem = self
+            .autosave_retry_after
+            .map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(now)
+            });
+        Some(idle_rem.max(interval_rem).max(retry_rem))
     }
 
     /// Triggers an idle background auto-save when gating allows.
@@ -5278,6 +5404,10 @@ impl TanovaApp {
     /// When the delay is zero, writes the snapshot immediately and schedules
     /// nothing — preserving ~0% idle CPU and zero repeated SSD writes.
     fn maybe_trigger_autosave(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.autosave_in_flight {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         match self.next_autosave_delay(now) {
             None => {}
             Some(delay) if delay == Duration::ZERO => {
@@ -5286,12 +5416,22 @@ impl TanovaApp {
                 };
                 let path = recovery_dir.join("autosave.tnv");
                 let source_path = self.script_path.clone();
-                self.last_auto_save = Some(now);
-                self.autosave_dirty = false;
-                self.recovery_snapshot_path = Some(path.clone());
-                let _ = self
+                self.autosave_in_flight = true;
+                if self
                     .kernel
-                    .send(KernelMessage::WriteAutoSave { path, source_path });
+                    .send(KernelMessage::WriteAutoSave {
+                        path,
+                        source_path,
+                        generation: self.autosave_generation,
+                    })
+                    .is_err()
+                {
+                    self.autosave_in_flight = false;
+                    self.autosave_retry_after = Some(now + Duration::from_secs(30));
+                }
+                // A worker reply is asynchronous. Wake the UI to collect it even
+                // when there is no input, playback, or render pending.
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
             Some(wait) => {
                 ctx.request_repaint_after(wait + Duration::from_millis(25));
@@ -5301,6 +5441,8 @@ impl TanovaApp {
 
     /// Removes the pending recovery snapshot (called after confirmed save/clean exit).
     fn clear_recovery_snapshot(&mut self) {
+        self.autosave_retry_after = None;
+        self.discard_autosave_completion |= self.autosave_in_flight;
         if let Some(path) = self.recovery_snapshot_path.take() {
             let _ = std::fs::remove_file(&path);
         }
@@ -5342,6 +5484,7 @@ impl TanovaApp {
                     .map(|node| node.id),
                 ViewerWorkflow::Fusion => None,
             };
+            self.group_sources = collect_group_sources(&dag);
             self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
             self.reset_script_view(viewer_target);
             let clamped_frame = parsed
@@ -5351,8 +5494,7 @@ impl TanovaApp {
             self.is_dirty = true;
             self.last_script_error = None;
             self.last_auto_save = None;
-            self.autosave_dirty = true;
-            self.last_user_action = Some(Instant::now());
+            self.mark_autosave_dirty();
             // Track the existing snapshot so it can be removed on save/new/
             // open/exit; do NOT delete it here (second-crash safety).
             self.recovery_snapshot_path = Some(snapshot.clone());
@@ -5571,6 +5713,12 @@ impl TanovaApp {
                     .set_knob(*id, name.to_string(), (*value).clone())
                     .ok()?;
             }
+            let exported = temp_dag.node_mut(*id)?;
+            exported.curves.clone_from(&node.curves);
+            if let Some(source) = self.group_sources.get(id) {
+                exported.raw_group_body.clone_from(&source.raw_group_body);
+                exported.group_input_count = source.input_count;
+            }
             if node.disabled {
                 temp_dag.set_disabled(*id, true).ok()?;
             }
@@ -5642,6 +5790,12 @@ impl TanovaApp {
         let mut cmds: Vec<UndoableCommand> = Vec::new();
         let mut new_ids: Vec<NodeId> = Vec::new();
 
+        let mut used_names: HashSet<String> = self
+            .graph
+            .nodes()
+            .iter()
+            .filter_map(|node| node.custom_name().map(str::to_owned))
+            .collect();
         for old_node in clip_nodes {
             let new_id = self.canvas.allocate_node_id();
             id_map.insert(old_node.id, new_id);
@@ -5670,6 +5824,39 @@ impl TanovaApp {
                     knob: knob_name.to_string(),
                     value: (*knob_val).clone(),
                     previous,
+                });
+            }
+            if let Some(KnobValue::Text(name)) = old_node.knobs.get("name") {
+                let base = name.trim();
+                if !base.is_empty() {
+                    let mut name = base.to_owned();
+                    for suffix in 2.. {
+                        if used_names.insert(name.clone()) {
+                            break;
+                        }
+                        name = format!("{base}_{suffix}");
+                    }
+                    cmds.push(UndoableCommand::SetKnob {
+                        node: new_id,
+                        knob: "name".into(),
+                        value: KnobValue::Text(name),
+                        previous: KnobValue::Text(String::new()),
+                    });
+                }
+            }
+            if old_node.raw_group_body.is_some() || old_node.group_input_count != 0 {
+                cmds.push(UndoableCommand::SetGroupMetadata {
+                    id: new_id,
+                    raw_group_body: old_node.raw_group_body.clone(),
+                    group_input_count: old_node.group_input_count,
+                });
+            }
+            for (name, curves) in &old_node.curves {
+                cmds.push(UndoableCommand::SetKnobCurve {
+                    node: new_id,
+                    name: name.clone(),
+                    curves: curves.clone(),
+                    previous: Vec::new(),
                 });
             }
             if old_node.disabled {
@@ -5702,15 +5889,28 @@ impl TanovaApp {
             ));
         }
 
-        if let Some(batch_cmd) = UndoableCommand::from_vec(cmds) {
-            self.dispatch(vec![KernelMessage::Execute(batch_cmd)]);
-        }
+        self.dispatch(vec![KernelMessage::Execute(UndoableCommand::Batch(cmds))]);
 
         self.canvas.selected_nodes = new_ids.iter().copied().collect();
         self.canvas.primary_selected = new_ids.first().copied();
 
         Ok(new_ids)
     }
+}
+
+fn collect_group_sources(dag: &Dag) -> HashMap<NodeId, GroupMetadata> {
+    dag.nodes()
+        .filter(|node| node.kind == "Group")
+        .map(|node| {
+            (
+                node.id,
+                GroupMetadata {
+                    raw_group_body: node.raw_group_body.clone(),
+                    input_count: node.group_input_count,
+                },
+            )
+        })
+        .collect()
 }
 
 /// Returns `true` when a disk-cache key belongs to `template`.
@@ -8341,6 +8541,142 @@ mod tests {
 
     /// Copy/paste via `Key::C` / `Key::V` key events (no egui `Event::Copy` /
     /// `Event::Paste`), using the in-app `internal_clipboard` fallback.
+    #[test]
+    fn clipboard_preserves_animated_grade_group_and_names_across_paste_and_undo() {
+        use tanova_kernel::{AnimationCurve, InterpMode};
+
+        tanova_nodes::ensure_linked();
+        let (_guard, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+        let mut curve = AnimationCurve::default();
+        curve.set_key(1.0, 0.25, InterpMode::Linear);
+        curve.set_key(21.0, 0.75, InterpMode::Linear);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::Batch(vec![
+            UndoableCommand::SetKnob {
+                node: GRADE,
+                knob: "name".into(),
+                value: KnobValue::Text("Hero".into()),
+                previous: KnobValue::Text(String::new()),
+            },
+            UndoableCommand::SetKnobCurve {
+                node: GRADE,
+                name: "mix".into(),
+                curves: vec![curve.clone()],
+                previous: vec![],
+            },
+        ]))]);
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        let grade_snippet = app
+            .export_selection_to_tcl()
+            .expect("animated grade snippet");
+        let first = app
+            .paste_tcl_snippet(&grade_snippet, (0.0, 0.0))
+            .expect("paste")[0];
+        let second = app
+            .paste_tcl_snippet(&grade_snippet, (20.0, 30.0))
+            .expect("paste again")[0];
+        assert_eq!(
+            app.graph.node(first).and_then(|node| node.custom_name()),
+            Some("Hero_2")
+        );
+        assert_eq!(
+            app.graph.node(second).and_then(|node| node.custom_name()),
+            Some("Hero_3")
+        );
+        let pasted_curve = &app.graph.node(second).expect("copy").curves["mix"][0];
+        for frame in [1.0, 11.0, 21.0] {
+            assert_eq!(pasted_curve.evaluate(frame), curve.evaluate(frame));
+        }
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::Z, ctrl());
+        wait_for_project_event(&mut app, |app| app.graph.node(second).is_none());
+        assert!(app.graph.node(first).is_some());
+
+        let group = app.paste_tcl_snippet(
+            "push 0\npush 0\nGroup {\n inputs 2\n name Unique_Group\n}\nNoOp {\n name Interior\n}\nend_group\n",
+            (0.0, 0.0),
+        ).expect("group paste")[0];
+        assert_eq!(
+            app.graph.node(group).and_then(|node| node.custom_name()),
+            Some("Unique_Group")
+        );
+        let group_snippet = app.export_selection_to_tcl().expect("group export");
+        let mut dag = Dag::new();
+        load_nk_into_dag(&group_snippet, &mut dag).expect("parse exported Group");
+        let node = dag
+            .nodes()
+            .find(|node| node.kind == "Group")
+            .expect("Group");
+        assert_eq!(node.group_input_count, 2);
+        assert!(
+            node.raw_group_body
+                .as_deref()
+                .is_some_and(|body| body.contains("name Interior"))
+        );
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| app.graph.node(group).is_none());
+        assert!(!app.group_sources.contains_key(&group));
+        app.shutdown();
+    }
+
+    #[test]
+    fn open_prefers_parsed_viewer_and_preserves_session_when_kernel_is_disconnected() {
+        tanova_nodes::ensure_linked();
+        let (_guard, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+        let root = std::env::temp_dir().join(format!("tanova-m48b-open-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("test directory");
+        let path = root.join("multi-viewer.tnv");
+        let script = "Viewer {\n inputs 0\n name First\n}\nViewer {\n inputs 0\n name Last\n}\n";
+        std::fs::write(&path, script).expect("script");
+        let mut dag = Dag::new();
+        let parsed = load_nk_into_dag(script, &mut dag).expect("parse");
+        assert_ne!(
+            parsed.viewer_target,
+            dag.nodes()
+                .find(|node| node.kind == "Viewer")
+                .map(|node| node.id)
+        );
+        for workflow in [ViewerWorkflow::Nuke, ViewerWorkflow::Fusion] {
+            app.workflow = workflow;
+            app.execute_open_path(path.clone()).expect("open");
+            assert_eq!(app.viewer.viewer_node(), parsed.viewer_target);
+        }
+        let recovery = root.join("autosave.tnv");
+        std::fs::write(&recovery, "keep me").expect("snapshot");
+        app.recovery_snapshot_path = Some(recovery.clone());
+        app.is_dirty = true;
+        app.autosave_dirty = true;
+        let graph_size = app.graph.node_count();
+        let attempted = root.join("different.tnv");
+        std::fs::write(&attempted, "Grade {\n inputs 0\n}\n").expect("different project");
+
+        app.kernel.send(KernelMessage::Shutdown).expect("shutdown");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.kernel.send(KernelMessage::RequestRender).is_ok() {
+            assert!(Instant::now() < deadline, "kernel did not disconnect");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.execute_open_path(attempted).is_err());
+        assert_eq!(app.script_path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.graph.node_count(), graph_size);
+        assert_eq!(app.viewer.viewer_node(), parsed.viewer_target);
+        assert!(app.is_dirty && app.autosave_dirty);
+        assert_eq!(
+            app.recovery_snapshot_path.as_deref(),
+            Some(recovery.as_path())
+        );
+        assert_eq!(
+            std::fs::read_to_string(recovery).expect("preserved snapshot"),
+            "keep me"
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+        app.shutdown();
+    }
+
     #[test]
     fn canvas_copy_and_paste_via_ctrl_c_and_ctrl_v_key_events() {
         tanova_nodes::ensure_linked();
@@ -12637,6 +12973,7 @@ mod tests {
             .send(KernelMessage::WriteAutoSave {
                 path: snapshot.clone(),
                 source_path: None,
+                generation: app.autosave_generation,
             })
             .expect("WriteAutoSave send");
 
@@ -12748,6 +13085,62 @@ mod tests {
     /// Milestone 25: auto-save schedules a wake-up, fires after idle, then
     /// stops spinning (no repeated writes, no repeated repaints).
     #[test]
+    fn autosave_failure_retry_and_midflight_edit_require_confirmation() {
+        tanova_nodes::ensure_linked();
+        let (_guard, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+        let root =
+            std::env::temp_dir().join(format!("tanova-m48b-autosave-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("test directory");
+        let blocked = root.join("regular-file");
+        std::fs::write(&blocked, "blocked").expect("test file");
+        app.recovery_dir = Some(blocked);
+        let edit = || {
+            KernelMessage::Execute(UndoableCommand::MoveNode {
+                id: GRADE,
+                from_x: 0.0,
+                from_y: 0.0,
+                to_x: 20.0,
+                to_y: 40.0,
+            })
+        };
+        app.dispatch(vec![edit()]);
+        let ctx = egui::Context::default();
+        app.maybe_trigger_autosave(&ctx, Instant::now() + Duration::from_secs(4));
+        assert!(app.autosave_in_flight && app.autosave_dirty);
+        wait_for_project_event(&mut app, |app| !app.autosave_in_flight);
+        assert!(app.autosave_dirty && app.recovery_snapshot_path.is_none());
+        let retry = app.autosave_retry_after.expect("retry deadline");
+        assert!(
+            app.next_autosave_delay(Instant::now())
+                .is_some_and(|wait| wait > Duration::ZERO)
+        );
+
+        app.recovery_dir = Some(root.clone());
+        app.maybe_trigger_autosave(&ctx, retry + Duration::from_secs(1));
+        assert!(app.autosave_in_flight && app.recovery_snapshot_path.is_none());
+        wait_for_project_event(&mut app, |app| !app.autosave_in_flight);
+        let snapshot = root.join("autosave.tnv");
+        assert_eq!(
+            app.recovery_snapshot_path.as_deref(),
+            Some(snapshot.as_path())
+        );
+        assert!(snapshot.is_file() && !app.autosave_dirty && app.autosave_retry_after.is_none());
+
+        app.dispatch(vec![edit()]);
+        app.maybe_trigger_autosave(&ctx, Instant::now() + Duration::from_secs(31));
+        assert!(app.autosave_in_flight);
+        let generation = app.autosave_generation;
+        app.dispatch(vec![edit()]);
+        assert_ne!(app.autosave_generation, generation);
+        wait_for_project_event(&mut app, |app| !app.autosave_in_flight);
+        assert!(app.autosave_dirty);
+        std::fs::remove_dir_all(root).expect("cleanup");
+        app.shutdown();
+    }
+
+    #[test]
     fn autosave_schedules_wakeup_fires_after_idle_and_stops_spinning() {
         tanova_nodes::ensure_linked();
 
@@ -12828,7 +13221,7 @@ mod tests {
         // Poll with a generous CI-safe deadline instead of assuming a fixed
         // sleep is enough on a contended runner (e.g. llvmpipe software Vulkan).
         let snapshot_deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < snapshot_deadline && !snapshot.exists() {
+        while Instant::now() < snapshot_deadline && app.autosave_in_flight {
             app.pump();
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -12864,8 +13257,8 @@ mod tests {
             "no repeated writes after 30s cooldown without new edits"
         );
 
-        // Dispatch a second edit at t0 + 5.0s. At t0 + 9.0s, delay must
-        // reflect the remaining 30s cooldown (~24s), not fire immediately.
+        // A subsequent idle edit still waits out the disk-write cooldown.
+        let confirmed_at = app.last_auto_save.expect("confirmed save timestamp");
         app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
             node: GRADE,
             knob: "mix".to_string(),
@@ -12873,13 +13266,9 @@ mod tests {
             previous: KnobValue::Float(1.0),
         })]);
         let d2 = app
-            .next_autosave_delay(t0 + Duration::from_secs(9))
+            .next_autosave_delay(confirmed_at + Duration::from_secs(5))
             .expect("delay must be Some after second edit");
-        // idle_rem = 0 (already idle >3s), interval_rem = 30s - 4s = ~26s
-        assert!(
-            d2 > Duration::from_secs(20) && d2 <= Duration::from_secs(30),
-            "delay must reflect 30s cooldown (~26s), got {d2:?}"
-        );
+        assert_eq!(d2, Duration::from_secs(25));
 
         let _ = std::fs::remove_dir_all(&recovery_dir);
         app.kernel.shutdown();

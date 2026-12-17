@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 
-use crate::command::{EdgeSnapshot, GroupSource};
+use crate::command::{EdgeSnapshot, GroupMetadata, GroupSource};
 use crate::dag::{Dag, OpHash, ProjectSettings, TANOVA_SCHEMA_VERSION};
 use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
@@ -256,6 +256,19 @@ pub enum UndoableCommand {
         /// Curves before this command, for exact undo.
         previous: Vec<AnimationCurve>,
     },
+    /// Preserve a Group's inner script and declared input arity as one edit.
+    SetGroupMetadata {
+        id: NodeId,
+        raw_group_body: Option<String>,
+        group_input_count: usize,
+    },
+    /// Applied Group metadata with the previous state recorded for undo.
+    #[doc(hidden)]
+    GroupMetadataChanged {
+        id: NodeId,
+        current: GroupMetadata,
+        previous: GroupMetadata,
+    },
     /// Move a node from one canvas position to another.
     MoveNode {
         /// Node being moved.
@@ -373,6 +386,17 @@ impl UndoableCommand {
                 knobs: knobs.clone(),
                 edges: edges.clone(),
                 group_source: group_source.clone(),
+            },
+            // Only the applied command records the prior Group state.
+            Self::SetGroupMetadata { .. } => Self::Batch(Vec::new()),
+            Self::GroupMetadataChanged {
+                id,
+                current,
+                previous,
+            } => Self::GroupMetadataChanged {
+                id: *id,
+                current: previous.clone(),
+                previous: current.clone(),
             },
             Self::ConnectEdge {
                 from_node,
@@ -531,6 +555,7 @@ pub enum KernelMessage {
         path: std::path::PathBuf,
         /// Original project path, when the project has been saved before.
         source_path: Option<std::path::PathBuf>,
+        generation: u64,
     },
     /// Render a `Write` node's frame sequence to disk via the registered
     /// `FrameExporter`. Does not mark the project dirty.
@@ -561,6 +586,14 @@ pub enum KernelMessage {
 /// Notifications sent from the kernel thread back to the UI.
 #[derive(Debug, Clone)]
 pub enum KernelEvent {
+    /// Confirms an autosave disk write, independently of project save state.
+    AutoSaveFinished {
+        path: PathBuf,
+        generation: u64,
+        ok: bool,
+        error: Option<String>,
+    },
+
     PlaybackCacheUpdated(Vec<i64>),
     /// A command was applied and recorded in the undo stack.
     Applied(UndoableCommand),
@@ -2502,7 +2535,10 @@ fn is_media_node(kind: &str) -> bool {
 /// Mirrors tanova-io's lexical, two-parent-hop policy without a kernel I/O dependency.
 fn rebase_relative_media_path(raw: &str, old: &Path, new: &Path) -> Option<String> {
     let path = Path::new(raw);
-    if raw.trim().is_empty() || path.is_absolute() || old == new {
+    let foreign_absolute = raw.starts_with('/')
+        || raw.starts_with(r"\\")
+        || matches!(raw.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    if raw.trim().is_empty() || path.is_absolute() || foreign_absolute || old == new {
         return None;
     }
     let normalize = |path: &Path| -> Option<PathBuf> {
@@ -2546,6 +2582,87 @@ fn rebase_relative_media_path(raw: &str, old: &Path, new: &Path) -> Option<Strin
     } else {
         parts.join("/")
     })
+}
+
+#[cfg(test)]
+#[test]
+fn media_rebase_preserves_sequences_and_foreign_absolute_paths() {
+    let root = std::env::temp_dir().join("tanova-kernel-rebase");
+    let old = root.join("source");
+    let sibling = root.join("destination");
+    for filename in ["shot.%04d.exr", "shot.####.exr"] {
+        let pattern = format!("plates/{filename}");
+        assert_eq!(
+            rebase_relative_media_path(&format!("./unused/../{pattern}"), &old, &sibling),
+            Some(format!("../source/{pattern}"))
+        );
+        assert_eq!(
+            rebase_relative_media_path(&pattern, &old, &old.join("nested")),
+            Some(format!("../{pattern}"))
+        );
+        let deep = sibling.join("nested");
+        assert_eq!(
+            rebase_relative_media_path(&pattern, &old, &deep),
+            Some(format!("../../source/{pattern}"))
+        );
+        assert_eq!(
+            rebase_relative_media_path(&pattern, &old, &deep.join("deeper")),
+            Some(
+                old.join("plates")
+                    .join(filename)
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+    }
+    for absolute in [
+        r"C:\plates\shot.%04d.exr",
+        "D:/shot.####.exr",
+        r"\\server\share\plate.exr",
+        "/mnt/plates/shot.exr",
+    ] {
+        assert_eq!(
+            rebase_relative_media_path(absolute, &old, &sibling),
+            None,
+            "{absolute}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn group_metadata_undo_and_failed_batch_restore_the_previous_state() {
+    let mut dag = Dag::new();
+    let id = NodeId(1);
+    dag.add_node(id, "Group").expect("Group");
+    let original = dag.node_mut(id).expect("Group node");
+    original.raw_group_body = Some("old body".into());
+    original.group_input_count = 2;
+    let edit = UndoableCommand::SetGroupMetadata {
+        id,
+        raw_group_body: None,
+        group_input_count: 4,
+    };
+    let applied = dag.apply_command(edit.clone()).expect("metadata update");
+    assert_eq!(dag.node(id).expect("Group").group_input_count, 4);
+    assert!(dag.raw_group_body(id).is_none());
+    dag.undo_command(&applied).expect("metadata undo");
+    assert_eq!(dag.raw_group_body(id), Some("old body"));
+    assert_eq!(dag.node(id).expect("Group").group_input_count, 2);
+
+    let failing = UndoableCommand::MoveNode {
+        id: NodeId(2),
+        from_x: 0.0,
+        from_y: 0.0,
+        to_x: 1.0,
+        to_y: 1.0,
+    };
+    assert!(
+        dag.apply_command(UndoableCommand::Batch(vec![edit, failing]))
+            .is_err()
+    );
+    assert_eq!(dag.raw_group_body(id), Some("old body"));
+    assert_eq!(dag.node(id).expect("Group").group_input_count, 2);
 }
 
 fn rebase_file_value(value: &KnobValue, old: &Path, new: &Path) -> Option<KnobValue> {
@@ -3004,7 +3121,11 @@ fn apply_kernel_message(
                 }
             }
         }
-        KernelMessage::WriteAutoSave { path, source_path } => {
+        KernelMessage::WriteAutoSave {
+            path,
+            source_path,
+            generation,
+        } => {
             // A background snapshot is not a user save: never touch the undo
             // stack, the dirty flag, or the viewer.
             let tcl = dag.export_to_tcl();
@@ -3012,17 +3133,15 @@ fn apply_kernel_message(
                 Some(source) => tcl_with_recovery_source(&tcl, source),
                 None => tcl,
             };
-            match atomic_write_string(&path, &snapshot) {
-                Ok(()) => {
-                    // A background snapshot is not a user save: no event is
-                    // emitted on success so nothing in the UI changes.
-                }
-                Err(e) => {
-                    let _ = events.send(KernelEvent::ScriptError {
-                        message: format!("auto-save failed: {e}"),
-                    });
-                }
-            }
+            let error = atomic_write_string(&path, &snapshot)
+                .err()
+                .map(|error| sanitize_error_message(&error.to_string()));
+            let _ = events.send(KernelEvent::AutoSaveFinished {
+                path,
+                generation,
+                ok: error.is_none(),
+                error,
+            });
         }
         KernelMessage::ExecuteWriteNode { .. }
         | KernelMessage::StartWriteRender { .. }
@@ -3242,6 +3361,8 @@ fn invalidate_cache_for_command(dag: &mut Dag, command: &UndoableCommand) {
         UndoableCommand::SetKnob { node, .. }
         | UndoableCommand::SetKnobCurve { node, .. }
         | UndoableCommand::SetDisabled { node, .. }
+        | UndoableCommand::SetGroupMetadata { id: node, .. }
+        | UndoableCommand::GroupMetadataChanged { id: node, .. }
         | UndoableCommand::ConnectEdge { to_node: node, .. }
         | UndoableCommand::DisconnectEdge { to_node: node, .. } => dag.invalidate_downstream(*node),
         UndoableCommand::Batch(commands) => {
