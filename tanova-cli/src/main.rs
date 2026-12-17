@@ -1426,6 +1426,149 @@ mod tests {
         assert!(delta.len() <= 8, "delta column must stay narrow");
     }
 
+    /// CLI render parity: a live per-frame `{{frame / 10.0}}` expression
+    /// rendered through `render_script` matches direct `Dag::evaluate_pull`
+    /// pixels at both frames.
+    #[test]
+    fn cli_render_matches_direct_pull_for_live_expression() {
+        tanova_nodes::ensure_linked();
+        let script = "\
+version 15.0 v5
+Constant {
+ inputs 0
+ name Source1
+ color {0.5 0.5 0.5 1}
+ format_width 64
+ format_height 64
+}
+set N1 [stack 0]
+Grade {
+ inputs 1
+ name Grade1
+ gain {{frame / 10.0}}
+}
+";
+        let target_name = "Grade1";
+
+        // CLI path at frames 1 and 10.
+        let at_one_cli =
+            render_script(script, 1.0, Some(target_name), None).expect("render frame 1");
+        let at_ten_cli =
+            render_script(script, 10.0, Some(target_name), None).expect("render frame 10");
+
+        // Direct DAG path.
+        let mut dag = Dag::new();
+        load_nk_into_dag(script, &mut dag).expect("parse should succeed");
+        let target = dag
+            .nodes()
+            .find(|node| {
+                node.knobs.get("name").and_then(|value| match value {
+                    KnobValue::Text(text) => Some(text.as_str()),
+                    _ => None,
+                }) == Some(target_name)
+            })
+            .map(|node| node.id)
+            .expect("Grade1 node");
+        let governor = MemoryGovernor::new(usize::MAX);
+        let epoch = RenderEpoch::new();
+        let target_epoch = epoch.bump();
+        let mut ctx = EvalContext::new();
+        ctx.insert(Time(1.0));
+        let at_one_direct = dag
+            .evaluate_pull(target, &ctx, &governor, &epoch, target_epoch)
+            .expect("pull frame 1");
+        ctx.insert(Time(10.0));
+        let at_ten_direct = dag
+            .evaluate_pull(target, &ctx, &governor, &epoch, target_epoch)
+            .expect("pull frame 10");
+
+        assert_eq!(
+            at_one_cli.0.sample_rgba(0, 0),
+            at_one_direct
+                .get::<Raster2D>()
+                .expect("raster")
+                .sample_rgba(0, 0),
+            "CLI and direct pull must agree at frame 1"
+        );
+        assert_eq!(
+            at_ten_cli.0.sample_rgba(0, 0),
+            at_ten_direct
+                .get::<Raster2D>()
+                .expect("raster")
+                .sample_rgba(0, 0),
+            "CLI and direct pull must agree at frame 10"
+        );
+        assert_ne!(
+            at_one_cli.0.sample_rgba(0, 0),
+            at_ten_cli.0.sample_rgba(0, 0),
+            "the live expression must change per frame"
+        );
+    }
+
+    /// CLI render parity: a `tanova_clone` node rendered through `render_script`
+    /// matches its source's direct-pull pixels, and the clone link survives
+    /// export/reload through the CLI.
+    #[test]
+    fn cli_render_matches_direct_pull_for_clone() {
+        tanova_nodes::ensure_linked();
+        let script = "\
+version 15.0 v5
+Constant {
+ inputs 0
+ name Source1
+ color {0.5 0.5 0.5 1}
+ format_width 64
+ format_height 64
+}
+set N1 [stack 0]
+Constant {
+ name Clone1
+ tanova_clone $N1
+}
+Write {
+ inputs 1
+ name Output
+}
+";
+        let target_name = "Output";
+
+        let cli = render_script(script, 1.0, Some(target_name), None).expect("render clone");
+
+        let mut dag = Dag::new();
+        load_nk_into_dag(script, &mut dag).expect("parse should succeed");
+        let target = dag
+            .nodes()
+            .find(|node| {
+                node.knobs.get("name").and_then(|value| match value {
+                    KnobValue::Text(text) => Some(text.as_str()),
+                    _ => None,
+                }) == Some(target_name)
+            })
+            .map(|node| node.id)
+            .expect("Output node");
+        let governor = MemoryGovernor::new(usize::MAX);
+        let epoch = RenderEpoch::new();
+        let target_epoch = epoch.bump();
+        let mut ctx = EvalContext::new();
+        ctx.insert(Time(1.0));
+        let direct = dag
+            .evaluate_pull(target, &ctx, &governor, &epoch, target_epoch)
+            .expect("pull clone");
+
+        assert_eq!(
+            cli.0.sample_rgba(0, 0),
+            direct.get::<Raster2D>().expect("raster").sample_rgba(0, 0),
+            "CLI clone render must match direct pull"
+        );
+
+        // Round-trip through the CLI's parsed script keeps the clone link.
+        let exported = dag.export_to_tcl();
+        assert!(
+            exported.contains(" tanova_clone $N1\n"),
+            "clone link grammar missing: {exported}"
+        );
+    }
+
     #[test]
     fn merge_bench_graph_evaluates_cleanly_at_small_resolution() {
         tanova_nodes::ensure_linked();

@@ -5,7 +5,7 @@
 //! `push $N1` re-uses it later, which is how Nuke expresses a DAG with a
 //! linear-looking script.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use tanova_kernel::{
     Dag, Edge, KnobTable, KnobValue, NodeId, PortId, ProjectFormat, find_cartridge,
@@ -63,6 +63,16 @@ pub struct ParsedNode {
     /// Parsed `{curve ...}` animation curves keyed by knob name, one curve per
     /// knob channel (single-channel knobs store one curve).
     pub curves: HashMap<String, Vec<AnimationCurve>>,
+    /// Per-knob live expression source text, keyed by knob name.
+    ///
+    /// Populated from `{{expr}}` / `{{=text}}` double-braced knob values. The
+    /// expression is evaluated lazily at render time by the kernel, so parsing
+    /// never fails just because an expression references a later node or a
+    /// runtime-only value such as `frame`.
+    pub expressions: BTreeMap<String, String>,
+    /// Linked clone source, resolved from a `tanova_clone $N<index>` directive
+    /// inside the node block. `None` for a standalone node.
+    pub clone_source: Option<NodeId>,
     /// Declared input count (ports `0..inputs`).
     pub inputs: usize,
     /// Upstream node for each input port; `None` means intentionally empty.
@@ -425,6 +435,8 @@ impl<'a> Machine<'a> {
 
         let mut knobs = KnobTable::new();
         let mut curves = HashMap::new();
+        let mut expressions = BTreeMap::new();
+        let mut clone_source: Option<NodeId> = None;
         let mut name = None;
         let mut explicit_inputs = None;
         let mut xpos: Option<f32> = None;
@@ -479,9 +491,54 @@ impl<'a> Machine<'a> {
                 continue;
             }
 
+            // `tanova_clone $N<index>` links this node to a previously parsed
+            // clone source. The variable map is populated by the matching
+            // `set N<index> [stack 0]` directive, so the source must already
+            // exist when the clone block is parsed. An undefined target is a
+            // syntax error caught during the dry run before `dag` is touched.
+            if let Some(rest) = trimmed.strip_prefix("tanova_clone ") {
+                let token = rest.trim();
+                let variable = token.strip_prefix('$').unwrap_or(token);
+                let source_id = self
+                    .vars
+                    .get(variable)
+                    .and_then(|value| *value)
+                    .ok_or_else(|| {
+                        self.syntax(
+                            *body_line,
+                            format!("undefined `tanova_clone` source `${variable}`"),
+                        )
+                    })?;
+                clone_source = Some(source_id);
+                continue;
+            }
+
             let Some((knob, raw_value)) = split_knob(trimmed) else {
                 return Err(self.syntax(*body_line, format!("invalid knob line `{trimmed}`")));
             };
+
+            // A double-braced `{{expr}}` / `{{=text}}` is a live per-frame
+            // expression, not a static value or an animation curve. Record the
+            // expression source and keep a valid typed base value in the knob
+            // table; the kernel evaluates it lazily at render time.
+            let default = defaults.as_ref().and_then(|table| table.get(knob));
+            let is_text = matches!(default, Some(KnobValue::Text(_)));
+            if let Some(body) = parse_live_expression_body(raw_value) {
+                // A `Text` knob requires a leading `=`; otherwise `{{...}}`
+                // stays literal text (existing braced-text behavior).
+                if !is_text || body.starts_with('=') {
+                    let expr = body.trim_start_matches('=').trim().to_string();
+                    expressions.insert(knob.to_string(), expr.clone());
+                    let base = if is_text {
+                        default.cloned().unwrap_or(KnobValue::Text(String::new()))
+                    } else {
+                        default.cloned().unwrap_or(KnobValue::Float(0.0))
+                    };
+                    knobs.insert(knob, base);
+                    continue;
+                }
+            }
+
             let value = if let Some(animated) =
                 parse_animated_knob(defaults.as_ref(), knob, raw_value, &mut curves)
             {
@@ -538,6 +595,8 @@ impl<'a> Machine<'a> {
             xpos,
             ypos,
             disabled,
+            expressions.clone(),
+            clone_source,
         )
     }
 
@@ -552,6 +611,8 @@ impl<'a> Machine<'a> {
         xpos: Option<f32>,
         ypos: Option<f32>,
         disabled: bool,
+        expressions: BTreeMap<String, String>,
+        clone_source: Option<NodeId>,
     ) -> Result<(), ParseError> {
         let id = NodeId(self.next_id);
         self.next_id += 1;
@@ -579,12 +640,25 @@ impl<'a> Machine<'a> {
                 dag.set_position(id, 0.0, y)
                     .map_err(|error| ParseError::Kernel(error.to_string()))?;
             }
+            // Persist plain knob values on the clone node itself while its
+            // clone link is still absent, so they never get written through
+            // (and clobber) the clone root. The link is established next.
             for (knob, value) in knobs.iter() {
                 dag.set_knob(id, knob, value.clone())
                     .map_err(|error| ParseError::Kernel(error.to_string()))?;
             }
             if disabled {
                 dag.set_disabled(id, true)
+                    .map_err(|error| ParseError::Kernel(error.to_string()))?;
+            }
+            // Establish the clone link before applying expressions so that a
+            // clone's expression edits write through to the shared root.
+            if let Some(source) = clone_source {
+                dag.set_clone_source(id, Some(source))
+                    .map_err(|error| ParseError::Kernel(error.to_string()))?;
+            }
+            for (knob, expr) in &expressions {
+                dag.set_knob_expression(id, knob, Some(expr.clone()))
                     .map_err(|error| ParseError::Kernel(error.to_string()))?;
             }
             // Animation curves live outside the knob table, so copy them onto
@@ -617,6 +691,8 @@ impl<'a> Machine<'a> {
             disabled,
             knobs,
             curves,
+            expressions,
+            clone_source,
             inputs: total_inputs,
             input_nodes: input_nodes.clone(),
             raw_group_body: None,
@@ -950,6 +1026,94 @@ fn parse_number_list(raw: &str, line: usize) -> Result<Vec<f64>, ParseError> {
         numbers.push(value);
     }
     Ok(numbers)
+}
+
+/// Returns `true` when `text` is nothing but whitespace-separated numbers.
+///
+/// Such a value is a plain color/number list (e.g. `{{0.18 0.4 1.2 1}}`),
+/// not a live expression, so it must be left to the existing number/color
+/// parsing rather than being misclassified as `{{expr}}`.
+fn is_number_list(text: &str) -> bool {
+    let mut any = false;
+    for token in text.split_whitespace() {
+        if token.parse::<f64>().is_err() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// If `text` is exactly one matched braced group `{X}` spanning the whole
+/// trimmed string, returns `X` trimmed. Returns `None` for empty input,
+/// multiple sibling groups, or trailing content after the group.
+fn parse_single_braced_group(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let rest = text.strip_prefix('{')?;
+    let mut depth = 1u32;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (i == rest.len() - 1).then_some(rest[..i].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// If `raw` is a live double-braced expression `{{ {body} }}` where the outer
+/// braces wrap exactly one matched inner braced group whose body does not
+/// begin with `curve`, returns the inner body trimmed.
+///
+/// Animated curves are deliberately excluded:
+/// - `{curve x1 0}` (single channel) never reaches here (single outer brace).
+/// - `{{curve ...} {curve ...}}` (multi-channel) has multiple sibling groups,
+///   so `parse_single_braced_group` returns `None`.
+/// - A lone `{{curve ...}}` has an inner body starting with `curve` and is
+///   rejected here, falling back to the curve parser.
+fn parse_live_expression_body(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.len() < 5 || !raw.starts_with("{{") || !raw.ends_with("}}") {
+        return None;
+    }
+    // Brace-match the outer `{` at index 0; it must close at the final index.
+    let mut depth = 1u32;
+    let mut outer_close = None;
+    for (i, c) in raw.char_indices().skip(1) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    outer_close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let outer_close = outer_close?;
+    if outer_close != raw.len() - 1 {
+        return None; // trailing content after the outer group
+    }
+    // The outer body must be exactly one braced group.
+    let outer_body = raw[1..outer_close].trim();
+    let inner = parse_single_braced_group(outer_body)?;
+    // An inner body beginning with `curve` is an animated curve, not an expr.
+    if inner.starts_with("curve") && (inner.len() == 5 || inner.as_bytes()[5].is_ascii_whitespace())
+    {
+        return None;
+    }
+    // A pure number list is a color/number value, not a live expression.
+    if is_number_list(inner) {
+        return None;
+    }
+    Some(inner.trim().to_string())
 }
 
 /// Tries to read a knob's raw value as a Nuke `{curve ...}` animation — either
