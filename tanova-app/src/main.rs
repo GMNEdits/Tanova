@@ -6622,6 +6622,8 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(KnobTable::new()),
+            expressions: Default::default(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         });

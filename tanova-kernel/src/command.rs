@@ -74,6 +74,10 @@ pub struct NodeSnapshot {
     pub knobs: KnobTable,
     /// Every per-knob animation curve, including user edits.
     pub curves: BTreeMap<String, Vec<AnimationCurve>>,
+    /// Per-knob expression source text, keyed by knob name.
+    pub expressions: BTreeMap<String, String>,
+    /// Linked clone source, when this node inherits its root's knobs.
+    pub clone_source: Option<NodeId>,
     /// Every incoming and outgoing edge.
     pub edges: Vec<EdgeSnapshot>,
     /// Original Group source, when loaded from a script.

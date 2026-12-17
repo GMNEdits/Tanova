@@ -4,7 +4,7 @@
 //! one channel and receives [`KernelEvent`]s over another, so the microkernel
 //! can live on its own thread while the UI stays stateless.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -186,6 +186,10 @@ pub enum UndoableCommand {
         knobs: Box<KnobTable>,
         /// Every incoming and outgoing edge captured at removal time.
         edges: Vec<EdgeSnapshot>,
+        /// Per-knob expression source text captured at removal time.
+        expressions: BTreeMap<String, String>,
+        /// Linked clone source captured at removal time.
+        clone_source: Option<NodeId>,
         /// Original Group source, when captured from the graph.
         group_source: Option<GroupSource>,
     },
@@ -205,6 +209,10 @@ pub enum UndoableCommand {
         knobs: Box<KnobTable>,
         /// Edges to reconnect (best effort, since peers may restore later).
         edges: Vec<EdgeSnapshot>,
+        /// Per-knob expression source text to restore.
+        expressions: BTreeMap<String, String>,
+        /// Linked clone source to restore.
+        clone_source: Option<NodeId>,
         /// Original Group source, when captured from the graph.
         group_source: Option<GroupSource>,
     },
@@ -255,6 +263,26 @@ pub enum UndoableCommand {
         curves: Vec<AnimationCurve>,
         /// Curves before this command, for exact undo.
         previous: Vec<AnimationCurve>,
+    },
+    /// Set (or clear) one knob's live expression source text.
+    SetKnobExpression {
+        /// Owning node.
+        node: NodeId,
+        /// Knob name.
+        knob: String,
+        /// New expression text, or `None` to clear the expression.
+        expression: Option<String>,
+        /// Expression before this command, for exact undo.
+        previous: Option<String>,
+    },
+    /// Link a node to a clone source (or clear the link).
+    SetCloneSource {
+        /// Node whose clone link changes.
+        node: NodeId,
+        /// New source node, or `None` to unlink.
+        source: Option<NodeId>,
+        /// Source before this command, for exact undo.
+        previous: Option<NodeId>,
     },
     /// Preserve a Group's inner script and declared input arity as one edit.
     SetGroupMetadata {
@@ -347,6 +375,8 @@ impl UndoableCommand {
                         .unwrap_or_default(),
                 ),
                 edges: Vec::new(),
+                expressions: BTreeMap::new(),
+                clone_source: None,
                 group_source: None,
             },
             Self::RemoveNode {
@@ -357,6 +387,8 @@ impl UndoableCommand {
                 disabled,
                 knobs,
                 edges,
+                expressions,
+                clone_source,
                 group_source,
             } => Self::RestoreNode {
                 id: *id,
@@ -366,6 +398,8 @@ impl UndoableCommand {
                 disabled: *disabled,
                 knobs: knobs.clone(),
                 edges: edges.clone(),
+                expressions: expressions.clone(),
+                clone_source: *clone_source,
                 group_source: group_source.clone(),
             },
             Self::RestoreNode {
@@ -376,6 +410,8 @@ impl UndoableCommand {
                 disabled,
                 knobs,
                 edges,
+                expressions,
+                clone_source,
                 group_source,
             } => Self::RemoveNode {
                 id: *id,
@@ -385,6 +421,8 @@ impl UndoableCommand {
                 disabled: *disabled,
                 knobs: knobs.clone(),
                 edges: edges.clone(),
+                expressions: expressions.clone(),
+                clone_source: *clone_source,
                 group_source: group_source.clone(),
             },
             // Only the applied command records the prior Group state.
@@ -441,6 +479,26 @@ impl UndoableCommand {
                 name: name.clone(),
                 curves: previous.clone(),
                 previous: curves.clone(),
+            },
+            Self::SetKnobExpression {
+                node,
+                knob,
+                expression,
+                previous,
+            } => Self::SetKnobExpression {
+                node: *node,
+                knob: knob.clone(),
+                expression: previous.clone(),
+                previous: expression.clone(),
+            },
+            Self::SetCloneSource {
+                node,
+                source,
+                previous,
+            } => Self::SetCloneSource {
+                node: *node,
+                source: *previous,
+                previous: *source,
             },
             Self::SetDisabled { node, disabled } => Self::SetDisabled {
                 node: *node,
@@ -1116,6 +1174,18 @@ fn batches_share_knob_session(last: &[UndoableCommand], incoming: &[UndoableComm
                     ..
                 },
             ) => node_a == node_b && name_a == name_b,
+            (
+                UndoableCommand::SetKnobExpression {
+                    node: node_a,
+                    knob: knob_a,
+                    ..
+                },
+                UndoableCommand::SetKnobExpression {
+                    node: node_b,
+                    knob: knob_b,
+                    ..
+                },
+            ) => node_a == node_b && knob_a == knob_b,
             _ => false,
         };
         if !same {
@@ -1260,6 +1330,27 @@ impl UndoStack {
                 self.next_op_id = self.next_op_id.saturating_add(1);
                 Some(())
             }
+            // Coalesce consecutive SetKnobExpression on the same (node, knob).
+            (
+                UndoableCommand::SetKnobExpression {
+                    node: last_node,
+                    knob: last_knob,
+                    expression: last_expression,
+                    ..
+                },
+                UndoableCommand::SetKnobExpression {
+                    node,
+                    knob,
+                    expression,
+                    ..
+                },
+            ) if *last_node == *node && *last_knob == *knob && within_window => {
+                *last_expression = expression.clone();
+                // Keep the earliest `previous` for correct undo semantics.
+                last.0 = self.next_op_id;
+                self.next_op_id = self.next_op_id.saturating_add(1);
+                Some(())
+            }
             // Coalesce consecutive MoveNode on the same id and drag origin.
             (
                 UndoableCommand::MoveNode {
@@ -1310,6 +1401,13 @@ impl UndoStack {
                             },
                             UndoableCommand::SetKnobCurve { curves, .. },
                         ) => *last_curves = curves.clone(),
+                        (
+                            UndoableCommand::SetKnobExpression {
+                                expression: last_expression,
+                                ..
+                            },
+                            UndoableCommand::SetKnobExpression { expression, .. },
+                        ) => *last_expression = expression.clone(),
                         _ => {}
                     }
                 }
@@ -1475,6 +1573,7 @@ impl KernelHandle {
     }
 
     /// Sends a message to the kernel thread.
+    #[allow(clippy::result_large_err)]
     pub fn send(&self, message: KernelMessage) -> Result<(), SendError<KernelMessage>> {
         self.messages.send(message)
     }
@@ -1600,6 +1699,23 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
                 true
             }
             (
+                KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                    node,
+                    knob,
+                    expression,
+                    ..
+                }),
+                Some(KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                    node: last_node,
+                    knob: last_knob,
+                    expression: last_expression,
+                    ..
+                })),
+            ) if last_node == node && last_knob == knob => {
+                *last_expression = expression.clone();
+                true
+            }
+            (
                 KernelMessage::Execute(UndoableCommand::MoveNode {
                     id,
                     from_x,
@@ -1642,6 +1758,13 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
                             },
                             UndoableCommand::SetKnobCurve { curves, .. },
                         ) => *last_curves = curves.clone(),
+                        (
+                            UndoableCommand::SetKnobExpression {
+                                expression: last_expression,
+                                ..
+                            },
+                            UndoableCommand::SetKnobExpression { expression, .. },
+                        ) => *last_expression = expression.clone(),
                         _ => {}
                     }
                 }
@@ -2673,6 +2796,15 @@ fn rebase_file_value(value: &KnobValue, old: &Path, new: &Path) -> Option<KnobVa
     (rebased != *raw).then_some(KnobValue::Text(rebased))
 }
 
+fn rebase_file_expression(raw: &str, old: &Path, new: &Path) -> Option<String> {
+    let (prefix, body) = match raw.strip_prefix('=') {
+        Some(body) => ("=", body),
+        None => ("", raw),
+    };
+    let rebased = rebase_relative_media_path(body, old, new)?;
+    Some(format!("{prefix}{rebased}"))
+}
+
 fn rebase_save_history(undo: &mut UndoStack, dag: &Dag, old: &Path, new: &Path) {
     use std::collections::HashSet;
 
@@ -2718,15 +2850,41 @@ fn rebase_save_history(undo: &mut UndoStack, dag: &Dag, old: &Path, new: &Path) 
                     }
                 }
             }
-            UndoableCommand::RemoveNode { kind, knobs, .. }
-            | UndoableCommand::RestoreNode { kind, knobs, .. }
-                if is_media_node(kind) =>
-            {
+            UndoableCommand::SetKnobExpression {
+                node,
+                knob,
+                expression,
+                previous,
+            } if knob == "file" && ids.contains(node) => {
+                for current in [expression, previous].into_iter().flatten() {
+                    if let Some(rebased) = rebase_file_expression(current, old, new) {
+                        *current = rebased;
+                    }
+                }
+            }
+            UndoableCommand::RemoveNode {
+                kind,
+                knobs,
+                expressions,
+                ..
+            }
+            | UndoableCommand::RestoreNode {
+                kind,
+                knobs,
+                expressions,
+                ..
+            } if is_media_node(kind) => {
                 if let Some(rebased) = knobs
                     .get("file")
                     .and_then(|value| rebase_file_value(value, old, new))
                 {
                     knobs.insert("file", rebased);
+                }
+                if let Some(rebased) = expressions
+                    .get("file")
+                    .and_then(|value| rebase_file_expression(value, old, new))
+                {
+                    expressions.insert("file".to_string(), rebased);
                 }
             }
             _ => {}
@@ -3360,6 +3518,8 @@ fn invalidate_cache_for_command(dag: &mut Dag, command: &UndoableCommand) {
         UndoableCommand::MoveNode { .. } | UndoableCommand::AddNode { .. } => {}
         UndoableCommand::SetKnob { node, .. }
         | UndoableCommand::SetKnobCurve { node, .. }
+        | UndoableCommand::SetKnobExpression { node, .. }
+        | UndoableCommand::SetCloneSource { node, .. }
         | UndoableCommand::SetDisabled { node, .. }
         | UndoableCommand::SetGroupMetadata { id: node, .. }
         | UndoableCommand::GroupMetadataChanged { id: node, .. }
@@ -4100,6 +4260,8 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(KnobTable::new()),
+            expressions: BTreeMap::new(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         }
@@ -4569,6 +4731,217 @@ mod tests {
         kernel.shutdown();
     }
 
+    #[test]
+    fn batch_drain_coalesces_consecutive_knob_expressions() {
+        let messages = coalesce_batch(vec![
+            KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                node: NodeId(2),
+                knob: "mix".to_string(),
+                expression: Some("gain".to_string()),
+                previous: None,
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                node: NodeId(2),
+                knob: "mix".to_string(),
+                expression: Some("gain * 2".to_string()),
+                previous: Some("gain".to_string()),
+            }),
+        ]);
+        assert_eq!(messages.len(), 1, "expression burst must collapse");
+        match &messages[0] {
+            KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                expression,
+                previous,
+                ..
+            }) => {
+                assert_eq!(expression.as_deref(), Some("gain * 2"));
+                assert_eq!(previous, &None, "earliest previous must survive");
+            }
+            other => panic!("expected SetKnobExpression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kernel_executes_live_expressions_and_clone_links_with_undo_redo() {
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let root = NodeId(1);
+        let driver = NodeId(2);
+        let clone = NodeId(3);
+        let applied = |kernel: &KernelHandle| loop {
+            if let KernelEvent::Applied(command) = next_event(kernel) {
+                return command;
+            }
+        };
+
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::AddNode {
+                id: root,
+                kind: "KnobEcho".to_string(),
+                x: 0.0,
+                y: 0.0,
+            }))
+            .expect("add root");
+        assert!(matches!(applied(&kernel), UndoableCommand::AddNode { .. }));
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::AddNode {
+                id: driver,
+                kind: "KnobEcho".to_string(),
+                x: 100.0,
+                y: 0.0,
+            }))
+            .expect("add driver");
+        assert!(matches!(applied(&kernel), UndoableCommand::AddNode { .. }));
+
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: driver,
+                knob: "value".to_string(),
+                value: KnobValue::Float(3.0),
+                previous: KnobValue::Float(0.0),
+            }))
+            .expect("set driver value");
+        assert!(matches!(applied(&kernel), UndoableCommand::SetKnob { .. }));
+
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                node: root,
+                knob: "value".to_string(),
+                expression: Some("[value KnobEcho2.value] * 2 + frame".to_string()),
+                previous: None,
+            }))
+            .expect("set expression");
+        match applied(&kernel) {
+            UndoableCommand::SetKnobExpression {
+                node,
+                knob,
+                expression,
+                previous,
+            } => {
+                assert_eq!(node, root);
+                assert_eq!(knob, "value");
+                assert_eq!(
+                    expression.as_deref(),
+                    Some("[value KnobEcho2.value] * 2 + frame")
+                );
+                assert_eq!(previous, None);
+            }
+            other => panic!("expected SetKnobExpression, got {other:?}"),
+        }
+
+        kernel.send(KernelMessage::SetTime(5.0)).expect("set time");
+        assert!(matches!(next_event(&kernel), KernelEvent::EpochChanged(_)));
+        kernel
+            .send(KernelMessage::SetViewerNode(Some(root)))
+            .expect("bind viewer");
+        assert!(matches!(
+            next_event(&kernel),
+            KernelEvent::ViewerChanged(Some(id)) if id == root
+        ));
+        let frame = kernel
+            .frames()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expression frame");
+        assert_eq!(frame.packet.get::<u32>(), Some(&11));
+
+        kernel.send(KernelMessage::Undo).expect("undo expression");
+        assert!(matches!(
+            next_event(&kernel),
+            KernelEvent::Undone(UndoableCommand::SetKnobExpression { .. })
+        ));
+        let frame = kernel
+            .frames()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("undone expression frame");
+        assert_eq!(frame.packet.get::<u32>(), Some(&0));
+
+        kernel.send(KernelMessage::Redo).expect("redo expression");
+        assert!(matches!(
+            next_event(&kernel),
+            KernelEvent::Redone(UndoableCommand::SetKnobExpression { .. })
+        ));
+        let frame = kernel
+            .frames()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("redone expression frame");
+        assert_eq!(frame.packet.get::<u32>(), Some(&11));
+
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: driver,
+                knob: "value".to_string(),
+                value: KnobValue::Float(4.0),
+                previous: KnobValue::Float(3.0),
+            }))
+            .expect("update driver");
+        assert!(matches!(applied(&kernel), UndoableCommand::SetKnob { .. }));
+        kernel
+            .send(KernelMessage::RequestRender)
+            .expect("request render");
+        let frame = kernel
+            .frames()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("re-evaluated expression frame");
+        assert_eq!(frame.packet.get::<u32>(), Some(&13));
+
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::AddNode {
+                id: clone,
+                kind: "KnobEcho".to_string(),
+                x: 200.0,
+                y: 0.0,
+            }))
+            .expect("add clone");
+        assert!(matches!(applied(&kernel), UndoableCommand::AddNode { .. }));
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetCloneSource {
+                node: clone,
+                source: Some(root),
+                previous: None,
+            }))
+            .expect("link clone");
+        match applied(&kernel) {
+            UndoableCommand::SetCloneSource {
+                node,
+                source,
+                previous,
+            } => {
+                assert_eq!(node, clone);
+                assert_eq!(source, Some(root));
+                assert_eq!(previous, None);
+            }
+            other => panic!("expected SetCloneSource, got {other:?}"),
+        }
+        kernel
+            .send(KernelMessage::SetViewerNode(Some(clone)))
+            .expect("bind clone viewer");
+        assert!(matches!(
+            next_event(&kernel),
+            KernelEvent::ViewerChanged(Some(id)) if id == clone
+        ));
+        let frame = kernel
+            .frames()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("clone expression frame");
+        assert_eq!(frame.packet.get::<u32>(), Some(&13));
+
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetCloneSource {
+                node: root,
+                source: Some(clone),
+                previous: None,
+            }))
+            .expect("attempt clone cycle");
+        assert!(matches!(
+            next_event(&kernel),
+            KernelEvent::CommandFailed {
+                command: UndoableCommand::SetCloneSource { .. },
+                ..
+            }
+        ));
+
+        kernel.shutdown();
+    }
+
     /// Monotonic op_id dirty tracking: push, mark_saved, undo, redo, branch.
     #[test]
     fn undo_stack_dirty_tracking_monotonic_op_id() {
@@ -4858,6 +5231,8 @@ mod tests {
                 y: 0.0,
                 disabled: false,
                 knobs: Box::default(),
+                expressions: BTreeMap::new(),
+                clone_source: None,
                 group_source: None,
                 edges: Vec::new(),
             }))

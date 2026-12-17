@@ -14,6 +14,7 @@ use indexmap::IndexMap;
 
 use crate::bus::{NodeId, NodePerfSample, PortId, UndoableCommand};
 use crate::command::{EdgeSnapshot, GroupMetadata, GroupSource, NodeSnapshot};
+use crate::expr::{TclEvalEnv, eval_tcl_expr, expand_tcl_string};
 use crate::governor::{MemoryGovernor, RenderEpoch, evaluate_with_airbag};
 use crate::knobs::{KnobTable, KnobValue, canonical_f64};
 use crate::registry::find_cartridge;
@@ -136,6 +137,12 @@ pub struct DagNode {
     /// `BTreeMap` keeps iteration deterministic so `export_to_tcl` and the
     /// operation hash are stable across runs and platforms.
     pub curves: BTreeMap<String, Vec<AnimationCurve>>,
+    /// Per-knob live expression source text, keyed by knob name.
+    pub expressions: BTreeMap<String, String>,
+    /// Linked clone source. When set, this node inherits its root's knobs,
+    /// curves, and expressions while keeping its own name, position, bypass
+    /// flag, and input edges.
+    pub clone_source: Option<NodeId>,
     /// The cartridge itself; `None` until a registry resolves `kind`.
     pub implementation: Option<Arc<dyn NodeTrait>>,
     /// Last panic message, if evaluation crashed this node.
@@ -165,6 +172,8 @@ impl DagNode {
             kind: kind.into(),
             knobs: KnobTable::new(),
             curves: BTreeMap::new(),
+            expressions: BTreeMap::new(),
+            clone_source: None,
             implementation: None,
             crashed: None,
             x: 0.0,
@@ -230,6 +239,8 @@ impl fmt::Debug for DagNode {
             .field("kind", &self.kind)
             .field("knobs", &self.knobs)
             .field("curves", &self.curves)
+            .field("expressions", &self.expressions)
+            .field("clone_source", &self.clone_source)
             .field("has_implementation", &self.implementation.is_some())
             .field("crashed", &self.crashed)
             .field("x", &self.x)
@@ -570,29 +581,66 @@ impl Dag {
         removed.is_some()
     }
 
-    /// Removes cached packets for `node_id` and every node downstream of it
-    /// (reachable via outgoing edges). Upstream nodes (e.g. a `Constant` feeding
-    /// a `Transform`) keep their cache entries intact, so a knob drag on a
-    /// downstream node doesn't force upstream re-allocation.
+    /// Removes cached packets for `node_id`, every node downstream of it
+    /// (reachable via outgoing edges), every clone that inherits from an
+    /// affected node, and every expression-bearing node that reads an affected
+    /// node. Upstream nodes (e.g. a `Constant` feeding a `Transform`) keep
+    /// their cache entries intact, so a knob drag on a downstream node doesn't
+    /// force upstream re-allocation.
     pub fn invalidate_downstream(&mut self, node_id: NodeId) {
-        let mut downstream: HashSet<NodeId> = HashSet::new();
-        let mut visited: HashSet<NodeId> = HashSet::new();
-        let mut queue = vec![node_id];
-        while let Some(current) = queue.pop() {
-            if !visited.insert(current) {
-                continue;
-            }
-            for edge in self.edges.iter() {
-                if edge.from_node == current
-                    && edge.to_node != current
-                    && !visited.contains(&edge.to_node)
+        let mut affected: HashSet<NodeId> = HashSet::new();
+        affected.insert(node_id);
+        loop {
+            let mut changed = false;
+            // Outgoing DAG edges propagate invalidation downstream.
+            for edge in &self.edges {
+                if affected.contains(&edge.from_node)
+                    && edge.to_node != edge.from_node
+                    && affected.insert(edge.to_node)
                 {
-                    downstream.insert(edge.to_node);
-                    queue.push(edge.to_node);
+                    changed = true;
                 }
             }
+            for node in self.nodes.values() {
+                if affected.contains(&node.id) {
+                    continue;
+                }
+                // A clone inherits its root's knobs, curves, and expressions.
+                if let Some(source) = node.clone_source
+                    && (affected.contains(&source)
+                        || self
+                            .resolve_clone_root(source)
+                            .is_ok_and(|root| affected.contains(&root)))
+                    && affected.insert(node.id)
+                {
+                    changed = true;
+                    continue;
+                }
+                // An expression that reads an affected node must re-evaluate.
+                if !node.expressions.is_empty()
+                    && node.expressions.values().any(|expr| {
+                        extract_value_references(expr).into_iter().any(|key| {
+                            let Some((node_ref, _)) = key.rsplit_once('.') else {
+                                return false;
+                            };
+                            self.find_node_by_alias(node_ref).is_some_and(|other| {
+                                affected.contains(&other)
+                                    || self
+                                        .resolve_clone_root(other)
+                                        .is_ok_and(|root| affected.contains(&root))
+                            })
+                        })
+                    })
+                    && affected.insert(node.id)
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
-        for node in &downstream {
+        for node in &affected {
             if let Some(hash) = self.node_hashes.get(node)
                 && let Some(entry) = self.cache.remove(hash)
             {
@@ -605,7 +653,7 @@ impl Dag {
         // upstream knob edit.
         let mut removed_bytes = 0usize;
         self.cache.retain(|_, entry| {
-            if downstream.contains(&entry.node_id) {
+            if affected.contains(&entry.node_id) {
                 removed_bytes = removed_bytes.saturating_add(entry.size_bytes);
                 false
             } else {
@@ -620,6 +668,18 @@ impl Dag {
     /// Nodes are emitted in topological order so every `push $N...` refers to
     /// an upstream node that is already on the stack. Disconnected ports are
     /// written as `push 0`, which the parser reads back as "no input".
+    ///
+    /// Milestone 49 export contract (1:1 Stage 2 parser parity):
+    /// - A numeric (Float/Int/Bool/Color) live expression is emitted as
+    ///   ` <knob> {{<expr>}}` inside the node block.
+    /// - A text expression is emitted as ` <knob> {{=<expr>}}` (the leading
+    ///   `=` marks string expansion).
+    /// - A linked clone emits ` tanova_clone $N<source-index>` inside the node
+    ///   block, where `<source-index>` is the source node's 1-based variable
+    ///   index in export order.
+    ///
+    /// Scripts without expressions or clone links are byte-identical to the
+    /// pre-M49 export.
     pub fn export_to_tcl(&self) -> String {
         use std::fmt::Write as _;
 
@@ -704,11 +764,26 @@ impl Dag {
             if node.disabled {
                 out.push_str(" disable true\n");
             }
+            if let Some(source) = node.clone_source
+                && let Some(variable) = variables.get(&source)
+            {
+                let _ = writeln!(out, " tanova_clone $N{variable}");
+            }
             for (name, value) in node.knobs.iter() {
                 // Skip xpos/ypos knobs if present (they are layout data, not
                 // user parameters), and never let a stray `disable` knob
                 // shadow the real bypass flag.
                 if name == "xpos" || name == "ypos" || name == "disable" {
+                    continue;
+                }
+                if let Some(expression) = node.expressions.get(name) {
+                    let expression = expression.trim_start_matches('=');
+                    let rendered = if matches!(value, KnobValue::Text(_)) {
+                        format!("{{{{={expression}}}}}")
+                    } else {
+                        format!("{{{{{expression}}}}}")
+                    };
+                    let _ = writeln!(out, " {name} {rendered}");
                     continue;
                 }
                 if let Some(serialized) = serialize_animated_knob(node.curves.get(name), value) {
@@ -744,6 +819,17 @@ impl Dag {
                 *degree += 1;
             }
         }
+        // Clone links are ordering dependencies too: the source node must be
+        // assigned its `$N` variable before the clone can refer to it.
+        for node in self.nodes.values() {
+            if let Some(source) = node.clone_source
+                && source != node.id
+                && self.nodes.contains_key(&source)
+                && let Some(degree) = indegree.get_mut(&node.id)
+            {
+                *degree += 1;
+            }
+        }
 
         let mut queue: VecDeque<NodeId> = self
             .nodes
@@ -760,6 +846,17 @@ impl Dag {
                     *degree = degree.saturating_sub(1);
                     if *degree == 0 {
                         queue.push_back(edge.to_node);
+                    }
+                }
+            }
+            for node in self.nodes.values() {
+                if node.clone_source == Some(id)
+                    && node.id != id
+                    && let Some(degree) = indegree.get_mut(&node.id)
+                {
+                    *degree = degree.saturating_sub(1);
+                    if *degree == 0 {
+                        queue.push_back(node.id);
                     }
                 }
             }
@@ -909,17 +1006,395 @@ impl Dag {
         }
     }
 
-    fn resolved_render_knobs(node: &DagNode, ctx: &EvalContext) -> KnobTable {
-        let mut knobs = node.evaluated_knobs_at(ctx.time().unwrap_or(1.0));
+    /// Sets or clears one knob's live expression source text.
+    ///
+    /// Editing a linked clone writes through to its clone root so every linked
+    /// node shares the same live expression.
+    pub fn set_knob_expression(
+        &mut self,
+        id: NodeId,
+        knob: impl Into<String>,
+        expr: Option<String>,
+    ) -> Result<(), NodeError> {
+        let knob = knob.into();
+        let root_id = self
+            .resolve_clone_root(id)
+            .ok()
+            .filter(|root| *root != id && self.nodes.contains_key(root));
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or(NodeError::UnknownNode(id.0))?;
+        match &expr {
+            Some(expr) => {
+                node.expressions.insert(knob.clone(), expr.clone());
+            }
+            None => {
+                node.expressions.remove(&knob);
+            }
+        }
+        if let Some(root_id) = root_id {
+            if let Some(root) = self.nodes.get_mut(&root_id) {
+                match &expr {
+                    Some(expr) => {
+                        root.expressions.insert(knob.clone(), expr.clone());
+                    }
+                    None => {
+                        root.expressions.remove(&knob);
+                    }
+                }
+            }
+            self.invalidate_downstream(root_id);
+        } else {
+            self.invalidate_downstream(id);
+        }
+        Ok(())
+    }
+
+    /// Links `id` to a clone source, or clears the link with `None`.
+    ///
+    /// Rejects missing nodes or sources, self-links, and clone chains that
+    /// would close a cycle.
+    pub fn set_clone_source(
+        &mut self,
+        id: NodeId,
+        source: Option<NodeId>,
+    ) -> Result<(), NodeError> {
+        if !self.nodes.contains_key(&id) {
+            return Err(NodeError::UnknownNode(id.0));
+        }
+        if let Some(source) = source {
+            if source == id {
+                return Err(NodeError::CycleDetected {
+                    from: id.0,
+                    to: id.0,
+                });
+            }
+            if !self.nodes.contains_key(&source) {
+                return Err(NodeError::UnknownNode(source.0));
+            }
+            let mut current = source;
+            let mut visited = HashSet::new();
+            loop {
+                if !visited.insert(current) {
+                    return Err(NodeError::CycleDetected {
+                        from: current.0,
+                        to: current.0,
+                    });
+                }
+                if current == id {
+                    return Err(NodeError::CycleDetected {
+                        from: source.0,
+                        to: id.0,
+                    });
+                }
+                let Some(node) = self.nodes.get(&current) else {
+                    return Err(NodeError::UnknownNode(current.0));
+                };
+                match node.clone_source {
+                    Some(next) => current = next,
+                    None => break,
+                }
+            }
+        }
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or(NodeError::UnknownNode(id.0))?;
+        node.clone_source = source;
+        self.invalidate_downstream(id);
+        Ok(())
+    }
+
+    /// Follows `clone_source` links to the root node whose state is inherited.
+    ///
+    /// Returns `UnknownNode` when the node or a link target is missing, and
+    /// `CycleDetected` when a corrupted snapshot contains a clone cycle.
+    pub fn resolve_clone_root(&self, id: NodeId) -> Result<NodeId, NodeError> {
+        if !self.nodes.contains_key(&id) {
+            return Err(NodeError::UnknownNode(id.0));
+        }
+        let mut current = id;
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(current) {
+                return Err(NodeError::CycleDetected {
+                    from: current.0,
+                    to: current.0,
+                });
+            }
+            let node = self
+                .nodes
+                .get(&current)
+                .ok_or(NodeError::UnknownNode(current.0))?;
+            match node.clone_source {
+                Some(source) => {
+                    if source == current {
+                        return Err(NodeError::CycleDetected {
+                            from: current.0,
+                            to: source.0,
+                        });
+                    }
+                    if !self.nodes.contains_key(&source) {
+                        return Err(NodeError::UnknownNode(source.0));
+                    }
+                    current = source;
+                }
+                None => return Ok(current),
+            }
+        }
+    }
+
+    /// Resolves every knob for `id` at the render state in `ctx`.
+    ///
+    /// Clone links inherit the root's knobs, curves, and expressions while
+    /// preserving the clone's own `name` knob. Expressions evaluate live at the
+    /// context frame, may read other nodes through `[value Node.knob]`, and
+    /// surface circular references or bad syntax as `InvalidKnob`.
+    pub fn resolve_node_knobs(
+        &self,
+        id: NodeId,
+        ctx: &EvalContext,
+    ) -> Result<KnobTable, NodeError> {
+        let mut visiting = Vec::new();
+        self.resolve_node_knobs_inner(id, ctx, &mut visiting)
+    }
+
+    fn resolve_node_knobs_inner(
+        &self,
+        id: NodeId,
+        ctx: &EvalContext,
+        visiting: &mut Vec<NodeId>,
+    ) -> Result<KnobTable, NodeError> {
+        let root_id = self.resolve_clone_root(id)?;
+        if visiting.contains(&root_id) {
+            return Err(NodeError::InvalidKnob {
+                knob: String::new(),
+                reason: "circular expression reference".to_string(),
+            });
+        }
+        let root_node = self
+            .nodes
+            .get(&root_id)
+            .ok_or(NodeError::UnknownNode(root_id.0))?;
+        let clone_node = if id != root_id {
+            self.nodes.get(&id)
+        } else {
+            None
+        };
+        let target_name = clone_node.and_then(|node| node.knobs.get("name").cloned());
+        visiting.push(root_id);
+        let result =
+            self.resolve_root_knobs(root_id, root_node, clone_node, target_name, ctx, visiting);
+        visiting.pop();
+        result
+    }
+
+    fn resolve_root_knobs(
+        &self,
+        root_id: NodeId,
+        root_node: &DagNode,
+        clone_node: Option<&DagNode>,
+        target_name: Option<KnobValue>,
+        ctx: &EvalContext,
+        visiting: &mut Vec<NodeId>,
+    ) -> Result<KnobTable, NodeError> {
+        let frame = ctx.time().unwrap_or(1.0);
+        let mut evaluated = root_node.evaluated_knobs_at(frame);
         // Support callers that supply ProjectFormat only in EvalContext.
         // Explicitly authored extents must never enter this fallback.
-        if node.inherits_unset_extent
-            && !node.curves.keys().any(|name| is_format_extent_knob(name))
+        if root_node.inherits_unset_extent
+            && !root_node
+                .curves
+                .keys()
+                .any(|name| is_format_extent_knob(name))
+            && !root_node
+                .expressions
+                .keys()
+                .any(|name| is_format_extent_knob(name))
             && let Some(format) = ctx.project_format()
         {
-            Self::stamp_format_extent(&node.kind, &mut knobs, format);
+            Self::stamp_format_extent(&root_node.kind, &mut evaluated, format);
         }
-        knobs
+
+        // A clone inherits the root's expressions and may override individual
+        // knobs with its own live expression source.
+        let mut expressions = root_node.expressions.clone();
+        if let Some(clone) = clone_node {
+            for (knob, expr) in &clone.expressions {
+                expressions.insert(knob.clone(), expr.clone());
+            }
+        }
+
+        if !expressions.is_empty() {
+            for knob_name in expressions.keys() {
+                if !evaluated.contains_key(knob_name) {
+                    return Err(NodeError::InvalidKnob {
+                        knob: knob_name.clone(),
+                        reason: "expression targets unknown knob".to_string(),
+                    });
+                }
+            }
+            let mut env = TclEvalEnv::with_frame(frame);
+            for (key, value) in std::env::vars() {
+                env.set_env(key, value);
+            }
+            let mut family_aliases = Vec::new();
+            for candidate in self.nodes.values() {
+                if candidate.id == root_id || self.resolve_clone_root(candidate.id) == Ok(root_id) {
+                    family_aliases.extend(node_aliases(candidate));
+                }
+            }
+            family_aliases.sort();
+            family_aliases.dedup();
+            for (name, value) in evaluated.iter() {
+                if expressions.contains_key(name) {
+                    continue;
+                }
+                if let Some(number) = knob_as_f64(value) {
+                    env.set_knob(name, number);
+                    for alias in &family_aliases {
+                        env.set_knob(format!("{alias}.{name}"), number);
+                    }
+                }
+            }
+            let mut pending: BTreeMap<String, String> = expressions;
+            while !pending.is_empty() {
+                let mut progress = false;
+                let names: Vec<String> = pending.keys().cloned().collect();
+                for knob_name in names {
+                    let Some(expr) = pending.get(&knob_name).cloned() else {
+                        continue;
+                    };
+                    let base_value = evaluated.get(&knob_name).cloned().ok_or_else(|| {
+                        NodeError::InvalidKnob {
+                            knob: knob_name.clone(),
+                            reason: "expression targets unknown knob".to_string(),
+                        }
+                    })?;
+                    let is_text = matches!(base_value, KnobValue::Text(_));
+                    let references = extract_value_references(&expr);
+                    let bare_references = if is_text {
+                        Vec::new()
+                    } else {
+                        extract_bare_identifiers(&expr)
+                    };
+                    let blocked = references.iter().any(|key| {
+                        if let Some((node_ref, knob_part)) = key.rsplit_once('.') {
+                            family_aliases.iter().any(|alias| alias == node_ref)
+                                && pending.contains_key(knob_part)
+                        } else {
+                            pending.contains_key(key)
+                        }
+                    }) || bare_references
+                        .iter()
+                        .any(|identifier| pending.contains_key(identifier));
+                    if blocked {
+                        continue;
+                    }
+
+                    for key in &references {
+                        let Some((node_ref, knob_part)) = key.rsplit_once('.') else {
+                            continue;
+                        };
+                        let Some(other_id) = self.find_node_by_alias(node_ref) else {
+                            return Err(NodeError::InvalidKnob {
+                                knob: knob_name.clone(),
+                                reason: format!("unknown node `{node_ref}`"),
+                            });
+                        };
+                        let other_root = self.resolve_clone_root(other_id)?;
+                        if other_root == root_id {
+                            // An alias of this same clone family. Family
+                            // aliases are already seeded and updated live.
+                            let value =
+                                evaluated
+                                    .get(knob_part)
+                                    .ok_or_else(|| NodeError::InvalidKnob {
+                                        knob: knob_name.clone(),
+                                        reason: format!(
+                                            "node `{node_ref}` has no knob `{knob_part}`"
+                                        ),
+                                    })?;
+                            let number =
+                                knob_as_f64(value).ok_or_else(|| NodeError::InvalidKnob {
+                                    knob: knob_name.clone(),
+                                    reason: format!("knob `{node_ref}.{knob_part}` is not numeric"),
+                                })?;
+                            env.set_knob(format!("{node_ref}.{knob_part}"), number);
+                            continue;
+                        }
+                        if visiting.contains(&other_root) {
+                            return Err(NodeError::InvalidKnob {
+                                knob: knob_name.clone(),
+                                reason: "circular expression reference".to_string(),
+                            });
+                        }
+                        let other_knobs = self.resolve_node_knobs_inner(other_id, ctx, visiting)?;
+                        let other_value =
+                            other_knobs
+                                .get(knob_part)
+                                .ok_or_else(|| NodeError::InvalidKnob {
+                                    knob: knob_name.clone(),
+                                    reason: format!("node `{node_ref}` has no knob `{knob_part}`"),
+                                })?;
+                        let number =
+                            knob_as_f64(other_value).ok_or_else(|| NodeError::InvalidKnob {
+                                knob: knob_name.clone(),
+                                reason: format!("knob `{node_ref}.{knob_part}` is not numeric"),
+                            })?;
+                        env.set_knob(format!("{node_ref}.{knob_part}"), number);
+                    }
+
+                    let (new_value, numeric) =
+                        evaluate_knob_expression(&base_value, &knob_name, &expr, &env)?;
+                    evaluated.insert(knob_name.clone(), new_value);
+                    if let Some(number) = numeric {
+                        env.set_knob(knob_name.as_str(), number);
+                        for alias in &family_aliases {
+                            env.set_knob(format!("{alias}.{knob_name}"), number);
+                        }
+                    }
+                    pending.remove(&knob_name);
+                    progress = true;
+                }
+                if !progress {
+                    let knob = pending.keys().next().cloned().unwrap_or_default();
+                    return Err(NodeError::InvalidKnob {
+                        knob,
+                        reason: "circular expression reference".to_string(),
+                    });
+                }
+            }
+        }
+
+        if clone_node.is_some() {
+            if let Some(name) = target_name {
+                evaluated.insert("name", name);
+            } else {
+                evaluated.remove("name");
+            }
+        }
+        Ok(evaluated)
+    }
+
+    fn find_node_by_alias(&self, name: &str) -> Option<NodeId> {
+        let name = name.trim();
+        if let Some(node) = self.nodes.values().find(|node| {
+            node.knobs
+                .get("name")
+                .and_then(|value| match value {
+                    KnobValue::Text(text) => Some(text.trim() == name),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        }) {
+            return Some(node.id);
+        }
+        self.nodes
+            .values()
+            .find(|node| node_aliases(node).iter().any(|alias| alias == name))
+            .map(|node| node.id)
     }
 
     /// Adds a node with its cartridge attached.
@@ -972,6 +1447,8 @@ impl Dag {
             disabled: node.disabled,
             knobs: node.knobs.clone(),
             curves: node.curves.clone(),
+            expressions: node.expressions.clone(),
+            clone_source: node.clone_source,
             edges,
             group_source: node
                 .raw_group_body
@@ -994,6 +1471,8 @@ impl Dag {
             disabled: snapshot.disabled,
             knobs: Box::new(snapshot.knobs),
             edges: snapshot.edges,
+            expressions: snapshot.expressions,
+            clone_source: snapshot.clone_source,
             group_source: snapshot.group_source,
         })
     }
@@ -1003,12 +1482,67 @@ impl Dag {
     /// Other commands pass through untouched. If the node is already gone the
     /// command is returned as-is so the normal error path reports it.
     pub fn enrich(&self, command: UndoableCommand) -> UndoableCommand {
-        if let UndoableCommand::RemoveNode { id, .. } = &command {
-            if let Some(enriched) = self.removal_command(*id) {
-                return enriched;
+        match command {
+            UndoableCommand::RemoveNode {
+                id,
+                kind,
+                x,
+                y,
+                disabled,
+                knobs,
+                edges,
+                expressions,
+                clone_source,
+                group_source,
+            } => match self.removal_command(id) {
+                Some(enriched) => enriched,
+                None => UndoableCommand::RemoveNode {
+                    id,
+                    kind,
+                    x,
+                    y,
+                    disabled,
+                    knobs,
+                    edges,
+                    expressions,
+                    clone_source,
+                    group_source,
+                },
+            },
+            UndoableCommand::SetKnobExpression {
+                node,
+                knob,
+                expression,
+                previous,
+            } => {
+                let previous = match self.nodes.get(&node) {
+                    Some(target) => target.expressions.get(&knob).cloned(),
+                    None => previous,
+                };
+                UndoableCommand::SetKnobExpression {
+                    node,
+                    knob,
+                    expression,
+                    previous,
+                }
             }
+            UndoableCommand::SetCloneSource {
+                node,
+                source,
+                previous,
+            } => {
+                let previous = match self.nodes.get(&node) {
+                    Some(target) => target.clone_source,
+                    None => previous,
+                };
+                UndoableCommand::SetCloneSource {
+                    node,
+                    source,
+                    previous,
+                }
+            }
+            other => other,
         }
-        command
     }
 
     /// Recreates a removed node with its exact knobs, position, and wiring.
@@ -1149,21 +1683,40 @@ impl Dag {
     }
 
     /// Sets one knob on a node.
+    ///
+    /// Editing a linked clone writes through to its clone root, except for the
+    /// clone's own `name` knob, which always stays private to that node.
     pub fn set_knob(
         &mut self,
         id: NodeId,
         name: impl Into<String>,
         value: KnobValue,
     ) -> Result<(), NodeError> {
+        let name = name.into();
+        let root_id = if name == "name" {
+            None
+        } else {
+            self.resolve_clone_root(id)
+                .ok()
+                .filter(|root| *root != id && self.nodes.contains_key(root))
+        };
         let node = self
             .nodes
             .get_mut(&id)
             .ok_or(NodeError::UnknownNode(id.0))?;
-        let name = name.into();
         if is_format_extent_knob(&name) {
             node.inherits_unset_extent = false;
         }
-        node.knobs.insert(name, value);
+        node.knobs.insert(name.clone(), value.clone());
+        if let Some(root_id) = root_id {
+            if let Some(root) = self.nodes.get_mut(&root_id) {
+                if is_format_extent_knob(&name) {
+                    root.inherits_unset_extent = false;
+                }
+                root.knobs.insert(name, value);
+            }
+            self.invalidate_downstream(root_id);
+        }
         Ok(())
     }
 
@@ -1197,15 +1750,20 @@ impl Dag {
                 disabled,
                 knobs,
                 edges,
+                expressions,
+                clone_source,
                 group_source,
             } => {
                 self.restore_node(id, &kind, x, y, disabled, &knobs, &edges)?;
-                if let Some(source) = &group_source
-                    && let Some(node) = self.node_mut(id)
-                {
-                    node.raw_group_body = Some(source.raw_group_body.clone());
-                    node.group_input_count = source.input_count;
+                if let Some(node) = self.node_mut(id) {
+                    node.expressions = expressions.clone();
+                    node.clone_source = clone_source;
+                    if let Some(source) = &group_source {
+                        node.raw_group_body = Some(source.raw_group_body.clone());
+                        node.group_input_count = source.input_count;
+                    }
                 }
+                self.invalidate_downstream(id);
                 Ok(UndoableCommand::RestoreNode {
                     id,
                     kind,
@@ -1214,6 +1772,8 @@ impl Dag {
                     disabled,
                     knobs,
                     edges,
+                    expressions,
+                    clone_source,
                     group_source,
                 })
             }
@@ -1303,30 +1863,72 @@ impl Dag {
                 previous,
             } => {
                 let frame = self.current_frame;
-                let target = self
-                    .nodes
-                    .get_mut(&node)
-                    .ok_or(NodeError::UnknownNode(node.0))?;
-                if curves.is_empty() {
-                    target.curves.remove(&name);
+                let root_id = if name == "name" {
+                    None
                 } else {
-                    target.curves.insert(name.clone(), curves.clone());
-                    // Keep the static fallback in sync with the frame being
-                    // evaluated. Downstream export and knob widgets that read
-                    // the base table then agree with the live curve.
-                    if target.knobs.contains_key(&name) {
-                        let resolved = target.evaluated_knobs_at(frame);
-                        if let Some(value) = resolved.get(&name).cloned() {
-                            target.knobs.insert(name.clone(), value);
+                    self.resolve_clone_root(node)
+                        .ok()
+                        .filter(|root| *root != node && self.nodes.contains_key(root))
+                };
+                let targets: Vec<NodeId> =
+                    root_id.into_iter().chain(std::iter::once(node)).collect();
+                for target_id in targets {
+                    let target = self
+                        .nodes
+                        .get_mut(&target_id)
+                        .ok_or(NodeError::UnknownNode(target_id.0))?;
+                    if curves.is_empty() {
+                        target.curves.remove(&name);
+                    } else {
+                        target.curves.insert(name.clone(), curves.clone());
+                        // Keep the static fallback in sync with the frame being
+                        // evaluated. Downstream export and knob widgets that read
+                        // the base table then agree with the live curve.
+                        if target.knobs.contains_key(&name) {
+                            let resolved = target.evaluated_knobs_at(frame);
+                            if let Some(value) = resolved.get(&name).cloned() {
+                                target.knobs.insert(name.clone(), value);
+                            }
                         }
                     }
                 }
-                self.invalidate_downstream(node);
+                self.invalidate_downstream(root_id.unwrap_or(node));
                 Ok(UndoableCommand::SetKnobCurve {
                     node,
                     name,
                     curves,
                     previous,
+                })
+            }
+            UndoableCommand::SetKnobExpression {
+                node,
+                knob,
+                expression,
+                previous: _,
+            } => {
+                let actual_previous = self
+                    .nodes
+                    .get(&node)
+                    .and_then(|target| target.expressions.get(&knob).cloned());
+                self.set_knob_expression(node, knob.clone(), expression.clone())?;
+                Ok(UndoableCommand::SetKnobExpression {
+                    node,
+                    knob,
+                    expression,
+                    previous: actual_previous,
+                })
+            }
+            UndoableCommand::SetCloneSource {
+                node,
+                source,
+                previous: _,
+            } => {
+                let actual_previous = self.nodes.get(&node).and_then(|target| target.clone_source);
+                self.set_clone_source(node, source)?;
+                Ok(UndoableCommand::SetCloneSource {
+                    node,
+                    source,
+                    previous: actual_previous,
                 })
             }
             UndoableCommand::MoveNode {
@@ -1492,9 +2094,10 @@ impl Dag {
         // `Switch` pulls only the active branch and `TimeOffset` rewrites the
         // frame time for the port it requests.
         let mut node_ctx = ctx.clone();
-        if let Some(node) = self.nodes.get(&id) {
-            node_ctx.insert(Self::resolved_render_knobs(node, ctx));
-        }
+        let resolved_knobs = self
+            .resolve_node_knobs(id, ctx)
+            .map_err(|error| (id, error))?;
+        node_ctx.insert(resolved_knobs);
         node_ctx.insert(governor.clone());
 
         let connected_ports: Vec<PortId> = edges.iter().map(|edge| edge.to_port).collect();
@@ -1702,7 +2305,7 @@ impl Dag {
         // knobs plus the requested frame), so build it exactly like `pull`.
         // Animated knobs are resolved at the requested frame, which makes the
         // frame-accurate value part of the operation hash.
-        let resolved_knobs = Self::resolved_render_knobs(node, ctx);
+        let resolved_knobs = self.resolve_node_knobs(id, ctx)?;
         let mut node_ctx = ctx.clone();
         node_ctx.insert(resolved_knobs.clone());
         if let Some(time) = node_ctx.time() {
@@ -1787,6 +2390,164 @@ type HashKey = (
     Option<crate::ViewportRoi>,
     bool,
 );
+
+fn knob_as_f64(value: &KnobValue) -> Option<f64> {
+    match value {
+        KnobValue::Float(value) => Some(*value),
+        KnobValue::Int(value) => Some(*value as f64),
+        KnobValue::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
+        KnobValue::Color(color) => Some(color[0] as f64),
+        KnobValue::Text(_) => None,
+    }
+}
+
+fn node_aliases(node: &DagNode) -> Vec<String> {
+    let mut aliases = Vec::new();
+    if let Some(KnobValue::Text(name)) = node.knobs.get("name") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            aliases.push(trimmed.to_string());
+        }
+    }
+    aliases.push(format!("{}{}", node.kind, node.id.0));
+    aliases.push(format!("#{}", node.id.0));
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
+fn extract_value_references(expr: &str) -> Vec<String> {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut references = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '[' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut depth = 1usize;
+        index += 1;
+        while index < chars.len() && depth > 0 {
+            match chars[index] {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            index += 1;
+        }
+        if depth != 0 {
+            break;
+        }
+        let end = index.saturating_sub(1);
+        let inner: String = chars[start..end].iter().collect();
+        let tokens: Vec<&str> = inner.split_whitespace().collect();
+        if tokens.len() >= 2 && tokens[0] == "value" {
+            let key = tokens[1..].join(" ");
+            if !key.is_empty() {
+                references.push(key);
+            }
+        }
+    }
+    references.sort();
+    references.dedup();
+    references
+}
+
+fn extract_bare_identifiers(expr: &str) -> Vec<String> {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut identifiers = Vec::new();
+    let mut index = 0;
+    let mut bracket_depth = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '[' => {
+                bracket_depth += 1;
+                index += 1;
+                continue;
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if bracket_depth > 0 {
+            index += 1;
+            continue;
+        }
+        let character = chars[index];
+        if character.is_ascii_alphabetic() || character == '_' {
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric() || chars[index] == '_')
+            {
+                index += 1;
+            }
+            let identifier: String = chars[start..index].iter().collect();
+            let mut lookahead = index;
+            while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                lookahead += 1;
+            }
+            let is_function = chars.get(lookahead) == Some(&'(');
+            if !is_function && !matches!(identifier.as_str(), "frame" | "true" | "false") {
+                identifiers.push(identifier);
+            }
+            continue;
+        }
+        index += 1;
+    }
+    identifiers.sort();
+    identifiers.dedup();
+    identifiers
+}
+
+fn evaluate_knob_expression(
+    base: &KnobValue,
+    knob: &str,
+    expr: &str,
+    env: &TclEvalEnv,
+) -> Result<(KnobValue, Option<f64>), NodeError> {
+    let invalid = |error: crate::expr::ExprError| NodeError::InvalidKnob {
+        knob: knob.to_string(),
+        reason: error.to_string(),
+    };
+    let numeric_expr = expr.strip_prefix('=').unwrap_or(expr);
+    match base {
+        KnobValue::Float(_) => {
+            let value = eval_tcl_expr(numeric_expr, env).map_err(invalid)?;
+            Ok((KnobValue::Float(value), Some(value)))
+        }
+        KnobValue::Int(_) => {
+            let value = eval_tcl_expr(numeric_expr, env).map_err(invalid)?;
+            let coerced = value.round() as i64;
+            Ok((KnobValue::Int(coerced), Some(coerced as f64)))
+        }
+        KnobValue::Bool(_) => {
+            let value = eval_tcl_expr(numeric_expr, env).map_err(invalid)?;
+            let truthy = value != 0.0;
+            Ok((
+                KnobValue::Bool(truthy),
+                Some(if truthy { 1.0 } else { 0.0 }),
+            ))
+        }
+        KnobValue::Color(_) => {
+            let value = eval_tcl_expr(numeric_expr, env).map_err(invalid)?;
+            let channel = value as f32;
+            Ok((
+                KnobValue::Color([channel, channel, channel, channel]),
+                Some(value),
+            ))
+        }
+        KnobValue::Text(_) => {
+            let source = expr.strip_prefix('=').unwrap_or(expr);
+            let expanded = expand_tcl_string(source, env).map_err(invalid)?;
+            Ok((KnobValue::Text(expanded), None))
+        }
+    }
+}
 
 fn is_format_extent_knob(name: &str) -> bool {
     matches!(
@@ -2786,6 +3547,8 @@ mod tests {
             y: 0.0,
             disabled: true,
             knobs: Box::new(KnobTable::new()),
+            expressions: BTreeMap::new(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         });
@@ -3447,5 +4210,590 @@ mod tests {
         );
         // A was evicted to make room for C: cache holds B and C.
         assert_eq!(dag.cache_len(), 2);
+    }
+
+    struct KnobEchoNode;
+
+    impl NodeTrait for KnobEchoNode {
+        fn evaluate(&self, ctx: &EvalContext, _inputs: &[Packet]) -> Result<Packet, NodeError> {
+            let value = ctx
+                .knobs()
+                .and_then(|knobs| knobs.get("gain"))
+                .and_then(|value| match value {
+                    KnobValue::Float(value) => Some(*value),
+                    _ => None,
+                })
+                .unwrap_or(-1.0);
+            let mut packet = Packet::new();
+            packet.insert(value);
+            Ok(packet)
+        }
+
+        fn serialize_to_tcl(&self) -> String {
+            "KnobEchoNode {}".to_string()
+        }
+    }
+
+    #[test]
+    fn live_expressions_evaluate_all_knob_types_and_cross_node_references() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Grade").unwrap();
+        dag.add_node(NodeId(2), "Source").unwrap();
+        dag.set_knob(NodeId(1), "mix", KnobValue::Float(0.5))
+            .unwrap();
+        dag.set_knob(NodeId(1), "count", KnobValue::Int(2)).unwrap();
+        dag.set_knob(NodeId(1), "flag", KnobValue::Bool(false))
+            .unwrap();
+        dag.set_knob(NodeId(1), "tint", KnobValue::Color([0.1, 0.2, 0.3, 1.0]))
+            .unwrap();
+        dag.set_knob(NodeId(1), "label", KnobValue::Text("old".to_string()))
+            .unwrap();
+        dag.set_knob(NodeId(2), "gain", KnobValue::Float(3.0))
+            .unwrap();
+
+        dag.set_knob_expression(
+            NodeId(1),
+            "mix",
+            Some("clamp([value Source2.gain] * 0.25, 0, 1)".to_string()),
+        )
+        .unwrap();
+        dag.set_knob_expression(NodeId(1), "count", Some("frame / 10".to_string()))
+            .unwrap();
+        dag.set_knob_expression(
+            NodeId(1),
+            "flag",
+            Some("[value Grade1.mix] > 0.5 ? 1 : 0".to_string()),
+        )
+        .unwrap();
+        dag.set_knob_expression(NodeId(1), "tint", Some("[value Source2.gain]".to_string()))
+            .unwrap();
+        dag.set_knob_expression(
+            NodeId(1),
+            "label",
+            Some("frame=[frame] gain=[value Source2.gain]".to_string()),
+        )
+        .unwrap();
+
+        let mut ctx = EvalContext::new();
+        ctx.insert(Time(42.0));
+        let knobs = dag.resolve_node_knobs(NodeId(1), &ctx).unwrap();
+        assert_eq!(knobs.get("mix"), Some(&KnobValue::Float(0.75)));
+        assert_eq!(knobs.get("count"), Some(&KnobValue::Int(4)));
+        assert_eq!(knobs.get("flag"), Some(&KnobValue::Bool(true)));
+        assert_eq!(
+            knobs.get("tint"),
+            Some(&KnobValue::Color([3.0, 3.0, 3.0, 3.0]))
+        );
+        assert_eq!(
+            knobs.get("label"),
+            Some(&KnobValue::Text("frame=42 gain=3".to_string()))
+        );
+
+        dag.set_knob(NodeId(2), "gain", KnobValue::Float(5.0))
+            .unwrap();
+        let mut ctx = EvalContext::new();
+        ctx.insert(Time(1.0));
+        let knobs = dag.resolve_node_knobs(NodeId(1), &ctx).unwrap();
+        assert_eq!(knobs.get("mix"), Some(&KnobValue::Float(1.0)));
+        assert_eq!(knobs.get("count"), Some(&KnobValue::Int(0)));
+        assert_eq!(knobs.get("flag"), Some(&KnobValue::Bool(true)));
+        assert_eq!(
+            knobs.get("tint"),
+            Some(&KnobValue::Color([5.0, 5.0, 5.0, 5.0]))
+        );
+        assert_eq!(
+            knobs.get("label"),
+            Some(&KnobValue::Text("frame=1 gain=5".to_string()))
+        );
+    }
+
+    #[test]
+    fn linked_clones_inherit_root_state_and_preserve_their_own_names() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Grade").unwrap();
+        dag.add_node(NodeId(2), "Grade").unwrap();
+        dag.add_node(NodeId(3), "Grade").unwrap();
+        dag.set_knob(NodeId(1), "name", KnobValue::Text("RootName".to_string()))
+            .unwrap();
+        dag.set_knob(NodeId(2), "name", KnobValue::Text("CloneName".to_string()))
+            .unwrap();
+        dag.set_knob(NodeId(3), "name", KnobValue::Text("GrandClone".to_string()))
+            .unwrap();
+        dag.set_knob(NodeId(1), "gain", KnobValue::Float(2.0))
+            .unwrap();
+        dag.set_knob(NodeId(1), "mix", KnobValue::Float(0.5))
+            .unwrap();
+        dag.set_knob(NodeId(2), "gain", KnobValue::Float(99.0))
+            .unwrap();
+
+        dag.set_clone_source(NodeId(2), Some(NodeId(1))).unwrap();
+        dag.set_clone_source(NodeId(3), Some(NodeId(2))).unwrap();
+        assert_eq!(dag.resolve_clone_root(NodeId(3)).unwrap(), NodeId(1));
+
+        let ctx = EvalContext::new();
+        let clone_knobs = dag.resolve_node_knobs(NodeId(2), &ctx).unwrap();
+        assert_eq!(
+            clone_knobs.get("gain"),
+            Some(&KnobValue::Float(2.0)),
+            "clone inherits the root's current knob value"
+        );
+        assert_eq!(
+            clone_knobs.get("name"),
+            Some(&KnobValue::Text("CloneName".to_string()))
+        );
+        let grand_knobs = dag.resolve_node_knobs(NodeId(3), &ctx).unwrap();
+        assert_eq!(grand_knobs.get("gain"), Some(&KnobValue::Float(2.0)));
+        assert_eq!(
+            grand_knobs.get("name"),
+            Some(&KnobValue::Text("GrandClone".to_string()))
+        );
+
+        dag.set_knob(NodeId(1), "gain", KnobValue::Float(3.0))
+            .unwrap();
+        let clone_knobs = dag.resolve_node_knobs(NodeId(2), &ctx).unwrap();
+        assert_eq!(clone_knobs.get("gain"), Some(&KnobValue::Float(3.0)));
+
+        dag.set_knob(NodeId(2), "gain", KnobValue::Float(4.0))
+            .unwrap();
+        assert_eq!(
+            dag.node(NodeId(1)).unwrap().knobs.get("gain"),
+            Some(&KnobValue::Float(4.0)),
+            "editing a linked clone writes through to the root"
+        );
+        let clone_knobs = dag.resolve_node_knobs(NodeId(2), &ctx).unwrap();
+        assert_eq!(clone_knobs.get("gain"), Some(&KnobValue::Float(4.0)));
+        let grand_knobs = dag.resolve_node_knobs(NodeId(3), &ctx).unwrap();
+        assert_eq!(grand_knobs.get("gain"), Some(&KnobValue::Float(4.0)));
+
+        dag.set_knob(
+            NodeId(2),
+            "name",
+            KnobValue::Text("RenamedClone".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            dag.resolve_node_knobs(NodeId(2), &ctx).unwrap().get("name"),
+            Some(&KnobValue::Text("RenamedClone".to_string()))
+        );
+        assert_eq!(
+            dag.resolve_node_knobs(NodeId(1), &ctx).unwrap().get("name"),
+            Some(&KnobValue::Text("RootName".to_string())),
+            "a clone's private name never overwrites the root name"
+        );
+        assert_eq!(
+            dag.resolve_node_knobs(NodeId(3), &ctx).unwrap().get("name"),
+            Some(&KnobValue::Text("GrandClone".to_string()))
+        );
+
+        dag.set_knob_expression(NodeId(2), "mix", Some("gain + 0.25".to_string()))
+            .unwrap();
+        let clone_knobs = dag.resolve_node_knobs(NodeId(2), &ctx).unwrap();
+        assert_eq!(clone_knobs.get("mix"), Some(&KnobValue::Float(4.25)));
+        assert_eq!(
+            dag.node(NodeId(1)).unwrap().expressions.get("mix"),
+            Some(&"gain + 0.25".to_string()),
+            "clone expression edits also belong to the shared root"
+        );
+        assert_eq!(
+            dag.resolve_node_knobs(NodeId(3), &ctx).unwrap().get("mix"),
+            Some(&KnobValue::Float(4.25))
+        );
+        dag.set_knob_expression(NodeId(2), "mix", None).unwrap();
+        assert!(dag.node(NodeId(1)).unwrap().expressions.is_empty());
+
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 2.0, crate::types::InterpMode::Linear);
+        curve.set_key(3.0, 6.0, crate::types::InterpMode::Linear);
+        dag.node_mut(NodeId(2))
+            .unwrap()
+            .curves
+            .insert("gain".to_string(), vec![curve.clone()]);
+        dag.apply_command(UndoableCommand::SetKnobCurve {
+            node: NodeId(2),
+            name: "gain".to_string(),
+            curves: vec![curve],
+            previous: Vec::new(),
+        })
+        .unwrap();
+        assert!(dag.node(NodeId(1)).unwrap().curves.contains_key("gain"));
+        let mut frame_ctx = EvalContext::new();
+        frame_ctx.insert(Time(2.0));
+        let animated = dag.resolve_node_knobs(NodeId(2), &frame_ctx).unwrap();
+        assert_eq!(animated.get("gain"), Some(&KnobValue::Float(4.0)));
+        let animated_root = dag.resolve_node_knobs(NodeId(1), &frame_ctx).unwrap();
+        assert_eq!(animated_root.get("gain"), Some(&KnobValue::Float(4.0)));
+
+        assert!(matches!(
+            dag.set_clone_source(NodeId(1), Some(NodeId(3))),
+            Err(NodeError::CycleDetected { .. })
+        ));
+        assert!(matches!(
+            dag.set_clone_source(NodeId(1), Some(NodeId(1))),
+            Err(NodeError::CycleDetected { .. })
+        ));
+        assert!(matches!(
+            dag.set_clone_source(NodeId(1), Some(NodeId(99))),
+            Err(NodeError::UnknownNode(99))
+        ));
+        assert!(matches!(
+            dag.set_clone_source(NodeId(99), Some(NodeId(1))),
+            Err(NodeError::UnknownNode(99))
+        ));
+    }
+
+    #[test]
+    fn expression_resolution_rejects_cycles_bad_syntax_and_unknown_references() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Source").unwrap();
+        dag.add_node(NodeId(2), "Sink").unwrap();
+        dag.add_node(NodeId(3), "Other").unwrap();
+        dag.set_knob(NodeId(1), "gain", KnobValue::Float(1.0))
+            .unwrap();
+        dag.set_knob(NodeId(2), "gain", KnobValue::Float(1.0))
+            .unwrap();
+        dag.set_knob(NodeId(3), "gain", KnobValue::Float(1.0))
+            .unwrap();
+        let ctx = EvalContext::new();
+
+        dag.set_knob_expression(NodeId(3), "gain", Some("1 +".to_string()))
+            .unwrap();
+        assert!(matches!(
+            dag.resolve_node_knobs(NodeId(3), &ctx),
+            Err(NodeError::InvalidKnob { .. })
+        ));
+
+        dag.set_knob_expression(NodeId(3), "ghost", Some("1".to_string()))
+            .unwrap();
+        assert!(matches!(
+            dag.resolve_node_knobs(NodeId(3), &ctx),
+            Err(NodeError::InvalidKnob { ref knob, .. }) if knob == "ghost"
+        ));
+        dag.set_knob_expression(NodeId(3), "ghost", None).unwrap();
+
+        dag.set_knob_expression(NodeId(3), "gain", Some("[value Nope.gain]".to_string()))
+            .unwrap();
+        assert!(matches!(
+            dag.resolve_node_knobs(NodeId(3), &ctx),
+            Err(NodeError::InvalidKnob { ref reason, .. }) if reason.contains("unknown node")
+        ));
+
+        dag.set_knob_expression(
+            NodeId(3),
+            "gain",
+            Some("[value Source1.missing]".to_string()),
+        )
+        .unwrap();
+        assert!(matches!(
+            dag.resolve_node_knobs(NodeId(3), &ctx),
+            Err(NodeError::InvalidKnob { ref reason, .. }) if reason.contains("no knob")
+        ));
+
+        dag.set_knob_expression(NodeId(3), "gain", Some("[value Other3.gain]".to_string()))
+            .unwrap();
+        assert!(matches!(
+            dag.resolve_node_knobs(NodeId(3), &ctx),
+            Err(NodeError::InvalidKnob { ref reason, .. }) if reason.contains("circular")
+        ));
+
+        assert!(
+            dag.set_knob_expression(NodeId(5), "gain", Some("1".to_string()))
+                .is_err()
+        );
+        dag.add_node(NodeId(5), "Other").unwrap();
+        dag.set_knob(NodeId(5), "gain", KnobValue::Float(1.0))
+            .unwrap();
+        dag.set_knob_expression(NodeId(5), "gain", Some("[value Other5.gain]".to_string()))
+            .unwrap();
+        assert!(matches!(
+            dag.resolve_node_knobs(NodeId(5), &ctx),
+            Err(NodeError::InvalidKnob { ref reason, .. }) if reason.contains("circular")
+        ));
+
+        dag.set_knob_expression(NodeId(1), "gain", None).unwrap();
+        dag.set_knob_expression(NodeId(2), "gain", None).unwrap();
+        dag.set_knob_expression(NodeId(3), "gain", None).unwrap();
+        dag.set_knob_expression(NodeId(1), "gain", Some("[value Sink2.gain]".to_string()))
+            .unwrap();
+        dag.set_knob_expression(NodeId(2), "gain", Some("[value Source1.gain]".to_string()))
+            .unwrap();
+        assert!(matches!(
+            dag.resolve_node_knobs(NodeId(1), &ctx),
+            Err(NodeError::InvalidKnob { ref reason, .. }) if reason.contains("circular")
+        ));
+
+        let mut corrupted = Dag::new();
+        corrupted.add_node(NodeId(1), "Source").unwrap();
+        corrupted.add_node(NodeId(2), "Source").unwrap();
+        corrupted.node_mut(NodeId(1)).unwrap().clone_source = Some(NodeId(2));
+        corrupted.node_mut(NodeId(2)).unwrap().clone_source = Some(NodeId(1));
+        assert!(matches!(
+            corrupted.resolve_clone_root(NodeId(1)),
+            Err(NodeError::CycleDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn expression_and_clone_state_survive_snapshots_undo_and_redo() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Source").unwrap();
+        dag.add_node(NodeId(2), "Grade").unwrap();
+        dag.set_knob(NodeId(1), "gain", KnobValue::Float(2.0))
+            .unwrap();
+        dag.set_knob(NodeId(2), "gain", KnobValue::Float(1.0))
+            .unwrap();
+        dag.set_knob_expression(NodeId(1), "mix", Some("gain * 2".to_string()))
+            .unwrap();
+        dag.set_clone_source(NodeId(2), Some(NodeId(1))).unwrap();
+
+        let applied = dag
+            .apply_command(UndoableCommand::SetKnobExpression {
+                node: NodeId(1),
+                knob: "mix".to_string(),
+                expression: Some("gain * 3".to_string()),
+                previous: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &applied,
+            UndoableCommand::SetKnobExpression {
+                previous: Some(previous),
+                ..
+            } if previous == "gain * 2"
+        ));
+        assert_eq!(
+            dag.node(NodeId(1)).unwrap().expressions.get("mix"),
+            Some(&"gain * 3".to_string())
+        );
+        dag.undo_command(&applied).unwrap();
+        assert_eq!(
+            dag.node(NodeId(1)).unwrap().expressions.get("mix"),
+            Some(&"gain * 2".to_string())
+        );
+        dag.apply_command(applied.clone()).unwrap();
+        assert_eq!(
+            dag.node(NodeId(1)).unwrap().expressions.get("mix"),
+            Some(&"gain * 3".to_string())
+        );
+
+        let unlink = dag
+            .apply_command(UndoableCommand::SetCloneSource {
+                node: NodeId(2),
+                source: None,
+                previous: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &unlink,
+            UndoableCommand::SetCloneSource {
+                previous: Some(NodeId(1)),
+                ..
+            }
+        ));
+        assert_eq!(dag.node(NodeId(2)).unwrap().clone_source, None);
+        dag.undo_command(&unlink).unwrap();
+        assert_eq!(dag.node(NodeId(2)).unwrap().clone_source, Some(NodeId(1)));
+
+        let snapshot = dag.snapshot_node(NodeId(2)).unwrap();
+        assert_eq!(snapshot.clone_source, Some(NodeId(1)));
+        let removed = dag.removal_command(NodeId(2)).unwrap();
+        match &removed {
+            UndoableCommand::RemoveNode {
+                expressions,
+                clone_source,
+                ..
+            } => {
+                assert!(expressions.is_empty());
+                assert_eq!(*clone_source, Some(NodeId(1)));
+            }
+            other => panic!("expected RemoveNode, got {other:?}"),
+        }
+        dag.apply_command(removed.clone()).unwrap();
+        assert!(dag.node(NodeId(2)).is_none());
+        let restored = dag.apply_command(removed.inverse()).unwrap();
+        assert_eq!(dag.node(NodeId(2)).unwrap().clone_source, Some(NodeId(1)));
+        match restored {
+            UndoableCommand::RestoreNode {
+                expressions,
+                clone_source,
+                ..
+            } => {
+                assert!(expressions.is_empty());
+                assert_eq!(clone_source, Some(NodeId(1)));
+            }
+            other => panic!("expected RestoreNode, got {other:?}"),
+        }
+
+        dag.set_knob_expression(NodeId(2), "gain", Some("4".to_string()))
+            .unwrap();
+        let snapshot = dag.snapshot_node(NodeId(2)).unwrap();
+        assert_eq!(snapshot.expressions.get("gain"), Some(&"4".to_string()));
+        let removed = dag.removal_command(NodeId(2)).unwrap();
+        dag.apply_command(removed.clone()).unwrap();
+        dag.apply_command(removed.inverse()).unwrap();
+        assert_eq!(
+            dag.node(NodeId(2)).unwrap().expressions.get("gain"),
+            Some(&"4".to_string())
+        );
+    }
+
+    #[test]
+    fn export_emits_documented_expression_and_clone_grammar_without_touching_legacy() {
+        let mut dag = Dag::new();
+        dag.add_node_at(NodeId(1), "Source", 0.0, 0.0).unwrap();
+        dag.set_knob(NodeId(1), "gain", KnobValue::Float(1.0))
+            .unwrap();
+        dag.set_knob(NodeId(1), "label", KnobValue::Text("old".to_string()))
+            .unwrap();
+        dag.set_knob_expression(NodeId(1), "gain", Some("frame * 2".to_string()))
+            .unwrap();
+        dag.set_knob_expression(NodeId(1), "label", Some("frame_[frame]".to_string()))
+            .unwrap();
+        dag.add_node_at(NodeId(2), "Grade", 100.0, 0.0).unwrap();
+        dag.set_clone_source(NodeId(2), Some(NodeId(1))).unwrap();
+
+        let text = dag.export_to_tcl();
+        assert!(
+            text.contains(
+                " gain {{frame * 2}}
+"
+            ),
+            "numeric expression grammar missing: {text}"
+        );
+        assert!(
+            text.contains(
+                " label {{=frame_[frame]}}
+"
+            ),
+            "text expression grammar missing: {text}"
+        );
+        assert!(
+            text.contains(
+                " tanova_clone $N1
+"
+            ),
+            "clone link missing: {text}"
+        );
+
+        let mut ordered = Dag::new();
+        ordered.add_node(NodeId(1), "Grade").unwrap();
+        ordered.add_node(NodeId(2), "Source").unwrap();
+        ordered
+            .set_clone_source(NodeId(1), Some(NodeId(2)))
+            .unwrap();
+        let text = ordered.export_to_tcl();
+        let source_at = text.find("Source {").unwrap();
+        let clone_at = text.find("Grade {").unwrap();
+        assert!(source_at < clone_at, "source must precede clone: {text}");
+        assert!(
+            text.contains(
+                " tanova_clone $N1
+"
+            ),
+            "{text}"
+        );
+
+        let mut legacy = Dag::new();
+        legacy.add_node(NodeId(1), "Grade").unwrap();
+        legacy
+            .set_knob(NodeId(1), "gain", KnobValue::Float(2.0))
+            .unwrap();
+        let text = legacy.export_to_tcl();
+        assert!(!text.contains("{{"), "{text}");
+        assert!(!text.contains("tanova_clone"), "{text}");
+    }
+
+    #[test]
+    fn cache_invalidation_covers_roots_clones_expression_readers_and_downstream() {
+        let governor = MemoryGovernor::new(usize::MAX);
+        let epoch = RenderEpoch::new();
+        let target_epoch = epoch.bump();
+        let mut ctx = EvalContext::new();
+        ctx.insert(Time(1.0));
+
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Source").unwrap();
+        dag.set_knob(NodeId(1), "gain", KnobValue::Float(2.0))
+            .unwrap();
+        dag.add_node(NodeId(2), "Sink").unwrap();
+        dag.set_knob(NodeId(2), "seed", KnobValue::Float(0.0))
+            .unwrap();
+        dag.set_knob_expression(
+            NodeId(2),
+            "seed",
+            Some("[value Source1.gain] * 2".to_string()),
+        )
+        .unwrap();
+        dag.add_node(NodeId(3), "Grade").unwrap();
+        dag.set_clone_source(NodeId(3), Some(NodeId(1))).unwrap();
+        dag.add_node(NodeId(4), "Viewer").unwrap();
+        dag.connect_edge(Edge::new(NodeId(2), PortId(0), NodeId(4), PortId(0)))
+            .unwrap();
+        dag.add_node(NodeId(5), "Unrelated").unwrap();
+
+        for id in [1, 2, 3, 4, 5] {
+            dag.evaluate_pull(NodeId(id), &ctx, &governor, &epoch, target_epoch)
+                .unwrap();
+        }
+        let mut frame_ctx = EvalContext::new();
+        frame_ctx.insert(Time(2.0));
+        dag.evaluate_pull(NodeId(2), &frame_ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        assert!(dag.cache_len() >= 6);
+
+        dag.set_knob(NodeId(1), "gain", KnobValue::Float(3.0))
+            .unwrap();
+        dag.invalidate_downstream(NodeId(1));
+        assert_eq!(dag.cache_len(), 1);
+        assert!(dag.cache().values().all(|entry| entry.node_id == NodeId(5)));
+
+        dag.evaluate_pull(NodeId(2), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        let before = dag.cache_len();
+        dag.set_knob_expression(NodeId(2), "seed", Some("1".to_string()))
+            .unwrap();
+        assert_eq!(dag.cache_len(), before - 1);
+    }
+
+    #[test]
+    fn pull_applies_live_expressions_and_clone_inheritance_to_cartridges() {
+        let governor = MemoryGovernor::new(usize::MAX);
+        let epoch = RenderEpoch::new();
+        let target_epoch = epoch.bump();
+        let mut ctx = EvalContext::new();
+        ctx.insert(Time(3.0));
+
+        let mut dag = Dag::new();
+        dag.add_node_with_implementation(NodeId(1), "KnobEcho", Arc::new(KnobEchoNode))
+            .unwrap();
+        dag.set_knob(NodeId(1), "mix", KnobValue::Float(0.5))
+            .unwrap();
+        dag.set_knob(NodeId(1), "name", KnobValue::Text("Root".to_string()))
+            .unwrap();
+        dag.set_knob(NodeId(1), "gain", KnobValue::Float(0.0))
+            .unwrap();
+        dag.set_knob_expression(NodeId(1), "gain", Some("mix * 2 + frame".to_string()))
+            .unwrap();
+        dag.add_node_with_implementation(NodeId(2), "KnobEcho", Arc::new(KnobEchoNode))
+            .unwrap();
+        dag.set_knob(NodeId(2), "name", KnobValue::Text("Clone".to_string()))
+            .unwrap();
+        dag.set_clone_source(NodeId(2), Some(NodeId(1))).unwrap();
+
+        let root_packet = dag
+            .evaluate_pull(NodeId(1), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        assert_eq!(root_packet.get::<f64>().copied(), Some(4.0));
+        let clone_packet = dag
+            .evaluate_pull(NodeId(2), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        assert_eq!(clone_packet.get::<f64>().copied(), Some(4.0));
+
+        dag.set_knob(NodeId(1), "mix", KnobValue::Float(1.0))
+            .unwrap();
+        dag.invalidate_downstream(NodeId(1));
+        let updated = dag
+            .evaluate_pull(NodeId(2), &ctx, &governor, &epoch, target_epoch)
+            .unwrap();
+        assert_eq!(updated.get::<f64>().copied(), Some(5.0));
     }
 }

@@ -3222,6 +3222,8 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs.clone()),
+            expressions: Default::default(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         }));
@@ -3305,6 +3307,8 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs),
+            expressions: Default::default(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         }));
@@ -3377,6 +3381,8 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs.clone()),
+            expressions: Default::default(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         }));
@@ -3506,6 +3512,8 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs.clone()),
+            expressions: Default::default(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         }));
@@ -3599,6 +3607,8 @@ mod tests {
             y: 0.0,
             disabled: false,
             knobs: Box::new(knobs.clone()),
+            expressions: Default::default(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         }));

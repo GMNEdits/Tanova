@@ -7,6 +7,7 @@
 pub mod bus;
 pub mod command;
 pub mod dag;
+pub mod expr;
 pub mod governor;
 pub mod knobs;
 pub mod registry;
@@ -20,6 +21,7 @@ pub use bus::{
 };
 pub use command::{EdgeSnapshot, NodeSnapshot};
 pub use dag::{Dag, DagNode, Edge, OpHash, TANOVA_SCHEMA_VERSION};
+pub use expr::{ExprError, TclEvalEnv, eval_tcl_expr, expand_tcl_string};
 pub use governor::{
     MemoryGovernor, MemoryPermit, RenderEpoch, evaluate_with_airbag,
     recommended_gui_memory_cap_bytes,

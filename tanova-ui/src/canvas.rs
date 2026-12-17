@@ -124,6 +124,10 @@ pub struct CanvasNode {
     pub knobs: KnobTable,
     /// UI-side copy of the node's animation curves, updated from `KernelEvent`s.
     pub curves: BTreeMap<String, Vec<AnimationCurve>>,
+    /// UI-side copy of the node's live expression source text.
+    pub expressions: BTreeMap<String, String>,
+    /// Linked clone source, mirrored from the kernel.
+    pub clone_source: Option<NodeId>,
     /// Canvas-space X position carried by the `AddNode` command.
     pub x: f32,
     /// Canvas-space Y position carried by the `AddNode` command.
@@ -224,6 +228,8 @@ impl GraphMirror {
                 crashed: None,
                 knobs: node.knobs.clone(),
                 curves: node.curves.clone(),
+                expressions: node.expressions.clone(),
+                clone_source: node.clone_source,
                 x: node.x,
                 y: node.y,
                 disabled: node.disabled,
@@ -358,6 +364,8 @@ impl GraphMirror {
             y: node.y,
             disabled: node.disabled,
             knobs: Box::new(node.knobs.clone()),
+            expressions: node.expressions.clone(),
+            clone_source: node.clone_source,
             group_source: None,
             edges,
         })
@@ -449,6 +457,8 @@ impl GraphMirror {
                         crashed: None,
                         knobs,
                         curves: BTreeMap::new(),
+                        expressions: BTreeMap::new(),
+                        clone_source: None,
                         x: *x,
                         y: *y,
                         disabled: false,
@@ -470,6 +480,8 @@ impl GraphMirror {
                 disabled,
                 knobs,
                 edges,
+                expressions,
+                clone_source,
                 ..
             } => {
                 if !self.nodes.iter().any(|node| node.id == *id) {
@@ -479,6 +491,8 @@ impl GraphMirror {
                         crashed: None,
                         knobs: knobs.as_ref().clone(),
                         curves: BTreeMap::new(),
+                        expressions: expressions.clone(),
+                        clone_source: *clone_source,
                         x: *x,
                         y: *y,
                         disabled: *disabled,
@@ -552,6 +566,36 @@ impl GraphMirror {
                     } else {
                         node.curves.insert(name.clone(), curves.clone());
                     }
+                }
+            }
+            UndoableCommand::SetKnobExpression {
+                node,
+                knob,
+                expression,
+                ..
+            } => {
+                if let Some(target) = self
+                    .nodes
+                    .iter_mut()
+                    .find(|candidate| candidate.id == *node)
+                {
+                    match expression {
+                        Some(expression) => {
+                            target.expressions.insert(knob.clone(), expression.clone());
+                        }
+                        None => {
+                            target.expressions.remove(knob);
+                        }
+                    }
+                }
+            }
+            UndoableCommand::SetCloneSource { node, source, .. } => {
+                if let Some(target) = self
+                    .nodes
+                    .iter_mut()
+                    .find(|candidate| candidate.id == *node)
+                {
+                    target.clone_source = *source;
                 }
             }
             UndoableCommand::SetDisabled { node, disabled } => {
@@ -7971,6 +8015,8 @@ mod tests {
             y: 200.0,
             disabled: false,
             knobs: Box::default(),
+            expressions: Default::default(),
+            clone_source: None,
             group_source: None,
             edges: Vec::new(),
         });
@@ -8105,6 +8151,8 @@ mod tests {
             crashed: None,
             knobs,
             curves: Default::default(),
+            expressions: Default::default(),
+            clone_source: None,
             x: 0.0,
             y: 0.0,
             disabled: false,
@@ -8126,6 +8174,8 @@ mod tests {
             crashed: None,
             knobs: big_knobs,
             curves: Default::default(),
+            expressions: Default::default(),
+            clone_source: None,
             x: 0.0,
             y: 0.0,
             disabled: false,
@@ -8164,6 +8214,8 @@ mod tests {
             kind: "StickyNote".into(),
             crashed: None,
             curves: Default::default(),
+            expressions: Default::default(),
+            clone_source: None,
             x: 0.0,
             y: 0.0,
             disabled: false,
@@ -8178,6 +8230,8 @@ mod tests {
             kind: "StickyNote".into(),
             crashed: None,
             curves: Default::default(),
+            expressions: Default::default(),
+            clone_source: None,
             x: 0.0,
             y: 0.0,
             disabled: false,
@@ -8215,6 +8269,8 @@ mod tests {
             crashed: None,
             knobs: small_font_knobs,
             curves: Default::default(),
+            expressions: Default::default(),
+            clone_source: None,
             x: 0.0,
             y: 0.0,
             disabled: false,
@@ -8233,6 +8289,8 @@ mod tests {
             crashed: None,
             knobs: large_font_knobs,
             curves: Default::default(),
+            expressions: Default::default(),
+            clone_source: None,
             x: 0.0,
             y: 0.0,
             disabled: false,
