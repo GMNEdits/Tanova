@@ -121,10 +121,59 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Returns `true` when `raw` is absolute on the host platform or uses a
+/// foreign absolute spelling (Windows drive root, Windows UNC prefix, or a
+/// POSIX root).
+///
+/// Scripts move between Linux and Windows machines, so a path such as
+/// `C:\\show\\plate.exr` on Linux or `/mnt/plates/a.exr` on Windows must be
+/// treated as an absolute media path, never as a relative filename joined
+/// onto the project directory.
+pub fn is_foreign_or_absolute_path(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if Path::new(raw).is_absolute() {
+        return true;
+    }
+    is_foreign_rooted_path(raw)
+}
+
+fn is_posix_rooted(raw: &str) -> bool {
+    raw.starts_with('/')
+}
+
+fn is_windows_drive_rooted(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_windows_unc_rooted(raw: &str) -> bool {
+    raw.starts_with("\\\\")
+}
+
+fn is_foreign_rooted_path(raw: &str) -> bool {
+    is_posix_rooted(raw) || is_windows_drive_rooted(raw) || is_windows_unc_rooted(raw)
+}
+
+fn is_foreign_absolute_path(raw: &str) -> bool {
+    !Path::new(raw).is_absolute() && is_foreign_rooted_path(raw)
+}
+
+fn path_is_foreign_absolute(path: &Path) -> bool {
+    path.to_str().is_some_and(is_foreign_absolute_path)
+}
+
 /// Resolves `raw` against an optional project directory.
 ///
-/// Absolute paths are returned (lexically normalized). Relative paths are
-/// joined to `project_dir` when provided, otherwise normalized as-is.
+/// Host-absolute paths are returned lexically normalized. Foreign-absolute
+/// paths (`C:\\...` on Linux, `/...` on Windows, UNC paths on non-Windows)
+/// are returned verbatim so separators stay intact and they are never joined
+/// onto `project_dir`. Relative paths are joined to `project_dir` when
+/// provided, otherwise normalized as-is.
 pub fn resolve_project_path(raw: &str, project_dir: Option<&Path>) -> PathBuf {
     if raw.trim().is_empty() {
         return PathBuf::new();
@@ -132,6 +181,9 @@ pub fn resolve_project_path(raw: &str, project_dir: Option<&Path>) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
         return normalize_lexical_path(p);
+    }
+    if is_foreign_absolute_path(raw) {
+        return PathBuf::from(raw);
     }
     if let Some(dir) = project_dir.filter(|d| !d.as_os_str().is_empty()) {
         return normalize_lexical_path(&dir.join(p));
@@ -167,6 +219,9 @@ pub fn try_make_project_relative(
     project_dir: &Path,
     max_parent_hops: usize,
 ) -> Option<PathBuf> {
+    if path_is_foreign_absolute(media_path) || path_is_foreign_absolute(project_dir) {
+        return None;
+    }
     let media = normalize_lexical_path(media_path);
     let project = normalize_lexical_path(project_dir);
 
@@ -226,8 +281,14 @@ pub fn rebase_relative_media_path(
     old_project_dir: &Path,
     new_project_dir: &Path,
 ) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    if is_foreign_absolute_path(raw) {
+        return Some(raw.to_string());
+    }
     let path = Path::new(raw);
-    if raw.trim().is_empty() || path.is_absolute() || old_project_dir == new_project_dir {
+    if path.is_absolute() || old_project_dir == new_project_dir {
         return None;
     }
     let old_dir = std::path::absolute(old_project_dir).ok()?;
@@ -248,6 +309,11 @@ pub fn rebase_relative_media_path(
 /// spelling. Rebuilding them from components would drop the separator after
 /// the drive prefix and silently turn `C:\Users` into `C:Users` on reload.
 pub fn format_portable_path(path: &Path) -> String {
+    if let Some(raw) = path.to_str()
+        && is_foreign_absolute_path(raw)
+    {
+        return raw.to_string();
+    }
     let has_native_root = path
         .components()
         .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir));
@@ -536,6 +602,82 @@ mod tests {
                 10,
             );
             assert_eq!(rel, Some(PathBuf::from("Show/plates/shot.exr")));
+        }
+    }
+
+    #[test]
+    fn detects_host_and_foreign_absolute_path_spellings() {
+        for raw in [
+            "/mnt/plates/a.exr",
+            r"C:\show\plate.%04d.exr",
+            "C:/show/plate.%04d.exr",
+            r"\\nas\vfx\shot.####.exr",
+        ] {
+            assert!(
+                is_foreign_or_absolute_path(raw),
+                "{raw} must be recognized as absolute"
+            );
+        }
+        for raw in ["", "plates/a.exr", "../plates/a.exr", "C:relative.exr"] {
+            assert!(
+                !is_foreign_or_absolute_path(raw),
+                "{raw} must stay relative"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_absolute_paths_stay_intact_and_are_never_joined_to_project_dir() {
+        let project = Path::new("/proj");
+        for raw in [
+            r"C:\show\plate.%04d.exr",
+            r"\\nas\vfx\shot.####.exr",
+            "/mnt/plates/a.exr",
+        ] {
+            assert_eq!(
+                resolve_project_path(raw, Some(project)),
+                PathBuf::from(raw),
+                "resolve_project_path must preserve {raw}"
+            );
+            assert_eq!(
+                format_portable_path(Path::new(raw)),
+                raw,
+                "format_portable_path must preserve {raw}"
+            );
+            if let Some(rebased) = rebase_relative_media_path(
+                raw,
+                Path::new("/old/project"),
+                Path::new("/new/project"),
+            ) {
+                assert_eq!(
+                    rebased, raw,
+                    "rebase_relative_media_path must preserve {raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_absolute_paths_are_not_relativized() {
+        let project = if cfg!(windows) {
+            Path::new(r"C:\proj")
+        } else {
+            Path::new("/proj")
+        };
+        if cfg!(windows) {
+            assert_eq!(
+                try_make_project_relative(Path::new("/mnt/plates/a.exr"), project, 10),
+                None,
+                "a POSIX absolute path on Windows is foreign"
+            );
+        } else {
+            for raw in [r"C:\show\plate.%04d.exr", r"\\nas\vfx\shot.####.exr"] {
+                assert_eq!(
+                    try_make_project_relative(Path::new(raw), project, 10),
+                    None,
+                    "{raw} must not be relativized on Unix"
+                );
+            }
         }
     }
 

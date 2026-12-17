@@ -35,6 +35,11 @@ const GENERATORS: &[&str] = &[
 /// and the loader can focus its `NodeId`.
 const NON_PUSHING: &[&str] = &["Root", "BackdropNode", "StickyNote"];
 
+/// Maximum nested `Group` depth inside a captured Group body.
+const MAX_GROUP_NESTING_DEPTH: usize = 64;
+/// Maximum brace nesting depth while scanning node or Group blocks.
+const MAX_BRACE_NESTING_DEPTH: usize = 128;
+
 /// One node recovered from a script.
 #[derive(Debug, Clone)]
 pub struct ParsedNode {
@@ -101,6 +106,11 @@ pub struct ParsedScript {
     /// `Root` is deliberately not inserted as a graph node, so these settings
     /// are the only representation of resolution, frame range, and FPS.
     pub project_settings: Option<tanova_kernel::dag::ProjectSettings>,
+    /// Non-fatal parser diagnostics for tolerated or downgraded script syntax.
+    ///
+    /// Empty for clean scripts. Warnings never turn a valid or legacy script
+    /// into a load failure.
+    pub warnings: Vec<String>,
 }
 
 impl ParsedScript {
@@ -123,7 +133,11 @@ pub fn parse_nk_script(script: &str) -> Result<ParsedScript, ParseError> {
 }
 
 /// Parses a script and builds the graph in `dag`.
+///
+/// Syntax and limits are validated in a dry run before `dag` is touched, so a
+/// malformed script leaves a fresh (or existing) graph uncorrupted.
 pub fn load_nk_into_dag(script: &str, dag: &mut Dag) -> Result<ParsedScript, ParseError> {
+    Machine::new(None).run(script)?;
     Machine::new(Some(dag)).run(script)
 }
 
@@ -204,7 +218,7 @@ impl<'a> Machine<'a> {
             }
 
             if let Some(rest) = line.strip_prefix("push ") {
-                self.handle_push(rest);
+                self.handle_push(rest, line_number);
                 continue;
             }
 
@@ -230,6 +244,10 @@ impl<'a> Machine<'a> {
 
             // Unknown top-level TCL commands are ignored so newer scripts keep
             // loading; node blocks and stack operations are what matter here.
+            let command = line.split_whitespace().next().unwrap_or(line.as_str());
+            self.script.warnings.push(format!(
+                "line {line_number}: ignored unknown top-level command '{command}'"
+            ));
         }
 
         self.script.stack_top = self
@@ -240,7 +258,8 @@ impl<'a> Machine<'a> {
         Ok(self.script)
     }
 
-    /// Reads knob lines until the matching closing brace.
+    /// Reads knob lines until the matching closing brace, tracking nested
+    /// braces so multi-line braced values do not end the block early.
     fn read_block(
         &self,
         lines: &[&str],
@@ -249,12 +268,23 @@ impl<'a> Machine<'a> {
         class: &str,
     ) -> Result<Vec<(usize, String)>, ParseError> {
         let mut body = Vec::new();
+        let mut brace_depth = 1usize;
         while *index < lines.len() {
             let body_line = *index + 1;
             let raw = strip_comment(lines[*index]);
             *index += 1;
             let trimmed = raw.trim();
-            if trimmed == "}" {
+            let mut quoted = false;
+            if !update_brace_depth(raw, &mut brace_depth, &mut quoted) {
+                return Err(self.syntax(
+                    body_line,
+                    format!("brace nesting depth exceeds maximum of {MAX_BRACE_NESTING_DEPTH}"),
+                ));
+            }
+            if brace_depth == 0 {
+                if trimmed != "}" {
+                    return Err(self.syntax(body_line, "unexpected text after closing brace"));
+                }
                 return Ok(body);
             }
             body.push((body_line, raw.to_string()));
@@ -291,12 +321,19 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn handle_push(&mut self, rest: &str) {
+    fn handle_push(&mut self, rest: &str, line_number: usize) {
         let token = rest.trim();
         let value = if token == "0" || token == "{}" {
             None
         } else if let Some(variable) = token.strip_prefix('$') {
-            self.vars.get(variable).copied().flatten()
+            if let Some(value) = self.vars.get(variable).copied() {
+                value
+            } else {
+                self.script.warnings.push(format!(
+                    "line {line_number}: undefined stack variable '${variable}'; pushed empty input"
+                ));
+                None
+            }
         } else {
             self.vars.get(token).copied().flatten()
         };
@@ -327,6 +364,7 @@ impl<'a> Machine<'a> {
         let mut quoted = false;
         let mut body = String::new();
         while *index < lines.len() {
+            let body_line = *index + 1;
             let raw = lines[*index];
             *index += 1;
             let syntax = if quoted {
@@ -347,24 +385,23 @@ impl<'a> Machine<'a> {
                     group_depth -= 1;
                 } else if is_group_header(trimmed) {
                     group_depth += 1;
+                    if group_depth > MAX_GROUP_NESTING_DEPTH {
+                        return Err(self.syntax(
+                            body_line,
+                            format!(
+                                "Group nesting depth exceeds maximum of {MAX_GROUP_NESTING_DEPTH}"
+                            ),
+                        ));
+                    }
                 }
             }
 
             // Markers in a node block or a multi-line knob value are raw data.
-            let mut escaped = false;
-            for character in syntax.chars() {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                match character {
-                    '\\' => escaped = true,
-                    // Quotes in braced knob values are ordinary characters.
-                    '"' if quoted || brace_depth <= 1 => quoted = !quoted,
-                    '{' if !quoted => brace_depth += 1,
-                    '}' if !quoted => brace_depth = brace_depth.saturating_sub(1),
-                    _ => {}
-                }
+            if !update_brace_depth(syntax, &mut brace_depth, &mut quoted) {
+                return Err(self.syntax(
+                    body_line,
+                    format!("brace nesting depth exceeds maximum of {MAX_BRACE_NESTING_DEPTH}"),
+                ));
             }
             body.push_str(raw);
             body.push('\n');
@@ -393,6 +430,7 @@ impl<'a> Machine<'a> {
         let mut xpos: Option<f32> = None;
         let mut ypos: Option<f32> = None;
         let mut disabled = false;
+        let mut user_knob_warnings: Vec<(usize, String)> = Vec::new();
 
         for (body_line, raw) in body {
             let trimmed = raw.trim();
@@ -409,6 +447,7 @@ impl<'a> Machine<'a> {
 
             if let Some(rest) = trimmed.strip_prefix("addUserKnob ") {
                 if let Some(user_knob) = parse_user_knob(rest) {
+                    user_knob_warnings.push((*body_line, user_knob.clone()));
                     knobs.insert(user_knob, KnobValue::Float(0.0));
                 }
                 continue;
@@ -466,6 +505,13 @@ impl<'a> Machine<'a> {
                 }
             }
             knobs.insert(knob, value);
+        }
+
+        let display_name = name.as_deref().unwrap_or(class);
+        for (warning_line, user_knob) in user_knob_warnings {
+            self.script.warnings.push(format!(
+                "line {warning_line}: node '{display_name}' addUserKnob '{user_knob}' downgraded to static float knob"
+            ));
         }
 
         // `Root` is project metadata, not a canvas node. Parse its knobs into
@@ -617,6 +663,33 @@ impl<'a> Machine<'a> {
             message: message.into(),
         }
     }
+}
+
+/// Advances a TCL brace-depth counter across one line, ignoring braces inside
+/// double quotes and backslash-escaped characters. Returns `false` when the
+/// nesting cap is exceeded.
+fn update_brace_depth(line: &str, brace_depth: &mut usize, quoted: &mut bool) -> bool {
+    let mut escaped = false;
+    for character in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            // Quotes in braced knob values are ordinary characters.
+            '"' if *quoted || *brace_depth <= 1 => *quoted = !*quoted,
+            '{' if !*quoted => {
+                *brace_depth += 1;
+                if *brace_depth > MAX_BRACE_NESTING_DEPTH {
+                    return false;
+                }
+            }
+            '}' if !*quoted => *brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
 }
 
 fn is_group_header(trimmed: &str) -> bool {
@@ -859,7 +932,15 @@ fn color_from_numbers(numbers: &[f64], default_alpha: f32) -> KnobValue {
 }
 
 fn parse_number_list(raw: &str, line: usize) -> Result<Vec<f64>, ParseError> {
-    let inner = raw.trim().trim_start_matches('{').trim_end_matches('}');
+    let trimmed = raw.trim();
+    let inner = if let Some(rest) = trimmed.strip_prefix('{') {
+        rest.strip_suffix('}').ok_or_else(|| ParseError::Syntax {
+            line,
+            message: "unterminated braced value".to_string(),
+        })?
+    } else {
+        trimmed
+    };
     let mut numbers = Vec::new();
     for token in inner.split_whitespace() {
         let value: f64 = token.parse().map_err(|_| ParseError::Syntax {

@@ -124,6 +124,8 @@ Extensible per-node data model; interactive `Roto` shape drawing with Viewer ove
 
 ## Release History
 
+- **[v0.8.6] - 2026-12-16:** Windows Light Mode theme pinning, `Read` sequence and recovery hardening, and standalone `Roto` mask bounds. See `CHANGELOG.md`.
+- **[v0.8.5] - 2026-12-13:** Phase 13 stability, 4K hardening, daily I/O, and core workspace (Milestones 41–46B). See `CHANGELOG.md`.
 - **[v0.8.0] - 2026-12-08:** Phase 12 core completeness, stability, 1080p performance, and artist tooling (Milestones 37–40). See `CHANGELOG.md`.
 
 - **[v0.6.0] - 2026-11-22:** Phase 7 Studio Compositing, Spatial Warping & Curve Editor (Milestones 23–24). See `CHANGELOG.md`.
@@ -160,3 +162,13 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 - [x] **Milestone 46 (Dual Viewers and Properties overhaul).** Shipped dual side-by-side Viewer panes (`Viewer 1 | Viewer 2`) with independent channels, zoom/pan, and active slot bindings, plus the Milestone 46B full-height collapsible Properties rail, persistent `WorkspacePreferences`, `Stack` / `Focus` styles, 1-row icon headers, and responsive knob layout.
 
 **Release status:** All Phase 13 verification gates pass and live GUI sign-off is complete; `v0.8.5` shipped, and the `v0.8.6` patch release adds Windows Light Mode theme pinning, `Read` sequence/frame-hold/recovery hardening, and standalone `Roto` mask bounds with shape-closing UX.
+
+**Milestone 47 (unreleased on `v0.8.7-testing`): Configurable Roto & Masking Workflows, Feather Range & Inverted Matte Bounds.** Added `RotoWorkflowPreset` (`Follow Theme` / `Merge Branch` / `Direct Mask Pin`) in `WorkspacePreferences`, `M` mask ports on `ColorCorrect` and `Invert`, `Roto` `cutout` output and `combine` modes, `feather` range aligned to `0.0..=64.0`, inverted standalone `Roto` mask bounds, and extreme-HDR overflow hardening. Workspace UI naming stays trademark-free (`Stack` / `Focus`, `Merge Branch` / `Direct Mask Pin`). See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 47.
+
+# Phase 14–16 Pre-v1.0 Roadmap Pointer
+
+The remaining pre-`v1.0.0` work is tracked in `V1_BUCKET.md` §12 ("Rolling Pre-`v1.0.0` Phase Map"):
+
+- **Phase 14 (`v0.9.0` — Daily FX Depth, Live Expressions & Animation Tools):** `Grain`/`Noise`, `HueCorrect`/`HueShift`, `STMap`, `Text`, basic `RotoPaint`, live per-frame TCL expressions (`=`), Node Cloning (`Alt+K`), Dope Sheet tab, Viewer Scopes, `Group`/Gizmo sub-graphs, and weighted cubic Bezier handles + Roto curve visibility.
+- **Phase 15 (`v0.9.5` — GPU Residency, Extensibility & Ecosystem):** batched GPU tile dispatches + `TileStorage::GpuResident` + `DEFOCUS_WGSL` + GPU higher-order filters, `Merge2` `also_merge`, parallel DAG branch evaluation, expanded ROI culling / smart `Fit`, Extensible Node Data Model, optional 2D Tracker / knob linking, optional external `.ocio`, and out-of-process sandboxed OpenFX (`.ofx`) discovery probe + thin C-ABI host.
+- **Phase 16 (`v1.0.0` — Release Hardening & Polish):** optional review-video bridge (`.mp4`/`.mov`/ProRes), full CLI/headless parity audit, Windows code signing, cross-platform disk preflight + cooperative mid-encode cancel, `perf_parity` debug-runtime fix, final `.tnv`/`.nk` round-trip and 4K/8K stress sign-off, and the `v1.0.0` launch.
