@@ -279,6 +279,14 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Inverted standalone `Roto` `outside_value`:** zero-overhead `ChannelPlane::outside_value` routed through `Merge2.A`, all 15 `M` mask ports, `Copy`, and CPU/GPU paths, keeping absent tiles inside `bbox` at `0.0`.
 - [x] **Extreme-HDR overflow hardening:** overflow-safe `Average`/`Hypot`/`Geometric`, clamped separable blends, and exact IEEE-754 `is_finite` WGSL parity.
 
+### Milestone 48 - Script, Clipboard & Recovery Integrity Hardening
+
+- [x] **Full-state clipboard (`tanova-app/src/main.rs`, `tanova-kernel/src/dag.rs`):** `Ctrl+C` / `Ctrl+V` preserves animated curves (`SetKnobCurve`), `Group` inner TCL body and input arity (`SetGroupMetadata`), and deterministic collision-safe custom names in one atomic undoable batch.
+- [x] **Transactional `Open`:** kernel replacement commits before active session mutation or recovery-snapshot deletion, and `parsed.viewer_target` is honored.
+- [x] **Confirmed autosave:** `KernelEvent::AutoSaveFinished` generation tracking with 30 s failure backoff keeps `autosave_dirty` set on failure and preserves mid-save edits.
+- [x] **Parser diagnostics:** `ParsedScript.warnings` for undefined `push $VAR`, downgraded `addUserKnob`, and ignored top-level commands; Group depth `64` / brace depth `128` limits; dry-run validation before DAG mutation; `script_integrity` suite.
+- [x] **Cross-OS path protection:** `is_foreign_or_absolute_path` in `tanova-io` plus `tanova-kernel` `Save As` rebasing preserves foreign absolute paths; `ROADMAP.md` synchronized.
+
 ---
 
 ## 8. Current Shipped Baseline (`v0.8.0` + Post-Release Branding on `main`)

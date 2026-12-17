@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 48 - Script, Clipboard & Recovery Integrity Hardening
+
+**Full-state clipboard, transactional project open, confirmed autosave, parser diagnostics, and cross-OS path protection**
+
+### Added
+
+- **Full-State Clipboard (`tanova-app/src/main.rs`, `tanova-kernel/src/dag.rs`):** `Ctrl+C` / `Ctrl+V` now captures and restores animated knob curves (`SetKnobCurve`), opaque `Group` inner TCL bodies plus input arity (`SetGroupMetadata`), and custom node names with deterministic collision-safe suffixes, all committed as one atomic undoable batch.
+- **Parser Diagnostics (`tanova-parse/src/nk_stack.rs`):** `ParsedScript.warnings` reports undefined `push $VAR`, downgraded `addUserKnob`, and ignored unknown top-level TCL commands without turning valid scripts into load failures. Added Group nesting depth `64` and brace nesting depth `128` limits, plus the `script_integrity` integration suite.
+- **Cross-OS Foreign Path Guard (`tanova-io/src/path.rs`, `tanova-kernel/src/dag.rs`):** `is_foreign_or_absolute_path` recognizes host-absolute, Windows drive, UNC, and POSIX spellings; foreign absolute paths are preserved verbatim through project resolution, `Save As` rebasing, and portable formatting instead of being joined or relativized.
+
+### Fixed
+
+- **Transactional `Open` (`tanova-app/src/main.rs`):** Project open now commits the kernel replacement before mutating active session state or deleting recovery snapshots, and honors `parsed.viewer_target`, so a failed open leaves the current session intact.
+- **Confirmed Autosave State Machine (`tanova-app/src/main.rs`):** `KernelEvent::AutoSaveFinished` carries generation tracking and a 30 s failure backoff; failed writes keep `autosave_dirty` set and edits made during a save are never dropped.
+- **Dry-Run Script Validation (`tanova-parse/src/nk_stack.rs`):** `load_nk_into_dag` validates syntax and limits before mutating the target graph, so malformed scripts cannot leave a partially built DAG.
+
+### Tests
+
+- Added `tanova-parse/tests/script_integrity.rs` covering CRLF scripts, UTF-8 and spaced paths, escaped quotes and backslashes, nested braces, comments, warning capture, malformed rejection, duplicate names, empty scripts, and parse-error isolation; extended clipboard, open, autosave, and path-rebase regression coverage.
+
+### Docs
+
+- Synchronized `ROADMAP.md` with `v0.8.5` / `v0.8.6` release history, the Milestone 47 summary, and the Phase 14-16 pointer to `V1_BUCKET.md` Section 12.
+
 ### Milestone 47 — Configurable Roto & Masking Workflows, Feather Range & Inverted Matte Bounds
 
 **Workspace-level Roto workflow presets, `M` mask parity, premultiplied cutout chains, and HDR overflow hardening**
