@@ -1653,6 +1653,8 @@ impl TanovaApp {
             }
             UndoableCommand::SetKnob { .. }
             | UndoableCommand::SetKnobCurve { .. }
+            | UndoableCommand::SetKnobExpression { .. }
+            | UndoableCommand::SetCloneSource { .. }
             | UndoableCommand::MoveNode { .. }
             | UndoableCommand::SetDisabled { .. }
             | UndoableCommand::AddNode { .. }
@@ -1669,7 +1671,10 @@ impl TanovaApp {
     /// knob: the optimistic mirror already holds the newest step of the gesture.
     fn command_touches_knob(command: &UndoableCommand) -> bool {
         match command {
-            UndoableCommand::SetKnob { .. } | UndoableCommand::SetKnobCurve { .. } => true,
+            UndoableCommand::SetKnob { .. }
+            | UndoableCommand::SetKnobCurve { .. }
+            | UndoableCommand::SetKnobExpression { .. }
+            | UndoableCommand::SetCloneSource { .. } => true,
             UndoableCommand::Batch(commands) => commands.iter().any(Self::command_touches_knob),
             _ => false,
         }
@@ -2793,7 +2798,10 @@ impl TanovaApp {
                     if let Some(node) = self
                         .canvas
                         .primary_selected
-                        .and_then(|id| self.graph.node(id))
+                        .and_then(|id| {
+                            self.graph
+                                .node(self.graph.resolve_clone_root(id).unwrap_or(id))
+                        })
                         .filter(|node| !node.curves.is_empty())
                     {
                         if self
@@ -2840,6 +2848,8 @@ impl TanovaApp {
                     // key pressed while the dialog is open cannot spawn a node.
                     if !modal_open {
                         self.dispatch(messages);
+                        let sources = self.canvas.take_pending_clone_nodes();
+                        self.clone_nodes(sources);
                     }
                     // Double-clicking a graph card re-opens its Properties Bin
                     // card, even when `x` closed it while it stayed selected.
@@ -5678,6 +5688,87 @@ impl TanovaApp {
         }
     }
 
+    fn clone_nodes(&mut self, mut sources: Vec<NodeId>) {
+        if sources.is_empty() {
+            return;
+        }
+        sources.sort_unstable();
+        sources.dedup();
+        let mut names: HashSet<_> = self
+            .graph
+            .nodes()
+            .iter()
+            .filter_map(|node| node.custom_name().map(str::to_owned))
+            .collect();
+        let next_id = self
+            .graph
+            .nodes()
+            .iter()
+            .map(|node| node.id.0)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.canvas.sync_next_node_id(next_id);
+        let mut commands = Vec::new();
+        let mut created = Vec::new();
+        for source in sources {
+            let Some(node) = self
+                .graph
+                .node(source)
+                .filter(|node| !matches!(node.kind.as_str(), "Viewer" | "Root"))
+            else {
+                continue;
+            };
+            let Some(root) = self.graph.resolve_clone_root(source) else {
+                continue;
+            };
+            let base = format!("{}_clone", node.display_title());
+            let mut name = base.clone();
+            for suffix in 2.. {
+                if names.insert(name.clone()) {
+                    break;
+                }
+                name = format!("{base}_{suffix}");
+            }
+            let id = self.canvas.allocate_node_id();
+            created.push(id);
+            commands.extend([
+                UndoableCommand::AddNode {
+                    id,
+                    kind: node.kind.clone(),
+                    x: node.x + 48.0,
+                    y: node.y + 36.0,
+                },
+                UndoableCommand::SetKnob {
+                    node: id,
+                    knob: "name".into(),
+                    value: KnobValue::Text(name),
+                    previous: KnobValue::Text(String::new()),
+                },
+                UndoableCommand::SetCloneSource {
+                    node: id,
+                    source: Some(root),
+                    previous: None,
+                },
+            ]);
+            commands.extend(self.graph.incoming_edges(source).into_iter().map(|edge| {
+                UndoableCommand::ConnectEdge {
+                    from_node: edge.from_node,
+                    from_port: edge.from_port,
+                    to_node: id,
+                    to_port: edge.to_port,
+                }
+            }));
+        }
+        if !created.is_empty() {
+            self.dispatch(vec![KernelMessage::Execute(UndoableCommand::Batch(
+                commands,
+            ))]);
+            self.canvas.selected_nodes = created.iter().copied().collect();
+            self.canvas.primary_selected = created.first().copied();
+        }
+    }
+
     /// Serialises the currently selected sub-graph (excluding `Viewer`) to a
     /// `.tk`/`.nk` TCL snippet suitable for the clipboard.
     ///
@@ -5708,19 +5799,49 @@ impl TanovaApp {
             temp_dag
                 .add_node_at(*id, node.kind.clone(), node.x, node.y)
                 .ok()?;
-            for (name, value) in node.knobs.iter() {
+            let retaining_link = node
+                .clone_source
+                .is_some_and(|source| selected.contains(&source));
+            let state = if retaining_link {
+                node
+            } else {
+                self.graph
+                    .resolve_clone_root(*id)
+                    .and_then(|root| self.graph.node(root))
+                    .unwrap_or(node)
+            };
+            for (name, value) in state
+                .knobs
+                .iter()
+                .filter(|(name, _)| *name != "name")
+                .chain(node.knobs.iter().filter(|(name, _)| *name == "name"))
+            {
                 temp_dag
                     .set_knob(*id, name.to_string(), (*value).clone())
                     .ok()?;
             }
             let exported = temp_dag.node_mut(*id)?;
-            exported.curves.clone_from(&node.curves);
+            exported.curves.clone_from(&state.curves);
+            exported.expressions.clone_from(&state.expressions);
+            if state.id != node.id {
+                exported.expressions.extend(node.expressions.clone());
+            }
             if let Some(source) = self.group_sources.get(id) {
                 exported.raw_group_body.clone_from(&source.raw_group_body);
                 exported.group_input_count = source.input_count;
             }
             if node.disabled {
                 temp_dag.set_disabled(*id, true).ok()?;
+            }
+        }
+        for id in &ids {
+            if let Some(source) = self
+                .graph
+                .node(*id)?
+                .clone_source
+                .filter(|source| selected.contains(source))
+            {
+                temp_dag.set_clone_source(*id, Some(source)).ok()?;
             }
         }
         for edge in self.graph.edges() {
@@ -5859,6 +5980,14 @@ impl TanovaApp {
                     previous: Vec::new(),
                 });
             }
+            for (knob, expression) in &old_node.expressions {
+                cmds.push(UndoableCommand::SetKnobExpression {
+                    node: new_id,
+                    knob: knob.clone(),
+                    expression: Some(expression.clone()),
+                    previous: None,
+                });
+            }
             if old_node.disabled {
                 cmds.push(UndoableCommand::SetDisabled {
                     node: new_id,
@@ -5867,6 +5996,18 @@ impl TanovaApp {
             }
         }
 
+        for old_node in clip_dag.nodes() {
+            if let Some((&node, &source)) = id_map
+                .get(&old_node.id)
+                .zip(old_node.clone_source.and_then(|source| id_map.get(&source)))
+            {
+                cmds.push(UndoableCommand::SetCloneSource {
+                    node,
+                    source: Some(source),
+                    previous: None,
+                });
+            }
+        }
         for edge in clip_dag.edges() {
             let Some((&new_from, &new_to)) =
                 id_map.get(&edge.from_node).zip(id_map.get(&edge.to_node))
@@ -12599,6 +12740,156 @@ mod tests {
             .get::<Raster2D>()
             .expect("the viewer frame carries a raster");
         raster.sample_rgba(128, 128)
+    }
+
+    #[test]
+    fn live_expression_changes_grade_pixels_and_reports_errors() {
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let grade = NodeId(2);
+        wait_for_project_event(&mut app, |app| app.graph.node(grade).is_some());
+
+        app.dispatch(vec![KernelMessage::SetViewerNode(Some(grade))]);
+
+        let command = |text: &str| {
+            KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                node: grade,
+                knob: "gain".into(),
+                expression: Some(text.into()),
+                previous: None,
+            })
+        };
+        app.dispatch(vec![command("frame / 10.0")]);
+        assert_eq!(
+            app.graph.node(grade).unwrap().expressions["gain"],
+            "frame / 10.0"
+        );
+        let low = settle_viewer_pixel(&mut app, 2.0);
+        let high = settle_viewer_pixel(&mut app, 8.0);
+        assert!(high[0] > low[0], "{low:?} -> {high:?}");
+
+        app.dispatch(vec![KernelMessage::Execute(
+            UndoableCommand::SetKnobExpression {
+                node: grade,
+                knob: "mix".into(),
+                expression: Some("gain +".into()),
+                previous: None,
+            },
+        )]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node_errors.contains_key(&grade) && app.viewer.active_error.is_some()
+        });
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| {
+            !app.graph.node_errors.contains_key(&grade)
+                && app
+                    .graph
+                    .node(grade)
+                    .unwrap()
+                    .expressions
+                    .get("gain")
+                    .is_some_and(|text| text == "frame / 10.0")
+                && !app
+                    .graph
+                    .node(grade)
+                    .unwrap()
+                    .expressions
+                    .contains_key("mix")
+        });
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(grade).unwrap().expressions.is_empty()
+        });
+        app.kernel.shutdown();
+    }
+
+    #[test]
+    fn alt_k_clones_with_wiring_and_unlink_freezes_state_atomically() {
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let grade = NodeId(2);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let strength = KnobValue::Float(0.7);
+        let mut curve = tanova_kernel::AnimationCurve::default();
+        curve.set_key(1.0, 0.7, tanova_kernel::InterpMode::Linear);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::Batch(vec![
+            UndoableCommand::SetKnob {
+                node: grade,
+                knob: "mix".into(),
+                value: strength.clone(),
+                previous: KnobValue::Float(1.0),
+            },
+            UndoableCommand::SetKnobCurve {
+                node: grade,
+                name: "mix".into(),
+                curves: vec![curve.clone()],
+                previous: vec![],
+            },
+            UndoableCommand::SetKnobExpression {
+                node: grade,
+                knob: "gain".into(),
+                expression: Some("frame / 10.0".into()),
+                previous: None,
+            },
+        ]))]);
+        app.canvas.selected_nodes = [grade].into_iter().collect();
+        app.canvas.primary_selected = Some(grade);
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::K, egui::Modifiers::ALT);
+        let clone = app.canvas.primary_selected.expect("selected clone");
+        assert_ne!(clone, grade);
+        assert_eq!(app.graph.resolve_clone_root(clone), Some(grade));
+        assert_eq!(
+            app.graph.node(clone).unwrap().custom_name(),
+            Some("Grade_clone")
+        );
+        assert_eq!(
+            app.graph.incoming_edge(clone, PortId(0)).unwrap().from_node,
+            NodeId(1)
+        );
+
+        app.canvas.selected_nodes.insert(grade);
+        let exported = app.export_selection_to_tcl().expect("clipboard data");
+        assert!(exported.contains("{{frame / 10.0}}"), "{exported}");
+        assert!(exported.contains("tanova_clone $N"), "{exported}");
+
+        let unlink = app.graph.unlink_clone_command(clone).expect("unlink");
+        app.dispatch(vec![KernelMessage::Execute(unlink)]);
+        let frozen = app.graph.node(clone).unwrap();
+        assert_eq!(frozen.clone_source, None);
+        assert_eq!(frozen.knobs.get("mix"), Some(&strength));
+        assert_eq!(frozen.curves["mix"], vec![curve]);
+        assert_eq!(frozen.expressions["gain"], "frame / 10.0");
+        let change_root = UndoableCommand::SetKnobExpression {
+            node: grade,
+            knob: "gain".into(),
+            expression: Some("2".into()),
+            previous: Some("frame / 10.0".into()),
+        };
+        app.dispatch(vec![KernelMessage::Execute(change_root)]);
+        assert_eq!(
+            app.graph.node(clone).unwrap().expressions["gain"],
+            "frame / 10.0"
+        );
+
+        app.dispatch(vec![KernelMessage::Undo, KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.resolve_clone_root(clone) == Some(grade)
+        });
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| app.graph.node(clone).is_none());
+        app.dispatch(vec![KernelMessage::Redo]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.resolve_clone_root(clone) == Some(grade)
+        });
+        app.clone_nodes(vec![grade]);
+        let next = app.canvas.primary_selected.unwrap();
+        assert_eq!(
+            app.graph.node(next).unwrap().custom_name(),
+            Some("Grade_clone_2")
+        );
+        app.kernel.shutdown();
     }
 
     #[test]

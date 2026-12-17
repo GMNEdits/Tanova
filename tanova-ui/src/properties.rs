@@ -316,9 +316,15 @@ pub enum KnobTab {
     Settings,
 }
 
-/// User-experience configuration for the Properties panel, designed to map
-/// 1:1 with `WorkspacePreferences` in Phase 2.
+struct ExpressionEditor {
+    node: NodeId,
+    knob: String,
+    text: String,
+    request_focus: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// User-experience configuration for the Properties panel.
 pub struct PropertiesUxConfig {
     /// Card stacking mode.
     pub card_mode: PropertiesCardMode,
@@ -343,6 +349,7 @@ impl Default for PropertiesUxConfig {
 
 /// Draws controls for every knob on the selected node.
 pub struct PropertiesPanel {
+    expression_editor: Option<ExpressionEditor>,
     /// Active studio theme, synced from `NodeCanvasState.theme`.
     pub theme: StudioTheme,
     /// Current timeline frame, synced from `TanovaApp::timeline.current`.
@@ -433,6 +440,7 @@ impl PropertiesPanel {
             open_nodes: Vec::new(),
             pinned_nodes: HashSet::new(),
             collapsed_nodes: HashSet::new(),
+            expression_editor: None,
             max_open_cards: 3,
             last_synced_selection: None,
         }
@@ -517,6 +525,7 @@ impl PropertiesPanel {
         self.open_nodes.clear();
         self.pinned_nodes.clear();
         self.collapsed_nodes.clear();
+        self.expression_editor = None;
         self.active_knob_tabs.clear();
         self.last_synced_selection = None;
     }
@@ -708,6 +717,74 @@ impl PropertiesPanel {
     /// Roto). When `bin_mode` is true the card uses the compact bin header
     /// (collapse / pin / close) and omits the inner `ScrollArea` because
     /// `show_bin` wraps all cards in one outer scroll area.
+    #[allow(clippy::too_many_arguments)]
+    fn show_expression_editor(
+        &mut self,
+        ui: &mut Ui,
+        card: NodeId,
+        target: NodeId,
+        knob: &str,
+        previous: Option<&String>,
+        toggle: bool,
+        messages: &mut Vec<KernelMessage>,
+    ) {
+        let matches_row = |editor: &ExpressionEditor| editor.node == card && editor.knob == knob;
+        if toggle {
+            self.expression_editor = if self.expression_editor.as_ref().is_some_and(matches_row) {
+                None
+            } else {
+                Some(ExpressionEditor {
+                    node: card,
+                    knob: knob.into(),
+                    text: previous.cloned().unwrap_or_default(),
+                    request_focus: true,
+                })
+            };
+        }
+        let Some(editor) = self
+            .expression_editor
+            .as_mut()
+            .filter(|editor| matches_row(editor))
+        else {
+            return;
+        };
+        let opening = std::mem::take(&mut editor.request_focus);
+        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let (response, clear) = ui
+            .horizontal(|ui| {
+                let clear = ui
+                    .small_button("Clr")
+                    .on_hover_text("Clear expression")
+                    .clicked();
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut editor.text)
+                        .id_salt(("expression", card, knob))
+                        .hint_text("frame")
+                        .desired_width(ui.available_width()),
+                );
+                (response, clear)
+            })
+            .inner;
+        if opening {
+            response.request_focus();
+        }
+        if clear || (!opening && (response.lost_focus() || (response.has_focus() && enter))) {
+            let text = editor.text.trim().trim_start_matches('=').trim();
+            if clear || enter || !text.is_empty() {
+                let expression = (!clear && !text.is_empty()).then(|| text.to_owned());
+                if expression.as_ref() != previous {
+                    messages.push(KernelMessage::Execute(UndoableCommand::SetKnobExpression {
+                        node: target,
+                        knob: knob.into(),
+                        expression,
+                        previous: previous.cloned(),
+                    }));
+                }
+            }
+            self.expression_editor = None;
+        }
+    }
+
     fn show_node_card(
         &mut self,
         ui: &mut Ui,
@@ -737,12 +814,18 @@ impl PropertiesPanel {
         } else {
             format!("{} #{}", node.kind, node_id.0)
         };
+        let resolved = graph
+            .resolve_clone_root(node_id)
+            .and_then(|id| graph.node(id));
+        let linked = node.clone_source.is_some();
+        let edit_target = resolved.map_or(node_id, |root| root.id);
+        let state = resolved.unwrap_or(node);
         let collapsed = bin_mode && self.collapsed_nodes.contains(&node_id);
         let pinned = bin_mode && self.pinned_nodes.contains(&node_id);
-        let reset_enabled = node
+        let reset_enabled = state
             .knobs
             .iter()
-            .any(|(name, value)| knob_can_reset(node, name, value, defaults));
+            .any(|(name, value)| knob_can_reset(state, name, value, defaults));
 
         let narrow_header = ui.clip_rect().width() < 260.0;
         let inner_margin = if narrow_header {
@@ -806,8 +889,9 @@ impl PropertiesPanel {
                             },
                         )
                         .clicked()
-                            && let Some(command) = defaults
-                                .and_then(|defaults| reset_properties_command(node, defaults, None))
+                            && let Some(command) = defaults.and_then(|defaults| {
+                                reset_properties_command(state, defaults, None)
+                            })
                         {
                             messages.push(KernelMessage::Execute(command));
                         }
@@ -876,6 +960,33 @@ impl PropertiesPanel {
                     });
                 });
             });
+
+        if let Some((error, _)) = graph
+            .node_errors
+            .get(&node_id)
+            .or_else(|| graph.node_errors.get(&edit_target))
+        {
+            ui.colored_label(Color32::LIGHT_RED, crate::printable_node_label(error));
+        }
+        if linked {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(root) = resolved {
+                    ui.label(format!(
+                        "Linked Clone of {} #{}",
+                        crate::printable_node_label(&root.display_title()),
+                        root.id.0
+                    ));
+                } else {
+                    ui.colored_label(Color32::LIGHT_RED, "Clone source missing");
+                }
+                if ui.small_button("Unlink").clicked()
+                    && let Some(command) = graph.unlink_clone_command(node_id)
+                {
+                    messages.push(KernelMessage::Execute(command));
+                }
+            });
+        }
+        let node = state;
 
         // Tab strip: Controls | Settings (only when both tabs have knobs)
         let show_tab_strip = self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs && {
@@ -979,7 +1090,7 @@ impl PropertiesPanel {
                 ] {
                     if ui.button(label).clicked() && previous != KnobValue::Color(color) {
                         messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                            node: node_id,
+                            node: edit_target,
                             knob: "screen_color".into(),
                             value: KnobValue::Color(color),
                             previous: previous.clone(),
@@ -1025,6 +1136,16 @@ impl PropertiesPanel {
                     let mut drag_started_here = false;
                     let mut widget_rect: Option<egui::Rect> = None;
                     let mut key_toggle = false;
+                    let mut expression_toggle = false;
+                    let can_express = matches!(
+                        value,
+                        KnobValue::Float(_)
+                            | KnobValue::Int(_)
+                            | KnobValue::Bool(_)
+                            | KnobValue::Color(_)
+                            | KnobValue::Text(_)
+                    );
+                    let previous_expression = node.expressions.get(name);
 
                     // Pointer state sampled before any widget runs, so
                     // the interaction check below never borrows `ui`.
@@ -1159,6 +1280,21 @@ impl PropertiesPanel {
                                 {
                                     key_toggle = true;
                                 }
+                            }
+                            if can_express {
+                                expression_toggle = ui
+                                    .add(
+                                        egui::Button::selectable(
+                                            previous_expression.is_some(),
+                                            "=",
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_text(previous_expression.map_or_else(
+                                        || "Edit expression (=)".into(),
+                                        |text| crate::printable_node_label(text),
+                                    ))
+                                    .clicked();
                             }
                         });
 
@@ -1480,13 +1616,29 @@ impl PropertiesPanel {
                             }
                         }
                     };
-                    egui::Frame::new()
+                    let row = egui::Frame::new()
                         .fill(row_fill)
                         .inner_margin(egui::Margin::symmetric(0, 2))
                         .show(ui, |ui| {
                             ui.set_min_width(card_width);
                             ui.push_id(name, |ui| ui.horizontal_wrapped(draw_row));
                         });
+                    if can_express {
+                        let shortcut = ui.rect_contains_pointer(row.response.rect)
+                            && !ui.ctx().egui_wants_keyboard_input()
+                            && ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+                            });
+                        self.show_expression_editor(
+                            ui,
+                            node_id,
+                            edit_target,
+                            name,
+                            previous_expression,
+                            expression_toggle || shortcut,
+                            &mut messages,
+                        );
+                    }
                     // `[Key]` toggles a keyframe at the current frame. Adding
                     // one preserves the interpolated value when the knob is
                     // already animated; removing clears the entry entirely
@@ -1499,7 +1651,7 @@ impl PropertiesPanel {
                             insert_keyframe(previous.clone(), &effective, self.current_frame)
                         };
                         messages.push(KernelMessage::Execute(UndoableCommand::SetKnobCurve {
-                            node: node_id,
+                            node: edit_target,
                             name: name.to_string(),
                             curves,
                             previous,
@@ -1548,7 +1700,7 @@ impl PropertiesPanel {
                             }
                         };
                         let knob_command = UndoableCommand::SetKnob {
-                            node: node_id,
+                            node: edit_target,
                             knob: name.to_string(),
                             value: next.clone(),
                             previous: initial_value,
@@ -1566,7 +1718,7 @@ impl PropertiesPanel {
                             messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
                                 knob_command,
                                 UndoableCommand::SetKnobCurve {
-                                    node: node_id,
+                                    node: edit_target,
                                     name: name.to_string(),
                                     curves,
                                     previous,
@@ -1628,7 +1780,7 @@ impl PropertiesPanel {
                 let mut commands = Vec::with_capacity(4);
                 for (name, value) in corner_pin_format_knobs(size) {
                     commands.push(UndoableCommand::SetKnob {
-                        node: node_id,
+                        node: edit_target,
                         knob: name.into(),
                         value: value.clone(),
                         previous: node
@@ -1643,7 +1795,7 @@ impl PropertiesPanel {
                         .filter(|curves| curves.iter().any(|curve| !curve.is_empty()))
                     {
                         commands.push(UndoableCommand::SetKnobCurve {
-                            node: node_id,
+                            node: edit_target,
                             name: name.into(),
                             curves: set_curve_values(previous.clone(), &value, self.current_frame),
                             previous: previous.clone(),
@@ -1741,7 +1893,7 @@ impl PropertiesPanel {
             }
             if let Some(next) = changed_doc {
                 messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                    node: node_id,
+                    node: edit_target,
                     knob: "roto_data".to_string(),
                     value: KnobValue::Text(next.encode()),
                     previous: roto_data.clone(),
@@ -1808,7 +1960,7 @@ impl PropertiesPanel {
                         s.closed = !s.closed;
                     }
                     messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                        node: node_id,
+                        node: edit_target,
                         knob: "roto_data".to_string(),
                         value: KnobValue::Text(new_doc.encode()),
                         previous: roto_data.clone(),
@@ -1847,7 +1999,7 @@ impl PropertiesPanel {
                         }
                     }
                     messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                        node: node_id,
+                        node: edit_target,
                         knob: "roto_data".to_string(),
                         value: KnobValue::Text(new_doc.encode()),
                         previous: roto_data.clone(),
@@ -1865,7 +2017,7 @@ impl PropertiesPanel {
                     self.active_shape_index = 0;
                     self.roto_shape_selection_changed = true;
                     messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                        node: node_id,
+                        node: edit_target,
                         knob: "roto_data".to_string(),
                         value: KnobValue::Text(String::new()),
                         previous: roto_data.clone(),
@@ -2488,6 +2640,70 @@ mod tests {
                 });
             },
         )
+    }
+
+    #[test]
+    fn expression_editor_opens_from_knob_button_and_commits_trimmed_text() {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Grade").expect("Grade");
+        let graph = GraphMirror::from_dag(&dag, None, None);
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 950.0));
+        let mut frame = |events| {
+            let mut messages = Vec::new();
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            messages = panel.show(ui, &graph, Some(NODE), None);
+                        });
+                    })
+                },
+            );
+            let labels = painted_labels(&output);
+            output.drop_without_applying_deltas();
+            (messages, labels)
+        };
+        let (_, labels) = frame(vec![]);
+        let mix = knob_rect("mix");
+        let button = labels
+            .iter()
+            .find(|(label, rect, _)| label == "=" && mix.y_range().contains(rect.center().y))
+            .expect("mix expression button")
+            .1
+            .center();
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(button),
+                Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        frame(vec![Event::Text(" = frame / 10.0 ".into())]);
+        let (messages, _) = frame(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            matches!(messages.as_slice(), [
+            KernelMessage::Execute(UndoableCommand::SetKnobExpression { node: NODE, knob, expression: Some(text), previous: None })
+        ] if knob == "mix" && text == "frame / 10.0"),
+            "{messages:?}"
+        );
     }
 
     #[test]

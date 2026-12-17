@@ -263,6 +263,77 @@ impl GraphMirror {
         &self.edges
     }
 
+    /// Follows clone links, returning no root for missing nodes or cycles.
+    pub fn resolve_clone_root(&self, id: NodeId) -> Option<NodeId> {
+        let mut current = id;
+        let mut visited = HashSet::new();
+        while visited.insert(current) {
+            match self.node(current)?.clone_source {
+                Some(source) => current = source,
+                None => return Some(current),
+            }
+        }
+        None
+    }
+
+    /// Detaches the clone and snapshots its inherited controls in one undo step.
+    pub fn unlink_clone_command(&self, id: NodeId) -> Option<UndoableCommand> {
+        let node = self.node(id)?;
+        let source = node.clone_source?;
+        let mut commands = vec![UndoableCommand::SetCloneSource {
+            node: id,
+            source: None,
+            previous: Some(source),
+        }];
+        if let Some(root) = self.resolve_clone_root(id).and_then(|id| self.node(id)) {
+            for (name, value) in root.knobs.iter().filter(|(name, _)| *name != "name") {
+                if node.knobs.get(name) != Some(value) {
+                    commands.push(UndoableCommand::SetKnob {
+                        node: id,
+                        knob: name.into(),
+                        value: value.clone(),
+                        previous: node
+                            .knobs
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| value.clone()),
+                    });
+                }
+            }
+            for name in root
+                .curves
+                .keys()
+                .chain(node.curves.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                if name != "name" && root.curves.get(name) != node.curves.get(name) {
+                    commands.push(UndoableCommand::SetKnobCurve {
+                        node: id,
+                        name: name.clone(),
+                        curves: root.curves.get(name).cloned().unwrap_or_default(),
+                        previous: node.curves.get(name).cloned().unwrap_or_default(),
+                    });
+                }
+            }
+            for name in root
+                .expressions
+                .keys()
+                .chain(node.expressions.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                if name != "name" && root.expressions.get(name) != node.expressions.get(name) {
+                    commands.push(UndoableCommand::SetKnobExpression {
+                        node: id,
+                        knob: name.clone(),
+                        expression: root.expressions.get(name).cloned(),
+                        previous: node.expressions.get(name).cloned(),
+                    });
+                }
+            }
+        }
+        Some(UndoableCommand::Batch(commands))
+    }
+
     /// Looks up a node.
     pub fn node(&self, id: NodeId) -> Option<&CanvasNode> {
         self.nodes.iter().find(|node| node.id == id)
@@ -332,7 +403,7 @@ impl GraphMirror {
         };
         match selected {
             Some(id) => {
-                if let Some(node) = self.node(id) {
+                if let Some(node) = self.node(self.resolve_clone_root(id).unwrap_or(id)) {
                     collect(node);
                 }
             }
@@ -545,10 +616,13 @@ impl GraphMirror {
             UndoableCommand::SetKnob {
                 node, knob, value, ..
             } => {
-                if let Some(node) = self
+                let root = (knob != "name")
+                    .then(|| self.resolve_clone_root(*node))
+                    .flatten();
+                for node in self
                     .nodes
                     .iter_mut()
-                    .find(|candidate| candidate.id == *node)
+                    .filter(|candidate| candidate.id == *node || Some(candidate.id) == root)
                 {
                     node.knobs.insert(knob.clone(), value.clone());
                 }
@@ -556,10 +630,13 @@ impl GraphMirror {
             UndoableCommand::SetKnobCurve {
                 node, name, curves, ..
             } => {
-                if let Some(node) = self
+                let root = (name != "name")
+                    .then(|| self.resolve_clone_root(*node))
+                    .flatten();
+                for node in self
                     .nodes
                     .iter_mut()
-                    .find(|candidate| candidate.id == *node)
+                    .filter(|candidate| candidate.id == *node || Some(candidate.id) == root)
                 {
                     if curves.is_empty() {
                         node.curves.remove(name);
@@ -574,10 +651,11 @@ impl GraphMirror {
                 expression,
                 ..
             } => {
-                if let Some(target) = self
+                let root = self.resolve_clone_root(*node);
+                for target in self
                     .nodes
                     .iter_mut()
-                    .find(|candidate| candidate.id == *node)
+                    .filter(|candidate| candidate.id == *node || Some(candidate.id) == root)
                 {
                     match expression {
                         Some(expression) => {
@@ -660,6 +738,8 @@ pub enum WireDrag {
 /// A node-menu action chosen from the popup.
 #[derive(Debug, Clone, Copy)]
 enum NodeMenuAction {
+    Clone(NodeId),
+    Unlink(NodeId),
     DisconnectInputs(NodeId),
     ToggleBypass(NodeId),
     Delete(NodeId),
@@ -810,6 +890,7 @@ pub struct NodeCanvasState {
     /// True while the artist is dragging inside the minimap to pan the canvas.
     dragging_minimap: bool,
     pending_commands: Vec<UndoableCommand>,
+    pending_clone_nodes: Vec<NodeId>,
     /// Node whose card the artist double-clicked this frame, consumed by
     /// `TanovaApp` to re-open a closed Properties Bin card.
     double_clicked_node: Option<NodeId>,
@@ -848,6 +929,7 @@ impl Default for NodeCanvasState {
             dragging_minimap: false,
             fit_requested: false,
             pending_commands: Vec::new(),
+            pending_clone_nodes: Vec::new(),
             double_clicked_node: None,
         }
     }
@@ -885,6 +967,10 @@ impl NodeCanvasState {
     }
 
     /// Tidy the selected cards in place and queue a single undoable edit.
+    pub fn take_pending_clone_nodes(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.pending_clone_nodes)
+    }
+
     pub fn auto_align_selected(&mut self, mirror: &GraphMirror) {
         let moves = compute_auto_align_positions(mirror, &self.selected_nodes)
             .into_iter()
@@ -920,6 +1006,7 @@ impl NodeCanvasState {
         self.selected_nodes.clear();
         self.primary_selected = None;
         self.pending_commands.clear();
+        self.pending_clone_nodes.clear();
         self.double_clicked_node = None;
         self.viewer_slots = [None, None];
         self.active_viewer_slot = 0;
@@ -1931,6 +2018,18 @@ impl NodeCanvas {
                     if let Some(node_id) = node_id {
                         ui.label(format!("Node #{}", node_id.0));
                         ui.separator();
+                        if let Some(node) = graph.node(node_id) {
+                            if !matches!(node.kind.as_str(), "Viewer" | "Root")
+                                && ui.button("Clone Node (Alt+K)").clicked()
+                            {
+                                action = Some(NodeMenuAction::Clone(node_id));
+                                ui.close();
+                            }
+                            if node.clone_source.is_some() && ui.button("Unlink Clone").clicked() {
+                                action = Some(NodeMenuAction::Unlink(node_id));
+                                ui.close();
+                            }
+                        }
                         if ui.button("Disconnect Inputs").clicked() {
                             action = Some(NodeMenuAction::DisconnectInputs(node_id));
                             ui.close();
@@ -1951,6 +2050,12 @@ impl NodeCanvas {
                 });
 
             match action {
+                Some(NodeMenuAction::Clone(id)) => state.pending_clone_nodes.push(id),
+                Some(NodeMenuAction::Unlink(id)) => {
+                    if let Some(command) = graph.unlink_clone_command(id) {
+                        messages.push(KernelMessage::Execute(command));
+                    }
+                }
                 Some(NodeMenuAction::DisconnectInputs(id)) => {
                     let mut disconnects: Vec<UndoableCommand> = Vec::new();
                     for edge in graph.incoming_edges(id) {
@@ -2043,6 +2148,19 @@ impl NodeCanvas {
         // Focus-safe shortcuts: never act while a text field or a numeric drag
         // value owns the keyboard.
         let keyboard_busy = keyboard_is_busy(ui);
+
+        if !keyboard_busy
+            && !search_open
+            && !modal_open
+            && over_canvas
+            && state.active_wire_drag.is_none()
+            && state.box_selection.is_none()
+            && ui.input_mut(|input| consume_exact_key(input, Modifiers::ALT, Key::K))
+        {
+            state
+                .pending_clone_nodes
+                .extend(state.selected_nodes.iter().copied());
+        }
 
         // Nuke binds `1` / `2` to the two viewer comparison slots.
         if !keyboard_busy && !search_open && !modal_open {
@@ -2446,6 +2564,11 @@ impl NodeCanvas {
                 active_port,
                 graph.node_perf.get(&node.id).copied(),
                 graph.node_errors.get(&node.id),
+                !node.expressions.is_empty()
+                    || graph
+                        .resolve_clone_root(node.id)
+                        .and_then(|id| graph.node(id))
+                        .is_some_and(|root| !root.expressions.is_empty()),
             );
         }
 
@@ -4863,6 +4986,7 @@ fn draw_node(
     active_port: Option<PortId>,
     perf: Option<(u64, bool)>,
     error: Option<&(String, bool)>,
+    has_expressions: bool,
 ) {
     if node.kind == "StickyNote" {
         draw_sticky_note(painter, rect, node, selected, zoom, pal);
@@ -5020,6 +5144,27 @@ fn draw_node(
                 Color32::from_gray(190)
             },
         );
+    }
+
+    if zoom >= 0.5 && (node.clone_source.is_some() || has_expressions) {
+        let label = match (node.clone_source.is_some(), has_expressions) {
+            (true, true) => "CLONE  =",
+            (true, false) => "CLONE",
+            _ => "=",
+        };
+        let fg = Color32::WHITE;
+        let galley = interior.layout_no_wrap(
+            label.into(),
+            FontId::proportional((10.0 * zoom).clamp(7.0, 14.0)),
+            fg,
+        );
+        let size = galley.size() + Vec2::new(8.0, 4.0) * zoom;
+        let pill = Rect::from_min_size(
+            rect.right_center() - Vec2::new(size.x + 6.0 * zoom, size.y / 2.0),
+            size,
+        );
+        interior.rect_filled(pill, 3.0, Color32::from_rgb(45, 59, 79));
+        interior.galley(pill.center() - galley.size() / 2.0, galley, fg);
     }
 
     // Per-node evaluation heat bar: 2.5 px along the bottom interior edge, plus
@@ -8550,6 +8695,68 @@ mod tests {
             }
             other => panic!("unexpected spawn message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn mirror_clone_write_through_and_removal_restore_keep_root_state() {
+        let mut graph = GraphMirror::default();
+        let root = NodeId(1);
+        let clone = NodeId(2);
+        for id in [root, clone] {
+            graph.apply_command(&UndoableCommand::AddNode {
+                id,
+                kind: "Grade".into(),
+                x: 0.0,
+                y: 0.0,
+            });
+        }
+        graph.apply_command(&UndoableCommand::SetCloneSource {
+            node: clone,
+            source: Some(root),
+            previous: None,
+        });
+        let mut curve = AnimationCurve::default();
+        curve.set_key(1.0, 0.5, tanova_kernel::InterpMode::Linear);
+        for command in [
+            UndoableCommand::SetKnob {
+                node: clone,
+                knob: "mix".into(),
+                value: KnobValue::Float(0.5),
+                previous: KnobValue::Float(1.0),
+            },
+            UndoableCommand::SetKnobCurve {
+                node: clone,
+                name: "mix".into(),
+                curves: vec![curve.clone()],
+                previous: vec![],
+            },
+            UndoableCommand::SetKnobExpression {
+                node: clone,
+                knob: "gain".into(),
+                expression: Some("frame".into()),
+                previous: None,
+            },
+            UndoableCommand::SetKnob {
+                node: clone,
+                knob: "name".into(),
+                value: KnobValue::Text("Private".into()),
+                previous: KnobValue::Text(String::new()),
+            },
+        ] {
+            graph.apply_command(&command);
+        }
+        let root_node = graph.node(root).unwrap();
+        assert_eq!(root_node.knobs.get("mix"), Some(&KnobValue::Float(0.5)));
+        assert_eq!(root_node.curves["mix"], vec![curve]);
+        assert_eq!(root_node.expressions["gain"], "frame");
+        assert_eq!(root_node.custom_name(), None);
+        let remove = graph.removal_command(root).unwrap();
+        graph.apply_command(&remove);
+        assert_eq!(graph.resolve_clone_root(clone), None);
+        graph.apply_command(&remove.inverse());
+        assert_eq!(graph.resolve_clone_root(clone), Some(root));
+        assert_eq!(graph.node(root).unwrap().expressions["gain"], "frame");
+        assert_eq!(graph.node(clone).unwrap().custom_name(), Some("Private"));
     }
 
     fn graph_with_selected(kind: &str) -> (GraphMirror, NodeCanvasState) {
