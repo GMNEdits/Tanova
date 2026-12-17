@@ -270,6 +270,15 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Fixed `PropertiesPanel` `KnobValue::Color` swatch cross-knob bleed** and **RGB reset-to-zero on `A = 0.0` knobs** (e.g., `Grade` `offset`/`lift`/`blackpoint`) using per-node/knob widget IDs and 3-channel RGB color editing that preserves alpha and HDR values.
 - [x] **Docs:** `CHANGELOG.md` Milestone 30 entry; this `V1_BUCKET.md` section.
 
+### Milestone 47 — Configurable Roto & Masking Workflows, Feather Range & Inverted Matte Bounds
+
+- [x] **`RotoWorkflowPreset` workspace preference:** `follow_theme` / `merge_branch` / `direct_mask_pin` persisted in `workspace_preferences.txt` and exposed in the Preferences modal (`Ctrl+,`), decoupled from studio theme so `.tnv` projects stay portable across themes and systems.
+- [x] **`M` mask input ports:** exposed the `M` pin and port label on `ColorCorrect` and `Invert` in the node graph canvas for parity with the other mask-capable nodes.
+- [x] **`Roto` `cutout` output & `combine` modes:** premultiplied `cutout` mode, `replace`/`add`/`subtract`/`intersect` matte combining, workflow-aware auto-wiring on spawn, and atomic `cutout -> alpha` promotion when chaining inline `Roto -> Roto`.
+- [x] **`Roto` `feather` slider fix:** Properties range corrected to `0.0..=64.0` (matching the renderer clamp) with the shadowed `0.0..=4.0` branch removed.
+- [x] **Inverted standalone `Roto` `outside_value`:** zero-overhead `ChannelPlane::outside_value` routed through `Merge2.A`, all 15 `M` mask ports, `Copy`, and CPU/GPU paths, keeping absent tiles inside `bbox` at `0.0`.
+- [x] **Extreme-HDR overflow hardening:** overflow-safe `Average`/`Hypot`/`Geometric`, clamped separable blends, and exact IEEE-754 `is_finite` WGSL parity.
+
 ---
 
 ## 8. Current Shipped Baseline (`v0.8.0` + Post-Release Branding on `main`)
@@ -377,6 +386,7 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [ ] **Dope Sheet Tab** — keyframe timing bar alongside the Curve Editor, surfacing both numeric `K` keys and `Roto` shape keys.
 - [x] **Dual Side-by-Side Viewer Panels (`Viewer 1 | Viewer 2`)** — simultaneous dual Viewer panes (Nuke/Natron workflow) with independent channels (`RGB`/`Alpha`), zoom/pan, and active slot bindings (Milestone 46).
 - [x] **Properties Panel UI/UX Overhaul** — full-height collapsible right rail + `Props`/`Ctrl+I`, persistent `WorkspacePreferences` + `Ctrl+,` modal, trademark-free `Stack`/`Focus` switcher, 1-row vector-icon headers, `Single Active + Pinned`, `Controls | Settings` sub-tabs, and responsive narrow-to-wide knob layout (Milestone 46B).
+- [x] **Configurable Roto & Masking Workflows** — `RotoWorkflowPreset` (`Follow Theme` / `Merge Branch` / `Direct Mask Pin`) in `WorkspacePreferences`, `M` mask ports on `ColorCorrect`/`Invert`, `Roto` `cutout` output + `combine` modes with workflow-aware auto-wiring, `feather` `0.0..=64.0` slider fix, and inverted standalone `Roto` `outside_value` bounds across `Merge2.A`, all 15 `M` ports, `Copy`, and CPU/GPU paths (Milestone 47).
 
 ---
 

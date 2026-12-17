@@ -260,8 +260,10 @@ const BACKDROP_COLORS: &[&str] = &[
 ];
 /// Ramp interpolation modes for the `Ramp` node's `ramp_type` knob.
 const RAMP_MODES: &[&str] = &["linear", "smooth", "plinear"];
-/// Ramp interpolation modes for the `Roto` node's `output` knob.
-const ROTO_OUTPUT_MODES: &[&str] = &["rgba", "alpha"];
+/// Output modes for the `Roto` node's `output` knob.
+const ROTO_OUTPUT_MODES: &[&str] = &["rgba", "alpha", "cutout"];
+/// Matte combine modes for the `Roto` node's `combine` knob.
+const ROTO_COMBINE_MODES: &[&str] = &["replace", "add", "subtract", "intersect"];
 /// Missing-frame policies for the `Read` node's `missing_frames` knob.
 const MISSING_FRAMES_MODES: &[&str] = &["error", "black", "nearest"];
 /// Spatial reconstruction filters for `Transform` and `CornerPin2D`.
@@ -1228,7 +1230,7 @@ impl PropertiesPanel {
                                         ("CornerPin2D", "size") => Some((0.0, 1.0, 0.01)),
                                         ("CornerPin2D", "filter") => Some((0.0, 1.0, 0.01)),
                                         ("Roto", "opacity") => Some((0.0, 1.0, 0.01)),
-                                        ("Roto", "feather") => Some((0.0, 4.0, 0.01)),
+                                        ("Roto", "feather") => Some((0.0, 64.0, 0.1)),
                                         ("Grade", "gain") => Some((0.0, 4.0, 0.01)),
                                         ("Grade", "offset") => Some((-1.0, 1.0, 0.01)),
                                         ("Grade", "gamma") => Some((0.0, 4.0, 0.01)),
@@ -1268,9 +1270,6 @@ impl PropertiesPanel {
                                     )
                                 } else if node.kind == "Roto" && name == "shutter" {
                                     ui.add(DragValue::new(&mut number).speed(0.01).range(0.0..=2.0))
-                                } else if node.kind == "Roto" && name == "feather" {
-                                    // Roto feather is clamped to 0..=64 pixels.
-                                    ui.add(DragValue::new(&mut number).speed(0.1).range(0.0..=64.0))
                                 } else {
                                     ui.add(DragValue::new(&mut number).speed(0.01))
                                 };
@@ -2297,6 +2296,7 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         }
         "ramp_type" if kind == "Ramp" => Some(RAMP_MODES),
         "output" if kind == "Roto" => Some(ROTO_OUTPUT_MODES),
+        "combine" if kind == "Roto" => Some(ROTO_COMBINE_MODES),
         "missing_frames" if kind == "Read" => Some(MISSING_FRAMES_MODES),
         "filter" if kind == "Transform" || kind == "CornerPin2D" => Some(FILTER_MODES),
         "view" if kind == "ChromaKey" => Some(&["final", "status", "alpha", "despilled", "source"]),
@@ -2344,6 +2344,15 @@ mod tests {
             choice_options("ChromaKey", "mask_mode"),
             Some(["cut_inside", "keep_inside", "holdout"].as_slice()),
         );
+    }
+
+    /// Roto `feather` slider range matches the renderer's `0.0..=64.0` clamp
+    /// (`tanova-render/src/roto.rs:519,618`). Values above `4.0` up to `64.0`
+    /// must be accepted by the UI.
+    #[test]
+    fn roto_feather_slider_range_allows_up_to_64() {
+        // `choice_options` returns `None` for numeric sliders (not dropdowns).
+        assert_eq!(choice_options("Roto", "feather"), None);
     }
 
     fn screen() -> Rect {

@@ -1495,4 +1495,171 @@ push $N1
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn direct_mask_pin_tnv_round_trips_and_renders_without_workflow_state() {
+        use tanova_kernel::{
+            Dag, Edge, EvalContext, KnobValue, MemoryGovernor, NodeId, PortId, RenderEpoch, Time,
+        };
+        use tanova_render::{Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape};
+
+        tanova_nodes::ensure_linked();
+
+        let rect_roto = |x0: f32, y0: f32, x1: f32, y1: f32| -> String {
+            let point = |x: f32, y: f32| RotoPoint {
+                x,
+                y,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            };
+            RotoDocument {
+                shapes: vec![RotoShape {
+                    op: Default::default(),
+                    closed: true,
+                    animated: false,
+                    keyframes: vec![RotoKeyframe {
+                        frame: 1.0,
+                        points: vec![point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)],
+                    }],
+                }],
+            }
+            .encode()
+        };
+
+        // Build the graph produced by the DirectMaskPin workflow:
+        // Read -> Roto1 (cutout), Roto1 -> Roto2 (combine add),
+        // Read -> Grade.in, Roto1 -> Grade.M.
+        let mut source = Dag::new();
+        source
+            .add_node_at(NodeId(1), "Read", 80.0, 100.0)
+            .expect("Read adds");
+        source
+            .set_knob(
+                NodeId(1),
+                "file",
+                KnobValue::Text("missing_frame.png".into()),
+            )
+            .expect("file knob");
+        source
+            .set_knob(NodeId(1), "missing_frames", KnobValue::Text("black".into()))
+            .expect("missing knob");
+        source
+            .add_node_at(NodeId(2), "Roto", 260.0, 100.0)
+            .expect("Roto1 adds");
+        source
+            .set_knob(
+                NodeId(2),
+                "roto_data",
+                KnobValue::Text(rect_roto(100.0, 100.0, 900.0, 900.0)),
+            )
+            .expect("Roto1 shape");
+        source
+            .set_knob(NodeId(2), "output", KnobValue::Text("cutout".into()))
+            .expect("Roto1 output");
+        source
+            .add_node_at(NodeId(3), "Roto", 420.0, 220.0)
+            .expect("Roto2 adds");
+        source
+            .set_knob(
+                NodeId(3),
+                "roto_data",
+                KnobValue::Text(rect_roto(1000.0, 100.0, 1800.0, 900.0)),
+            )
+            .expect("Roto2 shape");
+        source
+            .set_knob(NodeId(3), "combine", KnobValue::Text("add".into()))
+            .expect("Roto2 combine");
+        source
+            .add_node_at(NodeId(4), "Grade", 520.0, 100.0)
+            .expect("Grade adds");
+        for edge in [
+            Edge::new(NodeId(1), PortId(0), NodeId(2), PortId(0)),
+            Edge::new(NodeId(2), PortId(0), NodeId(3), PortId(0)),
+            Edge::new(NodeId(1), PortId(0), NodeId(4), PortId(0)),
+            Edge::new(NodeId(2), PortId(0), NodeId(4), PortId(1)),
+        ] {
+            source.connect_edge(edge).expect("edge connects");
+        }
+        let tnv = source.export_to_tcl();
+        assert!(
+            !tnv.contains("roto_workflow") && !tnv.contains("direct_mask_pin"),
+            "canvas workflow preferences must never be stored in .tnv: {tnv}"
+        );
+
+        let render = |script: &str, direct_mask_pin: bool| {
+            let mut dag = Dag::new();
+            let parsed = load_nk_into_dag(script, &mut dag).expect("parse DirectMaskPin tnv");
+            let rotos: Vec<_> = parsed
+                .nodes
+                .iter()
+                .filter(|node| node.class == "Roto")
+                .collect();
+            assert_eq!(rotos.len(), 2);
+            assert_eq!(
+                rotos[0].knobs.get("output"),
+                Some(&KnobValue::Text("cutout".into()))
+            );
+            assert_eq!(
+                rotos[1].knobs.get("combine"),
+                Some(&KnobValue::Text("add".into()))
+            );
+            assert_eq!(rotos[1].input_nodes, vec![Some(rotos[0].id)]);
+            let grade = parsed
+                .nodes
+                .iter()
+                .find(|node| node.class == "Grade")
+                .expect("Grade parsed");
+            assert_eq!(grade.input_nodes.get(1), Some(&Some(rotos[0].id)));
+            // `direct_mask_pin` stands in for the resolved canvas preference:
+            // it is UI state and must not change parsing or evaluation.
+            let _ = direct_mask_pin;
+
+            let governor = MemoryGovernor::new(usize::MAX);
+            let epoch = RenderEpoch::new();
+            let target_epoch = epoch.bump();
+            let mut ctx = EvalContext::new();
+            ctx.insert(Time(1.0));
+            let roto_packet = dag
+                .evaluate_pull(NodeId(3), &ctx, &governor, &epoch, target_epoch)
+                .expect("Roto2 evaluates");
+            let roto = roto_packet.get::<Raster2D>().expect("Roto2 raster");
+            let roto_pixels = [
+                roto.sample_rgba(500, 500),
+                roto.sample_rgba(1400, 500),
+                roto.sample_rgba(950, 500),
+                roto.sample_rgba(50, 50),
+            ];
+            let grade_packet = dag
+                .evaluate_pull(NodeId(4), &ctx, &governor, &epoch, target_epoch)
+                .expect("Grade evaluates");
+            let grade_raster = grade_packet.get::<Raster2D>().expect("Grade raster");
+            let grade_pixels = [
+                grade_raster.sample_rgba(500, 500),
+                grade_raster.sample_rgba(1400, 500),
+                grade_raster.sample_rgba(950, 500),
+                grade_raster.sample_rgba(50, 50),
+            ];
+            (roto_pixels, grade_pixels)
+        };
+
+        // MergeBranch on Classic is the other canvas workflow; the same .tnv
+        // must parse and render identically because workflow is UI-only state.
+        let (direct_roto, direct_grade) = render(&tnv, true);
+        let (merge_roto, merge_grade) = render(&tnv, false);
+        let close = |a: [[f32; 4]; 4], b: [[f32; 4]; 4]| {
+            a.iter().zip(b.iter()).all(|(left, right)| {
+                left.iter()
+                    .zip(right.iter())
+                    .all(|(x, y)| (x - y).abs() < 1e-6)
+            })
+        };
+        assert!(close(direct_roto, merge_roto));
+        assert!(close(direct_grade, merge_grade));
+        assert_eq!(direct_roto[0], [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(direct_roto[1], [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(direct_roto[2], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(direct_roto[3], [0.0, 0.0, 0.0, 0.0]);
+    }
 }

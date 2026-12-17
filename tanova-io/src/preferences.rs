@@ -49,6 +49,11 @@ preference_enum!(PropertiesKnobLayout {
     FlatList => "flat_list",
     ControlsSettingsTabs => "controls_settings_tabs",
 });
+preference_enum!(RotoWorkflowPreset {
+    FollowTheme => "follow_theme",
+    MergeBranch => "merge_branch",
+    DirectMaskPin => "direct_mask_pin",
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedPropertiesLayout {
@@ -69,6 +74,7 @@ pub struct WorkspacePreferences {
     pub knob_layout: PropertiesKnobLayout,
     pub fusion_flat_chrome: bool,
     pub hide_empty_viewer_cards: bool,
+    pub roto_workflow: RotoWorkflowPreset,
 }
 
 impl Default for WorkspacePreferences {
@@ -81,11 +87,25 @@ impl Default for WorkspacePreferences {
             knob_layout: PropertiesKnobLayout::FlatList,
             fusion_flat_chrome: false,
             hide_empty_viewer_cards: true,
+            roto_workflow: RotoWorkflowPreset::FollowTheme,
         }
     }
 }
 
 impl WorkspacePreferences {
+    pub fn resolve_roto_workflow(&self, is_midnight_theme: bool) -> RotoWorkflowPreset {
+        match self.roto_workflow {
+            RotoWorkflowPreset::FollowTheme => {
+                if is_midnight_theme {
+                    RotoWorkflowPreset::DirectMaskPin
+                } else {
+                    RotoWorkflowPreset::MergeBranch
+                }
+            }
+            explicit => explicit,
+        }
+    }
+
     pub fn resolve(&self, is_midnight_theme: bool) -> ResolvedPropertiesLayout {
         let values = match self.style_preset {
             PropertiesStylePreset::FollowTheme => Self::preset_values(is_midnight_theme),
@@ -117,12 +137,14 @@ impl WorkspacePreferences {
     }
 
     pub fn apply_preset(&mut self, preset: PropertiesStylePreset) {
+        let roto_workflow = self.roto_workflow;
         match preset {
             PropertiesStylePreset::Stack => *self = Self::preset_values(false),
             PropertiesStylePreset::Focus => *self = Self::preset_values(true),
             _ => {}
         }
         self.style_preset = preset;
+        self.roto_workflow = roto_workflow;
     }
 
     pub fn customize_from(&mut self, is_midnight_theme: bool) {
@@ -135,6 +157,7 @@ impl WorkspacePreferences {
             knob_layout: layout.knob_layout,
             fusion_flat_chrome: layout.fusion_flat_chrome,
             hide_empty_viewer_cards: layout.hide_empty_viewer_cards,
+            roto_workflow: self.roto_workflow,
         };
     }
 
@@ -176,6 +199,10 @@ impl WorkspacePreferences {
                     prefs.hide_empty_viewer_cards =
                         value.parse().unwrap_or(prefs.hide_empty_viewer_cards);
                 }
+                "roto_workflow" => {
+                    prefs.roto_workflow =
+                        RotoWorkflowPreset::parse(value).unwrap_or(prefs.roto_workflow);
+                }
                 _ => {}
             }
         }
@@ -184,7 +211,7 @@ impl WorkspacePreferences {
 
     pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
         let contents = format!(
-            "# tanova_preferences 1\nstyle_preset={}\ndock_position={}\ncard_mode={}\nmax_open_cards={}\nknob_layout={}\nfusion_flat_chrome={}\nhide_empty_viewer_cards={}\n",
+            "# tanova_preferences 1\nstyle_preset={}\ndock_position={}\ncard_mode={}\nmax_open_cards={}\nknob_layout={}\nfusion_flat_chrome={}\nhide_empty_viewer_cards={}\nroto_workflow={}\n",
             self.style_preset.as_str(),
             self.dock_position.as_str(),
             self.card_mode.as_str(),
@@ -192,6 +219,7 @@ impl WorkspacePreferences {
             self.knob_layout.as_str(),
             self.fusion_flat_chrome,
             self.hide_empty_viewer_cards,
+            self.roto_workflow.as_str(),
         );
         tanova_kernel::bus::atomic_write_string(path, &contents)
     }
@@ -288,6 +316,85 @@ mod tests {
         assert_eq!(
             WorkspacePreferences::load_from_file(&path),
             WorkspacePreferences::default()
+        );
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn roto_workflow_follow_theme_resolves_by_theme_and_explicit_overrides_apply_in_any_theme() {
+        let mut prefs = WorkspacePreferences::default();
+        assert_eq!(prefs.roto_workflow, RotoWorkflowPreset::FollowTheme);
+        assert_eq!(
+            prefs.resolve_roto_workflow(false),
+            RotoWorkflowPreset::MergeBranch
+        );
+        assert_eq!(
+            prefs.resolve_roto_workflow(true),
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        prefs.roto_workflow = RotoWorkflowPreset::DirectMaskPin;
+        assert_eq!(
+            prefs.resolve_roto_workflow(false),
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        assert_eq!(
+            prefs.resolve_roto_workflow(true),
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        prefs.roto_workflow = RotoWorkflowPreset::MergeBranch;
+        assert_eq!(
+            prefs.resolve_roto_workflow(false),
+            RotoWorkflowPreset::MergeBranch
+        );
+        assert_eq!(
+            prefs.resolve_roto_workflow(true),
+            RotoWorkflowPreset::MergeBranch
+        );
+        assert_eq!(
+            WorkspacePreferences::default().resolve_roto_workflow(false),
+            RotoWorkflowPreset::MergeBranch
+        );
+    }
+
+    #[test]
+    fn roto_workflow_round_trips_and_defaults_cleanly_when_absent_or_unknown() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tanova-roto-workflow-preferences-{}",
+            std::process::id()
+        ));
+        let path = dir.join("workspace_preferences.txt");
+        let mut prefs = WorkspacePreferences {
+            roto_workflow: RotoWorkflowPreset::DirectMaskPin,
+            ..WorkspacePreferences::default()
+        };
+        prefs.save_to_file(&path)?;
+        let contents = std::fs::read_to_string(&path)?;
+        assert!(contents.contains("roto_workflow=direct_mask_pin\n"));
+        assert_eq!(WorkspacePreferences::load_from_file(&path), prefs);
+        prefs.roto_workflow = RotoWorkflowPreset::MergeBranch;
+        prefs.save_to_file(&path)?;
+        assert_eq!(WorkspacePreferences::load_from_file(&path), prefs);
+
+        std::fs::write(&path, "style_preset=stack\n")?;
+        assert_eq!(
+            WorkspacePreferences::load_from_file(&path).roto_workflow,
+            RotoWorkflowPreset::FollowTheme
+        );
+        std::fs::write(&path, "roto_workflow=unknown_mode\n")?;
+        assert_eq!(
+            WorkspacePreferences::load_from_file(&path).roto_workflow,
+            RotoWorkflowPreset::FollowTheme
+        );
+        std::fs::write(&path, "roto_workflow=follow_theme\n")?;
+        prefs = WorkspacePreferences::load_from_file(&path);
+        assert_eq!(prefs.roto_workflow, RotoWorkflowPreset::FollowTheme);
+        assert_eq!(
+            prefs.resolve_roto_workflow(false),
+            RotoWorkflowPreset::MergeBranch
+        );
+        assert_eq!(
+            prefs.resolve_roto_workflow(true),
+            RotoWorkflowPreset::DirectMaskPin
         );
         std::fs::remove_dir_all(dir)
     }

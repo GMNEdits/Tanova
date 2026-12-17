@@ -87,6 +87,30 @@ const WIRE_ACTIVE: Color32 = Color32::from_rgb(245, 220, 120);
 const BYPASS_X: Color32 = Color32::from_rgb(230, 95, 70);
 const VIEWER: Color32 = Color32::from_rgb(255, 190, 40);
 
+/// How the canvas auto-wires a newly spawned `Roto` node relative to the
+/// current primary selection. Resolved from workspace preferences; never
+/// stored in the project file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RotoWorkflowMode {
+    /// Offset Roto to the left as a standalone mask, optionally wiring it to
+    /// an unoccupied `Merge2.A`.
+    #[default]
+    MergeBranch,
+    /// Directly pin Roto into the selected node's mask port, or chain/cutout
+    /// when the selected node has no mask port.
+    DirectMaskPin,
+}
+
+/// Mask input port for node kinds that expose an `M` pin on the canvas.
+pub fn mask_port_for_kind(kind: &str) -> Option<PortId> {
+    match kind {
+        "Merge2" | "Copy" => Some(PortId(2)),
+        "Grade" | "ColorCorrect" | "Colorspace" | "CubeLUT" | "Clamp" | "Saturation" | "Glow"
+        | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" | "Invert" => Some(PortId(1)),
+        _ => None,
+    }
+}
+
 /// One node as the UI knows it.
 #[derive(Debug, Clone)]
 pub struct CanvasNode {
@@ -1190,6 +1214,27 @@ impl NodeCanvas {
         workflow: ViewerWorkflow,
         modal_open: bool,
     ) -> Vec<KernelMessage> {
+        Self::show_with_roto_workflow(
+            ui,
+            state,
+            graph,
+            viewer,
+            workflow,
+            modal_open,
+            RotoWorkflowMode::default(),
+        )
+    }
+
+    /// Draws the canvas with an explicit resolved roto workflow.
+    pub fn show_with_roto_workflow(
+        ui: &mut Ui,
+        state: &mut NodeCanvasState,
+        graph: &GraphMirror,
+        viewer: Option<NodeId>,
+        workflow: ViewerWorkflow,
+        modal_open: bool,
+        roto_workflow: RotoWorkflowMode,
+    ) -> Vec<KernelMessage> {
         let mut messages = Vec::new();
 
         let mut align_requested = false;
@@ -1931,7 +1976,13 @@ impl NodeCanvas {
 
             if let Some(kind) = chosen {
                 let position = state.screen_to_world(rect, anchor);
-                messages.push(spawn_node_message(graph, state, kind, position));
+                messages.push(spawn_node_message_with_workflow(
+                    graph,
+                    state,
+                    kind,
+                    position,
+                    roto_workflow,
+                ));
                 state.context_menu_open = false;
                 state.context_menu_pos = None;
             } else {
@@ -2185,7 +2236,13 @@ impl NodeCanvas {
                     .unwrap_or_else(|| rect.center())
                     .clamp(rect.min, rect.max);
                 let world_pos = state.screen_to_world(rect, anchor_screen);
-                messages.push(spawn_node_message(graph, state, kind, world_pos));
+                messages.push(spawn_node_message_with_workflow(
+                    graph,
+                    state,
+                    kind,
+                    world_pos,
+                    roto_workflow,
+                ));
             }
         }
 
@@ -2522,7 +2579,7 @@ impl NodeCanvas {
             }
         }
 
-        if let Some(message) = draw_tab_search(ui, state, graph, workflow) {
+        if let Some(message) = draw_tab_search(ui, state, graph, workflow, roto_workflow) {
             messages.push(message);
         }
 
@@ -2637,6 +2694,7 @@ fn draw_tab_search(
     state: &mut NodeCanvasState,
     graph: &GraphMirror,
     workflow: ViewerWorkflow,
+    roto_workflow: RotoWorkflowMode,
 ) -> Option<KernelMessage> {
     state.tab_search.as_ref()?;
     if ui.input(|input| input.key_pressed(Key::Escape)) {
@@ -2819,7 +2877,13 @@ fn draw_tab_search(
         // have cleared `selected_nodes` on an empty-canvas click.
         state.selected_nodes = search.selected_snapshot.clone();
         state.primary_selected = search.primary_snapshot;
-        return Some(spawn_node_message(graph, state, kind, search.world_pos));
+        return Some(spawn_node_message_with_workflow(
+            graph,
+            state,
+            kind,
+            search.world_pos,
+            roto_workflow,
+        ));
     }
     if close {
         state.tab_search = None;
@@ -2905,6 +2969,71 @@ pub(crate) fn corner_pin_format_knobs(
     .map(|(name, coords)| (name, KnobValue::Color(coords)))
 }
 
+/// Centered leaf position directly below the selected node, nudged sideways
+/// when another card already owns the target slot.
+fn chain_leaf_position(mirror: &GraphMirror, up_node: &CanvasNode, new_size: Vec2) -> (f32, f32) {
+    let up_size = node_world_size(up_node);
+    let mut x = up_node.x + (up_size.x - new_size.x) * 0.5;
+    let y = up_node.y + up_size.y + CHAIN_GAP;
+    while mirror
+        .nodes()
+        .iter()
+        .any(|node| (node.x - x).abs() < 40.0 && (node.y - y).abs() < 30.0)
+    {
+        x += 140.0;
+    }
+    (x, y)
+}
+
+/// Appends commands that push a downstream column down so a spliced node does
+/// not overlap its neighbours.
+fn push_spliced_column(
+    commands: &mut Vec<UndoableCommand>,
+    mirror: &GraphMirror,
+    up_node: &CanvasNode,
+    new_center_x: f32,
+    y: f32,
+    new_size: Vec2,
+    spacing: f32,
+) {
+    let up_size = node_world_size(up_node);
+    let in_column = |node: &CanvasNode| {
+        !is_backdrop_node(&node.kind)
+            && node.id != up_node.id
+            && (node.x + node_world_size(node).x * 0.5 - new_center_x).abs() < 65.0
+    };
+    let overlapping_y = mirror
+        .nodes()
+        .iter()
+        .filter(|node| in_column(node))
+        .filter(|node| node.y >= up_node.y + up_size.y)
+        .filter(|node| node.y < y + new_size.y + 24.0)
+        .map(|node| node.y)
+        .fold(f32::INFINITY, f32::min);
+    if overlapping_y.is_finite() {
+        let push_dy = (y + new_size.y + spacing) - overlapping_y;
+        if push_dy > 0.0 {
+            let mut pushed: Vec<(NodeId, f32, f32)> = mirror
+                .nodes()
+                .iter()
+                .filter(|node| in_column(node))
+                .filter(|node| node.y >= overlapping_y)
+                .map(|node| (node.id, node.x, node.y))
+                .collect();
+            pushed.sort_by(|a, b| a.2.total_cmp(&b.2));
+            for (id, node_x, node_y) in pushed {
+                commands.push(UndoableCommand::MoveNode {
+                    id,
+                    from_x: node_x,
+                    from_y: node_y,
+                    to_x: node_x,
+                    to_y: node_y + push_dy,
+                });
+            }
+        }
+    }
+}
+
 /// Spawns `kind` at the cursor, or auto-chains it below the active node.
 ///
 /// `BackdropNode` wraps the currently selected non-backdrop nodes in an
@@ -2921,6 +3050,23 @@ pub fn spawn_node_message(
     state: &mut NodeCanvasState,
     kind: &str,
     cursor_world: Pos2,
+) -> KernelMessage {
+    spawn_node_message_with_workflow(
+        mirror,
+        state,
+        kind,
+        cursor_world,
+        RotoWorkflowMode::default(),
+    )
+}
+
+/// Spawns `kind` using an explicit resolved roto workflow.
+pub fn spawn_node_message_with_workflow(
+    mirror: &GraphMirror,
+    state: &mut NodeCanvasState,
+    kind: &str,
+    cursor_world: Pos2,
+    roto_workflow: RotoWorkflowMode,
 ) -> KernelMessage {
     let max_id = mirror
         .nodes()
@@ -2992,6 +3138,212 @@ pub fn spawn_node_message(
             }
         }
         // Fall through to unconnected spawn when nothing is selected.
+    }
+
+    // Case R: `Roto` follows the resolved workflow when a non-Viewer node is
+    // selected.
+    if kind == "Roto"
+        && let Some(up_id) = state.primary_selected
+        && let Some(up_node) = mirror.find_node(up_id)
+        && up_node.kind != "Viewer"
+        && has_output_port(&up_node.kind)
+    {
+        let up_size = node_world_size(up_node);
+        let message = match roto_workflow {
+            RotoWorkflowMode::MergeBranch => {
+                let x = up_node.x - NODE_SIZE.x - 48.0;
+                let y = up_node.y;
+                let mut commands = vec![
+                    UndoableCommand::AddNode {
+                        id: new_id,
+                        kind: kind.to_string(),
+                        x,
+                        y,
+                    },
+                    UndoableCommand::SetKnob {
+                        node: new_id,
+                        knob: "output".to_string(),
+                        value: KnobValue::Text("rgba".to_string()),
+                        previous: KnobValue::Text("rgba".to_string()),
+                    },
+                ];
+                if up_node.kind == "Merge2" && mirror.incoming_edge(up_id, PortId(1)).is_none() {
+                    commands.push(UndoableCommand::ConnectEdge {
+                        from_node: new_id,
+                        from_port: PortId(0),
+                        to_node: up_id,
+                        to_port: PortId(1),
+                    });
+                }
+                KernelMessage::Execute(UndoableCommand::Batch(commands))
+            }
+            RotoWorkflowMode::DirectMaskPin => {
+                if let Some(mask_port) = mask_port_for_kind(&up_node.kind) {
+                    let x = up_node.x + up_size.x + 48.0;
+                    let y = up_node.y;
+                    let mut commands = vec![UndoableCommand::AddNode {
+                        id: new_id,
+                        kind: kind.to_string(),
+                        x,
+                        y,
+                    }];
+                    if let Some(existing) = mirror.incoming_edge(up_id, mask_port) {
+                        commands.push(UndoableCommand::DisconnectEdge {
+                            from_node: existing.from_node,
+                            from_port: existing.from_port,
+                            to_node: existing.to_node,
+                            to_port: existing.to_port,
+                        });
+                    }
+                    commands.push(UndoableCommand::ConnectEdge {
+                        from_node: new_id,
+                        from_port: PortId(0),
+                        to_node: up_id,
+                        to_port: mask_port,
+                    });
+                    KernelMessage::Execute(UndoableCommand::Batch(commands))
+                } else if up_node.kind == "Roto" {
+                    let (x, y) = chain_leaf_position(mirror, up_node, NODE_SIZE);
+                    let chained_cutout = mirror.incoming_edge(up_id, PortId(0)).is_some()
+                        && matches!(
+                            up_node.knobs.get("output"),
+                            Some(KnobValue::Text(value)) if value == "cutout"
+                        );
+                    let mut commands = vec![
+                        UndoableCommand::AddNode {
+                            id: new_id,
+                            kind: kind.to_string(),
+                            x,
+                            y,
+                        },
+                        UndoableCommand::ConnectEdge {
+                            from_node: up_id,
+                            from_port: PortId(0),
+                            to_node: new_id,
+                            to_port: PortId(0),
+                        },
+                    ];
+                    if chained_cutout {
+                        // The intermediate cutout already zeroed RGB outside
+                        // its shape; preserve the plate through it so the next
+                        // chained shape receives the original upstream color.
+                        commands.push(UndoableCommand::SetKnob {
+                            node: up_id,
+                            knob: "output".to_string(),
+                            value: KnobValue::Text("alpha".to_string()),
+                            previous: KnobValue::Text("cutout".to_string()),
+                        });
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: "combine".to_string(),
+                            value: KnobValue::Text("add".to_string()),
+                            previous: KnobValue::Text("replace".to_string()),
+                        });
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: "output".to_string(),
+                            value: KnobValue::Text("cutout".to_string()),
+                            previous: KnobValue::Text("rgba".to_string()),
+                        });
+                    } else {
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: "combine".to_string(),
+                            value: KnobValue::Text("add".to_string()),
+                            previous: KnobValue::Text("replace".to_string()),
+                        });
+                    }
+                    KernelMessage::Execute(UndoableCommand::Batch(commands))
+                } else {
+                    let downstream: Vec<CanvasEdge> = mirror
+                        .edges()
+                        .iter()
+                        .copied()
+                        .filter(|edge| edge.from_node == up_id && edge.from_port == PortId(0))
+                        .collect();
+                    if !downstream.is_empty() {
+                        let x = up_node.x + (up_size.x - NODE_SIZE.x) * 0.5;
+                        let spacing = if is_dot_node(&up_node.kind) {
+                            28.0
+                        } else {
+                            38.0
+                        };
+                        let y = up_node.y + up_size.y + spacing;
+                        let mut commands = vec![
+                            UndoableCommand::AddNode {
+                                id: new_id,
+                                kind: kind.to_string(),
+                                x,
+                                y,
+                            },
+                            UndoableCommand::SetKnob {
+                                node: new_id,
+                                knob: "output".to_string(),
+                                value: KnobValue::Text("cutout".to_string()),
+                                previous: KnobValue::Text("rgba".to_string()),
+                            },
+                            UndoableCommand::ConnectEdge {
+                                from_node: up_id,
+                                from_port: PortId(0),
+                                to_node: new_id,
+                                to_port: PortId(0),
+                            },
+                        ];
+                        for edge in &downstream {
+                            commands.push(UndoableCommand::DisconnectEdge {
+                                from_node: edge.from_node,
+                                from_port: edge.from_port,
+                                to_node: edge.to_node,
+                                to_port: edge.to_port,
+                            });
+                            commands.push(UndoableCommand::ConnectEdge {
+                                from_node: new_id,
+                                from_port: PortId(0),
+                                to_node: edge.to_node,
+                                to_port: edge.to_port,
+                            });
+                        }
+                        push_spliced_column(
+                            &mut commands,
+                            mirror,
+                            up_node,
+                            x + NODE_SIZE.x * 0.5,
+                            y,
+                            NODE_SIZE,
+                            spacing,
+                        );
+                        KernelMessage::Execute(UndoableCommand::Batch(commands))
+                    } else {
+                        let (x, y) = chain_leaf_position(mirror, up_node, NODE_SIZE);
+                        KernelMessage::Execute(UndoableCommand::Batch(vec![
+                            UndoableCommand::AddNode {
+                                id: new_id,
+                                kind: kind.to_string(),
+                                x,
+                                y,
+                            },
+                            UndoableCommand::SetKnob {
+                                node: new_id,
+                                knob: "output".to_string(),
+                                value: KnobValue::Text("cutout".to_string()),
+                                previous: KnobValue::Text("rgba".to_string()),
+                            },
+                            UndoableCommand::ConnectEdge {
+                                from_node: up_id,
+                                from_port: PortId(0),
+                                to_node: new_id,
+                                to_port: PortId(0),
+                            },
+                        ]))
+                    }
+                }
+            }
+        };
+        state.next_node_id = state.next_node_id.saturating_add(1);
+        state.selected_nodes.clear();
+        state.selected_nodes.insert(new_id);
+        state.primary_selected = Some(new_id);
+        return message;
     }
 
     // Case 1: chain below the selected processor/combiner (center-aligned).
@@ -3592,8 +3944,8 @@ fn input_port_count(kind: &str) -> usize {
     match kind {
         "Constant" | "Read" | "BackdropNode" | "StickyNote" | "CheckerBoard2" | "Ramp" => 0,
         "Merge2" | "Copy" => 3,
-        "Grade" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp" | "Saturation" | "Glow"
-        | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" => 2,
+        "Grade" | "ColorCorrect" | "Invert" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp"
+        | "Saturation" | "Glow" | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" => 2,
         _ => 1,
     }
 }
@@ -8114,5 +8466,339 @@ mod tests {
             "36.0 pt multiline StickyNote rect height must exceed 300.0, got {}",
             rect_h_36
         );
+    }
+
+    fn apply_spawn_for_test(
+        graph: &mut GraphMirror,
+        state: &mut NodeCanvasState,
+        kind: &str,
+        cursor: Pos2,
+        mode: RotoWorkflowMode,
+    ) -> Vec<UndoableCommand> {
+        let message = spawn_node_message_with_workflow(graph, state, kind, cursor, mode);
+        match message {
+            KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
+                for command in &commands {
+                    graph.apply_command(command);
+                }
+                commands
+            }
+            KernelMessage::Execute(command) => {
+                graph.apply_command(&command);
+                vec![command]
+            }
+            other => panic!("unexpected spawn message: {other:?}"),
+        }
+    }
+
+    fn graph_with_selected(kind: &str) -> (GraphMirror, NodeCanvasState) {
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: kind.to_string(),
+            x: 200.0,
+            y: 120.0,
+        });
+        let mut state = NodeCanvasState::default();
+        state.selected_nodes.insert(NodeId(1));
+        state.primary_selected = Some(NodeId(1));
+        (graph, state)
+    }
+
+    #[test]
+    fn color_correct_and_invert_expose_two_inputs_with_in_and_mask_ports() {
+        for kind in ["ColorCorrect", "Invert"] {
+            assert_eq!(input_port_count(kind), 2, "{kind} must expose two inputs");
+            assert_eq!(input_port_side(kind, 2, 0), PortSide::Top);
+            assert_eq!(input_port_side(kind, 2, 1), PortSide::Right);
+            assert_eq!(input_port_label(kind, 2, 0), "in");
+            assert_eq!(input_port_label(kind, 2, 1), "M");
+            assert_eq!(mask_port_for_kind(kind), Some(PortId(1)));
+        }
+    }
+
+    #[test]
+    fn direct_mask_pin_wires_roto_to_grade_mask_and_replaces_previous_mask_wire() {
+        let (mut graph, mut state) = graph_with_selected("Grade");
+        // Seed a previous wire into Grade.M so spawning must replace it cleanly.
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(9),
+            kind: "Constant".to_string(),
+            x: 0.0,
+            y: 0.0,
+        });
+        graph.apply_command(&UndoableCommand::ConnectEdge {
+            from_node: NodeId(9),
+            from_port: PortId(0),
+            to_node: NodeId(1),
+            to_port: PortId(1),
+        });
+
+        let commands = apply_spawn_for_test(
+            &mut graph,
+            &mut state,
+            "Roto",
+            Pos2::new(600.0, 600.0),
+            RotoWorkflowMode::DirectMaskPin,
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                UndoableCommand::DisconnectEdge {
+                    from_node: NodeId(9),
+                    from_port: PortId(0),
+                    to_node: NodeId(1),
+                    to_port: PortId(1),
+                }
+            )),
+            "batch must disconnect the old M wire: {commands:?}"
+        );
+        let new_id = state.primary_selected.expect("new Roto selected");
+        assert_eq!(new_id, NodeId(10));
+        assert_eq!(
+            graph.incoming_edge(NodeId(1), PortId(1)),
+            Some(CanvasEdge {
+                from_node: new_id,
+                from_port: PortId(0),
+                to_node: NodeId(1),
+                to_port: PortId(1),
+            })
+        );
+        let grade = graph.node(NodeId(1)).expect("Grade node");
+        let roto = graph.node(new_id).expect("Roto node");
+        assert!(roto.x > grade.x, "DirectMaskPin spawns Roto to the right");
+    }
+
+    #[test]
+    fn direct_mask_pin_wires_roto_to_merge2_mask_port_two() {
+        let (mut graph, mut state) = graph_with_selected("Merge2");
+        apply_spawn_for_test(
+            &mut graph,
+            &mut state,
+            "Roto",
+            Pos2::ZERO,
+            RotoWorkflowMode::DirectMaskPin,
+        );
+        let new_id = state.primary_selected.expect("new Roto selected");
+        assert_eq!(
+            graph.incoming_edge(NodeId(1), PortId(2)),
+            Some(CanvasEdge {
+                from_node: new_id,
+                from_port: PortId(0),
+                to_node: NodeId(1),
+                to_port: PortId(2),
+            })
+        );
+    }
+
+    #[test]
+    fn direct_mask_pin_chains_roto_to_roto_with_add_combine() {
+        let (mut graph, mut state) = graph_with_selected("Roto");
+        apply_spawn_for_test(
+            &mut graph,
+            &mut state,
+            "Roto",
+            Pos2::ZERO,
+            RotoWorkflowMode::DirectMaskPin,
+        );
+        let new_id = state.primary_selected.expect("new Roto selected");
+        assert_eq!(
+            graph.incoming_edge(new_id, PortId(0)),
+            Some(CanvasEdge {
+                from_node: NodeId(1),
+                from_port: PortId(0),
+                to_node: new_id,
+                to_port: PortId(0),
+            })
+        );
+        assert_eq!(
+            graph
+                .node(new_id)
+                .and_then(|node| node.knobs.get("combine").cloned()),
+            Some(KnobValue::Text("add".into()))
+        );
+        assert_eq!(
+            graph
+                .node(NodeId(1))
+                .and_then(|node| node.knobs.get("output").cloned()),
+            Some(KnobValue::Text("rgba".into())),
+            "standalone Roto must remain unchanged"
+        );
+        assert_eq!(
+            graph
+                .node(new_id)
+                .and_then(|node| node.knobs.get("output").cloned()),
+            Some(KnobValue::Text("rgba".into())),
+            "standalone chained Roto keeps the default output"
+        );
+    }
+
+    #[test]
+    fn direct_mask_pin_feeds_selected_output_into_cutout_roto() {
+        let (mut graph, mut state) = graph_with_selected("Read");
+        apply_spawn_for_test(
+            &mut graph,
+            &mut state,
+            "Roto",
+            Pos2::ZERO,
+            RotoWorkflowMode::DirectMaskPin,
+        );
+        let roto1_id = state.primary_selected.expect("new Roto selected");
+        assert_eq!(
+            graph.incoming_edge(roto1_id, PortId(0)),
+            Some(CanvasEdge {
+                from_node: NodeId(1),
+                from_port: PortId(0),
+                to_node: roto1_id,
+                to_port: PortId(0),
+            })
+        );
+        assert_eq!(
+            graph
+                .node(roto1_id)
+                .and_then(|node| node.knobs.get("output").cloned()),
+            Some(KnobValue::Text("cutout".into()))
+        );
+
+        let message = spawn_node_message_with_workflow(
+            &graph,
+            &mut state,
+            "Roto",
+            Pos2::ZERO,
+            RotoWorkflowMode::DirectMaskPin,
+        );
+        let commands = match message {
+            KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
+                for command in &commands {
+                    graph.apply_command(command);
+                }
+                commands
+            }
+            other => panic!("expected one undoable batch, got: {other:?}"),
+        };
+        let roto2_id = state.primary_selected.expect("second Roto selected");
+        assert_eq!(
+            commands,
+            vec![
+                UndoableCommand::AddNode {
+                    id: roto2_id,
+                    kind: "Roto".to_string(),
+                    x: graph.node(roto2_id).expect("second Roto node").x,
+                    y: graph.node(roto2_id).expect("second Roto node").y,
+                },
+                UndoableCommand::ConnectEdge {
+                    from_node: roto1_id,
+                    from_port: PortId(0),
+                    to_node: roto2_id,
+                    to_port: PortId(0),
+                },
+                UndoableCommand::SetKnob {
+                    node: roto1_id,
+                    knob: "output".to_string(),
+                    value: KnobValue::Text("alpha".to_string()),
+                    previous: KnobValue::Text("cutout".to_string()),
+                },
+                UndoableCommand::SetKnob {
+                    node: roto2_id,
+                    knob: "combine".to_string(),
+                    value: KnobValue::Text("add".to_string()),
+                    previous: KnobValue::Text("replace".to_string()),
+                },
+                UndoableCommand::SetKnob {
+                    node: roto2_id,
+                    knob: "output".to_string(),
+                    value: KnobValue::Text("cutout".to_string()),
+                    previous: KnobValue::Text("rgba".to_string()),
+                },
+            ],
+            "second spawn must apply all chained-cutout edits in one atomic batch"
+        );
+        assert_eq!(
+            graph
+                .node(roto1_id)
+                .and_then(|node| node.knobs.get("output").cloned()),
+            Some(KnobValue::Text("alpha".into()))
+        );
+        assert_eq!(
+            graph
+                .node(roto2_id)
+                .and_then(|node| node.knobs.get("combine").cloned()),
+            Some(KnobValue::Text("add".into()))
+        );
+        assert_eq!(
+            graph
+                .node(roto2_id)
+                .and_then(|node| node.knobs.get("output").cloned()),
+            Some(KnobValue::Text("cutout".into()))
+        );
+        assert_eq!(
+            graph.incoming_edge(roto2_id, PortId(0)),
+            Some(CanvasEdge {
+                from_node: roto1_id,
+                from_port: PortId(0),
+                to_node: roto2_id,
+                to_port: PortId(0),
+            })
+        );
+    }
+
+    #[test]
+    fn merge_branch_offsets_roto_left_and_wires_merge2_a_when_empty() {
+        let (mut graph, mut state) = graph_with_selected("Merge2");
+        apply_spawn_for_test(
+            &mut graph,
+            &mut state,
+            "Roto",
+            Pos2::new(900.0, 900.0),
+            RotoWorkflowMode::MergeBranch,
+        );
+        let new_id = state.primary_selected.expect("new Roto selected");
+        assert_eq!(
+            graph.incoming_edge(NodeId(1), PortId(1)),
+            Some(CanvasEdge {
+                from_node: new_id,
+                from_port: PortId(0),
+                to_node: NodeId(1),
+                to_port: PortId(1),
+            })
+        );
+        let merge = graph.node(NodeId(1)).expect("Merge2 node");
+        let roto = graph.node(new_id).expect("Roto node");
+        assert!(roto.x < merge.x, "MergeBranch offsets Roto left");
+        assert_eq!(
+            roto.knobs.get("output").cloned(),
+            Some(KnobValue::Text("rgba".into()))
+        );
+    }
+
+    #[test]
+    fn merge_branch_leaves_merge2_a_alone_when_already_occupied() {
+        let (mut graph, mut state) = graph_with_selected("Merge2");
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(9),
+            kind: "Roto".to_string(),
+            x: 0.0,
+            y: 0.0,
+        });
+        graph.apply_command(&UndoableCommand::ConnectEdge {
+            from_node: NodeId(9),
+            from_port: PortId(0),
+            to_node: NodeId(1),
+            to_port: PortId(1),
+        });
+        apply_spawn_for_test(
+            &mut graph,
+            &mut state,
+            "Roto",
+            Pos2::ZERO,
+            RotoWorkflowMode::MergeBranch,
+        );
+        assert_eq!(
+            graph
+                .incoming_edge(NodeId(1), PortId(1))
+                .map(|edge| edge.from_node),
+            Some(NodeId(9))
+        );
+        assert_eq!(graph.edge_count(), 1);
     }
 }

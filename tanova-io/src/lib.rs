@@ -26,6 +26,7 @@ pub use path::{
 };
 pub use preferences::{
     PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout, PropertiesStylePreset,
-    ResolvedPropertiesLayout, WorkspacePreferences, default_workspace_preferences_path,
+    ResolvedPropertiesLayout, RotoWorkflowPreset, WorkspacePreferences,
+    default_workspace_preferences_path,
 };
 pub use recent::{MAX_RECENT_PROJECTS, RecentProjects, default_recent_projects_path};

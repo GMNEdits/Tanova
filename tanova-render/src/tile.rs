@@ -251,12 +251,27 @@ fn request_tile_permit(
 #[derive(Debug, Clone, Default)]
 pub struct ChannelPlane {
     tiles: HashMap<TileCoord, Arc<TileBuffer>>,
+    /// Value returned for samples outside `bbox` under `EdgeMode::BlackOutside`.
+    /// Defaults to `0.0` so existing behavior is unchanged. Only used when
+    /// `resolve_coord` returns `None`; absent tiles *inside* `bbox` still read `0.0`.
+    outside_value: f32,
 }
 
 impl ChannelPlane {
     /// Creates an empty plane; absent tiles sample as `0.0`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the value used for samples outside `bbox` under `EdgeMode::BlackOutside`.
+    pub fn outside_value(&self) -> f32 {
+        self.outside_value
+    }
+
+    /// Sets the value used for samples outside `bbox` under `EdgeMode::BlackOutside`.
+    /// Non-finite inputs are clamped to `0.0`.
+    pub fn set_outside_value(&mut self, value: f32) {
+        self.outside_value = if value.is_finite() { value } else { 0.0 };
     }
 
     /// Inserts or replaces a tile.
@@ -287,7 +302,7 @@ impl ChannelPlane {
     /// Samples a world-space pixel, resolving edge behaviour through `bbox`.
     pub fn sample(&self, x: i32, y: i32, bbox: BBox, edge_mode: EdgeMode) -> f32 {
         let Some((resolved_x, resolved_y)) = edge_mode.resolve_coord(x, y, bbox) else {
-            return 0.0;
+            return self.outside_value;
         };
         let (tile, lx, ly) = world_to_tile(resolved_x, resolved_y);
         self.tiles
@@ -471,6 +486,13 @@ impl Raster2D {
     /// Borrows a plane.
     pub fn channel(&self, channel: &Channel) -> Option<&ChannelPlane> {
         self.channels.get(channel)
+    }
+
+    /// Returns the outside value for a channel (default `0.0`).
+    pub fn channel_outside_value(&self, channel: &Channel) -> f32 {
+        self.channels
+            .get(channel)
+            .map_or(0.0, ChannelPlane::outside_value)
     }
 
     /// Mutably borrows a plane. Mutating one channel never touches the others.
@@ -825,6 +847,10 @@ fn to_unorm8(value: f32) -> u8 {
 /// Bottom-Left row-major order. Samples crossing into neighbouring tiles (or
 /// outside `bbox`) are resolved through `edge_mode`, so shader kernels never
 /// see a seam at tile borders.
+///
+/// When `edge_mode` is `EdgeMode::BlackOutside` and the plane's
+/// `outside_value` is non-zero, out-of-`bbox` coordinates are filled with that
+/// value while absent tiles *inside* `bbox` remain `0.0`.
 pub fn extract_padded_tile(
     plane: &ChannelPlane,
     tile: TileCoord,
@@ -837,6 +863,13 @@ pub fn extract_padded_tile(
     let (origin_x, origin_y) = tile.origin_world();
     let start_x = origin_x.saturating_sub(apron as i32);
     let start_y = origin_y.saturating_sub(apron as i32);
+
+    let outside = if edge_mode == EdgeMode::BlackOutside {
+        plane.outside_value()
+    } else {
+        0.0
+    };
+    let has_outside = outside != 0.0;
 
     // Pre-zeroed output: `BlackOutside` pixels outside `bbox` are simply never
     // written, so they keep the required `0.0` without any extra work.
@@ -880,12 +913,20 @@ pub fn extract_padded_tile(
 
     for (row, resolved_y) in ys.iter().enumerate() {
         let Some(resolved_y) = *resolved_y else {
+            if has_outside {
+                // Row is entirely outside bbox under BlackOutside: fill with outside_value.
+                let out_row = row * stride;
+                out[out_row..out_row + stride].fill(outside);
+            }
             continue;
         };
         let out_row = row * stride;
         let mut col = 0;
         while col < stride {
             let Some(resolved_x) = xs[col] else {
+                if has_outside {
+                    out[out_row + col] = outside;
+                }
                 col += 1;
                 continue;
             };
@@ -912,7 +953,7 @@ pub fn extract_padded_tile(
                     }
                 }
             }
-            // Absent tile: leave the pre-zeroed span untouched.
+            // Absent tile inside bbox: leave the pre-zeroed span untouched.
 
             col += run;
         }

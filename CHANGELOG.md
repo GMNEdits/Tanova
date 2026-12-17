@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 47 — Configurable Roto & Masking Workflows, Feather Range & Inverted Matte Bounds
+
+**Workspace-level Roto workflow presets, `M` mask parity, premultiplied cutout chains, and HDR overflow hardening**
+
+### Added
+
+- **`RotoWorkflowPreset` Workspace Preference (`tanova-io/src/preferences.rs`, `tanova-app/src/main.rs`):**
+  - Added a persistent `roto_workflow` preference (`follow_theme` / `merge_branch` / `direct_mask_pin`) stored in `workspace_preferences.txt` and exposed as three pills in the Preferences modal (`Ctrl+,`).
+  - `Follow Theme` resolves to `Merge Branch` on Classic/Slate and `Direct Mask Pin` on Midnight at spawn time only, so `.tnv` projects stay portable across themes and machines and workflow state never leaks into saved scripts.
+
+- **`M` Mask Input Ports on `ColorCorrect` and `Invert` (`tanova-ui/src/canvas.rs`):**
+  - Exposed the `M` mask input pin and its `M` port label on `ColorCorrect` and `Invert` in the node graph canvas, matching the existing 15 mask-capable nodes so mask routing is consistent everywhere.
+
+- **`Roto` `cutout` Output & Matte `combine` Modes (`tanova-nodes/src/roto.rs`, `tanova-parse/src/nk_stack.rs`):**
+  - Added `output = "cutout"`, a premultiplied cutout that multiplies upstream RGB by the local matte and carries the matte in alpha.
+  - Added `combine` modes (`replace`, `add`, `subtract`, `intersect`) so chained `Roto` nodes accumulate, subtract, or intersect mattes instead of always replacing.
+  - Added workflow-aware auto-wiring on spawn, including atomic `cutout -> alpha` promotion when chaining inline `Roto -> Roto`, and TCL round-trip coverage for `output` and `combine`.
+
+### Fixed
+
+- **`Roto` `feather` Properties Slider Range (`tanova-ui/src/properties.rs`):**
+  - Corrected the `feather` slider to `0.0..=64.0` with `0.1` speed to match the renderer's existing `0.0..=64.0` clamp, and removed the unreachable shadowed `0.0..=4.0` branch that capped the UI at `4.0`.
+
+- **Standalone Inverted `Roto` Mask Bounds (`tanova-render/src/{tile,ops}.rs`, `tanova-nodes/src/{roto,copy}.rs`):**
+  - Added zero-overhead `ChannelPlane::outside_value` (with `Raster2D::channel_outside_value`) so an inverted standalone `Roto` reports `opacity` outside its own bounding box instead of `0.0`.
+  - Wired `outside_value` through `mask_value`, `uniform_mask_value`, `uniform_channel_value`, `gather_rgba_tile`, `gather_mask_tile`, and `Copy`'s uniform source path, covering `Merge2.A`, all 15 `M` mask ports, `Copy`, and CPU/GPU paths.
+  - Kept the critical invariant that absent tiles **inside** a bounding box remain `0.0`; `outside_value` only applies to coordinates outside the box under `BlackOutside`, so inverted masks now cover larger plates cleanly without leaking into holes.
+
+- **Extreme-HDR Overflow Hardening (`tanova-render/src/{ops,shader}.rs`):**
+  - Made `Average` overflow-safe (`a * 0.5 + b * 0.5`), magnitude-scaled `Hypot` and `Geometric` to avoid `a * a + b * b` / `2.0 * a * b` overflow, and clamped separable blend inputs so quadratic/cubic terms cannot reach `Inf`/`NaN`.
+  - Added exact IEEE-754 `is_finite` parity in WGSL via exponent-bit masking (`bitcast<u32>(value) & 0x7f800000u`), matching Rust's `f32::is_finite()` for every `f32` value on CPU and GPU.
+
+### Tests
+
+- Added regression coverage for inverted standalone `Roto` over larger plates through `Merge2` mask and `Grade` `M` blending, `MergeOp::Mask` CPU/GPU `outside_value` parity, `Roto` cutout/combine chains, workflow preset persistence/resolution, and the `feather` slider range.
+
 ## [0.8.6] - 2026-12-16
 
 **Windows Light Mode Theme Pinning, Read Sequence/Recovery Hardening & Standalone Roto Mask Bounds**

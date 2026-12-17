@@ -17,9 +17,10 @@ pub mod workflow;
 
 pub use canvas::{
     CanvasEdge, CanvasNode, DOT_SIZE, GraphMirror, NODE_SIZE, NodeCanvas, NodeCanvasState,
-    PortSide, WireDrag, compute_smart_paste_offset, input_port_side, is_backdrop_node, is_dot_node,
-    node_world_size, nuke_key_to_node_kind, nuke_workflow_binding_message, printable_node_label,
-    spawn_node_message, viewer_message,
+    PortSide, RotoWorkflowMode, WireDrag, compute_smart_paste_offset, input_port_side,
+    is_backdrop_node, is_dot_node, mask_port_for_kind, node_world_size, nuke_key_to_node_kind,
+    nuke_workflow_binding_message, printable_node_label, spawn_node_message,
+    spawn_node_message_with_workflow, viewer_message,
 };
 pub use curve_editor::CurveEditorPanel;
 pub use fonts::{

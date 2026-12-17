@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tanova_io::{
     DiskCache, PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout,
-    PropertiesStylePreset, ResolvedPropertiesLayout, WorkspacePreferences, resolve_project_path,
-    resolve_sequence_path,
+    PropertiesStylePreset, ResolvedPropertiesLayout, RotoWorkflowPreset, WorkspacePreferences,
+    resolve_project_path, resolve_sequence_path,
 };
 use tanova_kernel::dag::ProjectSettings;
 use tanova_kernel::{
@@ -31,9 +31,9 @@ use tanova_ui::properties::{
 use tanova_ui::{
     ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, GraphMirror, NodeCanvas,
     NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig, RenderDialogState,
-    StudioTheme, ViewerPanel, ViewerWorkflow, WriteNodeOption, apply_theme_visuals,
-    compute_smart_paste_offset, is_backdrop_node, node_world_size, show_render_dialog,
-    spawn_node_message,
+    RotoWorkflowMode, StudioTheme, ViewerPanel, ViewerWorkflow, WriteNodeOption,
+    apply_theme_visuals, compute_smart_paste_offset, is_backdrop_node, node_world_size,
+    show_render_dialog, spawn_node_message_with_workflow,
 };
 
 /// Errors crossing the app boundary (eframe requires `Send + Sync`).
@@ -2496,8 +2496,14 @@ impl TanovaApp {
                     });
                     let clamped = pointer.clamp(canvas_rect.min, canvas_rect.max);
                     let world_pos = self.canvas.screen_to_world(canvas_rect, clamped);
-                    let message =
-                        spawn_node_message(&self.graph, &mut self.canvas, kind, world_pos);
+                    let roto_workflow = self.canvas_roto_workflow();
+                    let message = spawn_node_message_with_workflow(
+                        &self.graph,
+                        &mut self.canvas,
+                        kind,
+                        world_pos,
+                        roto_workflow,
+                    );
                     self.dispatch(vec![message]);
                 }
                 ui.separator();
@@ -2705,13 +2711,15 @@ impl TanovaApp {
                     if !modal_open && self.pending_recovery.is_none() {
                         self.handle_canvas_clipboard_shortcuts(ui);
                     }
-                    let messages = NodeCanvas::show(
+                    let roto_workflow = self.canvas_roto_workflow();
+                    let messages = NodeCanvas::show_with_roto_workflow(
                         ui,
                         &mut self.canvas,
                         &self.graph,
                         self.viewer.viewer_node(),
                         self.workflow,
                         modal_open,
+                        roto_workflow,
                     );
                     // A modal owns the keyboard. Drop canvas shortcut messages so a
                     // key pressed while the dialog is open cannot spawn a node.
@@ -2988,6 +2996,20 @@ impl TanovaApp {
             .resolve(self.canvas.theme == StudioTheme::Midnight)
     }
 
+    pub fn resolved_roto_workflow(&self) -> RotoWorkflowPreset {
+        self.workspace_prefs
+            .resolve_roto_workflow(self.canvas.theme == StudioTheme::Midnight)
+    }
+
+    fn canvas_roto_workflow(&self) -> RotoWorkflowMode {
+        match self.resolved_roto_workflow() {
+            RotoWorkflowPreset::DirectMaskPin => RotoWorkflowMode::DirectMaskPin,
+            RotoWorkflowPreset::FollowTheme | RotoWorkflowPreset::MergeBranch => {
+                RotoWorkflowMode::MergeBranch
+            }
+        }
+    }
+
     fn persist_workspace_prefs(&self) {
         if let Some(path) = &self.preferences_path
             && let Err(error) = self.workspace_prefs.save_to_file(path)
@@ -3048,6 +3070,25 @@ impl TanovaApp {
                         ui.colored_label(
                             style.text_secondary,
                             "Follow Theme: Classic / Slate use Stack. Midnight uses Focus.",
+                        );
+                        ui.add_space(4.0);
+                        ui.label("Roto Workflow");
+                        let mut roto_workflow = prefs.roto_workflow;
+                        ui.horizontal_wrapped(|ui| {
+                            for (choice, label) in [
+                                (RotoWorkflowPreset::FollowTheme, "Follow Theme"),
+                                (RotoWorkflowPreset::MergeBranch, "Merge Branch"),
+                                (RotoWorkflowPreset::DirectMaskPin, "Direct Mask Pin"),
+                            ] {
+                                ui.selectable_value(&mut roto_workflow, choice, label);
+                            }
+                        });
+                        if roto_workflow != prefs.roto_workflow {
+                            prefs.roto_workflow = roto_workflow;
+                        }
+                        ui.colored_label(
+                            style.text_secondary,
+                            "Follow Theme: Classic / Slate use Merge Branch. Midnight uses Direct Mask Pin.",
                         );
                         ui.separator();
                         let before = prefs.resolve(is_midnight);
@@ -14898,6 +14939,141 @@ mod tests {
             vec![edit_key(egui::Key::Escape, Modifiers::NONE)],
         );
         assert!(!app.preferences_modal_open);
+        app.shutdown();
+    }
+
+    #[test]
+    fn preferences_modal_roto_workflow_pills_persist_and_reset_to_follow_theme() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let preferences_path = std::env::temp_dir().join(format!(
+            "tanova-roto-preferences-modal-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&preferences_path);
+        app.preferences_path = Some(preferences_path.clone());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Comma, ctrl())],
+        );
+        assert!(app.preferences_modal_open);
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+
+        let caption =
+            "Follow Theme: Classic / Slate use Merge Branch. Midnight uses Direct Mask Pin.";
+        let find_in_modal = |app: &mut TanovaApp, label: &str| -> Pos2 {
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            let modal_rect = ctx.memory(|memory| {
+                memory
+                    .area_rect(egui::Id::unique("tanova_preferences_window"))
+                    .expect("Preferences window")
+            });
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    shape_text_center(&shape.shape, label)
+                        .filter(|pos| modal_rect.contains(*pos) && shape.clip_rect.contains(*pos))
+                })
+                .unwrap_or_else(|| panic!("missing '{label}' inside Preferences"));
+            output.drop_without_applying_deltas();
+            pos
+        };
+
+        assert!(find_in_modal(&mut app, "Roto Workflow").x > 0.0);
+        assert!(find_in_modal(&mut app, "Follow Theme").x > 0.0);
+        assert!(find_in_modal(&mut app, "Merge Branch").x > 0.0);
+        assert!(find_in_modal(&mut app, caption).x > 0.0);
+        assert_eq!(
+            app.workspace_prefs.roto_workflow,
+            RotoWorkflowPreset::FollowTheme
+        );
+        assert_eq!(
+            app.resolved_roto_workflow(),
+            RotoWorkflowPreset::MergeBranch
+        );
+
+        let direct_pos = find_in_modal(&mut app, "Direct Mask Pin");
+        for pressed in [true, false] {
+            run_app_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(direct_pos),
+                    egui::Event::PointerButton {
+                        pos: direct_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(
+            app.workspace_prefs.roto_workflow,
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        assert_eq!(
+            app.resolved_roto_workflow(),
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        app.canvas.theme = StudioTheme::Midnight;
+        assert_eq!(
+            app.resolved_roto_workflow(),
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        let saved = std::fs::read_to_string(&preferences_path).expect("preferences persisted");
+        assert!(
+            saved.contains("roto_workflow=direct_mask_pin\n"),
+            "roto workflow must persist immediately: {saved}"
+        );
+
+        let reset_pos = find_in_modal(&mut app, "Reset to Follow Theme");
+        for pressed in [true, false] {
+            run_app_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(reset_pos),
+                    egui::Event::PointerButton {
+                        pos: reset_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(
+            app.workspace_prefs,
+            WorkspacePreferences::default(),
+            "Reset to Follow Theme must restore every preference field"
+        );
+        assert_eq!(
+            app.resolved_roto_workflow(),
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        app.canvas.theme = StudioTheme::Classic;
+        assert_eq!(
+            app.resolved_roto_workflow(),
+            RotoWorkflowPreset::MergeBranch
+        );
+        let saved = std::fs::read_to_string(&preferences_path).expect("reset persisted");
+        assert!(saved.contains("roto_workflow=follow_theme\n"), "{saved}");
+        let _ = std::fs::remove_file(&preferences_path);
         app.shutdown();
     }
 

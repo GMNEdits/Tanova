@@ -218,8 +218,13 @@ fn uniform_source(
             if region.intersection(&raster.bbox).is_empty() {
                 let implicit_alpha =
                     *channel == Channel::RgbaAlpha && raster.channel(channel).is_none();
-                return (implicit_alpha || raster.edge_mode == EdgeMode::BlackOutside)
-                    .then_some(0.0);
+                if implicit_alpha {
+                    return Some(0.0);
+                }
+                if raster.edge_mode == EdgeMode::BlackOutside {
+                    return Some(raster.channel_outside_value(channel));
+                }
+                return None;
             }
             if !bbox_contains(raster.bbox, region) {
                 return None;
@@ -627,5 +632,79 @@ mod tests {
         knobs.insert("invert_mask", KnobValue::Bool(true));
         let text = CopyNode::from_knobs(knobs).serialize_to_tcl();
         assert!(text.contains("invert_mask true"), "{text}");
+    }
+
+    /// `Copy` with mismatched source/destination data windows and formats must
+    /// route channels cleanly with zero `NaN`s across every `bbox` rule.
+    #[test]
+    fn mismatched_windows_and_formats_route_cleanly_without_nan() {
+        // `B` (destination): 64x48 plate with a red ramp.
+        let mut background = Raster2D::new(
+            Format::new("plate", 64, 48, 1.0),
+            BBox::new(0, 0, 64, 48),
+            EdgeMode::BlackOutside,
+        );
+        for y in 0..48 {
+            for x in 0..64 {
+                background
+                    .set_pixel(Channel::RgbaRed, x, y, x as f32 / 64.0, None)
+                    .unwrap();
+                background
+                    .set_pixel(Channel::RgbaAlpha, x, y, 1.0, None)
+                    .unwrap();
+            }
+        }
+
+        // `A` (source): 32x24 plate offset inside `B` (at 16, 12).
+        let mut foreground = Raster2D::new(
+            Format::new("matte", 32, 24, 1.0),
+            BBox::new(16, 12, 48, 36),
+            EdgeMode::BlackOutside,
+        );
+        for y in 12..36 {
+            for x in 16..48 {
+                foreground
+                    .set_pixel(Channel::RgbaAlpha, x, y, 0.5, None)
+                    .unwrap();
+            }
+        }
+
+        for bbox in ["union", "intersection", "B", "A"] {
+            let mut knobs = default_knobs();
+            knobs.insert("bbox", KnobValue::Text(bbox.into()));
+            let output = evaluate(
+                knobs.clone(),
+                &[packet(background.clone()), packet(foreground.clone())],
+            );
+
+            let expected = match bbox {
+                "B" => BBox::new(0, 0, 64, 48),
+                "A" => BBox::new(16, 12, 48, 36),
+                "union" => BBox::new(0, 0, 64, 48),
+                "intersection" => BBox::new(16, 12, 48, 36),
+                _ => unreachable!(),
+            };
+            assert_eq!(output.bbox, expected, "{bbox} output window");
+            assert_eq!(output.format, background.format, "{bbox} format preserved");
+
+            // Every sample must be finite: no NaN from mismatched windows.
+            for y in output.bbox.min_y..output.bbox.max_y {
+                for x in output.bbox.min_x..output.bbox.max_x {
+                    let rgba = output.sample_rgba(x, y);
+                    assert!(
+                        rgba.iter().all(|v| v.is_finite()),
+                        "{bbox}: non-finite at ({x}, {y}): {rgba:?}"
+                    );
+                }
+            }
+
+            // Inside `A` (at (24, 24), inside every output bbox), alpha is
+            // copied from source with mix=1.0 and no mask connected.
+            let inside = output.sample(&Channel::RgbaAlpha, 24, 24);
+            assert!(
+                (inside - 0.5).abs() < 1e-6,
+                "{bbox}: inside-A alpha at (24, 24) = {inside}"
+            );
+        }
     }
 }
