@@ -1,4 +1,4 @@
-//! Exact Nuke math for `Grade` and `Merge2`, shared by the CPU and GPU paths.
+//! Premultiplied math for `Grade` and `Merge2`, shared by the CPU and GPU paths.
 //!
 //! Every operation is expressed on one RGBA pixel at a time. The uniform-tile
 //! fast path evaluates the same functions once per tile; the dense path runs
@@ -17,7 +17,7 @@ use crate::pool::{parallel_map_ordered, worker_thread_count};
 use crate::shader::{BlurParams, GpuComputeEngine, GradeParams, MergeParams, TransformParams};
 use crate::tile::{Channel, ChannelPlane, Raster2D, TileBuffer, extract_padded_tile};
 
-/// `Grade` parameters in Nuke's knob order.
+/// `Grade` parameters in knob order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradeOp {
     /// Input black point per RGB channel.
@@ -148,9 +148,9 @@ impl GradeOp {
     }
 }
 
-/// Nuke `Merge2` operations.
+/// `Merge2` operations.
 ///
-/// The variants and their operation codes mirror Nuke's complete merge menu and
+/// The variants and their operation codes cover the complete merge menu and
 /// the `MERGE_WGSL` kernel one-for-one. `A` is the foreground and `B` the
 /// background. All math is premultiplied and NaN/Inf-free for finite inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -193,7 +193,7 @@ pub enum MergeOp {
     Difference,
     /// `A + B - 2 * A * B` in RGB, union alpha.
     Exclusion,
-    /// Nuke overlay blend in RGB, union alpha.
+    /// Overlay blend in RGB, union alpha.
     Overlay,
     /// Hard-light blend in RGB, union alpha.
     HardLight,
@@ -282,7 +282,7 @@ impl MergeOp {
         }
     }
 
-    /// Canonical Nuke-menu name for this operation.
+    /// Canonical menu name for this operation.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Over => "over",
@@ -407,7 +407,7 @@ impl MergeOp {
             Self::From => map2(a, b, |x, y| y - x),
             Self::Minus => map2(a, b, |x, y| x - y),
             Self::Multiply => map2(a, b, |x, y| {
-                // Nuke's `multiply`: two super-blacks stay negative instead of
+                // With `multiply`: two super-blacks stay negative instead of
                 // flipping positive, per component.
                 if x < 0.0 && y < 0.0 { x } else { x * y }
             }),
@@ -622,7 +622,7 @@ pub enum SampleFilter {
     /// Exact 2x2 linear interpolation; the historical default.
     #[default]
     Bilinear,
-    /// Catmull-Rom / Nuke Keys cubic (`B = 0, C = 0.5`, 4x4 taps).
+    /// Catmull-Rom Keys cubic (`B = 0, C = 0.5`, 4x4 taps).
     Cubic,
     /// Mitchell-Netravali cubic (`B = 1/3, C = 1/3`, 4x4 taps).
     Mitchell,
@@ -1658,11 +1658,90 @@ pub struct MergeRequest<'a> {
     pub invert_mask: bool,
 }
 
+/// Selects additional non-RGBA planes for a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AlsoMerge {
+    /// Preserve background AOVs and ignore foreground AOVs.
+    #[default]
+    None,
+    /// Route all non-RGBA planes.
+    All,
+    /// Route the named channels and layers.
+    Selected(Vec<String>),
+}
+
+impl AlsoMerge {
+    /// Parses a comma-separated list or a whole-spec keyword.
+    pub fn parse(spec: &str) -> Self {
+        let spec = spec.trim();
+        if spec.is_empty() || spec.eq_ignore_ascii_case("none") || spec.eq_ignore_ascii_case("rgba")
+        {
+            return Self::None;
+        }
+        if spec.eq_ignore_ascii_case("all") {
+            return Self::All;
+        }
+        let tokens: Vec<_> = spec
+            .split(',')
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if tokens.is_empty() {
+            Self::None
+        } else {
+            Self::Selected(tokens)
+        }
+    }
+
+    /// Tests whether a channel is selected. Custom names are case-sensitive.
+    pub fn matches(&self, channel: &Channel) -> bool {
+        if is_rgba_channel(channel) {
+            return false;
+        }
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Selected(tokens) => tokens.iter().any(|token| {
+                let depth = ["depth", "depth.Z", "z"]
+                    .iter()
+                    .any(|alias| token.eq_ignore_ascii_case(alias));
+                match channel {
+                    Channel::DepthZ => depth,
+                    Channel::Custom(name) if !depth => {
+                        name == token
+                            || (!token.contains('.')
+                                && name
+                                    .strip_prefix(token)
+                                    .is_some_and(|suffix| suffix.starts_with('.')))
+                    }
+                    _ => false,
+                }
+            }),
+        }
+    }
+}
+
 /// Applies `Merge2` over `output_bbox`, preserving the background's AOVs.
 pub fn merge_raster(
     request: MergeRequest<'_>,
     governor: Option<&MemoryGovernor>,
     gpu: Option<&GpuComputeEngine>,
+) -> Result<Raster2D, NodeError> {
+    merge_raster_with_also_merge(request, governor, gpu, &AlsoMerge::None)
+}
+
+/// Applies the regular RGBA merge and optionally routes selected AOVs.
+///
+/// Single-sided AOVs are carried through for Over, Under, Plus, Screen, Max,
+/// Atop, and Xor. Foreground-only values fade in through mix and the mask.
+/// Other operations use zero for the absent scalar and retain both inputs'
+/// actual alphas. Unselected background planes always pass through untouched.
+pub fn merge_raster_with_also_merge(
+    request: MergeRequest<'_>,
+    governor: Option<&MemoryGovernor>,
+    gpu: Option<&GpuComputeEngine>,
+    also_merge: &AlsoMerge,
 ) -> Result<Raster2D, NodeError> {
     let MergeRequest {
         background,
@@ -1675,10 +1754,15 @@ pub fn merge_raster(
     } = request;
 
     let mut output = Raster2D::new(background.format.clone(), output_bbox, background.edge_mode);
-    for (channel, plane) in &background.channels {
-        if !is_rgba_channel(channel) {
-            output.insert_channel(channel.clone(), plane.clone());
+    let tiles = tile_coords_for_roi(output_bbox, None);
+    if matches!(also_merge, AlsoMerge::None) {
+        for (channel, plane) in &background.channels {
+            if !is_rgba_channel(channel) {
+                output.insert_channel(channel.clone(), plane.clone());
+            }
         }
+    } else {
+        merge_aov_planes(&request, also_merge, &tiles, &mut output, governor)?;
     }
 
     let mut red = ChannelPlane::new();
@@ -1686,7 +1770,6 @@ pub fn merge_raster(
     let mut blue = ChannelPlane::new();
     let mut alpha = ChannelPlane::new();
 
-    let tiles: Vec<TileCoord> = output_bbox.tile_coords();
     let use_parallel = gpu.is_none() && tiles.len() >= 2 && worker_thread_count() > 1;
 
     enum MergeTileResult {
@@ -1795,6 +1878,269 @@ pub fn merge_raster(
     output.insert_channel(Channel::RgbaBlue, blue);
     output.insert_channel(Channel::RgbaAlpha, alpha);
     Ok(output)
+}
+
+fn merge_aov_planes(
+    request: &MergeRequest<'_>,
+    selection: &AlsoMerge,
+    tiles: &[TileCoord],
+    output: &mut Raster2D,
+    governor: Option<&MemoryGovernor>,
+) -> Result<(), NodeError> {
+    let MergeRequest {
+        background,
+        foreground,
+        mask,
+        mix,
+        operation,
+        invert_mask,
+        output_bbox,
+    } = *request;
+    let bg_alpha = ScalarInput::channel(background, background.channel(&Channel::RgbaAlpha), 1.0);
+    let fg_alpha = ScalarInput::channel(foreground, foreground.channel(&Channel::RgbaAlpha), 1.0);
+    let matte = mask.map(ScalarInput::mask);
+    let invert = invert_mask && matte.is_some();
+    let carry = matches!(
+        operation,
+        MergeOp::Over
+            | MergeOp::Under
+            | MergeOp::Plus
+            | MergeOp::Screen
+            | MergeOp::Max
+            | MergeOp::Atop
+            | MergeOp::Xor
+    );
+    let channels = background
+        .channels
+        .keys()
+        .filter(|channel| !is_rgba_channel(channel))
+        .chain(foreground.channels.keys().filter(|channel| {
+            selection.matches(channel) && !background.channels.contains_key(*channel)
+        }));
+    for channel in channels {
+        let bg = background.channel(channel);
+        if !selection.matches(channel) {
+            if let Some(plane) = bg {
+                output.insert_channel(channel.clone(), plane.clone());
+            }
+            continue;
+        }
+        let fg = foreground.channel(channel);
+        let single_side = bg.is_none() || fg.is_none();
+        let carried = if carry && single_side {
+            bg.map(|plane| (background, plane)).or_else(|| {
+                (matte.is_none() && mix >= 1.0)
+                    .then(|| fg.map(|plane| (foreground, plane)))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        if let Some((raster, plane)) = carried
+            && can_share_aov_plane(raster, plane, output_bbox)
+        {
+            output.insert_channel(channel.clone(), plane.clone());
+            continue;
+        }
+
+        let b = ScalarInput::channel(background, bg, 0.0);
+        let a = ScalarInput::channel(foreground, fg, 0.0);
+        let mut plane = ChannelPlane::new();
+        for &tile in tiles {
+            let bounds = tile.to_bbox();
+            let region = bounds.intersection(&output_bbox);
+            let b = b.tile(tile, region);
+            let a = a.tile(tile, region);
+            let samples = if carry && single_side && fg.is_none() {
+                // The background value is both the input and the carried result.
+                [
+                    b,
+                    ScalarTile::uniform(0.0),
+                    ScalarTile::uniform(0.0),
+                    ScalarTile::uniform(0.0),
+                    ScalarTile::uniform(1.0),
+                ]
+            } else {
+                let needs_alpha = !(carry && single_side);
+                [
+                    b,
+                    a,
+                    if needs_alpha {
+                        bg_alpha.tile(tile, region)
+                    } else {
+                        ScalarTile::uniform(0.0)
+                    },
+                    if needs_alpha {
+                        fg_alpha.tile(tile, region)
+                    } else {
+                        ScalarTile::uniform(0.0)
+                    },
+                    matte.map_or_else(
+                        || ScalarTile::uniform(1.0),
+                        |source| source.tile(tile, region),
+                    ),
+                ]
+            };
+            let scalar = |[b, a, ba, aa, mask]: [f32; 5]| {
+                if carry && single_side && fg.is_none() {
+                    return b;
+                }
+                let mask = if invert { 1.0 - mask } else { mask };
+                let op = if carry && single_side {
+                    MergeOp::Plus
+                } else {
+                    operation
+                };
+                merge_pixel(op, [b, 0.0, 0.0, ba], [a, 0.0, 0.0, aa], mask, mix)[0]
+            };
+            if let [Some(b), Some(a), Some(ba), Some(aa), Some(mask)] =
+                std::array::from_fn(|index| samples[index].constant())
+            {
+                insert_uniform(&mut plane, tile, scalar([b, a, ba, aa, mask]));
+                continue;
+            }
+
+            let sample = |x, y| {
+                let index =
+                    (y - bounds.min_y) as usize * TILE_SIZE as usize + (x - bounds.min_x) as usize;
+                scalar(std::array::from_fn(|source| {
+                    samples[source].sample(x, y, index)
+                }))
+            };
+            let mut values = vec![sample(region.min_x, region.min_y); TILE_PIXELS];
+            for y in region.min_y..region.max_y {
+                let row = (y - bounds.min_y) as usize * TILE_SIZE as usize;
+                for x in region.min_x..region.max_x {
+                    values[row + (x - bounds.min_x) as usize] = sample(x, y);
+                }
+            }
+            plane.insert(
+                tile,
+                Arc::new(TileBuffer::from_vec_or_uniform(values, governor)?),
+            );
+        }
+        output.insert_channel(channel.clone(), plane);
+    }
+    Ok(())
+}
+
+fn can_share_aov_plane(raster: &Raster2D, plane: &ChannelPlane, bbox: BBox) -> bool {
+    plane.outside_value() == 0.0
+        && (bbox_contains(raster.bbox, bbox)
+            || (raster.edge_mode == EdgeMode::BlackOutside
+                && plane.iter().all(|(tile, _)| {
+                    // A tile crossing the input data window can contain padding.
+                    // Sharing it must not expose those hidden pixels in the output.
+                    bbox_contains(raster.bbox, tile.to_bbox().intersection(&bbox))
+                })))
+}
+
+#[derive(Clone, Copy)]
+struct ScalarInput<'a> {
+    plane: Option<&'a ChannelPlane>,
+    bbox: BBox,
+    edge: EdgeMode,
+    missing: f32,
+    outside: f32,
+}
+
+impl<'a> ScalarInput<'a> {
+    fn channel(raster: &Raster2D, plane: Option<&'a ChannelPlane>, missing: f32) -> Self {
+        Self {
+            plane,
+            bbox: raster.bbox,
+            edge: raster.edge_mode,
+            missing,
+            outside: plane.map_or(0.0, ChannelPlane::outside_value),
+        }
+    }
+
+    fn mask(mask: &'a Raster2D) -> Self {
+        Self {
+            plane: mask
+                .channel(&Channel::RgbaAlpha)
+                .or_else(|| mask.channel(&Channel::RgbaRed)),
+            bbox: mask.bbox,
+            edge: EdgeMode::BlackOutside,
+            missing: 1.0,
+            outside: mask_outside_value(mask),
+        }
+    }
+
+    fn tile(self, tile: TileCoord, region: BBox) -> ScalarTile<'a> {
+        let inside = bbox_contains(self.bbox, region);
+        if !inside
+            && self.edge != EdgeMode::BlackOutside
+            && let Some(plane) = self.plane
+        {
+            return ScalarTile {
+                data: ScalarData::Gathered(extract_padded_tile(
+                    plane, tile, 0, self.bbox, self.edge,
+                )),
+                boundary: None,
+            };
+        }
+        if region.intersection(&self.bbox).is_empty() {
+            return ScalarTile::uniform(self.outside);
+        }
+        let data = match self.plane {
+            Some(plane) => match plane.get(&tile) {
+                Some(buffer) => match buffer.as_dense_slice() {
+                    Some(slice) => ScalarData::Borrowed(slice),
+                    None => ScalarData::Uniform(buffer.is_uniform().unwrap_or(0.0)),
+                },
+                None => ScalarData::Uniform(0.0),
+            },
+            None => ScalarData::Uniform(self.missing),
+        };
+        let boundary = (!inside).then_some((self.bbox, self.outside));
+        ScalarTile { data, boundary }
+    }
+}
+
+enum ScalarData<'a> {
+    Uniform(f32),
+    Borrowed(&'a [f32]),
+    Gathered(Vec<f32>),
+}
+
+struct ScalarTile<'a> {
+    data: ScalarData<'a>,
+    boundary: Option<(BBox, f32)>,
+}
+
+impl ScalarTile<'_> {
+    fn uniform(value: f32) -> Self {
+        Self {
+            data: ScalarData::Uniform(value),
+            boundary: None,
+        }
+    }
+
+    fn constant(&self) -> Option<f32> {
+        if let ScalarData::Uniform(value) = self.data
+            && self
+                .boundary
+                .is_none_or(|(_, outside)| value.to_bits() == outside.to_bits())
+        {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    fn sample(&self, x: i32, y: i32, index: usize) -> f32 {
+        if let Some((bbox, outside)) = self.boundary
+            && !bbox.contains(x, y)
+        {
+            return outside;
+        }
+        match &self.data {
+            ScalarData::Uniform(value) => *value,
+            ScalarData::Borrowed(slice) => slice[index],
+            ScalarData::Gathered(values) => values[index],
+        }
+    }
 }
 
 /// Builds a proxy raster by bilinearly sampling source pixel centers.
@@ -2281,7 +2627,7 @@ pub fn defocus_raster_with_roi(
     // equals 1.0 across a single contiguous interior chord [dx0..=dx1], plus at most
     // a few partial-weight feathered edge taps on either side. Precompute spans once
     // per defocus_raster call; convolve each tile using row prefix sums so each output
-    // pixel costs O(number_of_spans) instead of O(R^2) — a 15x–20x speedup with
+    // pixel costs O(number_of_spans) instead of O(R^2), a 15x to 20x speedup with
     // mathematically identical bokeh.
     //
     #[derive(Clone, Debug)]
@@ -2470,7 +2816,7 @@ pub fn defocus_raster_with_roi(
             let alpha_missing = alpha_plane.is_none();
 
             // Missing alpha plane: implicit opaque (`1.0`) inside `input.bbox`,
-            // transparent black (`0.0`) outside — matching `sample_rgba`.
+            // transparent black (`0.0`) outside, matching `sample_rgba`.
             let alpha_uniform = if alpha_missing {
                 if padded_region.is_empty() {
                     Some(0.0)
@@ -2612,6 +2958,173 @@ pub fn defocus_raster_with_roi(
 
 #[cfg(test)]
 mod tests {
+    fn aov_fixture(planes: &[(Channel, f32)]) -> Raster2D {
+        let mut raster = Raster2D::for_format(crate::Format::new("test", 256, 256, 1.0));
+        for (channel, value) in planes {
+            let mut plane = ChannelPlane::new();
+            insert_uniform(&mut plane, TileCoord::new(0, 0), *value);
+            raster.insert_channel(channel.clone(), plane);
+        }
+        raster
+    }
+
+    #[test]
+    fn also_merge_parses_keywords_depth_aliases_layers_and_exact_names() {
+        for text in ["", " NONE ", " RGBA ", " , "] {
+            assert_eq!(AlsoMerge::parse(text), AlsoMerge::None);
+        }
+        assert_eq!(AlsoMerge::parse(" ALL "), AlsoMerge::All);
+        for text in ["depth", "Depth.Z", "Z"] {
+            assert!(AlsoMerge::parse(text).matches(&Channel::DepthZ));
+        }
+        let custom = |name: &str| Channel::Custom(name.into());
+        let spec = AlsoMerge::parse(" depth.Z, spec, motion.x, , unknown ");
+        assert!(spec.matches(&Channel::DepthZ));
+        for name in ["spec", "spec.R", "spec.G", "spec.B", "motion.x"] {
+            assert!(spec.matches(&custom(name)));
+        }
+        for name in ["Spec.R", "specular_other.R", "motion.y", "depth.R"] {
+            assert!(!spec.matches(&custom(name)));
+        }
+        assert!(AlsoMerge::parse("spec.R").matches(&custom("spec.R")));
+        assert!(!AlsoMerge::parse("spec.R").matches(&custom("spec.R.extra")));
+        assert!(!AlsoMerge::All.matches(&Channel::RgbaRed));
+    }
+
+    #[test]
+    fn also_merge_carries_disjoint_planes_by_arc_and_selects_depth() {
+        let spec = Channel::Custom("spec.R".into());
+        let crypto = Channel::Custom("crypto.0".into());
+        let b = aov_fixture(&[(crypto.clone(), 4.0)]);
+        let a = aov_fixture(&[(spec.clone(), -2.0), (Channel::DepthZ, 9.0)]);
+        let render = |selection| {
+            merge_raster_with_also_merge(
+                MergeRequest {
+                    background: &b,
+                    foreground: &a,
+                    mask: None,
+                    operation: MergeOp::Over,
+                    output_bbox: b.bbox,
+                    mix: 1.0,
+                    invert_mask: true,
+                },
+                None,
+                None,
+                &selection,
+            )
+            .unwrap()
+        };
+        let tile = TileCoord::new(0, 0);
+        let all = render(AlsoMerge::All);
+        for (source, channel) in [(&a, &spec), (&b, &crypto), (&a, &Channel::DepthZ)] {
+            assert!(Arc::ptr_eq(
+                source.channel(channel).unwrap().get(&tile).unwrap(),
+                all.channel(channel).unwrap().get(&tile).unwrap(),
+            ));
+        }
+        let depth = render(AlsoMerge::parse("depth"));
+        assert!(depth.channel(&spec).is_none());
+        assert_eq!(depth.sample(&Channel::DepthZ, 0, 0), 9.0);
+        assert_eq!(depth.sample(&crypto, 0, 0), 4.0);
+        let legacy = render(AlsoMerge::None);
+        assert!(legacy.channel(&spec).is_none());
+        assert!(legacy.channel(&Channel::DepthZ).is_none());
+        assert!(Arc::ptr_eq(
+            b.channel(&crypto).unwrap().get(&tile).unwrap(),
+            legacy.channel(&crypto).unwrap().get(&tile).unwrap(),
+        ));
+    }
+
+    #[test]
+    fn also_merge_shared_channels_respect_operation_mask_mix_and_uniform_tiles() {
+        let spec = Channel::Custom("spec.R".into());
+        let b = aov_fixture(&[
+            (Channel::DepthZ, 8.0),
+            (spec.clone(), 8.0),
+            (Channel::RgbaAlpha, 0.75),
+        ]);
+        let a = aov_fixture(&[
+            (Channel::DepthZ, 4.0),
+            (spec.clone(), 4.0),
+            (Channel::RgbaAlpha, 0.25),
+        ]);
+        let mut mask = aov_fixture(&[(Channel::RgbaAlpha, 0.5)]);
+        mask.bbox = BBox::new(0, 0, 128, 256);
+        mask.channel_mut(&Channel::RgbaAlpha)
+            .unwrap()
+            .set_outside_value(1.0);
+        let render = |operation, mask| {
+            merge_raster_with_also_merge(
+                MergeRequest {
+                    background: &b,
+                    foreground: &a,
+                    mask,
+                    operation,
+                    output_bbox: b.bbox,
+                    mix: 0.5,
+                    invert_mask: true,
+                },
+                None,
+                None,
+                &AlsoMerge::All,
+            )
+            .unwrap()
+        };
+        for (operation, unmasked, masked) in [
+            (MergeOp::Plus, 10.0, 9.0),
+            (MergeOp::Max, 8.0, 8.0),
+            (MergeOp::Min, 6.0, 7.0),
+            (MergeOp::Copy, 6.0, 7.0),
+            (MergeOp::Over, 9.0, 8.5),
+        ] {
+            let uniform = render(operation, None);
+            let partial = render(operation, Some(&mask));
+            for channel in [&Channel::DepthZ, &spec] {
+                let tile = uniform
+                    .channel(channel)
+                    .unwrap()
+                    .get(&TileCoord::new(0, 0))
+                    .unwrap();
+                assert_eq!(tile.is_uniform(), Some(unmasked), "{operation:?}");
+                assert_eq!(partial.sample(channel, 0, 0), masked, "{operation:?}");
+                assert_eq!(partial.sample(channel, 200, 0), 8.0, "{operation:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn also_merge_single_sided_destructive_ops_use_zero_and_real_alpha() {
+        let b_only = Channel::Custom("background.data".into());
+        let a_only = Channel::Custom("foreground.data".into());
+        let b = aov_fixture(&[(b_only.clone(), 8.0), (Channel::RgbaAlpha, 0.5)]);
+        let a = aov_fixture(&[(a_only.clone(), 4.0), (Channel::RgbaAlpha, 0.25)]);
+        for (operation, expected_b, expected_a) in [
+            (MergeOp::Over, 8.0, 2.0),
+            (MergeOp::Copy, 4.0, 2.0),
+            (MergeOp::Mask, 5.0, 0.0),
+            (MergeOp::In, 4.0, 1.0),
+            (MergeOp::Multiply, 4.0, 0.0),
+        ] {
+            let output = merge_raster_with_also_merge(
+                MergeRequest {
+                    background: &b,
+                    foreground: &a,
+                    mask: None,
+                    operation,
+                    output_bbox: b.bbox,
+                    mix: 0.5,
+                    invert_mask: false,
+                },
+                None,
+                None,
+                &AlsoMerge::All,
+            )
+            .unwrap();
+            assert_eq!(output.sample(&b_only, 0, 0), expected_b, "{operation:?}");
+            assert_eq!(output.sample(&a_only, 0, 0), expected_a, "{operation:?}");
+        }
+    }
+
     #[test]
     fn impulse_uses_the_nearest_pixel_center() {
         for (coordinate, expected) in [(3.25_f32, 3), (3.75, 4), (-0.25, 0), (-0.75, -1)] {
@@ -2708,7 +3221,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_operations_match_nuke() {
+    fn merge_operations_match_reference() {
         let a = [0.5, 0.25, 0.0, 0.5];
         let b = [0.2, 0.4, 0.6, 0.8];
 

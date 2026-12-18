@@ -1,15 +1,17 @@
-//! `Merge2`: Nuke's B/A compositing node.
+//! `Merge2`: B/A compositing node.
 //!
 //! Port order is strict: port 0 is `B` (background spine), port 1 is `A`
 //! (foreground), port 2 is an optional mask. Non-RGBA AOV planes are inherited
-//! from `B` by `Arc` clone.
+//! from `B` by default. The `also_merge` knob enables additional routing.
 
 use std::sync::Arc;
 
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{EvalContextGpu, MergeOp, MergeRequest, merge_raster};
+use tanova_render::{EvalContextGpu, MergeOp, MergeRequest};
+
+use tanova_render::ops::{AlsoMerge, merge_raster_with_also_merge};
 
 use crate::util::{bool_knob, float_knob, format_float, raster_input, text_knob};
 
@@ -24,15 +26,16 @@ pub const DEFAULT_MIX: f32 = 1.0;
 
 /// Default knob values for a fresh [`Merge2Node`].
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(4);
+    let mut knobs = KnobTable::with_capacity(5);
     knobs.insert("operation", KnobValue::Text(DEFAULT_OPERATION.to_string()));
     knobs.insert("bbox", KnobValue::Text(DEFAULT_BBOX.to_string()));
     knobs.insert("mix", KnobValue::Float(DEFAULT_MIX as f64));
     knobs.insert("invert_mask", KnobValue::Bool(false));
+    knobs.insert("also_merge", KnobValue::Text("none".into()));
     knobs
 }
 
-/// A Nuke-style B/A merge cartridge.
+/// A B/A merge cartridge.
 #[derive(Debug, Clone)]
 pub struct Merge2Node {
     knobs: KnobTable,
@@ -84,7 +87,8 @@ impl NodeTrait for Merge2Node {
         let mix = float_knob(knobs, "mix", DEFAULT_MIX);
         let invert_mask = bool_knob(knobs, "invert_mask", false);
 
-        let raster = merge_raster(
+        let also_merge = AlsoMerge::parse(&text_knob(knobs, "also_merge", "none"));
+        let raster = merge_raster_with_also_merge(
             MergeRequest {
                 background,
                 foreground,
@@ -96,6 +100,7 @@ impl NodeTrait for Merge2Node {
             },
             ctx.governor(),
             ctx.gpu(),
+            &also_merge,
         )?;
 
         Ok(crate::util::raster_packet(raster))
@@ -110,8 +115,21 @@ impl NodeTrait for Merge2Node {
         } else {
             ""
         };
+        let also_merge = text_knob(&self.knobs, "also_merge", "none");
+        let also_merge = also_merge.trim();
+        let aov_line = if also_merge.is_empty() || also_merge.eq_ignore_ascii_case("none") {
+            String::new()
+        } else {
+            let escaped = also_merge
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
+            format!("\n also_merge \"{escaped}\"")
+        };
         format!(
-            "Merge2 {{\n operation \"{}\"\n bbox \"{}\"{}\n mix {}\n}}",
+            "Merge2 {{\n operation \"{}\"\n bbox \"{}\"{}\n mix {}{aov_line}\n}}",
             operation,
             bbox,
             invert_line,
@@ -231,12 +249,57 @@ mod tests {
     }
 
     #[test]
-    fn serialization_lists_the_nuke_knobs() {
+    fn serialization_preserves_the_legacy_knobs() {
         let text = Merge2Node::new().serialize_to_tcl();
         assert_eq!(
             text,
             "Merge2 {\n operation \"over\"\n bbox \"union\"\n mix 1.0\n}"
         );
+    }
+
+    #[test]
+    fn also_merge_uses_live_knobs_without_changing_rgba() {
+        let spec = Channel::Custom("spec.R".into());
+        let mut foreground = raster([0.5, 0.25, 0.0, 0.5], Some(3.0));
+        foreground.set_pixel(spec.clone(), 0, 0, 2.0, None).unwrap();
+        let inputs = [
+            packet(raster([0.1, 0.2, 0.3, 1.0], Some(8.0))),
+            packet(foreground),
+        ];
+        let node = Merge2Node::new();
+        assert_eq!(
+            node.knobs().get("also_merge"),
+            Some(&KnobValue::Text("none".into()))
+        );
+        let legacy = node.evaluate(&EvalContext::new(), &inputs).unwrap();
+        let mut knobs = default_knobs();
+        knobs.insert("also_merge", KnobValue::Text("all".into()));
+        let mut ctx = EvalContext::new();
+        ctx.insert(knobs);
+        let merged = node.evaluate(&ctx, &inputs).unwrap();
+        let legacy = legacy.get::<Raster2D>().unwrap();
+        let merged = merged.get::<Raster2D>().unwrap();
+        assert_eq!(legacy.sample(&Channel::DepthZ, 0, 0), 8.0);
+        assert!(legacy.channel(&spec).is_none());
+        assert_eq!(merged.sample(&Channel::DepthZ, 0, 0), 7.0);
+        assert_eq!(merged.sample(&spec, 0, 0), 2.0);
+        for (x, y) in [(0, 0), (42, 10), (255, 255)] {
+            assert_eq!(legacy.sample_rgba(x, y), merged.sample_rgba(x, y));
+        }
+    }
+
+    #[test]
+    fn also_merge_serializes_only_non_default_text() {
+        for text in ["", " NoNe ", " depth.Z, spec.R "] {
+            let mut knobs = default_knobs();
+            knobs.insert("also_merge", KnobValue::Text(text.into()));
+            let output = Merge2Node::from_knobs(knobs).serialize_to_tcl();
+            if text.contains(',') {
+                assert!(output.contains(" also_merge \"depth.Z, spec.R\""));
+            } else {
+                assert_eq!(output, Merge2Node::new().serialize_to_tcl());
+            }
+        }
     }
 
     /// Builds a solid raster of `format` size with an explicit data window.
