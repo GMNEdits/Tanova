@@ -117,60 +117,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Windows Release Packaging & PE Icon Verification (`.github/workflows/release.yml`, `scripts/package-windows.ps1`, `packaging/windows/tanova.iss`):**
   - Hardened the Windows package pipeline to verify the embedded PE icon before publishing and to pass the release version through the installer cleanly.
 
-**Milestone 46 — Dual Side-by-Side Viewers (`Viewer 1 | Viewer 2`), Multi-Node Properties Bin & Auto-Growing `StickyNote`**
-
-### Added
-
-- **Dual Side-by-Side Viewer Panels (`1V` / `2V`, `Viewer 1 | Viewer 2`) (`tanova-kernel/src/bus.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):**
-  - Added a top-bar `1V` / `2V` toggle and pre-clamped vertical splitter hosting independent `VIEWER 1` and `VIEWER 2` panes above a single shared timeline.
-  - Added zero-overhead secondary Viewer evaluation via `KernelHandle::secondary_frames()` (`SetSecondaryViewerNode`, `SetSecondaryViewerRoi`, `SetSecondaryViewerProxy`), delivering Viewer 1 first, reusing Viewer 1's `Arc<Packet>` when target, proxy, and ROI match (e.g., RGB + Alpha inspection of the same node), and performing zero extra evaluations or uploads when Single View is active.
-  - Added compact 2-row Dual View toolbars (`630 px` safe), independent per-pane channel (`RGBA`/`R`/`G`/`B`/`A`), display transform, gain/gamma, zoom/pan, proxy, and ROI controls, `[Bind]` / active-pane `1`/`2` routing (excluding `StickyNote` and `BackdropNode`), and single active-pane overlay ownership.
-
-- **Multi-Node Collapsible/Pinned Properties Bin & Responsive 2-Row Headers (`tanova-ui/src/properties.rs`, `tanova-app/src/main.rs`, `tanova-ui/src/canvas.rs`):**
-  - Redesigned per-node Properties card headers into 2 responsive rows (colored title bar with `v`/`>` collapse, `Pin` -> accent-filled `Pinned` pill + `1.5 px` accent card border, and `x` close; compact wrapping action strip for `Rename`, `Reset`, `[Bypass (D)]`) so node titles remain readable down to `220 px` width.
-  - Added a stacked multi-node Properties Bin (`max_open_cards` stepper `1..=5`, `Clear`, per-card `Reset` backed by cached defaults, canvas double-click re-open after `x`, and automatic `reset_bin()` on `NewScript`/`OpenScript`/recovery).
-
-- **Auto-Growing `StickyNote` Cards & Height-Aware `Auto-Align` (`tanova-ui/src/canvas.rs`):**
-  - Upgraded `StickyNote` cards to expand vertically (`72 px..=640 px`) for multiline notes and large `note_font_size` (`9..=36`), keeping hit-testing, selection rim, left accent bar, `#id` footer clearance, and `Auto-Align (L)` layer row pitch synchronized with actual card height.
-
-### Fixed
-
-- **Single-View Toolbar Wrapping at `1280x720` (`tanova-ui/src/viewer.rs`):** Switched the non-compact Viewer toolbar to `ui.horizontal_wrapped` so `Wipe` and `Overlays` never clip past `1280 px`.
-- **`StickyNote` Multiline Escaping & Wrapping (`tanova-ui/src/canvas.rs`):** Split raw `StickyNote` labels on `\n` before `printable_node_label` sanitization and added conservative proportional wrapping + galley height headroom so multiline and unbroken strings never collapse to `72 px` or clip against the `#id` footer.
-
-### Known issues and limitations
-
-- `StickyNote` cards no longer stay fixed at `72 px`; dynamic height resolves the M45 fixed-height clipping note (was "notes longer than ~3 lines clip at the bottom edge").
-- A dedicated Properties panel layout/ergonomics UX polish pass is planned prior to tagging `v0.8.5` (functional bin and 2-row headers landed in M46; final dock/layout refinement deferred).
-- Windows `.exe` installer and binaries are unsigned. SmartScreen may show an unknown-publisher warning on first launch.
-- Direct `std::fs::rename` overwrite behavior on Windows will be verified on `windows-latest` during the `v0.8.5` GitHub Actions release build (verified on Linux locally).
-
-**Milestone 46B — Workspace Preferences, Full-Height Collapsible Properties Rail & Responsive Multi-Style Inspector**
-
-### Added
-
-- **Persistent `WorkspacePreferences` & `File -> Preferences...` (`Ctrl+,`) Modal (`tanova-io/src/{recent.rs,preferences.rs,lib.rs}`, `tanova-app/src/main.rs`):**
-  - Added atomic line-based `workspace_preferences.txt` persistence alongside `recent_projects.txt` (zero new crates, graceful fallback on corrupt/missing files, legacy key compatibility).
-  - Added live Preferences modal (`File -> Preferences...`, `Ctrl+,`, or Properties toolbar gear icon) decoupling active Theme colors from Properties layout: `Follow Theme` (default: `Classic`/`Slate` -> `Stack`, `Midnight` -> `Focus`), `Stack`, `Focus`, and `Custom`, with independent controls for Dock Position (`Full-Height Right Rail` vs. `Bottom-Right Corner`), Card Mode (`Multi-Card Stack` `1..=5` vs. `Single Active + Pinned`), Knob Layout (`Flat List` vs. `Controls | Settings Tabs`), compact flat card styling, and empty `Viewer` card suppression.
-
-- **Full-Height Collapsible Properties Rail & `Props` (`Ctrl+I`) Toggle (`tanova-app/src/main.rs`):**
-  - Moved the default Properties dock to a full-height right rail beside both Viewers and Node Graph (retaining `Bottom-Right Corner` as a live Preferences option) and added a far-right top-bar `Props` button (`Ctrl+I`) to fold/restore the rail in one click for full-width Dual Viewers.
-
-- **Compact 1-Row Vector-Icon Card Headers, Quick `Stack` / `Focus` Switcher & `Controls | Settings` Sub-Tabs (`tanova-ui/src/properties.rs`):**
-  - Replaced double-row card chrome with a single `26 px` colored title bar featuring double-click title rename and centered vector-painted icons (Collapse chevron, Bypass power symbol, Reset arc, Pin/Pinned pushpin badge + `1.5 px` accent border, and Close `x`).
-  - Added a streamlined Properties toolbar with one-click `Stack` / `Focus` style pills (independent of Theme colors), left-to-right `- N +` max-cards stepper (persisting directly to `WorkspacePreferences`), `Clear`, and Preferences gear icon.
-  - Added `Single Active + Pinned` focus mode, empty `Viewer` card suppression, compact flat card styling, and `Controls | Settings` sub-tabs for complex multi-knob nodes (while keeping simple `<= 4`-knob nodes tab-free).
-
-### Fixed
-
-- **Responsive Properties & Dual-View Alignment Across Rail Widths (`tanova-ui/src/properties.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):**
-  - Made color knobs adapt cleanly across rail widths (2×2 RGBA grid at `220 px`, single RGBA line beneath label/swatch at `260–399 px`, full single row at `>= 400 px`), extended alternating row shading edge-to-edge on wide drags, and dynamically capped `egui::Slider` rail width (`(remaining_row_width - 56.0).clamp(48.0, 140.0)`) so `mix` readouts never clip at narrow widths.
-  - Synchronized Dual View (`2V`) toolbar heights before drawing either viewport so `VIEWER 1` and `VIEWER 2` canvases stay vertically aligned at every Properties rail width, and tightened `1V` / `2V` toolbars to prevent orphaned wrapping.
-
-### Known issues and limitations
-
-- The Milestone 46 Properties panel UX polish note is resolved — shipped in Milestone 46B.
-
 **Milestone 41 — 4K Stability, `[Reload]`, Atomic Windows Safety, Multi-Part EXR & `.nk` Fidelity**
 
 ### Added
@@ -287,6 +233,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `StickyNote` cards currently use a fixed `72 px` node height, so notes longer than ~3 lines clip at the bottom edge (dynamic note height scheduled alongside Milestone 46 UI/UX polish).
 - Windows disk-space preflight uses `powershell` (`Get-PSDrive`) and was validated via source review and cross-platform parsing tests on Linux (UNC network shares return advisory `Ok(None)`).
+
+**Milestone 46 — Dual Side-by-Side Viewers (`Viewer 1 | Viewer 2`), Multi-Node Properties Bin & Auto-Growing `StickyNote`**
+
+### Added
+
+- **Dual Side-by-Side Viewer Panels (`1V` / `2V`, `Viewer 1 | Viewer 2`) (`tanova-kernel/src/bus.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):**
+  - Added a top-bar `1V` / `2V` toggle and pre-clamped vertical splitter hosting independent `VIEWER 1` and `VIEWER 2` panes above a single shared timeline.
+  - Added zero-overhead secondary Viewer evaluation via `KernelHandle::secondary_frames()` (`SetSecondaryViewerNode`, `SetSecondaryViewerRoi`, `SetSecondaryViewerProxy`), delivering Viewer 1 first, reusing Viewer 1's `Arc<Packet>` when target, proxy, and ROI match (e.g., RGB + Alpha inspection of the same node), and performing zero extra evaluations or uploads when Single View is active.
+  - Added compact 2-row Dual View toolbars (`630 px` safe), independent per-pane channel (`RGBA`/`R`/`G`/`B`/`A`), display transform, gain/gamma, zoom/pan, proxy, and ROI controls, `[Bind]` / active-pane `1`/`2` routing (excluding `StickyNote` and `BackdropNode`), and single active-pane overlay ownership.
+
+- **Multi-Node Collapsible/Pinned Properties Bin & Responsive 2-Row Headers (`tanova-ui/src/properties.rs`, `tanova-app/src/main.rs`, `tanova-ui/src/canvas.rs`):**
+  - Redesigned per-node Properties card headers into 2 responsive rows (colored title bar with `v`/`>` collapse, `Pin` -> accent-filled `Pinned` pill + `1.5 px` accent card border, and `x` close; compact wrapping action strip for `Rename`, `Reset`, `[Bypass (D)]`) so node titles remain readable down to `220 px` width.
+  - Added a stacked multi-node Properties Bin (`max_open_cards` stepper `1..=5`, `Clear`, per-card `Reset` backed by cached defaults, canvas double-click re-open after `x`, and automatic `reset_bin()` on `NewScript`/`OpenScript`/recovery).
+
+- **Auto-Growing `StickyNote` Cards & Height-Aware `Auto-Align` (`tanova-ui/src/canvas.rs`):**
+  - Upgraded `StickyNote` cards to expand vertically (`72 px..=640 px`) for multiline notes and large `note_font_size` (`9..=36`), keeping hit-testing, selection rim, left accent bar, `#id` footer clearance, and `Auto-Align (L)` layer row pitch synchronized with actual card height.
+
+### Fixed
+
+- **Single-View Toolbar Wrapping at `1280x720` (`tanova-ui/src/viewer.rs`):** Switched the non-compact Viewer toolbar to `ui.horizontal_wrapped` so `Wipe` and `Overlays` never clip past `1280 px`.
+- **`StickyNote` Multiline Escaping & Wrapping (`tanova-ui/src/canvas.rs`):** Split raw `StickyNote` labels on `\n` before `printable_node_label` sanitization and added conservative proportional wrapping + galley height headroom so multiline and unbroken strings never collapse to `72 px` or clip against the `#id` footer.
+
+### Known issues and limitations
+
+- `StickyNote` cards no longer stay fixed at `72 px`; dynamic height resolves the M45 fixed-height clipping note (was "notes longer than ~3 lines clip at the bottom edge").
+- A dedicated Properties panel layout/ergonomics UX polish pass is planned prior to tagging `v0.8.5` (functional bin and 2-row headers landed in M46; final dock/layout refinement deferred).
+- Windows `.exe` installer and binaries are unsigned. SmartScreen may show an unknown-publisher warning on first launch.
+- Direct `std::fs::rename` overwrite behavior on Windows will be verified on `windows-latest` during the `v0.8.5` GitHub Actions release build (verified on Linux locally).
+
+**Milestone 46B — Workspace Preferences, Full-Height Collapsible Properties Rail & Responsive Multi-Style Inspector**
+
+### Added
+
+- **Persistent `WorkspacePreferences` & `File -> Preferences...` (`Ctrl+,`) Modal (`tanova-io/src/{recent.rs,preferences.rs,lib.rs}`, `tanova-app/src/main.rs`):**
+  - Added atomic line-based `workspace_preferences.txt` persistence alongside `recent_projects.txt` (zero new crates, graceful fallback on corrupt/missing files, legacy key compatibility).
+  - Added live Preferences modal (`File -> Preferences...`, `Ctrl+,`, or Properties toolbar gear icon) decoupling active Theme colors from Properties layout: `Follow Theme` (default: `Classic`/`Slate` -> `Stack`, `Midnight` -> `Focus`), `Stack`, `Focus`, and `Custom`, with independent controls for Dock Position (`Full-Height Right Rail` vs. `Bottom-Right Corner`), Card Mode (`Multi-Card Stack` `1..=5` vs. `Single Active + Pinned`), Knob Layout (`Flat List` vs. `Controls | Settings Tabs`), compact flat card styling, and empty `Viewer` card suppression.
+
+- **Full-Height Collapsible Properties Rail & `Props` (`Ctrl+I`) Toggle (`tanova-app/src/main.rs`):**
+  - Moved the default Properties dock to a full-height right rail beside both Viewers and Node Graph (retaining `Bottom-Right Corner` as a live Preferences option) and added a far-right top-bar `Props` button (`Ctrl+I`) to fold/restore the rail in one click for full-width Dual Viewers.
+
+- **Compact 1-Row Vector-Icon Card Headers, Quick `Stack` / `Focus` Switcher & `Controls | Settings` Sub-Tabs (`tanova-ui/src/properties.rs`):**
+  - Replaced double-row card chrome with a single `26 px` colored title bar featuring double-click title rename and centered vector-painted icons (Collapse chevron, Bypass power symbol, Reset arc, Pin/Pinned pushpin badge + `1.5 px` accent border, and Close `x`).
+  - Added a streamlined Properties toolbar with one-click `Stack` / `Focus` style pills (independent of Theme colors), left-to-right `- N +` max-cards stepper (persisting directly to `WorkspacePreferences`), `Clear`, and Preferences gear icon.
+  - Added `Single Active + Pinned` focus mode, empty `Viewer` card suppression, compact flat card styling, and `Controls | Settings` sub-tabs for complex multi-knob nodes (while keeping simple `<= 4`-knob nodes tab-free).
+
+### Fixed
+
+- **Responsive Properties & Dual-View Alignment Across Rail Widths (`tanova-ui/src/properties.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):**
+  - Made color knobs adapt cleanly across rail widths (2×2 RGBA grid at `220 px`, single RGBA line beneath label/swatch at `260–399 px`, full single row at `>= 400 px`), extended alternating row shading edge-to-edge on wide drags, and dynamically capped `egui::Slider` rail width (`(remaining_row_width - 56.0).clamp(48.0, 140.0)`) so `mix` readouts never clip at narrow widths.
+  - Synchronized Dual View (`2V`) toolbar heights before drawing either viewport so `VIEWER 1` and `VIEWER 2` canvases stay vertically aligned at every Properties rail width, and tightened `1V` / `2V` toolbars to prevent orphaned wrapping.
+
+### Known issues and limitations
+
+- The Milestone 46 Properties panel UX polish note is resolved — shipped in Milestone 46B.
 
 ## [0.8.0] - 2026-12-08
 
