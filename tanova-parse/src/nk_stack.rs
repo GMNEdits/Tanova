@@ -27,6 +27,7 @@ const GENERATORS: &[&str] = &[
     "ColorWheel",
     "Ramp",
     "Noise",
+    "Text",
 ];
 
 /// Classes that never leave a node on the stack.

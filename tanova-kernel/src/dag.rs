@@ -897,7 +897,7 @@ impl Dag {
         } else {
             node.inherits_unset_extent = matches!(
                 kind.as_str(),
-                "Constant" | "CheckerBoard2" | "Ramp" | "Reformat" | "Crop" | "Noise"
+                "Constant" | "CheckerBoard2" | "Ramp" | "Reformat" | "Crop" | "Noise" | "Text"
             );
         }
         self.insert_node(node)
@@ -988,7 +988,7 @@ impl Dag {
     fn stamp_format_extent(kind: &str, knobs: &mut KnobTable, format: ProjectFormat) {
         if matches!(
             kind,
-            "Constant" | "CheckerBoard2" | "Ramp" | "Reformat" | "Roto" | "Noise"
+            "Constant" | "CheckerBoard2" | "Ramp" | "Reformat" | "Roto" | "Noise" | "Text"
         ) && knobs.get("format_width") == Some(&KnobValue::Int(DEFAULT_FORMAT_WIDTH))
             && knobs.get("format_height") == Some(&KnobValue::Int(DEFAULT_FORMAT_HEIGHT))
         {

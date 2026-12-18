@@ -84,6 +84,7 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "Grain",
     "HueShift",
     "STMap",
+    "Text",
 ];
 
 const WIRE_ACTIVE: Color32 = Color32::from_rgb(245, 220, 120);
@@ -111,7 +112,7 @@ pub fn mask_port_for_kind(kind: &str) -> Option<PortId> {
         "Merge2" | "Copy" | "STMap" => Some(PortId(2)),
         "Grade" | "ColorCorrect" | "Colorspace" | "CubeLUT" | "Clamp" | "Saturation" | "Glow"
         | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" | "Invert" | "Noise"
-        | "Grain" | "HueShift" => Some(PortId(1)),
+        | "Grain" | "HueShift" | "Text" => Some(PortId(1)),
         _ => None,
     }
 }
@@ -4179,7 +4180,7 @@ fn input_port_count(kind: &str) -> usize {
         "Merge2" | "Copy" | "STMap" => 3,
         "Grade" | "ColorCorrect" | "Invert" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp"
         | "Saturation" | "Glow" | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur"
-        | "Noise" | "Grain" | "HueShift" => 2,
+        | "Noise" | "Grain" | "HueShift" | "Text" => 2,
         _ => 1,
     }
 }
@@ -5933,6 +5934,7 @@ mod tests {
         assert_eq!(input_port_count("Grain"), 2);
         assert_eq!(input_port_count("HueShift"), 2);
         assert_eq!(input_port_count("STMap"), 3);
+        assert_eq!(input_port_count("Text"), 2);
     }
 
     #[test]
@@ -6077,6 +6079,41 @@ mod tests {
         assert_eq!(input_port_label("STMap", 3, 0), "src");
         assert_eq!(input_port_label("STMap", 3, 1), "uv");
         assert_eq!(input_port_label("STMap", 3, 2), "M");
+    }
+
+    #[test]
+    fn milestone_fifty_one_text_cartridge_is_spawnable_with_dual_ports_and_mask() {
+        use crate::theme::NodeCategory;
+
+        for workflow in [ViewerWorkflow::Nuke, ViewerWorkflow::Fusion] {
+            assert!(
+                spawnable_kinds(workflow).contains(&"Text"),
+                "Text must be offered in the {workflow:?} spawn list"
+            );
+            assert_eq!(
+                matching_kinds(workflow, "tex"),
+                vec!["Text"],
+                "Tab search must find Text for {workflow:?}"
+            );
+            let groups = spawnable_kind_groups(workflow);
+            let all = groups.first().expect("All group");
+            assert!(all.2.contains(&"Text"), "Text must be in the All group");
+            let color = groups
+                .iter()
+                .find(|(label, _category, _kinds)| *label == "Color")
+                .expect("Color group must exist");
+            assert!(
+                color.2.contains(&"Text"),
+                "Text must be in the Color group for {workflow:?}"
+            );
+        }
+        assert_eq!(input_port_count("Text"), 2);
+        assert_eq!(node_category("Text"), NodeCategory::Color);
+        assert_eq!(mask_port_for_kind("Text"), Some(PortId(1)));
+        assert_eq!(input_port_side("Text", 2, 0), PortSide::Top);
+        assert_eq!(input_port_side("Text", 2, 1), PortSide::Right);
+        assert_eq!(input_port_label("Text", 2, 0), "in");
+        assert_eq!(input_port_label("Text", 2, 1), "M");
     }
 
     #[test]
@@ -8255,6 +8292,7 @@ mod tests {
                 "Crop",
                 "CornerPin2D",
                 "Noise",
+                "Text",
             ] {
                 let id = graph.next_node_id();
                 let add = UndoableCommand::AddNode {
@@ -8270,7 +8308,7 @@ mod tests {
                 let h = height as f32;
                 if matches!(
                     kind,
-                    "Constant" | "CheckerBoard2" | "Reformat" | "Ramp" | "Noise"
+                    "Constant" | "CheckerBoard2" | "Reformat" | "Ramp" | "Noise" | "Text"
                 ) {
                     let knobs = &graph.node(id).unwrap().knobs;
                     assert_eq!(

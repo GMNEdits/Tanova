@@ -1481,6 +1481,114 @@ Viewer {
     }
 
     #[test]
+    fn text_and_merge2_also_merge_tnv_render_headlessly() {
+        tanova_nodes::ensure_linked();
+        let text_script = "\
+Text {
+ inputs 0
+ name Slate
+ text {{=[frame]}}
+ size 16
+ color {1 0.9 0.2 1}
+ shadow false
+ pos_x 0.05
+ pos_y 0.25
+ format_width 240
+ format_height 96
+}
+set N1 [stack 0]
+push $N1
+Viewer {
+ inputs 1
+ name Viewer1
+}
+";
+        let one = render_script(text_script, 1.0, None, None).expect("render Text frame 1");
+        let ten = render_script(text_script, 10.0, None, None).expect("render Text frame 10");
+        assert_eq!(
+            one.0.sample_rgba(48, 40),
+            [1.0, 0.9, 0.2, 1.0],
+            "frame 1 must render the first digit glyph"
+        );
+        assert_eq!(
+            one.0.sample_rgba(132, 36),
+            [0.0, 0.0, 0.0, 0.0],
+            "frame 1 has a single digit"
+        );
+        assert_eq!(
+            ten.0.sample_rgba(132, 36),
+            [1.0, 0.9, 0.2, 1.0],
+            "frame 10 must render the trailing zero"
+        );
+
+        let aov_script = "\
+Constant {
+ inputs 0
+ name Background
+ color {0.1 0.2 0.3 1}
+ format_width 16
+ format_height 16
+}
+set N1 [stack 0]
+Constant {
+ inputs 0
+ name Foreground
+ color {0.25 0.1 0.1 1}
+ format_width 16
+ format_height 16
+}
+set N2 [stack 0]
+push $N2
+push $N2
+Copy {
+ inputs 2
+ name TagAov
+ from0 \"red\"
+ to0 \"spec.R\"
+ bbox \"B\"
+ mix 1
+}
+set N3 [stack 0]
+push $N3
+push $N1
+Merge2 {
+ inputs 2
+ name MergeAov
+ operation \"over\"
+ bbox \"union\"
+ also_merge \"all\"
+ mix 1
+}
+set N4 [stack 0]
+push $N4
+Shuffle {
+ inputs 1
+ name ShowAov
+ red \"spec.R\"
+ green \"spec.R\"
+ blue \"spec.R\"
+ alpha \"white\"
+}
+set N5 [stack 0]
+push $N5
+Viewer {
+ inputs 1
+ name Viewer1
+}
+";
+        let merged = render_script(aov_script, 1.0, None, None).expect("render AOV chain");
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(
+                    merged.0.sample_rgba(x, y),
+                    [0.25, 0.25, 0.25, 1.0],
+                    "also_merge all must route spec.R to RGB at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bench_baseline_lookup_and_delta_formatting() {
         assert_eq!(baseline_ms(BASELINE_V075_FULL, "Grade"), Some(42.08));
         assert_eq!(

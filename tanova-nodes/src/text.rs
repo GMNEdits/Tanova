@@ -154,8 +154,13 @@ impl FontGlyph {
 fn normalize_text(raw: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut current: String = String::new();
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
+            '\\' if chars.peek() == Some(&'n') => {
+                chars.next();
+                lines.push(std::mem::take(&mut current));
+            }
             '\n' => {
                 lines.push(std::mem::take(&mut current));
             }
@@ -345,14 +350,19 @@ impl TextNode {
 }
 
 impl TextOp {
-    fn from_knobs(knobs: &KnobTable, project_format: Option<ProjectFormat>) -> Self {
+    fn from_knobs(knobs: &KnobTable, project_format: Option<ProjectFormat>, scale: f32) -> Self {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         let text_raw = text_knob(knobs, "text", DEFAULT_TEXT);
         let text = normalize_text(&text_raw);
-        let size = float_knob(knobs, "size", DEFAULT_SIZE).clamp(4.0, 512.0);
+        let size = float_knob(knobs, "size", DEFAULT_SIZE).clamp(4.0, 512.0) * scale;
         let color = color_knob(knobs, "color", DEFAULT_COLOR);
         let box_enabled = bool_knob(knobs, "box_enabled", false);
         let box_color = color_knob(knobs, "box_color", [0.0, 0.0, 0.0, 0.65]);
-        let box_padding = float_knob(knobs, "box_padding", 8.0).clamp(0.0, 256.0);
+        let box_padding = float_knob(knobs, "box_padding", 8.0).clamp(0.0, 256.0) * scale;
         let shadow = bool_knob(knobs, "shadow", true);
         let pos_x = float_knob(knobs, "pos_x", 0.05).clamp(-2.0, 3.0);
         let pos_y = float_knob(knobs, "pos_y", 0.05).clamp(-2.0, 3.0);
@@ -468,7 +478,11 @@ impl TextOp {
 
     /// Returns `true` when there is nothing visible to render.
     fn is_empty(&self) -> bool {
-        self.opacity <= 0.0 || self.text.is_empty() || self.size <= 0.0
+        let has_text = self.text.iter().any(|line| !line.is_empty());
+        (!has_text && !self.box_enabled)
+            || self.opacity <= 0.0
+            || self.mix <= 0.0
+            || self.size <= 0.0
     }
 
     /// Returns the tight world-space dirty bounds covering all text, optional
@@ -687,8 +701,12 @@ impl TextOp {
 
 impl NodeTrait for TextNode {
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
-        let mut op = TextOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs), ctx.project_format());
         let scale = ctx.proxy_scale();
+        let mut op = TextOp::from_knobs(
+            ctx.knobs().unwrap_or(&self.knobs),
+            ctx.project_format(),
+            scale,
+        );
 
         // Early-out: nothing visible.
         if op.is_empty() {
@@ -718,13 +736,13 @@ impl NodeTrait for TextNode {
                 }
             }
 
-            // Dirty bounds intersected with output bbox.
             let dirty = op.dirty_bounds();
+            let mask_bbox = mask.map(|m| m.bbox).unwrap_or_default();
+            let mask_edge = mask.map(|m| m.edge_mode).unwrap_or(EdgeMode::BlackOutside);
+            let input_has_alpha = input.channels.contains_key(&Channel::RgbaAlpha);
 
             for tile in output_bbox.tile_coords() {
                 let tile_bbox = tile.to_bbox();
-
-                // Check if this tile intersects the dirty region.
                 let tile_in_dirty = if dirty.is_empty() {
                     true
                 } else {
@@ -735,54 +753,16 @@ impl NodeTrait for TextNode {
                 };
 
                 if !tile_in_dirty {
-                    // Reuse input tile via Arc clone (zero allocation).
-                    {
-                        if let Some(buf) =
-                            input.channel(&Channel::RgbaRed).and_then(|p| p.get(&tile))
-                        {
-                            output.insert_channel(Channel::RgbaRed, ChannelPlane::new());
-                            let plane = output.channel_mut(&Channel::RgbaRed).ok_or_else(|| {
-                                NodeError::ExecutionFailed("channel missing".to_string())
-                            })?;
-                            plane.insert(tile, Arc::clone(buf));
-                        }
-                    }
-                    {
-                        if let Some(buf) = input
-                            .channel(&Channel::RgbaGreen)
-                            .and_then(|p| p.get(&tile))
-                        {
-                            output.insert_channel(Channel::RgbaGreen, ChannelPlane::new());
-                            let plane =
-                                output.channel_mut(&Channel::RgbaGreen).ok_or_else(|| {
-                                    NodeError::ExecutionFailed("channel missing".to_string())
-                                })?;
-                            plane.insert(tile, Arc::clone(buf));
-                        }
-                    }
-                    {
-                        if let Some(buf) =
-                            input.channel(&Channel::RgbaBlue).and_then(|p| p.get(&tile))
-                        {
-                            output.insert_channel(Channel::RgbaBlue, ChannelPlane::new());
-                            let plane =
-                                output.channel_mut(&Channel::RgbaBlue).ok_or_else(|| {
-                                    NodeError::ExecutionFailed("channel missing".to_string())
-                                })?;
-                            plane.insert(tile, Arc::clone(buf));
-                        }
-                    }
-                    {
-                        if let Some(buf) = input
-                            .channel(&Channel::RgbaAlpha)
-                            .and_then(|p| p.get(&tile))
-                        {
-                            output.insert_channel(Channel::RgbaAlpha, ChannelPlane::new());
-                            let plane =
-                                output.channel_mut(&Channel::RgbaAlpha).ok_or_else(|| {
-                                    NodeError::ExecutionFailed("channel missing".to_string())
-                                })?;
-                            plane.insert(tile, Arc::clone(buf));
+                    // Reuse input tiles via Arc clone (zero allocation).
+                    for channel in [
+                        Channel::RgbaRed,
+                        Channel::RgbaGreen,
+                        Channel::RgbaBlue,
+                        Channel::RgbaAlpha,
+                    ] {
+                        if let Some(buf) = input.channel(&channel).and_then(|p| p.get(&tile)) {
+                            ensure_channel_plane(&mut output, channel)?
+                                .insert(tile, Arc::clone(buf));
                         }
                     }
                     continue;
@@ -806,7 +786,6 @@ impl NodeTrait for TextNode {
                     .channel(&Channel::RgbaAlpha)
                     .and_then(|p| p.get(&tile))
                     .map(Arc::as_ref);
-                let input_has_alpha = input.channels.contains_key(&Channel::RgbaAlpha);
 
                 let mask_plane = mask
                     .and_then(|m| {
@@ -815,8 +794,6 @@ impl NodeTrait for TextNode {
                     })
                     .and_then(|p| p.get(&tile))
                     .map(Arc::as_ref);
-                let mask_bbox = mask.map(|m| m.bbox).unwrap_or_default();
-                let mask_edge = mask.map(|m| m.edge_mode).unwrap_or(EdgeMode::BlackOutside);
 
                 let lx_offset = tile_bbox.min_x as u32;
                 let ly_offset = tile_bbox.min_y as u32;
@@ -872,36 +849,15 @@ impl NodeTrait for TextNode {
                     }
                 }
 
-                let make_buf = |values: Vec<f32>| -> Result<Arc<TileBuffer>, NodeError> {
-                    if let Some(first) = values.first().copied()
-                        && values.iter().all(|v| v.to_bits() == first.to_bits())
-                    {
-                        Ok(Arc::new(TileBuffer::new_uniform(first)))
-                    } else {
-                        TileBuffer::from_vec(values, governor).map(Arc::new)
-                    }
-                };
-
-                output.insert_channel(Channel::RgbaRed, ChannelPlane::new());
-                let plane = output
-                    .channel_mut(&Channel::RgbaRed)
-                    .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-                plane.insert(tile, make_buf(red)?);
-                output.insert_channel(Channel::RgbaGreen, ChannelPlane::new());
-                let plane = output
-                    .channel_mut(&Channel::RgbaGreen)
-                    .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-                plane.insert(tile, make_buf(green)?);
-                output.insert_channel(Channel::RgbaBlue, ChannelPlane::new());
-                let plane = output
-                    .channel_mut(&Channel::RgbaBlue)
-                    .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-                plane.insert(tile, make_buf(blue)?);
-                output.insert_channel(Channel::RgbaAlpha, ChannelPlane::new());
-                let plane = output
-                    .channel_mut(&Channel::RgbaAlpha)
-                    .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-                plane.insert(tile, make_buf(alpha)?);
+                for (channel, values) in [
+                    (Channel::RgbaRed, red),
+                    (Channel::RgbaGreen, green),
+                    (Channel::RgbaBlue, blue),
+                    (Channel::RgbaAlpha, alpha),
+                ] {
+                    let buffer = make_tile_buffer(values, governor)?;
+                    ensure_channel_plane(&mut output, channel)?.insert(tile, buffer);
+                }
             }
 
             return Ok(crate::util::raster_packet(output));
@@ -920,9 +876,9 @@ impl NodeTrait for TextNode {
             )
         };
         let format = Format::new("Text", width, height, 1.0).scaled(scale);
-        let mut output = Raster2D::for_format(format);
+        let mut output = Raster2D::for_format(format.clone());
 
-        op.set_origin(width, height);
+        op.set_origin(format.width, format.height);
         let dirty = op.dirty_bounds();
 
         for tile in output.bbox.tile_coords() {
@@ -937,26 +893,15 @@ impl NodeTrait for TextNode {
             };
 
             if !tile_in_dirty {
-                output.insert_channel(Channel::RgbaRed, ChannelPlane::new());
-                let plane = output
-                    .channel_mut(&Channel::RgbaRed)
-                    .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-                plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.0)));
-                output.insert_channel(Channel::RgbaGreen, ChannelPlane::new());
-                let plane = output
-                    .channel_mut(&Channel::RgbaGreen)
-                    .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-                plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.0)));
-                output.insert_channel(Channel::RgbaBlue, ChannelPlane::new());
-                let plane = output
-                    .channel_mut(&Channel::RgbaBlue)
-                    .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-                plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.0)));
-                output.insert_channel(Channel::RgbaAlpha, ChannelPlane::new());
-                let plane = output
-                    .channel_mut(&Channel::RgbaAlpha)
-                    .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-                plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.0)));
+                for channel in [
+                    Channel::RgbaRed,
+                    Channel::RgbaGreen,
+                    Channel::RgbaBlue,
+                    Channel::RgbaAlpha,
+                ] {
+                    ensure_channel_plane(&mut output, channel)?
+                        .insert(tile, Arc::new(TileBuffer::new_uniform(0.0)));
+                }
                 continue;
             }
 
@@ -973,9 +918,7 @@ impl NodeTrait for TextNode {
                 for x in 0..i64::from(TILE_SIZE) {
                     let wx = tile_min_x + x as i32;
                     // Standalone: plate is transparent black.
-                    let plate_rgba = [0.0, 0.0, 0.0, 0.0];
-                    let mask_cov = 1.0;
-                    let out = op.pixel(plate_rgba, mask_cov, wx as f32, wy as f32);
+                    let out = op.pixel([0.0, 0.0, 0.0, 0.0], 1.0, wx as f32, wy as f32);
                     red.push(out[0]);
                     green.push(out[1]);
                     blue.push(out[2]);
@@ -983,43 +926,22 @@ impl NodeTrait for TextNode {
                 }
             }
 
-            let make_buf = |values: Vec<f32>| -> Result<Arc<TileBuffer>, NodeError> {
-                if let Some(first) = values.first().copied()
-                    && values.iter().all(|v| v.to_bits() == first.to_bits())
-                {
-                    Ok(Arc::new(TileBuffer::new_uniform(first)))
-                } else {
-                    TileBuffer::from_vec(values, governor).map(Arc::new)
-                }
-            };
-
-            output.insert_channel(Channel::RgbaRed, ChannelPlane::new());
-            let plane = output
-                .channel_mut(&Channel::RgbaRed)
-                .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-            plane.insert(tile, make_buf(red)?);
-            output.insert_channel(Channel::RgbaGreen, ChannelPlane::new());
-            let plane = output
-                .channel_mut(&Channel::RgbaGreen)
-                .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-            plane.insert(tile, make_buf(green)?);
-            output.insert_channel(Channel::RgbaBlue, ChannelPlane::new());
-            let plane = output
-                .channel_mut(&Channel::RgbaBlue)
-                .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-            plane.insert(tile, make_buf(blue)?);
-            output.insert_channel(Channel::RgbaAlpha, ChannelPlane::new());
-            let plane = output
-                .channel_mut(&Channel::RgbaAlpha)
-                .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))?;
-            plane.insert(tile, make_buf(alpha)?);
+            for (channel, values) in [
+                (Channel::RgbaRed, red),
+                (Channel::RgbaGreen, green),
+                (Channel::RgbaBlue, blue),
+                (Channel::RgbaAlpha, alpha),
+            ] {
+                let buffer = make_tile_buffer(values, governor)?;
+                ensure_channel_plane(&mut output, channel)?.insert(tile, buffer);
+            }
         }
 
         Ok(crate::util::raster_packet(output))
     }
 
     fn serialize_to_tcl(&self) -> String {
-        let op = TextOp::from_knobs(&self.knobs, None);
+        let op = TextOp::from_knobs(&self.knobs, None, 1.0);
         let text_escaped = op
             .text
             .iter()
@@ -1076,6 +998,31 @@ impl NodeTrait for TextNode {
             op.invert_mask,
             op.mix,
         )
+    }
+}
+
+fn ensure_channel_plane(
+    raster: &mut Raster2D,
+    channel: Channel,
+) -> Result<&mut ChannelPlane, NodeError> {
+    if !raster.channels.contains_key(&channel) {
+        raster.insert_channel(channel.clone(), ChannelPlane::new());
+    }
+    raster
+        .channel_mut(&channel)
+        .ok_or_else(|| NodeError::ExecutionFailed("channel missing".to_string()))
+}
+
+fn make_tile_buffer(
+    values: Vec<f32>,
+    governor: Option<&tanova_kernel::MemoryGovernor>,
+) -> Result<Arc<TileBuffer>, NodeError> {
+    if let Some(first) = values.first().copied()
+        && values.iter().all(|v| v.to_bits() == first.to_bits())
+    {
+        Ok(Arc::new(TileBuffer::new_uniform(first)))
+    } else {
+        TileBuffer::from_vec(values, governor).map(Arc::new)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Full 42-node `.nk`/`.tnv` round-trip suite.
+//! Full 43-node `.nk`/`.tnv` round-trip suite.
 //!
 //! Every cartridge in `CONTEXT_MENU_KINDS` must parse with non-default knobs,
 //! survive graph export/re-import, and preserve animation curves (including
@@ -51,6 +51,7 @@ const ALL_KINDS: &[&str] = &[
     "Grain",
     "HueShift",
     "STMap",
+    "Text",
 ];
 
 /// Classes that produce pixels without consuming an input.
@@ -65,6 +66,7 @@ const GENERATORS: &[&str] = &[
     "ColorWheel",
     "Ramp",
     "Noise",
+    "Text",
 ];
 
 /// Non-default knob line for each kind (kind -> knob line).
@@ -114,6 +116,9 @@ fn non_default_knob(kind: &str) -> &'static str {
         "Grain" => "preset \"fine_100\"\n seed 77\n animate false",
         "HueShift" => "range_mode \"selective\"\n hue_rotation 45",
         "STMap" => "uv_channels \"ba\"\n filter \"lanczos4\"\n edge_mode \"mirror\"",
+        "Text" => {
+            "text \"Slate\"\n size 36\n color {1 0.5 0 1}\n box_enabled true\n box_color {0 0 0 0.5}\n box_padding 12\n shadow false\n pos_x 0.25\n pos_y 0.75\n anchor \"top_right\"\n align \"center\"\n opacity 0.8\n line_spacing 1.5\n letter_spacing 2\n output \"alpha\"\n format_width 320\n format_height 180\n invert_mask true\n mix 0.5"
+        }
         _ => "",
     }
 }
@@ -130,7 +135,7 @@ fn input_count(kind: &str) -> usize {
     }
 }
 
-/// Builds a `.nk` script with all 42 kinds wired in sequence, each carrying a
+/// Builds a `.nk` script with all 43 kinds wired in sequence, each carrying a
 /// non-default knob. Generators get `inputs 0`; everything else pulls the
 /// shared Constant as its input.
 fn build_all_kinds_script() -> String {
@@ -168,11 +173,11 @@ fn kind_hash(kind: &str) -> usize {
 }
 
 #[test]
-fn all_42_context_menu_kinds_parse_with_non_default_knobs() {
+fn all_43_context_menu_kinds_parse_with_non_default_knobs() {
     tanova_nodes::ensure_linked();
     let script = build_all_kinds_script();
     let mut dag = Dag::new();
-    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 42 kinds must load");
+    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 43 kinds must load");
 
     let exported = dag.export_to_tcl();
     let mut round = Dag::new();
@@ -218,6 +223,7 @@ fn all_42_context_menu_kinds_parse_with_non_default_knobs() {
                 | "Grain"
                 | "HueShift"
                 | "STMap"
+                | "Text"
         ) {
             assert_eq!(restored.knobs, original.knobs, "{kind} knob table");
         }
@@ -483,5 +489,60 @@ set N2 [stack 0]
     assert_eq!(
         round_multiply, multiply_curves,
         "keys, slopes and break flags round-trip exactly"
+    );
+}
+
+#[test]
+fn merge2_also_merge_round_trips_non_default_text() {
+    tanova_nodes::ensure_linked();
+    let script = r#"
+Constant {
+ inputs 0
+ name Background
+ color {0.2 0.4 0.6 1}
+ format_width 8
+ format_height 8
+}
+set N1 [stack 0]
+Constant {
+ inputs 0
+ name Foreground
+ color {0.8 0.1 0.1 1}
+ format_width 8
+ format_height 8
+}
+set N2 [stack 0]
+push $N1
+push $N2
+Merge2 {
+ inputs 2
+ name MergeAov
+ operation "over"
+ bbox "union"
+ also_merge "all"
+ mix 1
+}
+"#;
+    let mut dag = Dag::new();
+    let parsed = load_nk_into_dag(script, &mut dag).expect("Merge2 script must load");
+    let node = dag.node(parsed.names["MergeAov"]).expect("MergeAov node");
+    assert_eq!(
+        node.knobs.get("also_merge"),
+        Some(&KnobValue::Text("all".into())),
+        "also_merge must survive parsing"
+    );
+    let exported = dag.export_to_tcl();
+    assert!(
+        exported.contains("also_merge \"all\""),
+        "export must serialize non-default also_merge"
+    );
+    let mut round = Dag::new();
+    let reparsed = load_nk_into_dag(&exported, &mut round).expect("export must reparse");
+    let restored = round
+        .node(reparsed.names["MergeAov"])
+        .expect("restored MergeAov");
+    assert_eq!(
+        restored.knobs.get("also_merge"),
+        Some(&KnobValue::Text("all".into()))
     );
 }

@@ -52,14 +52,17 @@ enum Selector {
 
 impl Selector {
     fn parse(text: &str) -> Self {
-        Self::Channel(match text {
+        let trimmed = text.trim();
+        Self::Channel(match trimmed.to_ascii_lowercase().as_str() {
             "red" | "r" => Channel::RgbaRed,
             "green" | "g" => Channel::RgbaGreen,
             "blue" | "b" => Channel::RgbaBlue,
             "alpha" | "a" => Channel::RgbaAlpha,
-            "depth.Z" | "Z" => Channel::DepthZ,
+            "depth.z" | "depth" | "z" => Channel::DepthZ,
             "white" | "1" => return Self::White,
-            _ => return Self::Black,
+            "black" | "0" | "" => return Self::Black,
+            // Anything else names a custom AOV plane (e.g. `spec.R`).
+            _ => Channel::Custom(trimmed.to_string()),
         })
     }
 
@@ -178,6 +181,34 @@ mod tests {
         }
         assert_eq!(raster.sample_rgba(0, 0), [42.0, 42.0, 42.0, 1.0]);
         assert_eq!(governor.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn routes_custom_aov_channel_by_name() {
+        let spec = Channel::Custom("spec.R".into());
+        let tile = TileCoord::new(0, 0);
+        let plane = Arc::new(TileBuffer::new_uniform(0.75));
+        let mut custom = ChannelPlane::new();
+        custom.insert(tile, Arc::clone(&plane));
+        let mut raster = Raster2D::for_format(Format::new("test", 256, 256, 1.0));
+        raster.insert_channel(spec, custom);
+        let mut input = Packet::new();
+        input.insert(raster);
+        let mut knobs = default_knobs();
+        knobs.insert("red", KnobValue::Text("spec.R".into()));
+        let output = ShuffleNode::from_knobs(knobs)
+            .evaluate(&EvalContext::new(), &[input])
+            .unwrap();
+        let raster = output.get::<Raster2D>().unwrap();
+        assert!(Arc::ptr_eq(
+            &plane,
+            raster
+                .channel(&Channel::RgbaRed)
+                .unwrap()
+                .get(&tile)
+                .unwrap()
+        ));
+        assert_eq!(raster.sample_rgba(0, 0)[0], 0.75);
     }
 
     #[test]

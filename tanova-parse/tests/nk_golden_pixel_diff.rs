@@ -772,3 +772,190 @@ Viewer {
         }
     }
 }
+
+#[test]
+fn golden_nk_text_expression_renders_distinct_frames_and_reloads() {
+    let script = r#"
+Text {
+ inputs 0
+ name Slate
+ text {{=F[frame]}}
+ size 16
+ color {1 0.9 0.2 1}
+ box_enabled false
+ shadow false
+ pos_x 0.05
+ pos_y 0.25
+ anchor "bottom_left"
+ align "left"
+ opacity 1
+ line_spacing 1.3
+ letter_spacing 1
+ output "rgba"
+ format_width 240
+ format_height 96
+ invert_mask false
+ mix 1
+}
+set N1 [stack 0]
+push $N1
+Viewer {
+ inputs 1
+ name Viewer1
+}
+"#;
+    let (mut dag, parsed) = load(script);
+    let target = parsed.resolve("Viewer1").expect("Viewer1");
+    assert_eq!(
+        parsed
+            .nodes
+            .iter()
+            .find(|node| node.name.as_deref() == Some("Slate"))
+            .and_then(|node| node.expressions.get("text")),
+        Some(&"F[frame]".to_string()),
+        "Text.text expression must parse as a live string expression"
+    );
+    let (mut reloaded, reloaded_target) = reload(&dag);
+
+    let mut frame_pixels = Vec::new();
+    for frame in [1.0_f64, 5.0] {
+        let raster = evaluate(&mut dag, target, frame);
+        let rerendered = evaluate(&mut reloaded, reloaded_target, frame);
+        let mut ink = 0usize;
+        let mut checksum = 0.0f64;
+        for y in raster.bbox.min_y..raster.bbox.max_y {
+            for x in raster.bbox.min_x..raster.bbox.max_x {
+                let before = raster.sample_rgba(x, y);
+                let after = rerendered.sample_rgba(x, y);
+                assert!(
+                    before.iter().all(|value| value.is_finite()),
+                    "non-finite Text pixel at frame {frame} ({x}, {y}): {before:?}"
+                );
+                for channel in 0..4 {
+                    assert!(
+                        (before[channel] - after[channel]).abs() <= 1e-5,
+                        "Text reload drift at frame {frame} ({x}, {y}) channel {channel}: {} vs {}",
+                        before[channel],
+                        after[channel]
+                    );
+                }
+                if before[3] > 0.0 {
+                    ink += 1;
+                    let weight = f64::from(x * 131 + y * 17);
+                    checksum += f64::from(before[0]) * weight + f64::from(before[3]);
+                }
+            }
+        }
+        assert!(ink > 0, "Text frame {frame} must produce visible ink");
+        frame_pixels.push(checksum);
+    }
+    assert!(
+        (frame_pixels[0] - frame_pixels[1]).abs() > 1e-3,
+        "frame-dependent text must render distinct frames: {frame_pixels:?}"
+    );
+
+    // Fixed pixel checks catch font/layout drift: the top row of `1` has ink
+    // only at (160, 36) when the second character becomes `5` at frame 5.
+    let frame_one = evaluate(&mut dag, target, 1.0);
+    let frame_five = evaluate(&mut dag, target, 5.0);
+    assert_close(
+        "text frame 1 F glyph",
+        frame_one.sample_rgba(32, 40),
+        [1.0, 0.9, 0.2, 1.0],
+        1e-6,
+    );
+    assert_close(
+        "text frame 1 glyph 1 top row",
+        frame_one.sample_rgba(160, 36),
+        [0.0, 0.0, 0.0, 0.0],
+        1e-6,
+    );
+    assert_close(
+        "text frame 5 glyph 5 top row",
+        frame_five.sample_rgba(160, 36),
+        [1.0, 0.9, 0.2, 1.0],
+        1e-6,
+    );
+}
+
+#[test]
+fn golden_nk_merge2_also_merge_routes_custom_aov_to_shuffle() {
+    let script = r#"
+Constant {
+ inputs 0
+ name Background
+ color {0.1 0.2 0.3 1}
+ format_width 16
+ format_height 16
+}
+set N1 [stack 0]
+Constant {
+ inputs 0
+ name Foreground
+ color {0.25 0.1 0.1 1}
+ format_width 16
+ format_height 16
+}
+set N2 [stack 0]
+push $N2
+push $N2
+Copy {
+ inputs 2
+ name TagAov
+ from0 "red"
+ to0 "spec.R"
+ bbox "B"
+ mix 1
+}
+set N3 [stack 0]
+push $N3
+push $N1
+Merge2 {
+ inputs 2
+ name MergeAov
+ operation "over"
+ bbox "union"
+ also_merge "all"
+ mix 1
+}
+set N4 [stack 0]
+push $N4
+Shuffle {
+ inputs 1
+ name ShowAov
+ red "spec.R"
+ green "spec.R"
+ blue "spec.R"
+ alpha "white"
+}
+set N5 [stack 0]
+push $N5
+Viewer {
+ inputs 1
+ name Viewer1
+}
+"#;
+    let (mut dag, parsed) = load(script);
+    let target = parsed.resolve("Viewer1").expect("Viewer1");
+    let raster = evaluate(&mut dag, target, 1.0);
+    let coords = [(0, 0), (8, 8), (15, 15)];
+    let golden = [0.25, 0.25, 0.25, 1.0];
+    assert_finite("merge2 also_merge pipeline", &raster, &coords);
+    for &(x, y) in &coords {
+        assert_close(
+            &format!("also_merge ({x}, {y})"),
+            raster.sample_rgba(x, y),
+            golden,
+            1e-6,
+        );
+    }
+    // The custom AOV survives Merge2 with also_merge and reloads verbatim.
+    let merge_node = parsed.resolve("MergeAov").expect("MergeAov");
+    let merged = evaluate(&mut dag, merge_node, 1.0);
+    assert_eq!(
+        merged.sample(&tanova_render::Channel::Custom("spec.R".into()), 4, 4),
+        0.25,
+        "also_merge all must carry A's custom AOV plane"
+    );
+    assert_reload_parity(&mut dag, &raster, 1.0, &coords, "also_merge pipeline");
+}

@@ -286,6 +286,20 @@ const HUESHIFT_RANGE_MODES: &[&str] = &["all", "selective"];
 const STMAP_UV_CHANNELS: &[&str] = &["rg", "ba"];
 /// Edge sampling modes for the `STMap` node's `edge_mode` knob.
 const STMAP_EDGE_MODES: &[&str] = &["black", "clamp", "repeat", "mirror"];
+/// Anchor dropdown options for the `Text` node's `anchor` knob.
+const TEXT_ANCHORS: &[&str] = &[
+    "bottom_left",
+    "bottom_center",
+    "bottom_right",
+    "center",
+    "top_left",
+    "top_center",
+    "top_right",
+];
+/// Paragraph alignment options for the `Text` node's `align` knob.
+const TEXT_ALIGNS: &[&str] = &["left", "center", "right"];
+/// Channel outputs for the `Text` node's `output` knob.
+const TEXT_OUTPUTS: &[&str] = &["rgba", "rgb", "alpha"];
 /// Spatial reconstruction filters for `Transform`, `CornerPin2D`, and `STMap`.
 const FILTER_MODES: &[&str] = &["impulse", "bilinear", "cubic", "mitchell", "lanczos4"];
 /// Nuke's keyframe blue: the knob has a key on the current frame.
@@ -1374,72 +1388,7 @@ impl PropertiesPanel {
                                         DragValue::new(&mut number).speed(0.01).range(0.25..=4.0),
                                     )
                                 } else if let Some((minimum, maximum, speed)) =
-                                    match (node.kind.as_str(), name) {
-                                        ("Noise", "size") => Some((1.0, 512.0, 0.5)),
-                                        ("Noise", "zoffset") => Some((-1000.0, 1000.0, 0.05)),
-                                        ("Noise", "lacunarity") => Some((1.0, 4.0, 0.05)),
-                                        ("Noise", "gain") => Some((0.0, 1.0, 0.01)),
-                                        ("Noise", "gamma") => Some((0.01, 10.0, 0.02)),
-                                        ("Grain", "size") => Some((0.5, 16.0, 0.05)),
-                                        ("Grain", "intensity") => Some((0.0, 2.0, 0.005)),
-                                        ("Grain", "red_intensity") => Some((0.0, 2.0, 0.01)),
-                                        ("Grain", "green_intensity") => Some((0.0, 2.0, 0.01)),
-                                        ("Grain", "blue_intensity") => Some((0.0, 2.0, 0.01)),
-                                        ("Grain", "saturation") => Some((0.0, 1.0, 0.01)),
-                                        ("Grain", "shadows") => Some((0.0, 2.0, 0.01)),
-                                        ("Grain", "midtones") => Some((0.0, 2.0, 0.01)),
-                                        ("Grain", "highlights") => Some((0.0, 2.0, 0.01)),
-                                        ("Grain", "black_level") => Some((0.0, 0.5, 0.005)),
-                                        ("HueShift", "hue_rotation") => Some((-180.0, 180.0, 0.5)),
-                                        ("HueShift", "saturation") => Some((0.0, 4.0, 0.01)),
-                                        ("HueShift", "brightness") => Some((0.0, 4.0, 0.01)),
-                                        ("HueShift", "target_hue") => Some((0.0, 360.0, 0.5)),
-                                        ("HueShift", "hue_width") => Some((1.0, 360.0, 0.5)),
-                                        ("HueShift", "hue_softness") => Some((0.0, 180.0, 0.5)),
-                                        ("HueShift", "min_saturation") => Some((0.0, 1.0, 0.01)),
-                                        ("Erode", "size") => Some((-50.0, 50.0, 0.1)),
-                                        ("EdgeBlur", "size") => Some((0.0, 100.0, 0.1)),
-                                        ("EdgeBlur", "edge_width") => Some((0.0, 50.0, 0.1)),
-                                        ("EdgeBlur", "edge_mult") => Some((0.0, 5.0, 0.01)),
-                                        ("Keyer", "threshold") => Some((0.0, 1.0, 0.01)),
-                                        ("Keyer", "range") => Some((0.0, 1.0, 0.01)),
-                                        ("Saturation", "saturation") => Some((0.0, 4.0, 0.01)),
-                                        ("Defocus", "contrast") => Some((0.0, 4.0, 0.01)),
-                                        ("CornerPin2D", "size") => Some((0.0, 1.0, 0.01)),
-                                        ("CornerPin2D", "filter") => Some((0.0, 1.0, 0.01)),
-                                        ("Roto", "opacity") => Some((0.0, 1.0, 0.01)),
-                                        ("Roto", "feather") => Some((0.0, 64.0, 0.1)),
-                                        ("Grade", "gain") => Some((0.0, 4.0, 0.01)),
-                                        ("Grade", "offset") => Some((-1.0, 1.0, 0.01)),
-                                        ("Grade", "gamma") => Some((0.0, 4.0, 0.01)),
-                                        ("Colorspace", "gain") => Some((0.0, 4.0, 0.01)),
-                                        ("Colorspace", "gamma") => Some((0.0, 4.0, 0.01)),
-                                        ("Shuffle", "red") => Some((0.0, 1.0, 0.01)),
-                                        ("Shuffle", "green") => Some((0.0, 1.0, 0.01)),
-                                        ("Shuffle", "blue") => Some((0.0, 1.0, 0.01)),
-                                        ("Shuffle", "alpha") => Some((0.0, 1.0, 0.01)),
-                                        ("Copy", "mix") => Some((0.0, 1.0, 0.01)),
-                                        ("Copy", "bbox") => Some((0.0, 1.0, 0.01)),
-                                        ("TimeOffset", "time_offset") => {
-                                            Some((-1000.0, 1000.0, 0.1))
-                                        }
-                                        ("Transform", "translate") => {
-                                            Some((-10000.0, 10000.0, 0.1))
-                                        }
-                                        ("Transform", "rotate") => Some((-360.0, 360.0, 0.1)),
-                                        ("Transform", "scale") => Some((0.0, 10.0, 0.01)),
-                                        ("Transform", "center") => Some((-10000.0, 10000.0, 0.1)),
-                                        ("CornerPin2D", "to1") => Some((0.0, 1.0, 0.01)),
-                                        ("CornerPin2D", "to2") => Some((0.0, 1.0, 0.01)),
-                                        ("CornerPin2D", "to3") => Some((0.0, 1.0, 0.01)),
-                                        ("CornerPin2D", "to4") => Some((0.0, 1.0, 0.01)),
-                                        ("Crop", "box_min") => Some((0.0, 1.0, 0.01)),
-                                        ("Crop", "box_max") => Some((0.0, 1.0, 0.01)),
-                                        ("Reformat", "format") => Some((0.0, 1.0, 0.01)),
-                                        ("Read", "frame") => Some((1.0, 1000.0, 1.0)),
-                                        ("Write", "frame") => Some((1.0, 1000.0, 1.0)),
-                                        _ => None,
-                                    }
+                                    float_knob_range(&node.kind, name)
                                 {
                                     ui.add(
                                         DragValue::new(&mut number)
@@ -1531,7 +1480,9 @@ impl PropertiesPanel {
                                         } else {
                                             150.0
                                         };
-                                        let editor = if node.kind == "StickyNote" && name == "label"
+                                        let editor = if (node.kind == "StickyNote"
+                                            && name == "label")
+                                            || (node.kind == "Text" && name == "text")
                                         {
                                             TextEdit::multiline(&mut edited).desired_rows(3)
                                         } else {
@@ -2454,6 +2405,80 @@ pub(crate) fn set_curve_values(
     curves
 }
 
+/// Numeric `(minimum, maximum, drag speed)` for float knobs with a known
+/// renderer range. Returns `None` when the generic `DragValue` handling applies.
+fn float_knob_range(kind: &str, name: &str) -> Option<(f64, f64, f64)> {
+    match (kind, name) {
+        ("Noise", "size") => Some((1.0, 512.0, 0.5)),
+        ("Noise", "zoffset") => Some((-1000.0, 1000.0, 0.05)),
+        ("Noise", "lacunarity") => Some((1.0, 4.0, 0.05)),
+        ("Noise", "gain") => Some((0.0, 1.0, 0.01)),
+        ("Noise", "gamma") => Some((0.01, 10.0, 0.02)),
+        ("Grain", "size") => Some((0.5, 16.0, 0.05)),
+        ("Grain", "intensity") => Some((0.0, 2.0, 0.005)),
+        ("Grain", "red_intensity") => Some((0.0, 2.0, 0.01)),
+        ("Grain", "green_intensity") => Some((0.0, 2.0, 0.01)),
+        ("Grain", "blue_intensity") => Some((0.0, 2.0, 0.01)),
+        ("Grain", "saturation") => Some((0.0, 1.0, 0.01)),
+        ("Grain", "shadows") => Some((0.0, 2.0, 0.01)),
+        ("Grain", "midtones") => Some((0.0, 2.0, 0.01)),
+        ("Grain", "highlights") => Some((0.0, 2.0, 0.01)),
+        ("Grain", "black_level") => Some((0.0, 0.5, 0.005)),
+        ("HueShift", "hue_rotation") => Some((-180.0, 180.0, 0.5)),
+        ("HueShift", "saturation") => Some((0.0, 4.0, 0.01)),
+        ("HueShift", "brightness") => Some((0.0, 4.0, 0.01)),
+        ("HueShift", "target_hue") => Some((0.0, 360.0, 0.5)),
+        ("HueShift", "hue_width") => Some((1.0, 360.0, 0.5)),
+        ("HueShift", "hue_softness") => Some((0.0, 180.0, 0.5)),
+        ("HueShift", "min_saturation") => Some((0.0, 1.0, 0.01)),
+        ("Erode", "size") => Some((-50.0, 50.0, 0.1)),
+        ("EdgeBlur", "size") => Some((0.0, 100.0, 0.1)),
+        ("EdgeBlur", "edge_width") => Some((0.0, 50.0, 0.1)),
+        ("EdgeBlur", "edge_mult") => Some((0.0, 5.0, 0.01)),
+        ("Keyer", "threshold") => Some((0.0, 1.0, 0.01)),
+        ("Keyer", "range") => Some((0.0, 1.0, 0.01)),
+        ("Saturation", "saturation") => Some((0.0, 4.0, 0.01)),
+        ("Defocus", "contrast") => Some((0.0, 4.0, 0.01)),
+        ("CornerPin2D", "size") => Some((0.0, 1.0, 0.01)),
+        ("CornerPin2D", "filter") => Some((0.0, 1.0, 0.01)),
+        ("Roto", "opacity") => Some((0.0, 1.0, 0.01)),
+        ("Roto", "feather") => Some((0.0, 64.0, 0.1)),
+        ("Text", "size") => Some((4.0, 512.0, 0.5)),
+        ("Text", "box_padding") => Some((0.0, 256.0, 0.5)),
+        ("Text", "pos_x") => Some((-2.0, 3.0, 0.005)),
+        ("Text", "pos_y") => Some((-2.0, 3.0, 0.005)),
+        ("Text", "opacity") => Some((0.0, 1.0, 0.01)),
+        ("Text", "line_spacing") => Some((0.8, 4.0, 0.05)),
+        ("Text", "letter_spacing") => Some((0.0, 6.0, 0.05)),
+        ("Grade", "gain") => Some((0.0, 4.0, 0.01)),
+        ("Grade", "offset") => Some((-1.0, 1.0, 0.01)),
+        ("Grade", "gamma") => Some((0.0, 4.0, 0.01)),
+        ("Colorspace", "gain") => Some((0.0, 4.0, 0.01)),
+        ("Colorspace", "gamma") => Some((0.0, 4.0, 0.01)),
+        ("Shuffle", "red") => Some((0.0, 1.0, 0.01)),
+        ("Shuffle", "green") => Some((0.0, 1.0, 0.01)),
+        ("Shuffle", "blue") => Some((0.0, 1.0, 0.01)),
+        ("Shuffle", "alpha") => Some((0.0, 1.0, 0.01)),
+        ("Copy", "mix") => Some((0.0, 1.0, 0.01)),
+        ("Copy", "bbox") => Some((0.0, 1.0, 0.01)),
+        ("TimeOffset", "time_offset") => Some((-1000.0, 1000.0, 0.1)),
+        ("Transform", "translate") => Some((-10000.0, 10000.0, 0.1)),
+        ("Transform", "rotate") => Some((-360.0, 360.0, 0.1)),
+        ("Transform", "scale") => Some((0.0, 10.0, 0.01)),
+        ("Transform", "center") => Some((-10000.0, 10000.0, 0.1)),
+        ("CornerPin2D", "to1") => Some((0.0, 1.0, 0.01)),
+        ("CornerPin2D", "to2") => Some((0.0, 1.0, 0.01)),
+        ("CornerPin2D", "to3") => Some((0.0, 1.0, 0.01)),
+        ("CornerPin2D", "to4") => Some((0.0, 1.0, 0.01)),
+        ("Crop", "box_min") => Some((0.0, 1.0, 0.01)),
+        ("Crop", "box_max") => Some((0.0, 1.0, 0.01)),
+        ("Reformat", "format") => Some((0.0, 1.0, 0.01)),
+        ("Read", "frame") => Some((1.0, 1000.0, 1.0)),
+        ("Write", "frame") => Some((1.0, 1000.0, 1.0)),
+        _ => None,
+    }
+}
+
 fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
     match name {
         "from0" if kind == "Copy" => {
@@ -2499,6 +2524,9 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "range_mode" if kind == "HueShift" => Some(HUESHIFT_RANGE_MODES),
         "uv_channels" if kind == "STMap" => Some(STMAP_UV_CHANNELS),
         "edge_mode" if kind == "STMap" => Some(STMAP_EDGE_MODES),
+        "anchor" if kind == "Text" => Some(TEXT_ANCHORS),
+        "align" if kind == "Text" => Some(TEXT_ALIGNS),
+        "output" if kind == "Text" => Some(TEXT_OUTPUTS),
         "missing_frames" if kind == "Read" => Some(MISSING_FRAMES_MODES),
         "filter" if kind == "Transform" || kind == "CornerPin2D" || kind == "STMap" => {
             Some(FILTER_MODES)
@@ -2634,6 +2662,116 @@ mod tests {
             assert!(
                 !is_settings_knob(kind, knob),
                 "{kind}.{knob} must stay on the Controls tab"
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_fifty_one_text_dropdowns_ranges_and_merge2_also_merge_text() {
+        tanova_nodes::ensure_linked();
+        assert_eq!(
+            choice_options("Text", "anchor"),
+            Some(
+                [
+                    "bottom_left",
+                    "bottom_center",
+                    "bottom_right",
+                    "center",
+                    "top_left",
+                    "top_center",
+                    "top_right",
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            choice_options("Text", "align"),
+            Some(["left", "center", "right"].as_slice())
+        );
+        assert_eq!(
+            choice_options("Text", "output"),
+            Some(["rgba", "rgb", "alpha"].as_slice())
+        );
+        for (knob, expected) in [
+            ("size", (4.0, 512.0, 0.5)),
+            ("box_padding", (0.0, 256.0, 0.5)),
+            ("pos_x", (-2.0, 3.0, 0.005)),
+            ("pos_y", (-2.0, 3.0, 0.005)),
+            ("opacity", (0.0, 1.0, 0.01)),
+            ("line_spacing", (0.8, 4.0, 0.05)),
+            ("letter_spacing", (0.0, 6.0, 0.05)),
+        ] {
+            assert_eq!(
+                float_knob_range("Text", knob),
+                Some(expected),
+                "Text.{knob} slider range"
+            );
+        }
+        for settings_knob in [
+            "format_width",
+            "format_height",
+            "invert_mask",
+            "output",
+            "mix",
+        ] {
+            assert!(
+                is_settings_knob("Text", settings_knob),
+                "Text.{settings_knob} must live on the Settings tab"
+            );
+        }
+        assert!(
+            !is_settings_knob("Text", "text"),
+            "Text.text must stay on the Controls tab"
+        );
+
+        // Merge2.also_merge is free-editable text, not a locked dropdown.
+        assert_eq!(choice_options("Merge2", "also_merge"), None);
+        assert!(
+            !is_settings_knob("Merge2", "also_merge"),
+            "Merge2.also_merge must be visible on the Controls tab"
+        );
+        let merge_defaults = (tanova_kernel::find_cartridge("Merge2")
+            .expect("Merge2 cartridge")
+            .default_knobs)();
+        assert_eq!(
+            merge_defaults.get("also_merge"),
+            Some(&KnobValue::Text("none".into()))
+        );
+
+        // Both cards render their expected rows, including also_merge.
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Merge2").expect("Merge2");
+        for (name, value) in merge_defaults.iter() {
+            dag.set_knob(NODE, name, value.clone())
+                .expect("Merge2 knob");
+        }
+        let graph = GraphMirror::from_dag(&dag, None, None);
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel::default();
+        let labels = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        assert!(
+            labels.iter().any(|(text, _, _)| text == "also_merge"),
+            "Merge2.also_merge row must be visible on the Properties card: {:?}",
+            labels.iter().map(|(text, _, _)| text).collect::<Vec<_>>()
+        );
+
+        let text_defaults = (tanova_kernel::find_cartridge("Text")
+            .expect("Text cartridge")
+            .default_knobs)();
+        let mut text_dag = Dag::new();
+        text_dag.add_node(NODE, "Text").expect("Text");
+        for (name, value) in text_defaults.iter() {
+            text_dag
+                .set_knob(NODE, name, value.clone())
+                .expect("Text knob");
+        }
+        let text_graph = GraphMirror::from_dag(&text_dag, None, None);
+        let mut text_panel = PropertiesPanel::default();
+        let text_labels = properties_frame(&ctx, 480.0, &mut text_panel, &text_graph, vec![]);
+        for expected in ["text", "anchor", "align", "output", "pos_x", "pos_y"] {
+            assert!(
+                text_labels.iter().any(|(label, _, _)| label == expected),
+                "Text.{expected} row must be visible on the Properties card"
             );
         }
     }
