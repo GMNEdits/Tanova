@@ -657,6 +657,10 @@ struct TanovaApp {
     pub last_script_error: Option<String>,
     /// Open file browser modal, if any.
     pub file_modal: Option<FileModalState>,
+    /// Normalized destination awaiting overwrite confirmation, if any.
+    pub pending_overwrite_path: Option<PathBuf>,
+    /// Post-save action preserved while the overwrite prompt is open.
+    pending_overwrite_follow_up: Option<PendingUnsavedAction>,
     pub file_browser_show_all: bool,
     pub file_browser_new_folder: String,
     pub file_browser_dir_input: String,
@@ -771,6 +775,8 @@ impl TanovaApp {
             is_dirty: false,
             last_script_error: None,
             file_modal: None,
+            pending_overwrite_path: None,
+            pending_overwrite_follow_up: None,
             file_browser_show_all: false,
             file_browser_new_folder: String::new(),
             file_browser_dir_input: String::new(),
@@ -1254,6 +1260,7 @@ impl TanovaApp {
             || ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
             || self.edit_modal_open()
+            || self.pending_overwrite_path.is_some()
             || self.file_modal.is_some()
             || self.render_dialog.is_some()
             || self.pending_unsaved.is_some()
@@ -1915,6 +1922,27 @@ impl TanovaApp {
         self.pending_post_save = follow_up;
         self.save_in_flight = true;
         let _ = self.kernel.send(KernelMessage::SaveScript { path });
+    }
+
+    /// Returns `true` when saving to `path` would replace a different file
+    /// that already exists on disk.
+    ///
+    /// The candidate destination is normalized with `ensure_script_extension`
+    /// first, so typing `shot` matches an existing `shot.tnv`. Saving a
+    /// project back onto its own active `script_path` never prompts, and
+    /// directories are excluded here so callers can report a validation error
+    /// instead of offering to overwrite them.
+    pub fn should_confirm_save_overwrite(&self, path: &Path) -> bool {
+        let dest = ensure_script_extension(path.to_path_buf());
+        if dest.is_dir() {
+            return false;
+        }
+        if let Some(active) = self.script_path.as_deref()
+            && paths_refer_to_same_save_file(&dest, active)
+        {
+            return false;
+        }
+        dest.exists()
     }
 }
 
@@ -2673,6 +2701,7 @@ impl TanovaApp {
                 self.update_viewer_labels();
                 self.viewer.keyboard_shortcuts_blocked = self.edit_modal_open()
                     || render_modal_open
+                    || self.pending_overwrite_path.is_some()
                     || self.file_modal.is_some()
                     || self.pending_unsaved.is_some()
                     || self.pending_recovery.is_some()
@@ -2736,6 +2765,7 @@ impl TanovaApp {
         }
 
         let modal_open = self.edit_modal_open()
+            || self.pending_overwrite_path.is_some()
             || self.file_modal.is_some()
             || self.pending_unsaved.is_some()
             || self.render_dialog.is_some()
@@ -2874,8 +2904,10 @@ impl TanovaApp {
             self.draw_crash_recovery_modal(ui.ctx());
         }
 
-        // File browser modal (Open / Save As).
-        if self.file_modal.is_some() {
+        // File browser modal (Open / Save As) or its overwrite prompt.
+        if self.pending_overwrite_path.is_some() {
+            self.draw_overwrite_confirmation_modal(ui.ctx());
+        } else if self.file_modal.is_some() {
             self.draw_file_modal(ui.ctx());
         }
 
@@ -2898,7 +2930,10 @@ impl TanovaApp {
         // Undecorated windows need their own edge resize hit zones.
         self.handle_window_resize(
             ui.ctx(),
-            modal_open || self.pending_recovery.is_some() || self.canvas.is_search_open(),
+            modal_open
+                || self.pending_overwrite_path.is_some()
+                || self.pending_recovery.is_some()
+                || self.canvas.is_search_open(),
         );
 
         // The kernel runs on its own thread; poll it at display cadence.
@@ -3319,6 +3354,7 @@ impl TanovaApp {
     fn can_open_edit_modal(&self) -> bool {
         !self.edit_modal_open()
             && !self.canvas.is_search_open()
+            && self.pending_overwrite_path.is_none()
             && self.file_modal.is_none()
             && self.render_dialog.is_none()
             && self.pending_unsaved.is_none()
@@ -4249,6 +4285,7 @@ impl TanovaApp {
             || self.canvas.is_search_open()
             || self.edit_modal_open()
             || self.pending_recovery.is_some()
+            || self.pending_overwrite_path.is_some()
             || self.file_modal.is_some()
             || self.pending_unsaved.is_some()
             || self.render_dialog.is_some()
@@ -4692,10 +4729,28 @@ impl TanovaApp {
                 }
             }
             ModalOutcome::ConfirmSave { path, follow_up } => {
-                // Save now; the follow_up runs only after `ScriptSaved`
-                // confirms (see `draw()`), so a save-then-quit never acts on
-                // an unsaved file.
-                self.execute_save_to_path(path, follow_up);
+                let dest = ensure_script_extension(path);
+                if dest.is_dir() {
+                    self.last_script_error = Some(format!(
+                        "Cannot save: destination is a directory: {}",
+                        printable_ascii(&dest.display().to_string())
+                    ));
+                    self.file_modal = Some(modal);
+                } else if self.should_confirm_save_overwrite(&dest) {
+                    // Keep the Save modal alive so Cancel returns to it with
+                    // the typed path intact, and retain any chained follow-up
+                    // action (Save-before-New/Open/Quit).
+                    self.last_script_error = None;
+                    self.pending_overwrite_path = Some(dest);
+                    self.pending_overwrite_follow_up = follow_up;
+                    self.file_modal = Some(modal);
+                } else {
+                    self.last_script_error = None;
+                    // Save now; the follow_up runs only after `ScriptSaved`
+                    // confirms (see `draw()`), so a save-then-quit never acts
+                    // on an unsaved file.
+                    self.execute_save_to_path(dest, follow_up);
+                }
             }
             ModalOutcome::ConfirmOpen { path } => {
                 if let Err(error) = self.execute_open_path(path) {
@@ -5219,6 +5274,104 @@ impl TanovaApp {
         }
     }
 
+    /// Renders the foreground overwrite confirmation prompt for Save / Save As.
+    fn draw_overwrite_confirmation_modal(&mut self, ctx: &egui::Context) {
+        let Some(dest) = self.pending_overwrite_path.clone() else {
+            return;
+        };
+        let file_name = dest
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dest.display().to_string());
+        let full_path = dest.display().to_string();
+        let mut cancel = false;
+        let mut replace = false;
+        use tanova_ui::modal_style::*;
+        let style = ModalStyle::for_theme(self.canvas.theme);
+        draw_modal_scrim(
+            ctx,
+            egui::Id::unique("Overwrite Confirmation scrim"),
+            &style,
+        );
+        egui::Window::new("Replace Existing File?")
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .frame(modal_window_frame(&style))
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                cancel |= draw_modal_header(
+                    ui,
+                    &style,
+                    ModalTone::Warning,
+                    "Replace Existing File?",
+                    None,
+                    true,
+                );
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(20, 18))
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            let (icon, _) = ui.allocate_exact_size(
+                                egui::vec2(20.0, 22.0),
+                                egui::Sense::hover(),
+                            );
+                            paint_icon_file(ui.painter(), icon, style.warning);
+                            ui.vertical(|ui| {
+                                ui.label(tanova_ui::semibold_text(
+                                    format!("{} already exists.", printable_ascii(&file_name)),
+                                    14.0,
+                                    style.text_primary,
+                                ));
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Replace this file? Its current contents will be overwritten.",
+                                    )
+                                    .color(style.text_secondary),
+                                );
+                                ui.add(egui::Label::new(tanova_ui::mono_text(
+                                    printable_ascii(&full_path),
+                                    12.0,
+                                    style.text_secondary,
+                                )))
+                                .on_hover_text(printable_ascii(&full_path));
+                            });
+                        });
+                    });
+                draw_modal_footer(
+                    ui,
+                    &style,
+                    |ui| {
+                        draw_keycap_hint(ui, &style, "Esc");
+                    },
+                    |ui| {
+                        replace =
+                            styled_button(ui, &style, ButtonTier::Destructive, "Replace", true)
+                                .clicked();
+                        cancel |=
+                            styled_button(ui, &style, ButtonTier::Secondary, "Cancel", true)
+                                .clicked();
+                    },
+                );
+            });
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            cancel = true;
+        }
+        if replace {
+            self.pending_overwrite_path = None;
+            let follow_up = self.pending_overwrite_follow_up.take();
+            self.file_modal = None;
+            self.last_script_error = None;
+            self.execute_save_to_path(dest, follow_up);
+        } else if cancel {
+            self.pending_overwrite_path = None;
+            self.pending_overwrite_follow_up = None;
+            // Keep `file_modal` (SaveAs) so the user returns to it with their
+            // path still populated.
+        }
+    }
+
     /// Renders the unsaved-changes confirmation modal.
     fn draw_unsaved_changes_modal(&mut self, ctx: &egui::Context, action: PendingUnsavedAction) {
         let script_name = self.script_display_name();
@@ -5380,6 +5533,7 @@ impl TanovaApp {
         if !self.is_dirty
             || self.save_in_flight
             || self.pending_recovery.is_some()
+            || self.pending_overwrite_path.is_some()
             || self.file_modal.is_some()
             || self.pending_unsaved.is_some()
             || !self.autosave_dirty
@@ -6121,6 +6275,19 @@ pub fn ensure_script_extension(path: PathBuf) -> PathBuf {
             p
         }
     }
+}
+
+/// Normalizes a script path for same-file comparisons: absolute resolution,
+/// lexical normalization, then filesystem canonicalization when available.
+fn normalized_save_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let normalized = tanova_io::normalize_lexical_path(&absolute);
+    std::fs::canonicalize(&normalized).unwrap_or(normalized)
+}
+
+/// Returns `true` when both paths resolve to the same save destination.
+fn paths_refer_to_same_save_file(a: &Path, b: &Path) -> bool {
+    normalized_save_path(a) == normalized_save_path(b)
 }
 
 fn project_directory(path: &std::path::Path) -> Option<PathBuf> {
@@ -7910,6 +8077,390 @@ mod tests {
 
         // Clean up.
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    fn overwrite_test_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tanova-overwrite-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create overwrite test dir");
+        dir
+    }
+
+    fn overwrite_prompt_pass(
+        ctx: &egui::Context,
+        app: &mut TanovaApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw_overwrite_confirmation_modal(ctx),
+        )
+    }
+
+    fn overwrite_prompt_has_label(ctx: &egui::Context, app: &mut TanovaApp, label: &str) -> bool {
+        overwrite_prompt_pass(ctx, app, vec![]).drop_without_applying_deltas();
+        let output = overwrite_prompt_pass(ctx, app, vec![]);
+        let found = output
+            .shapes
+            .iter()
+            .any(|shape| shape_text_center(&shape.shape, label).is_some());
+        output.drop_without_applying_deltas();
+        found
+    }
+
+    fn click_overwrite_prompt_button(ctx: &egui::Context, app: &mut TanovaApp, label: &str) {
+        overwrite_prompt_pass(ctx, app, vec![]).drop_without_applying_deltas();
+        let output = overwrite_prompt_pass(ctx, app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| shape_text_center(&shape.shape, label))
+            .unwrap_or_else(|| panic!("overwrite prompt button {label} not found"));
+        output.drop_without_applying_deltas();
+        overwrite_prompt_pass(ctx, app, vec![egui::Event::PointerMoved(pos)])
+            .drop_without_applying_deltas();
+        for pressed in [true, false] {
+            overwrite_prompt_pass(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    fn click_file_modal_button(ctx: &egui::Context, app: &mut TanovaApp, label: &str) {
+        let pos = file_browser_control_position(ctx, app, label);
+        file_browser_pass(ctx, app, vec![egui::Event::PointerMoved(pos)])
+            .drop_without_applying_deltas();
+        for pressed in [true, false] {
+            file_browser_pass(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    fn escape_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn save_untitled_over_existing_file_prompts_and_cancel_preserves_bytes() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        let dir = overwrite_test_dir("untitled");
+        let existing = dir.join("existing.tnv");
+        let original = b"original-existing-bytes";
+        std::fs::write(&existing, original).expect("write existing fixture");
+        let legacy = dir.join("legacy.nk");
+        std::fs::write(&legacy, b"legacy-bytes").expect("write legacy fixture");
+        let ctx = egui::Context::default();
+
+        app.request_save_as(&ctx, None);
+        if let Some(FileModalState::SaveAs {
+            directory,
+            file_input,
+            ..
+        }) = &mut app.file_modal
+        {
+            *directory = dir.clone();
+            *file_input = "existing.tnv".into();
+        } else {
+            panic!("SaveAs modal should be open");
+        }
+        assert!(app.script_path.is_none(), "project starts untitled");
+        assert!(app.should_confirm_save_overwrite(&existing));
+        assert!(app.should_confirm_save_overwrite(&dir.join("existing")));
+        assert!(!app.should_confirm_save_overwrite(&dir.join("fresh")));
+
+        click_file_modal_button(&ctx, &mut app, "Save");
+        assert_eq!(
+            app.pending_overwrite_path.as_deref(),
+            Some(existing.as_path())
+        );
+        assert!(
+            app.file_modal.is_some(),
+            "Save modal must remain for Cancel"
+        );
+        assert!(!app.save_in_flight, "no save may be sent before Replace");
+        assert_eq!(std::fs::read(&existing).expect("read existing"), original);
+        assert!(overwrite_prompt_has_label(
+            &ctx,
+            &mut app,
+            "Replace Existing File?"
+        ));
+        assert!(overwrite_prompt_has_label(
+            &ctx,
+            &mut app,
+            "existing.tnv already exists."
+        ));
+        assert!(overwrite_prompt_has_label(
+            &ctx,
+            &mut app,
+            &printable_ascii(&existing.display().to_string())
+        ));
+
+        click_overwrite_prompt_button(&ctx, &mut app, "Cancel");
+        assert!(app.pending_overwrite_path.is_none());
+        match &app.file_modal {
+            Some(FileModalState::SaveAs { file_input, .. }) => {
+                assert_eq!(file_input, "existing.tnv");
+            }
+            other => panic!("Save modal should be restored, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&existing).expect("read existing"), original);
+
+        // Extensionless typing resolves to existing.tnv and still prompts.
+        if let Some(FileModalState::SaveAs { file_input, .. }) = &mut app.file_modal {
+            *file_input = "existing".into();
+        }
+        click_file_modal_button(&ctx, &mut app, "Save");
+        assert_eq!(
+            app.pending_overwrite_path.as_deref(),
+            Some(existing.as_path())
+        );
+        overwrite_prompt_pass(&ctx, &mut app, vec![escape_event()]).drop_without_applying_deltas();
+        assert!(app.pending_overwrite_path.is_none());
+        match &app.file_modal {
+            Some(FileModalState::SaveAs { file_input, .. }) => {
+                assert_eq!(file_input, "existing");
+            }
+            other => panic!("Save modal should be restored, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&existing).expect("read existing"), original);
+
+        // Legacy .nk targets prompt the same way.
+        if let Some(FileModalState::SaveAs { file_input, .. }) = &mut app.file_modal {
+            *file_input = "legacy.nk".into();
+        }
+        click_file_modal_button(&ctx, &mut app, "Save");
+        assert_eq!(
+            app.pending_overwrite_path.as_deref(),
+            Some(legacy.as_path())
+        );
+        click_overwrite_prompt_button(&ctx, &mut app, "Cancel");
+        assert!(app.pending_overwrite_path.is_none());
+        assert_eq!(
+            std::fs::read(&legacy).expect("read legacy"),
+            b"legacy-bytes"
+        );
+
+        app.kernel.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_as_over_other_existing_project_prompts_and_replace_writes_target() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        let dir = overwrite_test_dir("replace");
+        let project_a = dir.join("project_a.tnv");
+        let project_b = dir.join("project_b.tnv");
+        let original_b = b"project-b-original-bytes";
+        std::fs::write(&project_b, original_b).expect("write project B");
+
+        app.execute_save_to_path(project_a.clone(), None);
+        wait_for_project_event(&mut app, |app| {
+            app.script_path.as_deref() == Some(project_a.as_path())
+                && !app.save_in_flight
+                && project_a.is_file()
+        });
+        let saved_a = std::fs::read(&project_a).expect("read project A");
+        assert!(app.should_confirm_save_overwrite(&project_b));
+        assert!(!app.should_confirm_save_overwrite(&project_a));
+
+        let ctx = egui::Context::default();
+        app.request_save_as(&ctx, None);
+        if let Some(FileModalState::SaveAs {
+            directory,
+            file_input,
+            ..
+        }) = &mut app.file_modal
+        {
+            *directory = dir.clone();
+            *file_input = "project_b.tnv".into();
+        } else {
+            panic!("SaveAs modal should be open");
+        }
+        click_file_modal_button(&ctx, &mut app, "Save");
+        assert_eq!(
+            app.pending_overwrite_path.as_deref(),
+            Some(project_b.as_path())
+        );
+        assert_eq!(std::fs::read(&project_b).expect("read B"), original_b);
+        assert_eq!(
+            app.script_path.as_deref(),
+            Some(project_a.as_path()),
+            "script_path must stay on project A until Replace"
+        );
+
+        click_overwrite_prompt_button(&ctx, &mut app, "Replace");
+        assert!(app.pending_overwrite_path.is_none());
+        assert!(app.file_modal.is_none(), "Replace closes the Save modal");
+        wait_for_project_event(&mut app, |app| {
+            app.script_path.as_deref() == Some(project_b.as_path())
+                && !app.save_in_flight
+                && !app.is_dirty
+        });
+        let replaced = std::fs::read(&project_b).expect("read replaced B");
+        assert_ne!(replaced, original_b);
+        assert_eq!(replaced, saved_a);
+        assert_eq!(app.script_path.as_deref(), Some(project_b.as_path()));
+
+        app.kernel.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_s_and_save_as_same_file_skip_overwrite_prompt() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        let dir = overwrite_test_dir("same-file");
+        let active = dir.join("active.tnv");
+        app.execute_save_to_path(active.clone(), None);
+        wait_for_project_event(&mut app, |app| {
+            app.script_path.as_deref() == Some(active.as_path())
+                && !app.save_in_flight
+                && active.is_file()
+        });
+        let before = std::fs::read(&active).expect("read active");
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: CONSTANT,
+            knob: "color".to_string(),
+            value: KnobValue::Color([1.0, 0.0, 0.0, 1.0]),
+            previous: KnobValue::Color(STARTER_COLOR),
+        })]);
+        wait_for_project_event(&mut app, |app| app.is_dirty);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: Some(egui::Key::S),
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl(),
+            }],
+        );
+        assert!(
+            app.pending_overwrite_path.is_none(),
+            "Ctrl+S on the active file must not prompt"
+        );
+        assert!(app.file_modal.is_none());
+        wait_for_project_event(&mut app, |app| !app.save_in_flight && !app.is_dirty);
+        assert_eq!(app.script_path.as_deref(), Some(active.as_path()));
+        let after = std::fs::read(&active).expect("read after Ctrl+S");
+        assert_ne!(before, after, "Ctrl+S must save to the active file");
+
+        // Save As onto the currently open file is also a direct save.
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: CONSTANT,
+            knob: "color".to_string(),
+            value: KnobValue::Color(STARTER_COLOR),
+            previous: KnobValue::Color([1.0, 0.0, 0.0, 1.0]),
+        })]);
+        wait_for_project_event(&mut app, |app| app.is_dirty);
+        app.request_save_as(&ctx, None);
+        if let Some(FileModalState::SaveAs {
+            directory,
+            file_input,
+            ..
+        }) = &mut app.file_modal
+        {
+            *directory = dir.clone();
+            *file_input = "active.tnv".into();
+        } else {
+            panic!("SaveAs modal should be open");
+        }
+        click_file_modal_button(&ctx, &mut app, "Save");
+        assert!(app.pending_overwrite_path.is_none());
+        assert!(app.file_modal.is_none());
+        wait_for_project_event(&mut app, |app| !app.save_in_flight && !app.is_dirty);
+        let final_bytes = std::fs::read(&active).expect("read after Save As");
+        assert_ne!(final_bytes, after);
+
+        app.kernel.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_onto_existing_directory_reports_error_without_prompt() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        let dir = overwrite_test_dir("directory");
+        let existing_dir = dir.join("blocked.tnv");
+        std::fs::create_dir_all(&existing_dir).expect("create directory target");
+        let marker = existing_dir.join("keep.txt");
+        std::fs::write(&marker, b"keep").expect("write marker");
+        let ctx = egui::Context::default();
+
+        app.request_save_as(&ctx, None);
+        if let Some(FileModalState::SaveAs {
+            directory,
+            file_input,
+            ..
+        }) = &mut app.file_modal
+        {
+            *directory = dir.clone();
+            *file_input = "blocked.tnv".into();
+        } else {
+            panic!("SaveAs modal should be open");
+        }
+        assert!(!app.should_confirm_save_overwrite(&existing_dir));
+        click_file_modal_button(&ctx, &mut app, "Save");
+        assert!(
+            app.pending_overwrite_path.is_none(),
+            "directories must not trigger overwrite prompt"
+        );
+        assert!(
+            app.file_modal.is_some(),
+            "Save modal must stay open with validation error"
+        );
+        assert!(!app.save_in_flight);
+        assert!(existing_dir.is_dir());
+        assert_eq!(std::fs::read(&marker).expect("marker"), b"keep");
+        let error = app.last_script_error.clone().expect("validation error");
+        assert!(error.to_ascii_lowercase().contains("directory"), "{error}");
+        assert!(error.is_ascii(), "validation error must be ASCII: {error}");
+
+        app.kernel.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// All badge and file-browser labels are pure ASCII (no missing-glyph
