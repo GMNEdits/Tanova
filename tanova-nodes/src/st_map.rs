@@ -9,7 +9,8 @@ use tanova_kernel::{
 };
 use tanova_render::ops::{SampleFilter, mask_value, uniform_mask_value, uniform_rgba};
 use tanova_render::{
-    BBox, Channel, EdgeMode, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer, tile_coords_for_roi,
+    BBox, Channel, ChannelPlane, EdgeMode, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer, TileCoord,
+    tile_coords_for_roi, world_to_tile,
 };
 
 const RGBA: [Channel; 4] = [
@@ -160,7 +161,7 @@ impl STMapOp {
         }
     }
 
-    fn warped(&self, src: &Raster2D, uv: [f32; 4]) -> [f32; 4] {
+    fn warped(&self, sampler: &mut SrcSampler, uv: [f32; 4]) -> [f32; 4] {
         let [mut u, mut v] = if self.ba {
             [uv[2], uv[3]]
         } else {
@@ -175,10 +176,14 @@ impl STMapOp {
             u /= alpha;
             v /= alpha;
         }
-        let format = src.format.to_bbox();
-        if src.format.width == 0
-            || src.format.height == 0
-            || src.bbox.is_empty()
+        // Copy format info out of the sampler (all `Copy`) before borrowing it
+        // mutably for the cached sample below.
+        let format_bbox = sampler.format_bbox;
+        let format_width = sampler.format_width;
+        let format_height = sampler.format_height;
+        if format_width == 0
+            || format_height == 0
+            || format_bbox.is_empty()
             || !u.is_finite()
             || !v.is_finite()
         {
@@ -187,41 +192,13 @@ impl STMapOp {
         if self.flip_v {
             v = 1.0 - v;
         }
-        let x = f64::from(format.min_x) + u * f64::from(src.format.width) - 0.5;
-        let y = f64::from(format.min_y) + v * f64::from(src.format.height) - 0.5;
-        self.sample(src, x, y)
+        let x = f64::from(format_bbox.min_x) + u * f64::from(format_width) - 0.5;
+        let y = f64::from(format_bbox.min_y) + v * f64::from(format_height) - 0.5;
+        self.sample(sampler, x, y)
     }
 
-    fn sample(&self, src: &Raster2D, x: f64, y: f64) -> [f32; 4] {
-        let x = self
-            .edge
-            .limit_coordinate(x, src.bbox.min_x, src.bbox.max_x);
-        let y = self
-            .edge
-            .limit_coordinate(y, src.bbox.min_y, src.bbox.max_y);
-        let sample = |x, y| {
-            self.edge
-                .resolve(x, y, src.bbox)
-                .map_or([0.0; 4], |(x, y)| src.sample_rgba(x, y))
-        };
-        let (xs, nx) = filter_taps(x, self.filter);
-        let (ys, ny) = filter_taps(y, self.filter);
-        if nx == 1 && ny == 1 {
-            return sample(xs[0].0, ys[0].0);
-        }
-
-        let mut result = [0.0_f64; 4];
-        for &(y, wy) in &ys[..ny] {
-            for &(x, wx) in &xs[..nx] {
-                let weight = wx * wy;
-                if weight != 0.0 {
-                    for (sum, value) in result.iter_mut().zip(sample(x, y)) {
-                        *sum += f64::from(value) * weight;
-                    }
-                }
-            }
-        }
-        result.map(|value| value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)
+    fn sample(&self, sampler: &mut SrcSampler, x: f64, y: f64) -> [f32; 4] {
+        sampler.sample_op(x, y, self.edge, self.filter)
     }
 }
 
@@ -251,6 +228,149 @@ fn filter_taps(coord: f64, filter: SampleFilter) -> ([(i64, f64); 8], usize) {
         *weight /= total;
     }
     (taps, len)
+}
+
+/// Cached 4-channel source sampler for `src` pixel reads.
+///
+/// Looks up the four channel planes of `src` once and keeps a 1-entry tile
+/// cache so sampling resolved world coordinates avoids per-pixel `HashMap`
+/// lookups when consecutive pixels fall in the same `256x256` tile.
+struct SrcSampler<'a> {
+    planes: [Option<&'a ChannelPlane>; 4],
+    outside: [f32; 4],
+    has_alpha: bool,
+    bbox: BBox,
+    format_bbox: BBox,
+    format_width: u32,
+    format_height: u32,
+    edge_mode: EdgeMode,
+    cache_coord: Option<TileCoord>,
+    cache: [Option<&'a TileBuffer>; 4],
+}
+
+impl<'a> SrcSampler<'a> {
+    fn new(src: &'a Raster2D) -> Self {
+        let planes = [
+            src.channel(&Channel::RgbaRed),
+            src.channel(&Channel::RgbaGreen),
+            src.channel(&Channel::RgbaBlue),
+            src.channel(&Channel::RgbaAlpha),
+        ];
+        let outside = [
+            src.channel_outside_value(&Channel::RgbaRed),
+            src.channel_outside_value(&Channel::RgbaGreen),
+            src.channel_outside_value(&Channel::RgbaBlue),
+            src.channel_outside_value(&Channel::RgbaAlpha),
+        ];
+        let has_alpha = src.channels.contains_key(&Channel::RgbaAlpha);
+        Self {
+            planes,
+            outside,
+            has_alpha,
+            bbox: src.bbox,
+            format_bbox: src.format.to_bbox(),
+            format_width: src.format.width,
+            format_height: src.format.height,
+            edge_mode: src.edge_mode,
+            cache_coord: None,
+            cache: [None, None, None, None],
+        }
+    }
+
+    /// Fills the 1-entry tile cache for `tc`, performing up to four channel
+    /// plane `HashMap` lookups on a miss and zero on subsequent hits.
+    fn fill_cache(&mut self, tc: TileCoord) {
+        if self.cache_coord == Some(tc) {
+            return;
+        }
+        self.cache_coord = Some(tc);
+        for (i, plane) in self.planes.iter().enumerate() {
+            self.cache[i] = plane.and_then(|p| p.get(&tc)).map(Arc::as_ref);
+        }
+    }
+
+    /// Reads a cached pixel at local `(lx, ly)` assuming the tile is already
+    /// filled. No `HashMap` lookups.
+    fn read_at(&self, lx: u32, ly: u32) -> [f32; 4] {
+        [
+            self.cache[0].map_or(0.0, |b| b.get(lx, ly)),
+            self.cache[1].map_or(0.0, |b| b.get(lx, ly)),
+            self.cache[2].map_or(0.0, |b| b.get(lx, ly)),
+            if self.has_alpha {
+                self.cache[3].map_or(0.0, |b| b.get(lx, ly))
+            } else {
+                1.0
+            },
+        ]
+    }
+
+    /// Samples a resolved world pixel, replicating [`Raster2D::sample_rgba`]
+    /// exactly but with cached tile reads.
+    fn sample_at(&mut self, x: i32, y: i32) -> [f32; 4] {
+        match self.edge_mode.resolve_coord(x, y, self.bbox) {
+            Some((rx, ry)) => {
+                let (tc, lx, ly) = world_to_tile(rx, ry);
+                self.fill_cache(tc);
+                self.read_at(lx, ly)
+            }
+            None => [
+                self.outside[0],
+                self.outside[1],
+                self.outside[2],
+                if self.has_alpha { self.outside[3] } else { 0.0 },
+            ],
+        }
+    }
+
+    /// Samples through an arbitrary [`SamplingEdge`] and [`SampleFilter`],
+    /// replicating [`STMapOp::sample`] exactly but with cached tile reads.
+    /// Includes a dedicated Impulse fast path (single lookup).
+    fn sample_op(&mut self, x: f64, y: f64, edge: SamplingEdge, filter: SampleFilter) -> [f32; 4] {
+        let x = edge.limit_coordinate(x, self.bbox.min_x, self.bbox.max_x);
+        let y = edge.limit_coordinate(y, self.bbox.min_y, self.bbox.max_y);
+        let (xs, nx) = filter_taps(x, filter);
+        let (ys, ny) = filter_taps(y, filter);
+
+        // Impulse fast path: a single tap, a single resolved lookup.
+        if nx == 1 && ny == 1 {
+            return self.sample_resolved(xs[0].0, ys[0].0, edge);
+        }
+
+        let mut result = [0.0_f64; 4];
+        for &(fy, wy) in &ys[..ny] {
+            for &(fx, wx) in &xs[..nx] {
+                let weight = wx * wy;
+                if weight != 0.0 {
+                    if let Some((rx, ry)) = edge.resolve(fx, fy, self.bbox) {
+                        let (tc, lx, ly) = world_to_tile(rx, ry);
+                        self.fill_cache(tc);
+                        let vals = self.read_at(lx, ly);
+                        for (sum, value) in result.iter_mut().zip(vals) {
+                            *sum += f64::from(value) * weight;
+                        }
+                    }
+                }
+            }
+        }
+        result.map(|value| value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)
+    }
+
+    /// Resolves `(x, y)` through `edge` and reads the cached tile.
+    fn sample_resolved(&mut self, x: i64, y: i64, edge: SamplingEdge) -> [f32; 4] {
+        match edge.resolve(x, y, self.bbox) {
+            Some((rx, ry)) => {
+                let (tc, lx, ly) = world_to_tile(rx, ry);
+                self.fill_cache(tc);
+                self.read_at(lx, ly)
+            }
+            None => [
+                self.outside[0],
+                self.outside[1],
+                self.outside[2],
+                if self.has_alpha { self.outside[3] } else { 0.0 },
+            ],
+        }
+    }
 }
 
 impl NodeTrait for STMapNode {
@@ -293,7 +413,11 @@ impl NodeTrait for STMapNode {
             let bounds = tile.to_bbox();
             let region = bounds.intersection(&uv.bbox);
             let uniform_weight = uniform_mask_value(mask, tile, region).map(weight);
-            let uniform_warp = uniform_rgba(uv, tile, region).map(|rgba| op.warped(src, rgba));
+            // One `SrcSampler` per tile: all src reads in this tile share the
+            // 1-entry tile cache, eliminating per-pixel `HashMap` lookups.
+            let mut sampler = SrcSampler::new(src);
+            let uniform_warp =
+                uniform_rgba(uv, tile, region).map(|rgba| op.warped(&mut sampler, rgba));
             let solid = match uniform_weight {
                 Some(0.0) => uniform_rgba(src, tile, region),
                 Some(1.0) => uniform_warp,
@@ -309,17 +433,84 @@ impl NodeTrait for STMapNode {
                 }
                 continue;
             }
-            let pixel = |wx, wy| {
-                let mix = uniform_weight.unwrap_or_else(|| weight(mask_value(mask, wx, wy)));
-                if mix <= 0.0 {
-                    src.sample_rgba(wx, wy)
+            // Cache per-tile TileBuffer references for direct reads, avoiding
+            // per-pixel `Raster2D::sample_rgba` HashMap lookups.
+            // All pixels in `region` lie inside `uv.bbox` and map to this
+            // output tile's local coordinates.
+            let uv_red = uv
+                .channel(&Channel::RgbaRed)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let uv_green = uv
+                .channel(&Channel::RgbaGreen)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let uv_blue = uv
+                .channel(&Channel::RgbaBlue)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let uv_alpha = uv
+                .channel(&Channel::RgbaAlpha)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let uv_has_alpha = uv.channels.contains_key(&Channel::RgbaAlpha);
+
+            let mask_plane = mask
+                .and_then(|m| {
+                    m.channel(&Channel::RgbaAlpha)
+                        .or_else(|| m.channel(&Channel::RgbaRed))
+                })
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let mask_bbox = mask.map(|m| m.bbox).unwrap_or_default();
+            let mask_edge = mask.map(|m| m.edge_mode).unwrap_or(EdgeMode::BlackOutside);
+
+            let lx_offset = bounds.min_x as u32;
+            let ly_offset = bounds.min_y as u32;
+
+            let read_uv = |wx: i32, wy: i32| -> [f32; 4] {
+                let lx = wx.wrapping_sub(lx_offset as i32) as u32;
+                let ly = wy.wrapping_sub(ly_offset as i32) as u32;
+                let r = uv_red.map_or(0.0, |b| b.get(lx, ly));
+                let g = uv_green.map_or(0.0, |b| b.get(lx, ly));
+                let b = uv_blue.map_or(0.0, |b| b.get(lx, ly));
+                let a = if uv_has_alpha {
+                    uv_alpha.map_or(0.0, |b| b.get(lx, ly))
                 } else {
-                    let warped =
-                        uniform_warp.unwrap_or_else(|| op.warped(src, uv.sample_rgba(wx, wy)));
+                    1.0
+                };
+                [r, g, b, a]
+            };
+
+            let read_mask = |wx: i32, wy: i32| -> f32 {
+                let Some(buffer) = mask_plane else {
+                    return 1.0;
+                };
+                let Some((rx, ry)) = mask_edge.resolve_coord(wx, wy, mask_bbox) else {
+                    return 0.0;
+                };
+                let (tc, lx, ly) = world_to_tile(rx, ry);
+                if tc != tile {
+                    // Mask tile differs from output tile; fall back to the
+                    // full raster lookup for correctness.
+                    return mask_value(mask, wx, wy);
+                }
+                buffer.get(lx, ly)
+            };
+
+            let first = {
+                let wx = region.min_x;
+                let wy = region.min_y;
+                let mix = uniform_weight.unwrap_or_else(|| weight(read_mask(wx, wy)));
+                if mix <= 0.0 {
+                    sampler.sample_at(wx, wy)
+                } else {
+                    let uv_rgba = read_uv(wx, wy);
+                    let warped = uniform_warp.unwrap_or_else(|| op.warped(&mut sampler, uv_rgba));
                     if mix >= 1.0 {
                         warped
                     } else {
-                        let base = src.sample_rgba(wx, wy);
+                        let base = sampler.sample_at(wx, wy);
                         std::array::from_fn(|index| {
                             let mix = f64::from(mix);
                             (f64::from(base[index]) * (1.0 - mix) + f64::from(warped[index]) * mix)
@@ -328,13 +519,33 @@ impl NodeTrait for STMapNode {
                     }
                 }
             };
-            let first = pixel(region.min_x, region.min_y);
             let mut values = first.map(|value| vec![value; TILE_PIXELS]);
             for y in region.min_y..region.max_y {
                 let row = (y - bounds.min_y) as usize * TILE_SIZE as usize;
                 for x in region.min_x..region.max_x {
                     let index = row + (x - bounds.min_x) as usize;
-                    for (plane, value) in values.iter_mut().zip(pixel(x, y)) {
+                    let wx = x;
+                    let wy = y;
+                    let mix = uniform_weight.unwrap_or_else(|| weight(read_mask(wx, wy)));
+                    let rgba = if mix <= 0.0 {
+                        sampler.sample_at(wx, wy)
+                    } else {
+                        let uv_rgba = read_uv(wx, wy);
+                        let warped =
+                            uniform_warp.unwrap_or_else(|| op.warped(&mut sampler, uv_rgba));
+                        if mix >= 1.0 {
+                            warped
+                        } else {
+                            let base = sampler.sample_at(wx, wy);
+                            std::array::from_fn(|index| {
+                                let mix = f64::from(mix);
+                                (f64::from(base[index]) * (1.0 - mix)
+                                    + f64::from(warped[index]) * mix)
+                                    as f32
+                            })
+                        }
+                    };
+                    for (plane, value) in values.iter_mut().zip(rgba) {
                         plane[index] = value;
                     }
                 }

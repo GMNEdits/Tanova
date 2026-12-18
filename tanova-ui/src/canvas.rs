@@ -2123,11 +2123,15 @@ impl NodeCanvas {
                 .show(|ui| {
                     ui.label("Add node");
                     ui.separator();
-                    for kind in spawnable_kinds(workflow) {
-                        if ui.button(kind).clicked() {
-                            chosen = Some(kind);
-                            ui.close();
-                        }
+                    for (label, _category, kinds) in spawnable_kind_groups(workflow) {
+                        ui.menu_button(label, |ui| {
+                            for kind in &kinds {
+                                if ui.button(*kind).clicked() {
+                                    chosen = Some(*kind);
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
 
@@ -2824,6 +2828,60 @@ pub fn matching_kinds(workflow: ViewerWorkflow, query: &str) -> Vec<&'static str
         .into_iter()
         .filter(|kind| needle.is_empty() || kind.to_ascii_lowercase().contains(&needle))
         .collect()
+}
+
+/// Groups [`spawnable_kinds`] by node category for category submenus.
+///
+/// Returns `(category_label, category, kinds)` triples, ordered to match the
+/// tab-search category strip: All, I/O, Color, Filter, Transform, Keyer,
+/// Util. Empty groups are omitted. The `Viewer` category is not a separate
+/// group because physical `Viewer` nodes only exist in the Nuke workflow and
+/// are rare spawns; they appear under `All`.
+pub fn spawnable_kind_groups(
+    workflow: ViewerWorkflow,
+) -> Vec<(&'static str, Option<NodeCategory>, Vec<&'static str>)> {
+    let kinds = spawnable_kinds(workflow);
+    let category_order: Vec<Option<NodeCategory>> = vec![
+        None,
+        Some(NodeCategory::Io),
+        Some(NodeCategory::Color),
+        Some(NodeCategory::Merge),
+        Some(NodeCategory::Filter),
+        Some(NodeCategory::Transform),
+        Some(NodeCategory::Viewer),
+        Some(NodeCategory::Keyer),
+        Some(NodeCategory::Other),
+    ];
+    let mut groups: Vec<(&'static str, Option<NodeCategory>, Vec<&'static str>)> = category_order
+        .into_iter()
+        .map(|cat| {
+            let label = match cat {
+                None => "All",
+                Some(NodeCategory::Io) => "I/O",
+                Some(NodeCategory::Color) => "Color",
+                Some(NodeCategory::Merge) => "Merge",
+                Some(NodeCategory::Filter) => "Filter",
+                Some(NodeCategory::Transform) => "Transform",
+                Some(NodeCategory::Viewer) => "Viewer",
+                Some(NodeCategory::Keyer) => "Keyer",
+                Some(NodeCategory::Other) => "Util",
+            };
+            (label, cat, Vec::new())
+        })
+        .collect();
+    for kind in kinds {
+        // Every kind goes in "All".
+        if let Some(all_group) = groups.iter_mut().find(|g| g.1.is_none()) {
+            all_group.2.push(kind);
+        }
+        // And every kind goes in its own category group.
+        let category = node_category(kind);
+        if let Some(group) = groups.iter_mut().find(|g| g.1 == Some(category)) {
+            group.2.push(kind);
+        }
+    }
+    groups.retain(|g| !g.2.is_empty());
+    groups
 }
 
 /// Message that enforces the Nuke binding rule after a workflow switch.
@@ -6019,6 +6077,88 @@ mod tests {
         assert_eq!(input_port_label("STMap", 3, 0), "src");
         assert_eq!(input_port_label("STMap", 3, 1), "uv");
         assert_eq!(input_port_label("STMap", 3, 2), "M");
+    }
+
+    #[test]
+    fn spawnable_kind_groups_cover_all_kinds_by_category() {
+        for workflow in [ViewerWorkflow::Nuke, ViewerWorkflow::Fusion] {
+            let groups = spawnable_kind_groups(workflow);
+            let expected: Vec<&'static str> = spawnable_kinds(workflow);
+
+            // First group must be "All" and must contain every spawnable kind.
+            let first = groups.first().expect("at least one group");
+            assert_eq!(first.0, "All", "first group must be All");
+            assert_eq!(first.1, None, "All group has no category filter");
+            let mut all_kinds = first.2.clone();
+            all_kinds.sort();
+            let mut expected_sorted = expected.clone();
+            expected_sorted.sort();
+            assert_eq!(
+                all_kinds, expected_sorted,
+                "All group must list every spawnable kind for {workflow:?}"
+            );
+
+            // Every non-"All" group must contain only kinds of its category.
+            for (label, category, kinds) in &groups {
+                if category.is_none() {
+                    continue;
+                }
+                for kind in kinds {
+                    assert_eq!(
+                        node_category(kind),
+                        category.unwrap(),
+                        "{kind} must be in {label} ({category:?}) group"
+                    );
+                }
+            }
+
+            // Every spawnable kind must appear in exactly one non-"All" group.
+            let mut categorized: Vec<&'static str> = Vec::new();
+            for (_label, category, kinds) in &groups {
+                if category.is_some() {
+                    categorized.extend(kinds.iter().copied());
+                }
+            }
+            categorized.sort();
+            let mut expected_sorted2 = expected.clone();
+            expected_sorted2.sort();
+            assert_eq!(
+                categorized, expected_sorted2,
+                "every spawnable kind must appear in exactly one category group"
+            );
+
+            // Category labels must be known studio labels.
+            for (label, _cat, _kinds) in &groups {
+                assert!(
+                    matches!(
+                        *label,
+                        "All"
+                            | "I/O"
+                            | "Color"
+                            | "Merge"
+                            | "Filter"
+                            | "Transform"
+                            | "Viewer"
+                            | "Keyer"
+                            | "Util"
+                    ),
+                    "unknown category label {label:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spawnable_kind_groups_sticky_note_under_util() {
+        let groups = spawnable_kind_groups(ViewerWorkflow::Nuke);
+        let util = groups
+            .iter()
+            .find(|(label, _cat, _kinds)| *label == "Util")
+            .expect("Util group must exist");
+        assert!(
+            util.2.contains(&"StickyNote"),
+            "StickyNote must be in the Util category"
+        );
     }
 
     #[test]

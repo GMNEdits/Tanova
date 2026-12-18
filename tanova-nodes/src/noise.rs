@@ -184,6 +184,21 @@ impl NoiseOp {
         }
     }
 
+    /// `true` when `color == bg_color`, so `generated_pixel` is uniform
+    /// regardless of the noise value and the output can be filled without
+    /// evaluating any lattice hashes.
+    fn uniform_color(&self) -> Option<[f32; 4]> {
+        if self.color == self.bg_color {
+            Some(match self.output {
+                NoiseOutput::Rgba => self.color,
+                NoiseOutput::Rgb => [self.color[0], self.color[1], self.color[2], 1.0],
+                NoiseOutput::Alpha => [0.0, 0.0, 0.0, self.color[3]],
+            })
+        } else {
+            None
+        }
+    }
+
     fn dimensions(&self, ctx: &EvalContext) -> (u32, u32) {
         if ctx.knobs().is_none()
             && (self.width, self.height) == (DEFAULT_WIDTH, DEFAULT_HEIGHT)
@@ -197,6 +212,9 @@ impl NoiseOp {
         )
     }
 
+    /// Kept for direct cartridge callers and unit tests; `evaluate` uses
+    /// [`sample_pixel_precomputed`] instead for the per-row precompute.
+    #[allow(dead_code)]
     fn sample_at_world_center(&self, world_x: f32, world_y: f32, scale: f32) -> f32 {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
@@ -308,6 +326,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+#[allow(dead_code)]
 fn value_noise(x: f32, y: f32, z: f32) -> f32 {
     let ix = x.floor() as i64;
     let iy = y.floor() as i64;
@@ -379,6 +398,7 @@ fn cellular_noise(x: f32, y: f32, z: f32) -> f32 {
     }
 }
 
+#[allow(dead_code)]
 fn fractal_noise(
     noise_type: NoiseType,
     x: f32,
@@ -466,11 +486,167 @@ fn insert_rgba_tile(
     Ok(())
 }
 
+/// Precomputed per-octave parameters for `value_noise`, computed once per
+/// evaluation so the hot pixel loop only does per-pixel work.
+#[derive(Clone, Copy)]
+pub(crate) struct OctaveData {
+    pub(crate) frequency: f32,
+    pub(crate) amplitude: f32,
+    pub(crate) iz: i64,
+    pub(crate) z1: i64,
+    pub(crate) w: f32,
+}
+
+/// Per-row precomputed y-dependent values for one octave of `value_noise`.
+/// Computed once per row so the inner pixel loop only computes x-dependent
+/// values (`ix`, `x1`, `fx`, `u`).
+#[derive(Clone, Copy)]
+pub(crate) struct RowOctave {
+    pub(crate) iy: i64,
+    pub(crate) y1: i64,
+    pub(crate) v: f32,
+}
+
+impl NoiseOp {
+    /// Builds per-octave precomputed data from the op's parameters.
+    pub(crate) fn octave_data(&self) -> Vec<OctaveData> {
+        let mut amplitude = 1.0f32;
+        let mut frequency = 1.0f32;
+        let mut data = Vec::with_capacity(self.octaves as usize);
+        for _ in 0..self.octaves {
+            let z_scaled = self.zoffset * frequency;
+            let iz = z_scaled.floor() as i64;
+            let z1 = iz.wrapping_add(1);
+            let w = quintic(z_scaled - iz as f32);
+            data.push(OctaveData {
+                frequency,
+                amplitude,
+                iz,
+                z1,
+                w,
+            });
+            amplitude *= self.gain;
+            frequency *= self.lacunarity;
+        }
+        data
+    }
+
+    /// Builds per-row precomputed data for all octaves at a given world y.
+    pub(crate) fn row_data(
+        &self,
+        world_y: f32,
+        inv_size: f32,
+        octaves: &[OctaveData],
+    ) -> Vec<RowOctave> {
+        let y = world_y * inv_size;
+        octaves
+            .iter()
+            .map(|od| {
+                let y_scaled = y * od.frequency;
+                let iy = y_scaled.floor() as i64;
+                let y1 = iy.wrapping_add(1);
+                let v = quintic(y_scaled - iy as f32);
+                RowOctave { iy, y1, v }
+            })
+            .collect()
+    }
+
+    /// Evaluates fractal noise using precomputed octave and row data.
+    ///
+    /// Only the x-dependent lattice hashes are computed per pixel, matching
+    /// `fractal_noise` bit-for-bit for `Fbm` and `Turbulence`. `Cellular`
+    /// falls back to the original `cellular_noise` path.
+    pub(crate) fn fractal_noise_precomputed(
+        &self,
+        x: f32,
+        y_scaled_per_octave: &[f32],
+        row: &[RowOctave],
+        octaves: &[OctaveData],
+    ) -> f32 {
+        let mut sum = 0.0f32;
+        let mut norm = 0.0f32;
+        for (oct_idx, od) in octaves.iter().enumerate() {
+            let ro = row[oct_idx];
+            let y_scaled = y_scaled_per_octave[oct_idx];
+            let x_scaled = x * od.frequency;
+            let ix = x_scaled.floor() as i64;
+            let x1 = ix.wrapping_add(1);
+            let fx = x_scaled - ix as f32;
+            let u = quintic(fx);
+
+            let sample = match self.noise_type {
+                NoiseType::Fbm | NoiseType::Turbulence => {
+                    let c000 = lattice_value(ix, ro.iy, od.iz, SALT_VALUE);
+                    let c100 = lattice_value(x1, ro.iy, od.iz, SALT_VALUE);
+                    let c010 = lattice_value(ix, ro.y1, od.iz, SALT_VALUE);
+                    let c110 = lattice_value(x1, ro.y1, od.iz, SALT_VALUE);
+                    let c001 = lattice_value(ix, ro.iy, od.z1, SALT_VALUE);
+                    let c101 = lattice_value(x1, ro.iy, od.z1, SALT_VALUE);
+                    let c011 = lattice_value(ix, ro.y1, od.z1, SALT_VALUE);
+                    let c111 = lattice_value(x1, ro.y1, od.z1, SALT_VALUE);
+
+                    let x00 = lerp(c000, c100, u);
+                    let x10 = lerp(c010, c110, u);
+                    let x01 = lerp(c001, c101, u);
+                    let x11 = lerp(c011, c111, u);
+                    let y0 = lerp(x00, x10, ro.v);
+                    let y1 = lerp(x01, x11, ro.v);
+                    lerp(y0, y1, od.w).clamp(0.0, 1.0)
+                }
+                NoiseType::Cellular => {
+                    let z_scaled = self.zoffset * od.frequency;
+                    cellular_noise(x_scaled, y_scaled, z_scaled)
+                }
+            };
+            let shaped = match self.noise_type {
+                NoiseType::Turbulence => (2.0 * sample - 1.0).abs(),
+                NoiseType::Fbm | NoiseType::Cellular => sample,
+            };
+            sum += shaped * od.amplitude;
+            norm += od.amplitude;
+        }
+        if norm > 1e-12 {
+            (sum / norm).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Evaluates fractal noise at a pixel using precomputed per-row data.
+    /// `inv_size` and `octaves` are invariant across the whole evaluation;
+    /// `row` and `y_scaled_per_octave` are invariant across a row.
+    pub(crate) fn sample_pixel_precomputed(
+        &self,
+        world_x: f32,
+        inv_size: f32,
+        row: &[RowOctave],
+        y_scaled_per_octave: &[f32],
+        octaves: &[OctaveData],
+    ) -> f32 {
+        let x = world_x * inv_size;
+        let raw = self.fractal_noise_precomputed(x, y_scaled_per_octave, row, octaves);
+        let clamped = if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let shaped = clamped.powf(1.0 / self.gamma);
+        if shaped.is_finite() {
+            shaped.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 impl NodeTrait for NoiseNode {
     fn evaluate(&self, ctx: &EvalContext, inputs: &[Packet]) -> Result<Packet, NodeError> {
         let op = NoiseOp::from_knobs(ctx.knobs().unwrap_or(&self.knobs));
         let scale = ctx.proxy_scale();
         let governor = ctx.governor();
+        // Uniform-color collapse: when color == bg_color the generated pixel
+        // is independent of the noise value, so skip lattice hashing.
+        let uniform_fill = op.uniform_color();
 
         if let Some(input) = raster_input(inputs, 0) {
             if op.mix <= 0.0 {
@@ -487,6 +663,16 @@ impl NodeTrait for NoiseNode {
                 output.insert_channel(Channel::RgbaAlpha, alpha);
             }
             let roi = crate::blur::raster_roi(ctx, output.format.to_bbox());
+            // Precompute octave data once per evaluation; row data per row.
+            let inv_size = {
+                let s = if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    1.0
+                };
+                1.0 / (op.size * s)
+            };
+            let octaves = op.octave_data();
             for tile in tanova_render::tile_coords_for_roi(output.bbox, roi) {
                 let bounds = tile.to_bbox();
                 let region = bounds.intersection(&input.bbox);
@@ -498,16 +684,31 @@ impl NodeTrait for NoiseNode {
 
                 let mut values: [Vec<f32>; 4] =
                     std::array::from_fn(|_| Vec::with_capacity(TILE_PIXELS));
+                // When color == bg_color the generated pixel is constant, so
+                // skip lattice hashing entirely.
+                let constant_generated = uniform_fill;
                 for y in 0..TILE_SIZE as i32 {
                     let world_y = bounds.min_y + y;
+                    let y_world = world_y as f32 + 0.5;
+                    let y_scaled_per_octave: Vec<f32> = octaves
+                        .iter()
+                        .map(|od| y_world * inv_size * od.frequency)
+                        .collect();
+                    let row = op.row_data(y_world, inv_size, &octaves);
                     for x in 0..TILE_SIZE as i32 {
                         let world_x = bounds.min_x + x;
-                        let noise = op.sample_at_world_center(
-                            world_x as f32 + 0.5,
-                            world_y as f32 + 0.5,
-                            scale,
-                        );
-                        let generated = op.generated_pixel(noise);
+                        let generated = if let Some(rgba) = constant_generated {
+                            rgba
+                        } else {
+                            let noise = op.sample_pixel_precomputed(
+                                world_x as f32 + 0.5,
+                                inv_size,
+                                &row,
+                                &y_scaled_per_octave,
+                                &octaves,
+                            );
+                            op.generated_pixel(noise)
+                        };
                         let input_rgba = input.sample_rgba(world_x, world_y);
                         let mask_coverage =
                             op.mask_coverage(mask_value(mask, world_x, world_y), has_mask);
@@ -534,18 +735,53 @@ impl NodeTrait for NoiseNode {
         let format = Format::new("Noise", width, height, 1.0).scaled(scale);
         let mut output = Raster2D::for_format(format);
         let roi = crate::blur::raster_roi(ctx, output.format.to_bbox());
+        let inv_size = {
+            let s = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            1.0 / (op.size * s)
+        };
+        let octaves = op.octave_data();
         for tile in tanova_render::tile_coords_for_roi(output.bbox, roi) {
             let bounds = tile.to_bbox();
+            if let Some(rgba) = uniform_fill {
+                for (channel, value) in [
+                    Channel::RgbaRed,
+                    Channel::RgbaGreen,
+                    Channel::RgbaBlue,
+                    Channel::RgbaAlpha,
+                ]
+                .into_iter()
+                .zip(rgba)
+                {
+                    output
+                        .channels
+                        .entry(channel)
+                        .or_default()
+                        .insert(tile, Arc::new(TileBuffer::new_uniform(value)));
+                }
+                continue;
+            }
             let mut values: [Vec<f32>; 4] =
                 std::array::from_fn(|_| Vec::with_capacity(TILE_PIXELS));
             for y in 0..TILE_SIZE as i32 {
                 let world_y = bounds.min_y + y;
+                let y_world = world_y as f32 + 0.5;
+                let y_scaled_per_octave: Vec<f32> = octaves
+                    .iter()
+                    .map(|od| y_world * inv_size * od.frequency)
+                    .collect();
+                let row = op.row_data(y_world, inv_size, &octaves);
                 for x in 0..TILE_SIZE as i32 {
                     let world_x = bounds.min_x + x;
-                    let noise = op.sample_at_world_center(
+                    let noise = op.sample_pixel_precomputed(
                         world_x as f32 + 0.5,
-                        world_y as f32 + 0.5,
-                        scale,
+                        inv_size,
+                        &row,
+                        &y_scaled_per_octave,
+                        &octaves,
                     );
                     let generated = op.generated_pixel(noise);
                     for (plane_values, value) in values.iter_mut().zip(generated) {

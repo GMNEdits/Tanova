@@ -7,7 +7,7 @@ use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
 use tanova_render::ops::{mask_value, uniform_mask_value, uniform_rgba};
-use tanova_render::{Channel, TILE_PIXELS, TILE_SIZE, TileBuffer};
+use tanova_render::{Channel, TILE_PIXELS, TILE_SIZE, TileBuffer, world_to_tile};
 
 const RGB: [Channel; 3] = [Channel::RgbaRed, Channel::RgbaGreen, Channel::RgbaBlue];
 
@@ -227,17 +227,85 @@ impl NodeTrait for HueShiftNode {
                 }
                 continue;
             }
-            let pixel = |wx, wy| {
-                let weight = uniform_weight.unwrap_or_else(|| weight(mask_value(mask, wx, wy)));
-                op.apply(input.sample_rgba(wx, wy), weight)
+            // Cache per-tile TileBuffer references for direct reads, avoiding
+            // per-pixel `Raster2D::sample_rgba` HashMap lookups.
+            // All pixels in `region` lie inside `input.bbox` and map to this
+            // output tile's local coordinates.
+            let input_red = input
+                .channel(&Channel::RgbaRed)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let input_green = input
+                .channel(&Channel::RgbaGreen)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let input_blue = input
+                .channel(&Channel::RgbaBlue)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let input_alpha = input
+                .channel(&Channel::RgbaAlpha)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let input_has_alpha = input.channels.contains_key(&Channel::RgbaAlpha);
+
+            let mask_plane = mask
+                .and_then(|m| {
+                    m.channel(&Channel::RgbaAlpha)
+                        .or_else(|| m.channel(&Channel::RgbaRed))
+                })
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let mask_bbox = mask.map(|m| m.bbox).unwrap_or_default();
+            let mask_edge = mask.map(|m| m.edge_mode).unwrap_or_default();
+
+            let lx_offset = bounds.min_x as u32;
+            let ly_offset = bounds.min_y as u32;
+
+            let read_input = |wx: i32, wy: i32| -> [f32; 4] {
+                let lx = wx.wrapping_sub(lx_offset as i32) as u32;
+                let ly = wy.wrapping_sub(ly_offset as i32) as u32;
+                let r = input_red.map_or(0.0, |b| b.get(lx, ly));
+                let g = input_green.map_or(0.0, |b| b.get(lx, ly));
+                let b = input_blue.map_or(0.0, |b| b.get(lx, ly));
+                let a = if input_has_alpha {
+                    input_alpha.map_or(0.0, |b| b.get(lx, ly))
+                } else {
+                    1.0
+                };
+                [r, g, b, a]
             };
-            let first = pixel(region.min_x, region.min_y);
+
+            let read_mask = |wx: i32, wy: i32| -> f32 {
+                let Some(buffer) = mask_plane else {
+                    return 1.0;
+                };
+                let Some((rx, ry)) = mask_edge.resolve_coord(wx, wy, mask_bbox) else {
+                    return 0.0;
+                };
+                let (tc, lx, ly) = world_to_tile(rx, ry);
+                if tc != tile {
+                    return mask_value(mask, wx, wy);
+                }
+                buffer.get(lx, ly)
+            };
+
+            let first = {
+                let wx = region.min_x;
+                let wy = region.min_y;
+                let weight = uniform_weight.unwrap_or_else(|| weight(read_mask(wx, wy)));
+                op.apply(read_input(wx, wy), weight)
+            };
             let mut values = first.map(|value| vec![value; TILE_PIXELS]);
             for y in region.min_y..region.max_y {
                 let row = (y - bounds.min_y) as usize * TILE_SIZE as usize;
                 for x in region.min_x..region.max_x {
                     let index = row + (x - bounds.min_x) as usize;
-                    for (plane, value) in values.iter_mut().zip(pixel(x, y)) {
+                    let wx = x;
+                    let wy = y;
+                    let weight = uniform_weight.unwrap_or_else(|| weight(read_mask(wx, wy)));
+                    let rgba = op.apply(read_input(wx, wy), weight);
+                    for (plane, value) in values.iter_mut().zip(rgba) {
                         plane[index] = value;
                     }
                 }

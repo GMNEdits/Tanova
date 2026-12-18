@@ -15,7 +15,7 @@ use tanova_kernel::{
 use tanova_render::ops::uniform_mask_value;
 use tanova_render::{
     BBox, Channel, ChannelPlane, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer, TileCoord,
-    mask_value,
+    mask_value, world_to_tile,
 };
 
 const DEFAULT_PRESET: &str = "custom";
@@ -487,6 +487,68 @@ impl NodeTrait for GrainNode {
                 continue;
             }
 
+            // Cache per-tile TileBuffer references for direct reads, avoiding
+            // per-pixel `Raster2D::sample_rgba` and `mask_value` HashMap
+            // lookups.
+            let input_red = input
+                .channel(&Channel::RgbaRed)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let input_green = input
+                .channel(&Channel::RgbaGreen)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let input_blue = input
+                .channel(&Channel::RgbaBlue)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let input_alpha = input
+                .channel(&Channel::RgbaAlpha)
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let input_has_alpha = input.channels.contains_key(&Channel::RgbaAlpha);
+
+            let mask_plane = mask
+                .and_then(|m| {
+                    m.channel(&Channel::RgbaAlpha)
+                        .or_else(|| m.channel(&Channel::RgbaRed))
+                })
+                .and_then(|p| p.get(&tile))
+                .map(Arc::as_ref);
+            let mask_bbox = mask.map(|m| m.bbox).unwrap_or_default();
+            let mask_edge = mask.map(|m| m.edge_mode).unwrap_or_default();
+
+            let lx_offset = bounds.min_x as u32;
+            let ly_offset = bounds.min_y as u32;
+
+            let read_input = |wx: i32, wy: i32| -> [f32; 4] {
+                let lx = wx.wrapping_sub(lx_offset as i32) as u32;
+                let ly = wy.wrapping_sub(ly_offset as i32) as u32;
+                let r = input_red.map_or(0.0, |b| b.get(lx, ly));
+                let g = input_green.map_or(0.0, |b| b.get(lx, ly));
+                let b = input_blue.map_or(0.0, |b| b.get(lx, ly));
+                let a = if input_has_alpha {
+                    input_alpha.map_or(0.0, |b| b.get(lx, ly))
+                } else {
+                    1.0
+                };
+                [r, g, b, a]
+            };
+
+            let read_mask = |wx: i32, wy: i32| -> f32 {
+                let Some(buffer) = mask_plane else {
+                    return 1.0;
+                };
+                let Some((rx, ry)) = mask_edge.resolve_coord(wx, wy, mask_bbox) else {
+                    return 0.0;
+                };
+                let (tc, lx, ly) = world_to_tile(rx, ry);
+                if tc != tile {
+                    return mask_value(mask, wx, wy);
+                }
+                buffer.get(lx, ly)
+            };
+
             let mut red = Vec::with_capacity(TILE_PIXELS);
             let mut green = Vec::with_capacity(TILE_PIXELS);
             let mut blue = Vec::with_capacity(TILE_PIXELS);
@@ -494,8 +556,8 @@ impl NodeTrait for GrainNode {
                 let world_y = bounds.min_y + y;
                 for x in 0..TILE_SIZE as i32 {
                     let world_x = bounds.min_x + x;
-                    let rgba = input.sample_rgba(world_x, world_y);
-                    let coverage = op.mask_coverage(mask_value(mask, world_x, world_y), has_mask);
+                    let rgba = read_input(world_x, world_y);
+                    let coverage = op.mask_coverage(read_mask(world_x, world_y), has_mask);
                     let grained =
                         op.apply_pixel(rgba, coverage, seed, world_x, world_y, effective_size);
                     red.push(grained[0]);

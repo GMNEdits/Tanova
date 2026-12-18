@@ -2626,12 +2626,21 @@ impl TanovaApp {
                 // `+ Add Node` toolbar dropdown: routes through
                 // `spawn_node_message` so backdrop wrapping and selection
                 // snapshots work exactly like the Tab popup and context menu.
+                // Category submenus keep the list navigable as the registry
+                // grows; the Tab quick-search is unchanged.
                 let mut add_node_kind: Option<&'static str> = None;
                 ui.menu_button("+ Add Node", |ui| {
-                    for kind in tanova_ui::canvas::spawnable_kinds(self.workflow) {
-                        if ui.button(kind).clicked() {
-                            add_node_kind = Some(kind);
-                        }
+                    for (label, _category, kinds) in
+                        tanova_ui::canvas::spawnable_kind_groups(self.workflow)
+                    {
+                        ui.menu_button(label, |ui| {
+                            for kind in &kinds {
+                                if ui.button(*kind).clicked() {
+                                    add_node_kind = Some(*kind);
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
                 if let Some(kind) = add_node_kind {
@@ -8712,6 +8721,9 @@ mod tests {
 
         let menu = text_rect(&ctx, &mut app, screen, "+ Add Node", screen);
         click(&ctx, &mut app, screen, menu.center());
+        // `+ Add Node` now opens category submenus; StickyNote lives under Util.
+        let util = text_rect(&ctx, &mut app, screen, "Util", screen);
+        click(&ctx, &mut app, screen, util.center());
         let item = text_rect(&ctx, &mut app, screen, "StickyNote", screen);
         click(&ctx, &mut app, screen, item.center());
         let note = app.canvas.primary_selected.expect("spawned note");
@@ -10802,6 +10814,84 @@ mod tests {
         let node = app.graph.node(id).expect("new Constant");
         assert_eq!(node.knobs.get("format_width"), Some(&KnobValue::Int(1920)));
         assert_eq!(node.knobs.get("format_height"), Some(&KnobValue::Int(1080)));
+    }
+
+    #[test]
+    fn project_settings_modal_updates_format_timeline_and_newly_spawned_noise() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let plain = egui::Modifiers::NONE;
+
+        // Spawn a Noise node at the default 256x256 project format.
+        let id1 = NodeId(100);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: id1,
+            kind: "Noise".into(),
+            x: 350.0,
+            y: 50.0,
+        })]);
+        wait_for_project_event(&mut app, |app| app.graph.node(id1).is_some());
+        let noise = app.graph.node(id1).expect("new Noise");
+        assert_eq!(
+            noise.knobs.get("format_width"),
+            Some(&KnobValue::Int(256)),
+            "Noise must inherit 256 project format width at startup"
+        );
+        assert_eq!(
+            noise.knobs.get("format_height"),
+            Some(&KnobValue::Int(256)),
+            "Noise must inherit 256 project format height at startup"
+        );
+
+        // Change project settings to 1920x1080 and spawn another Noise.
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::S, plain)]);
+        let state = app
+            .project_settings_modal
+            .as_mut()
+            .expect("S opens Project Settings");
+        state.width = 1920;
+        state.height = 1080;
+        state.first_frame = 10;
+        state.last_frame = 50;
+        state.fps = 30.0;
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![edit_key(egui::Key::Enter, plain)],
+        );
+        assert!(app.project_settings_modal.is_none());
+        assert_eq!(
+            app.graph.project_format(),
+            Some(ProjectFormat::new(1920, 1080))
+        );
+
+        let id2 = NodeId(101);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: id2,
+            kind: "Noise".into(),
+            x: 350.0,
+            y: 164.0,
+        })]);
+        wait_for_project_event(&mut app, |app| app.graph.node(id2).is_some());
+        let noise2 = app
+            .graph
+            .node(id2)
+            .expect("new Noise after settings change");
+        assert_eq!(
+            noise2.knobs.get("format_width"),
+            Some(&KnobValue::Int(1920)),
+            "Noise must inherit 1920 project format width after settings change"
+        );
+        assert_eq!(
+            noise2.knobs.get("format_height"),
+            Some(&KnobValue::Int(1080)),
+            "Noise must inherit 1080 project format height after settings change"
+        );
     }
 
     #[test]
