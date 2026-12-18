@@ -1397,6 +1397,90 @@ mod tests {
     }
 
     #[test]
+    fn noise_hue_shift_grain_tnv_renders_headlessly_and_deterministically() {
+        tanova_nodes::ensure_linked();
+        let dir = std::env::temp_dir().join(format!("tanova-cli-m50-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let script_path = dir.join("m50.tnv");
+        let script = "\
+Noise {
+ inputs 0
+ name NoisePlate
+ type \"turbulence\"
+ size 8
+ zoffset 2.5
+ octaves 2
+ color {0.9 0.2 0.1 1}
+ bg_color {0.1 0.3 0.6 1}
+ output \"rgba\"
+ format_width 16
+ format_height 16
+}
+set N1 [stack 0]
+push $N1
+HueShift {
+ inputs 1
+ name NoiseGrade
+ range_mode \"all\"
+ hue_rotation 90
+ saturation 0.9
+ brightness 1.05
+}
+set N2 [stack 0]
+push $N2
+Grain {
+ inputs 1
+ name FilmGrain
+ preset \"custom\"
+ seed 23
+ animate false
+ size 1.5
+ intensity 0.08
+ apply_only_through_alpha false
+}
+set N3 [stack 0]
+push $N3
+Viewer {
+ inputs 1
+ name Viewer1
+}
+";
+        std::fs::write(&script_path, script).expect("write .tnv fixture");
+        let out_path = dir.join("m50.ppm");
+        let args = Args::parse_from([
+            "--script".to_owned(),
+            script_path.to_string_lossy().into_owned(),
+            "--frame".to_owned(),
+            "3".to_owned(),
+            "--out".to_owned(),
+            out_path.to_string_lossy().into_owned(),
+        ])
+        .expect("parse headless M50 CLI arguments");
+        run_with_args(args).expect("headless M50 .tnv render");
+
+        let bytes = std::fs::read(&out_path).expect("read PPM output");
+        assert!(
+            bytes.starts_with(b"P6\n16 16\n255\n"),
+            "headless render must emit a 16x16 PPM"
+        );
+        assert!(
+            bytes[bytes.len() - 16..].iter().any(|byte| *byte != 0),
+            "the M50 pipeline must produce non-zero pixels"
+        );
+
+        let first = render_script(script, 3.0, Some("FilmGrain"), None).expect("first render");
+        let second = render_script(script, 3.0, Some("FilmGrain"), None).expect("second render");
+        for y in 0..16 {
+            for x in 0..16 {
+                let pixel = first.0.sample_rgba(x, y);
+                assert!(pixel.iter().all(|value| value.is_finite()));
+                assert_eq!(pixel, second.0.sample_rgba(x, y), "({x}, {y})");
+            }
+        }
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
     fn bench_baseline_lookup_and_delta_formatting() {
         assert_eq!(baseline_ms(BASELINE_V075_FULL, "Grade"), Some(42.08));
         assert_eq!(

@@ -33,12 +33,12 @@ pub fn node_category(kind: &str) -> NodeCategory {
     match kind {
         "Read" | "Write" => NodeCategory::Io,
         "Constant" | "Grade" | "Colorspace" | "CubeLUT" | "ColorCorrect" | "Invert" | "Premult"
-        | "Unpremult" | "Clamp" | "Saturation" | "CheckerBoard2" | "Ramp" => NodeCategory::Color,
+        | "Unpremult" | "Clamp" | "Saturation" | "CheckerBoard2" | "Ramp" | "Noise"
+        | "HueShift" => NodeCategory::Color,
         "Merge2" | "Switch" | "Shuffle" | "Copy" => NodeCategory::Merge,
-        "Blur" | "TimeOffset" | "FrameHold" | "Glow" | "Defocus" | "Erode" | "EdgeBlur" => {
-            NodeCategory::Filter
-        }
-        "Transform" | "Crop" | "Reformat" | "Mirror" | "CornerPin2D" | "Roto" => {
+        "Blur" | "TimeOffset" | "FrameHold" | "Glow" | "Defocus" | "Erode" | "EdgeBlur"
+        | "Grain" => NodeCategory::Filter,
+        "Transform" | "Crop" | "Reformat" | "Mirror" | "CornerPin2D" | "Roto" | "STMap" => {
             NodeCategory::Transform
         }
         "Viewer" => NodeCategory::Viewer,
@@ -253,6 +253,10 @@ mod tests {
         assert_eq!(node_category("Blur"), NodeCategory::Filter);
         assert_eq!(node_category("Transform"), NodeCategory::Transform);
         assert_eq!(node_category("Roto"), NodeCategory::Transform);
+        assert_eq!(node_category("Noise"), NodeCategory::Color);
+        assert_eq!(node_category("HueShift"), NodeCategory::Color);
+        assert_eq!(node_category("Grain"), NodeCategory::Filter);
+        assert_eq!(node_category("STMap"), NodeCategory::Transform);
         assert_eq!(node_category("Viewer"), NodeCategory::Viewer);
         assert_eq!(node_category("ChromaKey"), NodeCategory::Keyer);
         assert_eq!(node_category("UnknownGizmo"), NodeCategory::Other);

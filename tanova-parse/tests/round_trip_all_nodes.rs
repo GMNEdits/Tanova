@@ -1,4 +1,4 @@
-//! Full 38-node `.nk`/`.tnv` round-trip suite.
+//! Full 42-node `.nk`/`.tnv` round-trip suite.
 //!
 //! Every cartridge in `CONTEXT_MENU_KINDS` must parse with non-default knobs,
 //! survive graph export/re-import, and preserve animation curves (including
@@ -47,6 +47,10 @@ const ALL_KINDS: &[&str] = &[
     "Erode",
     "Keyer",
     "EdgeBlur",
+    "Noise",
+    "Grain",
+    "HueShift",
+    "STMap",
 ];
 
 /// Classes that produce pixels without consuming an input.
@@ -60,6 +64,7 @@ const GENERATORS: &[&str] = &[
     "ColorBars",
     "ColorWheel",
     "Ramp",
+    "Noise",
 ];
 
 /// Non-default knob line for each kind (kind -> knob line).
@@ -105,12 +110,16 @@ fn non_default_knob(kind: &str) -> &'static str {
         "Keyer" => {
             "operation \"saturation\"\n range_a 0.2\n range_b 0.6\n range_c 0.8\n range_d 0.95\n invert true"
         }
+        "Noise" => "type \"turbulence\"\n zoffset 12.5\n octaves 6",
+        "Grain" => "preset \"fine_100\"\n seed 77\n animate false",
+        "HueShift" => "range_mode \"selective\"\n hue_rotation 45",
+        "STMap" => "uv_channels \"ba\"\n filter \"lanczos4\"\n edge_mode \"mirror\"",
         _ => "",
     }
 }
 
 fn input_count(kind: &str) -> usize {
-    if matches!(kind, "Merge2" | "Copy") {
+    if matches!(kind, "Merge2" | "Copy" | "STMap") {
         3
     } else if matches!(kind, "Erode" | "Keyer" | "EdgeBlur") {
         2
@@ -121,7 +130,7 @@ fn input_count(kind: &str) -> usize {
     }
 }
 
-/// Builds a `.nk` script with all 38 kinds wired in sequence, each carrying a
+/// Builds a `.nk` script with all 42 kinds wired in sequence, each carrying a
 /// non-default knob. Generators get `inputs 0`; everything else pulls the
 /// shared Constant as its input.
 fn build_all_kinds_script() -> String {
@@ -159,11 +168,11 @@ fn kind_hash(kind: &str) -> usize {
 }
 
 #[test]
-fn all_38_context_menu_kinds_parse_with_non_default_knobs() {
+fn all_42_context_menu_kinds_parse_with_non_default_knobs() {
     tanova_nodes::ensure_linked();
     let script = build_all_kinds_script();
     let mut dag = Dag::new();
-    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 38 kinds must load");
+    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 42 kinds must load");
 
     let exported = dag.export_to_tcl();
     let mut round = Dag::new();
@@ -199,7 +208,16 @@ fn all_38_context_menu_kinds_parse_with_non_default_knobs() {
         }
         if matches!(
             *kind,
-            "Copy" | "Erode" | "Keyer" | "EdgeBlur" | "StickyNote" | "NoOp"
+            "Copy"
+                | "Erode"
+                | "Keyer"
+                | "EdgeBlur"
+                | "StickyNote"
+                | "NoOp"
+                | "Noise"
+                | "Grain"
+                | "HueShift"
+                | "STMap"
         ) {
             assert_eq!(restored.knobs, original.knobs, "{kind} knob table");
         }

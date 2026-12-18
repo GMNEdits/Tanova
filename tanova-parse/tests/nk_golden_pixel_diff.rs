@@ -611,6 +611,122 @@ Viewer {
 }
 
 #[test]
+fn golden_nk_noise_hue_grain_and_stmap_pipeline() {
+    let script = r#"
+Noise {
+ inputs 0
+ name NoisePlate
+ type "turbulence"
+ size 8
+ zoffset 2.5
+ octaves 2
+ lacunarity 2
+ gain 0.5
+ gamma 1
+ color {0.9 0.2 0.1 1}
+ bg_color {0.1 0.3 0.6 1}
+ output "rgba"
+ replace true
+ format_width 16
+ format_height 16
+ invert_mask false
+ mix 1
+}
+set N1 [stack 0]
+push $N1
+HueShift {
+ inputs 1
+ name NoiseGrade
+ range_mode "all"
+ hue_rotation 90
+ saturation 0.9
+ brightness 1.05
+ target_hue 120
+ hue_width 60
+ hue_softness 30
+ min_saturation 0
+ unpremult false
+ invert_mask false
+ mix 1
+}
+set N2 [stack 0]
+push $N2
+Grain {
+ inputs 1
+ name GrainPass
+ preset "custom"
+ seed 23
+ animate false
+ size 1.5
+ intensity 0.08
+ red_intensity 1
+ green_intensity 1
+ blue_intensity 1
+ saturation 1
+ shadows 1
+ midtones 1
+ highlights 0.5
+ black_level 0
+ apply_only_through_alpha false
+ invert_mask false
+ mix 1
+}
+set N3 [stack 0]
+Ramp {
+ inputs 0
+ name WarpMap
+ p0 {0 0 0 0}
+ p1 {16 16 0 0}
+ color0 {0.25 0.75 0 1}
+ color1 {0.75 0.25 0 1}
+ ramp_type "linear"
+ format_width 16
+ format_height 16
+}
+set N4 [stack 0]
+push $N3
+STMap {
+ inputs 2
+ name WarpPass
+ uv_channels "rg"
+ flip_v false
+ unpremult_uv false
+ filter "bilinear"
+ edge_mode "black"
+ invert_mask false
+ mix 1
+}
+set N5 [stack 0]
+push $N5
+Viewer {
+ inputs 1
+ name Viewer1
+}
+"#;
+    let (mut dag, parsed) = load(script);
+    let target = parsed.resolve("Viewer1").expect("Viewer1");
+    let raster = evaluate(&mut dag, target, 1.0);
+    let coords = [(0, 0), (3, 5), (8, 8), (12, 2), (15, 15)];
+    let goldens = [
+        [0.630_651_8, 0.253_292_02, 0.528_555_6, 1.0],
+        [0.494_631_14, 0.411_913_45, 0.281_939_03, 1.0],
+        [0.590_427_6, 0.639_432_2, 0.321_685_82, 1.0],
+        [0.516_931_06, 0.568_865_66, 0.295_840_92, 1.0],
+        [0.482_713_6, 0.371_228_28, 0.373_067_62, 1.0],
+    ];
+    assert_finite("noise/hue/grain/stmap pipeline", &raster, &coords);
+    for (&(x, y), golden) in coords.iter().zip(goldens) {
+        assert_close(
+            &format!("noise pipeline ({x}, {y})"),
+            raster.sample_rgba(x, y),
+            golden,
+            1e-3,
+        );
+    }
+    assert_reload_parity(&mut dag, &raster, 1.0, &coords, "noise pipeline");
+}
+
+#[test]
 fn roto_v2_hole_and_shutter_round_trip_exactly() {
     let script = r#"
 Roto {

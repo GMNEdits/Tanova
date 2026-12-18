@@ -80,6 +80,10 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "Erode",
     "Keyer",
     "EdgeBlur",
+    "Noise",
+    "Grain",
+    "HueShift",
+    "STMap",
 ];
 
 const WIRE_ACTIVE: Color32 = Color32::from_rgb(245, 220, 120);
@@ -104,9 +108,10 @@ pub enum RotoWorkflowMode {
 /// Mask input port for node kinds that expose an `M` pin on the canvas.
 pub fn mask_port_for_kind(kind: &str) -> Option<PortId> {
     match kind {
-        "Merge2" | "Copy" => Some(PortId(2)),
+        "Merge2" | "Copy" | "STMap" => Some(PortId(2)),
         "Grade" | "ColorCorrect" | "Colorspace" | "CubeLUT" | "Clamp" | "Saturation" | "Glow"
-        | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" | "Invert" => Some(PortId(1)),
+        | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" | "Invert" | "Noise"
+        | "Grain" | "HueShift" => Some(PortId(1)),
         _ => None,
     }
 }
@@ -4113,9 +4118,10 @@ pub fn input_port_side(kind: &str, input_count: usize, port_index: usize) -> Por
 fn input_port_count(kind: &str) -> usize {
     match kind {
         "Constant" | "Read" | "BackdropNode" | "StickyNote" | "CheckerBoard2" | "Ramp" => 0,
-        "Merge2" | "Copy" => 3,
+        "Merge2" | "Copy" | "STMap" => 3,
         "Grade" | "ColorCorrect" | "Invert" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp"
-        | "Saturation" | "Glow" | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur" => 2,
+        | "Saturation" | "Glow" | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur"
+        | "Noise" | "Grain" | "HueShift" => 2,
         _ => 1,
     }
 }
@@ -4700,6 +4706,14 @@ pub fn input_port_label(kind: &str, input_count: usize, port_index: usize) -> &'
         return match port_index {
             0 => "0",
             1 => "1",
+            _ => "",
+        };
+    }
+    if kind == "STMap" {
+        return match port_index {
+            0 => "src",
+            1 => "uv",
+            2 => "M",
             _ => "",
         };
     }
@@ -5857,6 +5871,10 @@ mod tests {
         assert_eq!(input_port_count("Merge2"), 3);
         assert_eq!(input_port_count("Grade"), 2);
         assert_eq!(input_port_count("Viewer"), 1);
+        assert_eq!(input_port_count("Noise"), 2);
+        assert_eq!(input_port_count("Grain"), 2);
+        assert_eq!(input_port_count("HueShift"), 2);
+        assert_eq!(input_port_count("STMap"), 3);
     }
 
     #[test]
@@ -5969,11 +5987,46 @@ mod tests {
     }
 
     #[test]
+    fn milestone_fifty_cartridges_are_spawnable_with_expected_ports_and_masks() {
+        let expected = [
+            ("Noise", 2, NodeCategory::Color, Some(PortId(1))),
+            ("Grain", 2, NodeCategory::Filter, Some(PortId(1))),
+            ("HueShift", 2, NodeCategory::Color, Some(PortId(1))),
+            ("STMap", 3, NodeCategory::Transform, Some(PortId(2))),
+        ];
+        for (kind, ports, category, mask) in expected {
+            assert!(
+                spawnable_kinds(ViewerWorkflow::Nuke).contains(&kind),
+                "{kind} must be offered in the Nuke spawn list"
+            );
+            assert!(
+                spawnable_kinds(ViewerWorkflow::Fusion).contains(&kind),
+                "{kind} must be offered in the Fusion spawn list"
+            );
+            assert_eq!(input_port_count(kind), ports, "{kind} input port count");
+            assert_eq!(node_category(kind), category, "{kind} category");
+            assert_eq!(mask_port_for_kind(kind), mask, "{kind} mask port");
+        }
+        for kind in ["Noise", "Grain", "HueShift"] {
+            assert_eq!(input_port_side(kind, 2, 0), PortSide::Top, "{kind}");
+            assert_eq!(input_port_side(kind, 2, 1), PortSide::Right, "{kind}");
+            assert_eq!(input_port_label(kind, 2, 0), "in", "{kind}");
+            assert_eq!(input_port_label(kind, 2, 1), "M", "{kind}");
+        }
+        assert_eq!(input_port_side("STMap", 3, 0), PortSide::Top);
+        assert_eq!(input_port_side("STMap", 3, 1), PortSide::Left);
+        assert_eq!(input_port_side("STMap", 3, 2), PortSide::Right);
+        assert_eq!(input_port_label("STMap", 3, 0), "src");
+        assert_eq!(input_port_label("STMap", 3, 1), "uv");
+        assert_eq!(input_port_label("STMap", 3, 2), "M");
+    }
+
+    #[test]
     fn tab_search_matches_grade_and_spawns_at_the_anchor() {
         assert_eq!(
             matching_kinds(ViewerWorkflow::Nuke, "gr"),
-            vec!["Grade"],
-            "typing `gr` must resolve to Grade"
+            vec!["Grade", "Grain"],
+            "typing `gr` must resolve to Grade first, then Grain"
         );
 
         let state = NodeCanvasState {
@@ -6124,6 +6177,16 @@ mod tests {
         assert_ne!(input_port_label("Grade", 2, 1), "A");
 
         assert_eq!(input_port_label("Blur", 1, 0), "");
+
+        assert_eq!(input_port_label("Noise", 2, 0), "in");
+        assert_eq!(input_port_label("Noise", 2, 1), "M");
+        assert_eq!(input_port_label("Grain", 2, 0), "in");
+        assert_eq!(input_port_label("Grain", 2, 1), "M");
+        assert_eq!(input_port_label("HueShift", 2, 0), "in");
+        assert_eq!(input_port_label("HueShift", 2, 1), "M");
+        assert_eq!(input_port_label("STMap", 3, 0), "src");
+        assert_eq!(input_port_label("STMap", 3, 1), "uv");
+        assert_eq!(input_port_label("STMap", 3, 2), "M");
     }
 
     #[test]
@@ -6133,6 +6196,15 @@ mod tests {
         assert_eq!(input_port_side("Merge2", 3, 2), PortSide::Right);
         assert_eq!(input_port_side("Grade", 2, 0), PortSide::Top);
         assert_eq!(input_port_side("Grade", 2, 1), PortSide::Right);
+        assert_eq!(input_port_side("Noise", 2, 0), PortSide::Top);
+        assert_eq!(input_port_side("Noise", 2, 1), PortSide::Right);
+        assert_eq!(input_port_side("Grain", 2, 0), PortSide::Top);
+        assert_eq!(input_port_side("Grain", 2, 1), PortSide::Right);
+        assert_eq!(input_port_side("HueShift", 2, 0), PortSide::Top);
+        assert_eq!(input_port_side("HueShift", 2, 1), PortSide::Right);
+        assert_eq!(input_port_side("STMap", 3, 0), PortSide::Top);
+        assert_eq!(input_port_side("STMap", 3, 1), PortSide::Left);
+        assert_eq!(input_port_side("STMap", 3, 2), PortSide::Right);
 
         let rect = Rect::from_min_size(Pos2::new(100.0, 200.0), Vec2::new(NODE_W, NODE_H));
         assert_eq!(input_port(rect, "Merge2", 3, PortId(0)), rect.center_top());
@@ -8042,6 +8114,7 @@ mod tests {
                 "Ramp",
                 "Crop",
                 "CornerPin2D",
+                "Noise",
             ] {
                 let id = graph.next_node_id();
                 let add = UndoableCommand::AddNode {
@@ -8055,7 +8128,10 @@ mod tests {
                 assert_eq!(graph.node(id).unwrap().knobs, dag.node(id).unwrap().knobs);
                 let w = width as f32;
                 let h = height as f32;
-                if matches!(kind, "Constant" | "CheckerBoard2" | "Reformat" | "Ramp") {
+                if matches!(
+                    kind,
+                    "Constant" | "CheckerBoard2" | "Reformat" | "Ramp" | "Noise"
+                ) {
                     let knobs = &graph.node(id).unwrap().knobs;
                     assert_eq!(
                         knobs.get("format_width"),

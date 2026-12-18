@@ -126,6 +126,8 @@ pub fn is_settings_knob(kind: &str, knob_name: &str) -> bool {
             | "format_width"
             | "format_height"
             | "output"
+            | "unpremult_uv"
+            | "apply_only_through_alpha"
             | "motion_blur"
             | "shutter"
             | "shutter_samples"
@@ -266,7 +268,25 @@ const ROTO_OUTPUT_MODES: &[&str] = &["rgba", "alpha", "cutout"];
 const ROTO_COMBINE_MODES: &[&str] = &["replace", "add", "subtract", "intersect"];
 /// Missing-frame policies for the `Read` node's `missing_frames` knob.
 const MISSING_FRAMES_MODES: &[&str] = &["error", "black", "nearest"];
-/// Spatial reconstruction filters for `Transform` and `CornerPin2D`.
+/// Noise patterns for the `Noise` node's `type` knob.
+const NOISE_TYPES: &[&str] = &["fbm", "turbulence", "cellular"];
+/// Channel outputs for the `Noise` node's `output` knob.
+const NOISE_OUTPUTS: &[&str] = &["rgba", "rgb", "alpha"];
+/// Grain presets for the `Grain` node's `preset` knob.
+const GRAIN_PRESETS: &[&str] = &[
+    "custom",
+    "fine_100",
+    "medium_250",
+    "coarse_500",
+    "digital_sensor",
+];
+/// Hue selection modes for the `HueShift` node's `range_mode` knob.
+const HUESHIFT_RANGE_MODES: &[&str] = &["all", "selective"];
+/// UV channel packing modes for the `STMap` node's `uv_channels` knob.
+const STMAP_UV_CHANNELS: &[&str] = &["rg", "ba"];
+/// Edge sampling modes for the `STMap` node's `edge_mode` knob.
+const STMAP_EDGE_MODES: &[&str] = &["black", "clamp", "repeat", "mirror"];
+/// Spatial reconstruction filters for `Transform`, `CornerPin2D`, and `STMap`.
 const FILTER_MODES: &[&str] = &["impulse", "bilinear", "cubic", "mitchell", "lanczos4"];
 /// Nuke's keyframe blue: the knob has a key on the current frame.
 const KEYFRAME_BLUE: Color32 = Color32::from_rgb(80, 175, 255);
@@ -1355,6 +1375,28 @@ impl PropertiesPanel {
                                     )
                                 } else if let Some((minimum, maximum, speed)) =
                                     match (node.kind.as_str(), name) {
+                                        ("Noise", "size") => Some((1.0, 512.0, 0.5)),
+                                        ("Noise", "zoffset") => Some((-1000.0, 1000.0, 0.05)),
+                                        ("Noise", "lacunarity") => Some((1.0, 4.0, 0.05)),
+                                        ("Noise", "gain") => Some((0.0, 1.0, 0.01)),
+                                        ("Noise", "gamma") => Some((0.01, 10.0, 0.02)),
+                                        ("Grain", "size") => Some((0.5, 16.0, 0.05)),
+                                        ("Grain", "intensity") => Some((0.0, 2.0, 0.005)),
+                                        ("Grain", "red_intensity") => Some((0.0, 2.0, 0.01)),
+                                        ("Grain", "green_intensity") => Some((0.0, 2.0, 0.01)),
+                                        ("Grain", "blue_intensity") => Some((0.0, 2.0, 0.01)),
+                                        ("Grain", "saturation") => Some((0.0, 1.0, 0.01)),
+                                        ("Grain", "shadows") => Some((0.0, 2.0, 0.01)),
+                                        ("Grain", "midtones") => Some((0.0, 2.0, 0.01)),
+                                        ("Grain", "highlights") => Some((0.0, 2.0, 0.01)),
+                                        ("Grain", "black_level") => Some((0.0, 0.5, 0.005)),
+                                        ("HueShift", "hue_rotation") => Some((-180.0, 180.0, 0.5)),
+                                        ("HueShift", "saturation") => Some((0.0, 4.0, 0.01)),
+                                        ("HueShift", "brightness") => Some((0.0, 4.0, 0.01)),
+                                        ("HueShift", "target_hue") => Some((0.0, 360.0, 0.5)),
+                                        ("HueShift", "hue_width") => Some((1.0, 360.0, 0.5)),
+                                        ("HueShift", "hue_softness") => Some((0.0, 180.0, 0.5)),
+                                        ("HueShift", "min_saturation") => Some((0.0, 1.0, 0.01)),
                                         ("Erode", "size") => Some((-50.0, 50.0, 0.1)),
                                         ("EdgeBlur", "size") => Some((0.0, 100.0, 0.1)),
                                         ("EdgeBlur", "edge_width") => Some((0.0, 50.0, 0.1)),
@@ -1420,6 +1462,8 @@ impl PropertiesPanel {
                                 let editor = DragValue::new(&mut integer).speed(1.0);
                                 let response = if node.kind == "Roto" && name == "shutter_samples" {
                                     ui.add(editor.range(1..=16))
+                                } else if node.kind == "Noise" && name == "octaves" {
+                                    ui.add(editor.range(1..=10))
                                 } else {
                                     ui.add(editor)
                                 };
@@ -2449,8 +2493,16 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "ramp_type" if kind == "Ramp" => Some(RAMP_MODES),
         "output" if kind == "Roto" => Some(ROTO_OUTPUT_MODES),
         "combine" if kind == "Roto" => Some(ROTO_COMBINE_MODES),
+        "type" if kind == "Noise" => Some(NOISE_TYPES),
+        "output" if kind == "Noise" => Some(NOISE_OUTPUTS),
+        "preset" if kind == "Grain" => Some(GRAIN_PRESETS),
+        "range_mode" if kind == "HueShift" => Some(HUESHIFT_RANGE_MODES),
+        "uv_channels" if kind == "STMap" => Some(STMAP_UV_CHANNELS),
+        "edge_mode" if kind == "STMap" => Some(STMAP_EDGE_MODES),
         "missing_frames" if kind == "Read" => Some(MISSING_FRAMES_MODES),
-        "filter" if kind == "Transform" || kind == "CornerPin2D" => Some(FILTER_MODES),
+        "filter" if kind == "Transform" || kind == "CornerPin2D" || kind == "STMap" => {
+            Some(FILTER_MODES)
+        }
         "view" if kind == "ChromaKey" => Some(&["final", "status", "alpha", "despilled", "source"]),
         "mask_mode" if kind == "ChromaKey" => Some(&["cut_inside", "keep_inside", "holdout"]),
         _ => None,
@@ -2505,6 +2557,85 @@ mod tests {
     fn roto_feather_slider_range_allows_up_to_64() {
         // `choice_options` returns `None` for numeric sliders (not dropdowns).
         assert_eq!(choice_options("Roto", "feather"), None);
+    }
+
+    #[test]
+    fn milestone_fifty_dropdown_options_and_settings_knobs_match_cartridges() {
+        assert_eq!(
+            choice_options("Noise", "type"),
+            Some(["fbm", "turbulence", "cellular"].as_slice())
+        );
+        assert_eq!(
+            choice_options("Noise", "output"),
+            Some(["rgba", "rgb", "alpha"].as_slice())
+        );
+        assert_eq!(
+            choice_options("Grain", "preset"),
+            Some(
+                [
+                    "custom",
+                    "fine_100",
+                    "medium_250",
+                    "coarse_500",
+                    "digital_sensor"
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            choice_options("HueShift", "range_mode"),
+            Some(["all", "selective"].as_slice())
+        );
+        assert_eq!(
+            choice_options("STMap", "uv_channels"),
+            Some(["rg", "ba"].as_slice())
+        );
+        assert_eq!(
+            choice_options("STMap", "filter"),
+            Some(FILTER_MODES),
+            "STMap must share the spatial reconstruction filter list"
+        );
+        assert_eq!(
+            choice_options("STMap", "edge_mode"),
+            Some(["black", "clamp", "repeat", "mirror"].as_slice())
+        );
+        for (kind, knob) in [
+            ("Noise", "format_width"),
+            ("Noise", "format_height"),
+            ("Noise", "output"),
+            ("Noise", "invert_mask"),
+            ("Noise", "mix"),
+            ("Grain", "apply_only_through_alpha"),
+            ("Grain", "invert_mask"),
+            ("Grain", "mix"),
+            ("HueShift", "unpremult"),
+            ("HueShift", "invert_mask"),
+            ("HueShift", "mix"),
+            ("STMap", "unpremult_uv"),
+            ("STMap", "filter"),
+            ("STMap", "invert_mask"),
+            ("STMap", "mix"),
+        ] {
+            assert!(
+                is_settings_knob(kind, knob),
+                "{kind}.{knob} must live on the Settings tab"
+            );
+        }
+        for (kind, knob) in [
+            ("Noise", "type"),
+            ("Noise", "octaves"),
+            ("Grain", "preset"),
+            ("Grain", "intensity"),
+            ("HueShift", "range_mode"),
+            ("HueShift", "hue_rotation"),
+            ("STMap", "uv_channels"),
+            ("STMap", "edge_mode"),
+        ] {
+            assert!(
+                !is_settings_knob(kind, knob),
+                "{kind}.{knob} must stay on the Controls tab"
+            );
+        }
     }
 
     fn screen() -> Rect {
