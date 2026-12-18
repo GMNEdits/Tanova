@@ -165,6 +165,10 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 
 **Milestone 47 (unreleased on `v0.8.7-testing`): Configurable Roto & Masking Workflows, Feather Range & Inverted Matte Bounds.** Added `RotoWorkflowPreset` (`Follow Theme` / `Merge Branch` / `Direct Mask Pin`) in `WorkspacePreferences`, `M` mask ports on `ColorCorrect` and `Invert`, `Roto` `cutout` output and `combine` modes, `feather` range aligned to `0.0..=64.0`, inverted standalone `Roto` mask bounds, and extreme-HDR overflow hardening. Workspace UI naming stays trademark-free (`Stack` / `Focus`, `Merge Branch` / `Direct Mask Pin`). See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 47.
 
+**Milestone 48 (unreleased on `v0.8.7-testing`): Script, Clipboard & Recovery Integrity Hardening.** Hardened full-state clipboard capture, transactional project open, confirmed autosave state with failure backoff, parser diagnostics and nesting limits, dry-run script validation, and cross-OS foreign path protection. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 48.
+
+**Milestone 49 (unreleased on `v0.8.7-testing`): Live Per-Frame Expressions, Linked Node Cloning & Save Overwrite Protection.** Added the kernel-side pure TCL expression evaluator (`sin`, `cos`, `tan`, `abs`, `floor`, `ceil`, `round`, `sqrt`, `min`, `max`, `pow`, `clamp`, `lerp`, `[frame]`, `[value Node.knob]`, `[getenv VAR]`), Properties inline `=` expression editing with live node errors and `.tnv` / `.nk` double-braced round-trip, linked node cloning (`Alt+K`) with synchronized parameters, `Unlink` value freeze, `tanova_clone` serialization, and clipboard round-trip, plus the Save / Save As `"Replace Existing File?"` overwrite guard and directory validation. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 49.
+
 # Phase 14–16 Pre-v1.0 Roadmap Pointer
 
 The remaining pre-`v1.0.0` work is tracked in `V1_BUCKET.md` §12 ("Rolling Pre-`v1.0.0` Phase Map"):

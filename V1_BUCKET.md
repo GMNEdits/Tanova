@@ -287,6 +287,13 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Parser diagnostics:** `ParsedScript.warnings` for undefined `push $VAR`, downgraded `addUserKnob`, and ignored top-level commands; Group depth `64` / brace depth `128` limits; dry-run validation before DAG mutation; `script_integrity` suite.
 - [x] **Cross-OS path protection:** `is_foreign_or_absolute_path` in `tanova-io` plus `tanova-kernel` `Save As` rebasing preserves foreign absolute paths; `ROADMAP.md` synchronized.
 
+### Milestone 49 - Live Per-Frame Expressions, Linked Node Cloning & Save Overwrite Protection
+
+- [x] **Pure TCL expression evaluator (`tanova-kernel/src/expr.rs`):** `sin`, `cos`, `tan`, `abs`, `floor`, `ceil`, `round`, `sqrt`, `min`, `max`, `pow`, `clamp`, `lerp`, `[frame]`, `[value Node.knob]`, and `[getenv VAR]` with cycle-safe per-frame resolution, cross-node cache invalidation, and CLI headless render parity.
+- [x] **Properties expression editor and canvas badge:** inline `=` expression editing, live `KernelEvent::NodeErrors` reporting, and backward-compatible `.tnv` / `.nk` `{{expr}}` / `{{=text}}` round-trip.
+- [x] **Linked node cloning:** `Alt+K` and context-menu cloning, `CLONE` badge, synchronized root parameter edits, `Unlink` value freeze, `tanova_clone $N<index>` serialization, and full clipboard round-trip with single-step undo.
+- [x] **Save / Save As overwrite protection:** `"Replace Existing File?"` modal guards different existing `.tnv` / `.nk` destinations, Cancel/Escape returns to the Save modal untouched, Replace saves and runs any chained follow-up, directories report validation errors, and `Ctrl+S` on the active project stays prompt-free.
+
 ---
 
 ## 8. Current Shipped Baseline (`v0.8.0` + Post-Release Branding on `main`)
@@ -385,8 +392,8 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [x] **Project Settings Panel (`S` key)** persisted in `Root { ... }` (Project Format 1080p/4K/custom, Frame Range, FPS), replacing the hardcoded `256x256` startup defaults.
 - [x] **Viewer A/B Split-Screen Wipe (`W` key)** between Viewer Slot 1 and Slot 2.
 - [x] **Node Renaming (`N` key)** plus custom node names across Canvas cards, Properties, Viewer, and Render pickers.
-- [ ] **Node Cloning (`Alt+K`)** with shared parameter links.
-- [ ] **Live Per-Frame Knob Expressions (`=` key)** wiring `tanova-parse/src/expr_tcl.rs` into `Dag::pull` so expressions re-evaluate every frame.
+- [x] **Node Cloning (`Alt+K`)** with shared parameter links.
+- [x] **Live Per-Frame Knob Expressions (`=` key)** wiring `tanova-parse/src/expr_tcl.rs` into `Dag::pull` so expressions re-evaluate every frame.
 - [x] **Node Graph Auto-Align (`L` key)** — topological layered alignment (canvas-scoped, isolated from Curve Editor `L`) plus an `[Align]` toolbar button, applied as one undoable batch.
 - [x] **Multi-Card Pinned Properties Inspector** — collapsible/pinned stacked bin, 2-row headers, canvas double-click re-open (Milestone 46).
 - [ ] **Viewer Scopes** — Histogram, Waveform, and Vectorscope.

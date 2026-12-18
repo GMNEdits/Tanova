@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 49 - Live Per-Frame Expressions, Linked Node Cloning & Save Overwrite Protection
+
+**Pure TCL expression evaluation, Properties expression editing, synchronized node clones, and safe Save / Save As overwrite handling**
+
+### Added
+
+- **Pure TCL Expression Evaluator (`tanova-kernel/src/expr.rs`):** Moved expression evaluation into the kernel with `sin`, `cos`, `tan`, `abs`, `floor`, `ceil`, `round`, `sqrt`, `min`, `max`, `pow`, `clamp`, `lerp`, `[frame]`, `[value Node.knob]`, and `[getenv VAR]`, cycle-safe per-frame resolution, cross-node cache invalidation, and CLI headless render parity.
+- **Properties Expression Editing & Error Reporting (`tanova-ui/src/properties.rs`, `tanova-ui/src/canvas.rs`, `tanova-app/src/main.rs`):** Added the inline `=` expression editor, an `=` canvas badge, live errors through `KernelEvent::NodeErrors`, and backward-compatible `.tnv` / `.nk` double-braced expression round-trip (`{{expr}}` / `{{=text}}`).
+- **Linked Node Cloning (`tanova-app/src/main.rs`, `tanova-kernel/src/dag.rs`):** Added `Alt+K` and node context-menu cloning with a `CLONE` badge, synchronized root parameter editing, `Unlink` value freeze, `tanova_clone $N<index>` `.tnv` serialization, and full clipboard (`Ctrl+C` / `Ctrl+V`) round-trip with single-step undo.
+- **Save / Save As Overwrite Protection (`tanova-app/src/main.rs`):** Added the `"Replace Existing File?"` confirmation modal protecting different existing `.tnv` / `.nk` files and reporting directories as validation errors, while keeping direct `Ctrl+S` on the active project prompt-free.
+
+### Tests
+
+- Added end-to-end expression and clone clipboard/save round-trip tests plus overwrite confirmation coverage for untitled saves, Save As onto another existing project, same-file saves, Cancel/Escape preservation, and directory validation.
+
 ### Milestone 48 - Script, Clipboard & Recovery Integrity Hardening
 
 **Full-state clipboard, transactional project open, confirmed autosave, parser diagnostics, and cross-OS path protection**
