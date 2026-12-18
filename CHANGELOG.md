@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 50 - Daily FX Nodes (Noise, Grain, HueShift, STMap) & Categorized Spawn Menus
+
+**Deterministic procedural Noise, film/sensor Grain, HDR-safe HueShift grading, UV-warping STMap, categorized category-grouped spawn submenus, and hot-loop tile optimizations for interactive 1080p playback.**
+
+### Added
+
+- **`Noise` cartridge (`tanova-nodes/src/noise.rs`):** Dual-mode generator — standalone project-format source (inherits `Root`/`SetProjectSettings` resolution) and inline masked overlay on a wired plate. Deterministic SplitMix64 3D lattice noise with `fbm`, `turbulence`, and `cellular` types; `zoffset`, proxy-invariant `size`, `octaves`, `lacunarity`, `gain`, `gamma`; tint `color`/`bg_color`; `output` modes (`rgba`, `rgb`, `alpha`); `replace` / `Over` blending; optional port-1 `M` mask with `invert_mask`; `format_width`/`format_height` knobs on the Settings tab. Per-row lattice precompute and uniform-color collapse (`color == bg_color`) keep tile evaluation fast.
+- **`Grain` cartridge (`tanova-nodes/src/grain.rs`):** Deterministic zero-mean film/sensor grain keyed by seed, quantized frame time, world pixel coordinates, and channel. Trademark-free stock presets (`custom`, `fine_100`, `medium_250`, `coarse_500`, `digital_sensor`); `animate`, proxy-scaled `size`; master `intensity` + red/green/blue channel intensities; `saturation`; luminance zone controls (`shadows`/`midtones`/`highlights`/`black_level`); `apply_only_through_alpha`; optional port-1 `M` mask with `invert_mask`; alpha gating and non-RGBA AOV plane preservation.
+- **`HueShift` cartridge (`tanova-nodes/src/hue_shift.rs`):** HDR-safe and negative-gamut-safe HSV grading in linear RGBA. Global (`all`) and selective (`target_hue` + `hue_width` wedge + `hue_softness` smoothstep + `min_saturation`) modes; `hue_rotation`, `saturation`, `brightness`; `unpremult`; optional port-1 `M` mask with `invert_mask`; direct per-tile hot loops.
+- **`STMap` cartridge (`tanova-nodes/src/st_map.rs`):** 3-port UV remapper (`src`, `uv`, `M`) with pixel-center accuracy; `rg`/`ba` UV channels; `flip_v`; `unpremult_uv`; all 5 `SampleFilter` modes (`impulse`, `bilinear`, `cubic`, `mitchell`, `lanczos4`); `black`/`clamp`/`repeat`/`mirror` edge modes; non-clipped upstream ROI evaluation; graceful passthrough when `uv` is unwired; preserved missing-alpha and `outside_value` invariants. Cached 4-channel `SrcSampler` tile lookups eliminate per-pixel `HashMap` lookups for interactive 1672x941 / 1080p spawn-drag playback.
+- **Categorized spawn submenus (`tanova-ui/src/canvas.rs`, `tanova-app/src/main.rs`):** Unified category-grouped submenus for both canvas right-click `"Add node"` and the top `"+ Add Node"` toolbar button (`I/O`, `Color`, `Merge`, `Filter`, `Transform`, `Viewer`, `Keyer`, `Util`, `All`), derived from `spawnable_kinds(workflow)` — no invented kinds. Prevents off-screen menu overflow as the registry grows. Tab quick-search unchanged.
+- **Hot-loop tile optimizations:** Direct per-tile `TileBuffer` reads in `STMap`, `HueShift`, and `Grain` replace per-pixel `Raster2D::sample_rgba`/`mask_value` HashMap lookups; `Noise` per-row lattice precompute and uniform-color collapse. Output is bit-for-bit pixel-identical to pre-optimization math.
+
+### Tests
+
+- 42-node `.nk`/`.tnv` round-trip suite, `nk_golden_pixel_diff` golden pixel-diff coverage for the Noise/HueShift/Grain/STMap pipeline, CLI headless render parity, and `spawnable_kind_groups` unit tests covering category coverage and `StickyNote` under `Util`.
+- All 8 verification gates green (`cargo fmt --check`, `cargo clippy -- -D warnings`, strict unwrap/expect/panic/unreachable/todo lint, `cargo test --workspace`, `tanova-cli --check-headless`, `tanova-app --check-headless`, release build).
+
 ### Milestone 49 - Live Per-Frame Expressions, Linked Node Cloning & Save Overwrite Protection
 
 **Pure TCL expression evaluation, Properties expression editing, synchronized node clones, and safe Save / Save As overwrite handling**

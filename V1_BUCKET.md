@@ -294,6 +294,15 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Linked node cloning:** `Alt+K` and context-menu cloning, `CLONE` badge, synchronized root parameter edits, `Unlink` value freeze, `tanova_clone $N<index>` serialization, and full clipboard round-trip with single-step undo.
 - [x] **Save / Save As overwrite protection:** `"Replace Existing File?"` modal guards different existing `.tnv` / `.nk` destinations, Cancel/Escape returns to the Save modal untouched, Replace saves and runs any chained follow-up, directories report validation errors, and `Ctrl+S` on the active project stays prompt-free.
 
+### Milestone 50 - Daily FX Nodes (Noise, Grain, HueShift, STMap) & Categorized Spawn Menus
+
+- [x] **`Noise` cartridge:** deterministic SplitMix64 3D `fbm`/`turbulence`/`cellular` lattice noise with standalone project-format generation and inline masked overlay; `zoffset`, proxy-invariant `size`, `octaves`, `lacunarity`, `gain`, `gamma`; tint colors; `output` modes; `replace`/`Over` blending; port-1 `M` mask with `invert_mask`; per-row lattice precompute and uniform-color collapse.
+- [x] **`Grain` cartridge:** deterministic zero-mean film/sensor grain with trademark-free presets (`custom`, `fine_100`, `medium_250`, `coarse_500`, `digital_sensor`); `animate`, proxy-scaled `size`; master + RGB intensities; `saturation`; luminance zone controls (`shadows`/`midtones`/`highlights`/`black_level`); `apply_only_through_alpha`; port-1 `M` mask; alpha gating and AOV preservation.
+- [x] **`HueShift` cartridge:** HDR-safe and negative-gamut-safe HSV grading in linear RGBA; global (`all`) and selective (`target_hue` + `hue_width` wedge + `hue_softness` + `min_saturation`) modes; `unpremult`; port-1 `M` mask; direct per-tile hot loops.
+- [x] **`STMap` cartridge:** 3-port UV remapper (`src`, `uv`, `M`); `rg`/`ba` channels; `flip_v`; `unpremult_uv`; all 5 `SampleFilter` modes; `black`/`clamp`/`repeat`/`mirror` edge modes; cached 4-channel `SrcSampler` tile lookups for interactive 1080p playback.
+- [x] **Categorized spawn submenus:** category-grouped submenus (`I/O`, `Color`, `Merge`, `Filter`, `Transform`, `Viewer`, `Keyer`, `Util`, `All`) for canvas right-click `"Add node"` and top `"+ Add Node"` toolbar, derived from `spawnable_kinds(workflow)`.
+- [x] **Hot-loop tile optimizations:** direct per-tile `TileBuffer` reads in `STMap`/`HueShift`/`Grain`; `Noise` per-row lattice precompute and uniform-color collapse; bit-for-bit pixel parity preserved.
+
 ---
 
 ## 8. Current Shipped Baseline (`v0.8.0` + Post-Release Branding on `main`)
@@ -380,9 +389,9 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [x] **Standalone `Erode` / `Dilate`** — Filter / Box / Blur matte choke and expand, independent of `ChromaKey`.
 - [x] **`Keyer`** — Luminance / Saturation / RGB channel keyer for skies, fire, and luma mattes.
 - [x] **`EdgeBlur`** — alpha-edge softening and edge extension into live-action plates.
-- [ ] **`Grain` & procedural `Noise`** — film-grain matching and organic mask breakup.
-- [ ] **`HueCorrect` / `HueShift` (or `ColorLookup`)** — selective hue/saturation grading and spill control.
-- [ ] **`STMap`** — 2-input UV warp for lens undistort/redistort workflows.
+- [x] **`Grain` & procedural `Noise`** — film-grain matching and organic mask breakup (Milestone 50).
+- [x] **`HueCorrect` / `HueShift` (or `ColorLookup`)** — selective hue/saturation grading and spill control (Milestone 50).
+- [x] **`STMap`** — 2-input UV warp for lens undistort/redistort workflows (Milestone 50).
 - [ ] **`Text`** (review slates & frame burn-in).
 - [x] **`StickyNote` / `NoOp`** (script annotation & rig controllers) with wire-free note cards, 6-color palette, `note_font_size` (9..=36), zero-copy `NoOp` passthrough, and lossless `.tnv`/`.nk` escaping.
 - [ ] **Basic `RotoPaint`** — clone / paint strokes for wire, tracking-marker, and rig removal.
