@@ -1,9 +1,10 @@
-//! The live Nuke-style viewer widget.
+//! The live viewer widget.
 //!
 //! The panel owns only display state (viewer target, exposure, gamma, pan,
 //! zoom, the last uploaded texture). Frames arrive from the kernel thread as
 //! [`FrameNotification`]s; the UI never evaluates the DAG itself.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use egui::{
@@ -16,7 +17,8 @@ use tanova_kernel::{
     FrameNotification, KernelMessage, NodeErrorInfo, NodeId, Packet, ProxyScale, ViewportRoi,
 };
 use tanova_render::{
-    BBox, DisplayTransform, Raster2D, ViewerChannel, apply_viewer_display_rgb, rec709_luma,
+    BBox, Channel, ChannelPlane, DisplayTransform, EdgeMode, Raster2D, TileRange, ViewerChannel,
+    apply_viewer_display_rgb, rec709_luma,
 };
 
 use crate::canvas::{CanvasNode, GraphMirror, consume_exact_key};
@@ -53,7 +55,116 @@ const PLAYHEAD_COLOR: Color32 = Color32::from_rgb(245, 135, 35);
 /// Height reserved at the bottom of the viewer for the timeline strip.
 pub const TIMELINE_HEIGHT: f32 = 32.0;
 
-type ViewSettings = (u32, u32, DisplayTransform, ViewerChannel);
+// The final field identifies the effective layer. Zero always denotes RGBA.
+type ViewSettings = (u32, u32, DisplayTransform, ViewerChannel, u64);
+
+static RGBA_CHANNELS: [Channel; 4] = [
+    Channel::RgbaRed,
+    Channel::RgbaGreen,
+    Channel::RgbaBlue,
+    Channel::RgbaAlpha,
+];
+
+fn component(suffix: &str) -> Option<(usize, u8)> {
+    Some(match suffix {
+        "R" => (0, 0),
+        "r" => (0, 1),
+        "X" => (0, 2),
+        "x" => (0, 3),
+        "G" => (1, 0),
+        "g" => (1, 1),
+        "Y" => (1, 2),
+        "y" => (1, 3),
+        "B" => (2, 0),
+        "b" => (2, 1),
+        "Z" => (2, 2),
+        "z" => (2, 3),
+        "A" => (3, 0),
+        "a" => (3, 1),
+        _ => return None,
+    })
+}
+
+fn discover_aov_layers(raster: &Raster2D) -> Vec<String> {
+    let mut groups = BTreeMap::<&str, u8>::new();
+    let mut extras = BTreeSet::new();
+    if raster.channel(&Channel::DepthZ).is_some() {
+        extras.insert("depth.Z");
+    }
+    for channel in raster.channels.keys() {
+        if let Channel::Custom(name) = channel
+            && let Some((layer, suffix)) = name.rsplit_once('.')
+            && !layer.is_empty()
+            && layer != "rgba"
+            && let Some((slot, _)) = component(suffix)
+        {
+            *groups.entry(layer).or_default() |= 1 << slot;
+        }
+    }
+    for channel in raster.channels.keys() {
+        let Channel::Custom(name) = channel else {
+            continue;
+        };
+        if let Some((layer, suffix)) = name.rsplit_once('.')
+            && component(suffix).is_some()
+            && groups.get(layer).is_some_and(|mask| mask.count_ones() >= 2)
+        {
+            extras.insert(layer);
+        } else if name != "rgba" {
+            extras.insert(name);
+        }
+    }
+    extras.into_iter().map(str::to_owned).collect()
+}
+
+/// Lists RGBA first, followed by sorted, deduplicated AOV layers and scalars.
+pub fn available_aov_layers(raster: &Raster2D) -> Vec<String> {
+    let mut layers = vec!["rgba".to_owned()];
+    layers.extend(discover_aov_layers(raster));
+    layers
+}
+
+fn resolve_aov<'a>(raster: &'a Raster2D, layer: &str) -> Option<[Option<&'a Channel>; 4]> {
+    if layer == "rgba" {
+        return None;
+    }
+    if layer == "depth.Z" && raster.channel(&Channel::DepthZ).is_some() {
+        return Some([
+            Some(&Channel::DepthZ),
+            Some(&Channel::DepthZ),
+            Some(&Channel::DepthZ),
+            None,
+        ]);
+    }
+    let mut matches = [None; 4];
+    let mut ranks = [u8::MAX; 4];
+    for channel in raster.channels.keys() {
+        let Channel::Custom(name) = channel else {
+            continue;
+        };
+        if name == layer {
+            return Some([Some(channel), Some(channel), Some(channel), None]);
+        }
+        if let Some((prefix, suffix)) = name.rsplit_once('.')
+            && prefix == layer
+            && !prefix.is_empty()
+            && let Some((slot, rank)) = component(suffix)
+            && rank < ranks[slot]
+        {
+            matches[slot] = Some(channel);
+            ranks[slot] = rank;
+        }
+    }
+    (matches.iter().flatten().count() >= 2).then_some(matches)
+}
+
+/// Maps a display layer to RGBA slots. Missing layers resolve to standard RGBA.
+pub fn resolve_layer_channels(raster: &Raster2D, layer: &str) -> [Option<Channel>; 4] {
+    resolve_aov(raster, layer).map_or_else(
+        || RGBA_CHANNELS.clone().map(Some),
+        |channels| channels.map(|channel| channel.cloned()),
+    )
+}
 
 /// Visual-only viewer state plus the last frame the kernel delivered.
 pub struct ViewerPanel {
@@ -99,6 +210,9 @@ pub struct ViewerPanel {
     /// Non-blocking error banner text for the current render pass.
     pub active_error: Option<String>,
     last_packet: Option<Arc<Packet>>,
+    active_layer: String,
+    layer_revision: u64,
+    aov_layers: Vec<String>,
     texture: Option<TextureHandle>,
     dirty: bool,
     upload_rgba8: Vec<u8>,
@@ -173,6 +287,9 @@ impl Default for ViewerPanel {
             current_frame: 1.0,
             active_error: None,
             last_packet: None,
+            active_layer: "rgba".into(),
+            layer_revision: 0,
+            aov_layers: Vec::new(),
             texture: None,
             dirty: true,
             upload_rgba8: Vec::new(),
@@ -304,6 +421,71 @@ impl ViewerPanel {
         self.last_sent_frame = Some(frame.round() as i64);
     }
 
+    /// The requested layer, retained when a frame does not provide it.
+    pub fn active_layer(&self) -> &str {
+        &self.active_layer
+    }
+
+    pub fn set_active_layer(&mut self, layer: impl Into<String>) {
+        let layer = layer.into();
+        if self.active_layer != layer {
+            self.active_layer = layer;
+            self.layer_revision = self.layer_revision.saturating_add(1);
+            self.dirty = true;
+        }
+    }
+
+    /// The displayed layer for the current frame.
+    pub fn effective_layer(&self) -> &str {
+        if self.active_layer != "rgba" && self.aov_layers.binary_search(&self.active_layer).is_ok()
+        {
+            &self.active_layer
+        } else {
+            "rgba"
+        }
+    }
+
+    pub fn frame_epoch(&self) -> Option<u64> {
+        self.frame_epoch
+    }
+
+    pub fn current_raster(&self) -> Option<&Raster2D> {
+        self.last_packet.as_ref()?.get::<Raster2D>()
+    }
+
+    /// Identity of the shared frame packet backing the current raster.
+    pub fn current_raster_ptr(&self) -> usize {
+        self.last_packet
+            .as_ref()
+            .filter(|packet| packet.get::<Raster2D>().is_some())
+            .map_or(0, |packet| Arc::as_ptr(packet) as usize)
+    }
+
+    /// Returns the displayed channel mapping. Owned custom names are cloned.
+    pub fn active_layer_channels(&self) -> [Option<Channel>; 4] {
+        self.active_layer_channel_refs()
+            .map(|channel| channel.cloned())
+    }
+
+    /// Borrows the displayed channel mapping without allocating custom names.
+    pub fn active_layer_channel_refs(&self) -> [Option<&Channel>; 4] {
+        self.current_raster()
+            .and_then(|raster| resolve_aov(raster, self.effective_layer()))
+            .unwrap_or_else(|| RGBA_CHANNELS.each_ref().map(Some))
+    }
+
+    pub fn display_gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub fn display_gamma(&self) -> f32 {
+        self.gamma
+    }
+
+    pub fn display_transform(&self) -> DisplayTransform {
+        self.display_transform
+    }
+
     /// Current viewer target.
     pub fn viewer_node(&self) -> Option<NodeId> {
         self.viewer_node
@@ -361,15 +543,22 @@ impl ViewerPanel {
         // A displayable frame proves the current chain rendered cleanly.
         self.active_error = None;
         let scale = ProxyScale::sanitized(frame.proxy_scale);
-        let same_image = self
+        let same_packet = self
             .last_packet
             .as_ref()
-            .is_some_and(|packet| Arc::ptr_eq(packet, &frame.packet))
+            .is_some_and(|packet| Arc::ptr_eq(packet, &frame.packet));
+        let same_image = same_packet
             && self.frame_proxy_scale == scale
             && self.texture.is_some()
             && self.uploaded_view == Some(self.view_settings());
         if self.panel_id == 2 && self.frame_proxy_scale != scale {
             self.last_sent_roi = None;
+        }
+        if !same_packet {
+            self.aov_layers = frame
+                .packet
+                .get::<Raster2D>()
+                .map_or_else(Vec::new, discover_aov_layers);
         }
         self.frame_epoch = Some(frame.epoch);
         self.last_packet = Some(Arc::clone(&frame.packet));
@@ -384,6 +573,7 @@ impl ViewerPanel {
     pub fn clear_frame(&mut self) {
         let had_content = self.last_packet.is_some() || self.texture.is_some();
         self.last_packet = None;
+        self.aov_layers.clear();
         self.frame_epoch = None;
         self.frame_proxy_scale = 1.0;
         self.texture = None;
@@ -1163,6 +1353,32 @@ impl ViewerPanel {
     }
 
     fn toolbar_channels(&mut self, ui: &mut Ui) {
+        if !self.aov_layers.is_empty() {
+            let effective = self.effective_layer();
+            let mut selected = None;
+            egui::ComboBox::from_id_salt(("viewer_aov_layer", self.panel_id))
+                .width(76.0)
+                .truncate()
+                .selected_text(crate::printable_node_label(effective))
+                .show_ui(ui, |ui| {
+                    for layer in
+                        std::iter::once("rgba").chain(self.aov_layers.iter().map(String::as_str))
+                    {
+                        if ui
+                            .selectable_label(
+                                effective == layer,
+                                crate::printable_node_label(layer),
+                            )
+                            .clicked()
+                        {
+                            selected = Some(layer.to_owned());
+                        }
+                    }
+                });
+            if let Some(layer) = selected {
+                self.set_active_layer(layer);
+            }
+        }
         // Channel solo buttons: `[RGBA] [R] [G] [B] [A]`, highlighting
         // the active channel. Clicking sets the channel; pressing the
         // same pointer-scoped hotkey again returns to `[RGBA]`.
@@ -1473,45 +1689,62 @@ impl ViewerPanel {
     }
 
     fn view_settings(&self) -> ViewSettings {
+        self.view_settings_for(self.effective_layer() != "rgba")
+    }
+
+    fn view_settings_for(&self, aov: bool) -> ViewSettings {
         (
             self.gain.to_bits(),
             self.gamma.to_bits(),
             self.display_transform,
             self.channel,
+            if aov { self.layer_revision } else { 0 },
         )
     }
 
     fn display_image(&mut self, raster: &Raster2D) -> ColorImage {
-        Self::image_for_view(raster, self.view_settings(), &mut self.upload_rgba8)
+        let layer = if self.last_packet.is_some() {
+            self.effective_layer()
+        } else {
+            self.active_layer()
+        };
+        let aov = resolve_aov(raster, layer);
+        Self::image_for_view(
+            raster,
+            self.view_settings_for(aov.is_some()),
+            aov,
+            &mut self.upload_rgba8,
+        )
     }
 
     fn image_for_view(
         raster: &Raster2D,
         settings: ViewSettings,
+        aov: Option<[Option<&Channel>; 4]>,
         scratch: &mut Vec<u8>,
     ) -> ColorImage {
-        let (gain, gamma, transform, channel) = settings;
+        let (gain, gamma, transform, channel, _) = settings;
         let width = raster.format.width.max(1) as usize;
         let height = raster.format.height.max(1) as usize;
         scratch.resize(width * height * 4, 0);
-        raster.write_top_left_rgba8_with_view_into(
-            raster.format.to_bbox(),
-            f32::from_bits(gain),
-            f32::from_bits(gamma),
-            transform,
-            channel,
-            scratch,
-        );
+        if let Some(aov) = aov {
+            write_aov_display(raster, aov, settings, scratch);
+        } else {
+            raster.write_top_left_rgba8_with_view_into(
+                raster.format.to_bbox(),
+                f32::from_bits(gain),
+                f32::from_bits(gamma),
+                transform,
+                channel,
+                scratch,
+            );
+        }
         // The compositor already premultiplies RGB. Keep additive RGB even
         // when alpha is zero, and avoid multiplying translucent edges twice.
         ColorImage::from_rgba_premultiplied([width, height], scratch)
     }
 
     fn upload_wipe(&mut self, ctx: &egui::Context) {
-        let settings = self.view_settings();
-        if self.wipe_uploaded_view == Some(settings) {
-            return;
-        }
         let Some(raster) = self
             .wipe_packet
             .as_ref()
@@ -1519,7 +1752,12 @@ impl ViewerPanel {
         else {
             return;
         };
-        let image = Self::image_for_view(raster, settings, &mut self.wipe_scratch_rgba8);
+        let aov = resolve_aov(raster, self.effective_layer());
+        let settings = self.view_settings_for(aov.is_some());
+        if self.wipe_uploaded_view == Some(settings) {
+            return;
+        }
+        let image = Self::image_for_view(raster, settings, aov, &mut self.wipe_scratch_rgba8);
         match &mut self.wipe_texture {
             Some(texture) => texture.set(image, TextureOptions::NEAREST),
             None => {
@@ -1591,7 +1829,18 @@ impl ViewerPanel {
         let x = (x.floor() as i32).clamp(0, format.width() - 1);
         let y = (y.floor() as i32).clamp(0, format.height() - 1);
         let [px, py] = logical_to_raster_pixel(raster, [x as f32, y as f32], scale);
-        let rgba = raster.sample_rgba(px, py);
+        let layer = self.effective_layer();
+        let aov = resolve_aov(raster, layer);
+        let rgba = aov.map_or_else(
+            || raster.sample_rgba(px, py),
+            |channels| {
+                let planes =
+                    channels.map(|channel| channel.and_then(|channel| raster.channel(channel)));
+                sample_aov(raster, planes, px, py)
+            },
+        );
+        let layer_tag = aov.map(|_| format!("[{}] ", crate::printable_node_label(layer)));
+        let layer_tag = layer_tag.as_deref().unwrap_or("");
         let [r, g, b, a] = rgba;
         let rgb = apply_viewer_display_rgb(rgba, self.gain, self.gamma, self.display_transform);
         let [dr, dg, db] = rgb;
@@ -1604,7 +1853,7 @@ impl ViewerPanel {
         let luma = rec709_luma(rgb);
         let color = Color32::from_rgb(220, 220, 225);
         let linear = painter.layout_no_wrap(
-            format!("{tag}XY: ({x}, {y}) | Lin: R {r:.3} G {g:.3} B {b:.3} A {a:.3}"),
+            format!("{tag}{layer_tag}XY: ({x}, {y}) | Lin: R {r:.3} G {g:.3} B {b:.3} A {a:.3}"),
             FontId::monospace(11.0),
             color,
         );
@@ -1688,6 +1937,112 @@ impl ViewerPanel {
     }
 }
 
+fn sample_aov(raster: &Raster2D, planes: [Option<&ChannelPlane>; 4], x: i32, y: i32) -> [f32; 4] {
+    if !raster.bbox.contains(x, y) && raster.edge_mode == EdgeMode::BlackOutside {
+        return [0.0; 4];
+    }
+    std::array::from_fn(|slot| {
+        planes[slot].map_or_else(
+            || {
+                if slot == 3 && raster.bbox.contains(x, y) {
+                    1.0
+                } else {
+                    0.0
+                }
+            },
+            |plane| plane.sample(x, y, raster.bbox, raster.edge_mode),
+        )
+    })
+}
+
+fn write_aov_display(
+    raster: &Raster2D,
+    channels: [Option<&Channel>; 4],
+    settings: ViewSettings,
+    scratch: &mut [u8],
+) {
+    let (gain, gamma, transform, channel, _) = settings;
+    let bbox = raster.format.to_bbox();
+    let width = bbox.width() as usize;
+    let planes = channels.map(|channel| channel.and_then(|channel| raster.channel(channel)));
+    let encode = |rgba: [f32; 4]| {
+        let unorm = |value: f32| {
+            if value.is_finite() {
+                (value.clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                0
+            }
+        };
+        let rgb =
+            apply_viewer_display_rgb(rgba, f32::from_bits(gain), f32::from_bits(gamma), transform);
+        let solo = |value| [value, value, value, 255];
+        match channel {
+            ViewerChannel::Rgba => [unorm(rgb[0]), unorm(rgb[1]), unorm(rgb[2]), unorm(rgba[3])],
+            ViewerChannel::Red => solo(unorm(rgb[0])),
+            ViewerChannel::Green => solo(unorm(rgb[1])),
+            ViewerChannel::Blue => solo(unorm(rgb[2])),
+            ViewerChannel::Alpha => solo(unorm(rgba[3])),
+        }
+    };
+    if bbox.is_empty() {
+        scratch.fill(0);
+        return;
+    }
+    let black = encode([0.0; 4]);
+    for pixel in scratch.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&black);
+    }
+    let offset = |x, y| ((bbox.max_y - 1 - y) as usize * width + (x - bbox.min_x) as usize) * 4;
+    let overlap = bbox.intersection(&raster.bbox);
+    if raster.edge_mode != EdgeMode::BlackOutside && !raster.bbox.is_empty() && overlap != bbox {
+        for y in bbox.min_y..bbox.max_y {
+            for x in bbox.min_x..bbox.max_x {
+                if !overlap.contains(x, y) {
+                    let index = offset(x, y);
+                    scratch[index..index + 4]
+                        .copy_from_slice(&encode(sample_aov(raster, planes, x, y)));
+                }
+            }
+        }
+    }
+    for tile in TileRange::from_bbox(overlap) {
+        let bounds = tile.to_bbox();
+        let region = bounds.intersection(&overlap);
+        let buffers = planes.map(|plane| plane.and_then(|plane| plane.get(&tile)));
+        let sample = |x, y| {
+            std::array::from_fn(|slot| {
+                buffers[slot].map_or_else(
+                    || {
+                        if slot == 3 && planes[3].is_none() {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    },
+                    |buffer| buffer.get(x, y),
+                )
+            })
+        };
+        let uniform = buffers
+            .iter()
+            .flatten()
+            .all(|buffer| !buffer.is_dense())
+            .then(|| encode(sample(0, 0)));
+        for y in region.min_y..region.max_y {
+            let start = offset(region.min_x, y);
+            let end = start + region.width() as usize * 4;
+            for (x, pixel) in
+                (region.min_x..region.max_x).zip(scratch[start..end].chunks_exact_mut(4))
+            {
+                let encoded = uniform.unwrap_or_else(|| {
+                    encode(sample((x - bounds.min_x) as u32, (y - bounds.min_y) as u32))
+                });
+                pixel.copy_from_slice(&encoded);
+            }
+        }
+    }
+}
+
 /// Draws a checkerboard pattern behind the viewer viewport.
 fn draw_checkerboard(painter: &egui::Painter, rect: Rect) {
     let step = 16.0;
@@ -1739,6 +2094,163 @@ mod tests {
 
     use super::*;
     use tanova_render::{EdgeMode, Format};
+
+    fn aov_raster() -> Raster2D {
+        let mut raster = Raster2D::for_format(tanova_render::Format::new("test", 2, 2, 1.0));
+        for (channel, value) in [
+            (Channel::DepthZ, 0.5),
+            (Channel::Custom("spec.R".into()), 1.0),
+            (Channel::Custom("spec.G".into()), 0.0),
+            (Channel::Custom("spec.B".into()), 0.0),
+            (Channel::Custom("matte.A".into()), 0.25),
+        ] {
+            let mut plane = ChannelPlane::new();
+            plane.insert(
+                tanova_render::TileCoord::new(0, 0),
+                Arc::new(tanova_render::TileBuffer::new_uniform(value)),
+            );
+            raster.insert_channel(channel, plane);
+        }
+        raster
+    }
+
+    #[test]
+    fn discovers_sorted_aov_layers_and_resolves_scalar_and_grouped_channels() {
+        let plain = Raster2D::for_format(tanova_render::Format::new("plain", 2, 2, 1.0));
+        assert_eq!(available_aov_layers(&plain), ["rgba"]);
+        let mut raster = aov_raster();
+        assert_eq!(
+            available_aov_layers(&raster),
+            ["rgba", "depth.Z", "matte.A", "spec"]
+        );
+        assert_eq!(
+            resolve_layer_channels(&raster, "depth.Z"),
+            [
+                Some(Channel::DepthZ),
+                Some(Channel::DepthZ),
+                Some(Channel::DepthZ),
+                None
+            ]
+        );
+        assert_eq!(
+            resolve_layer_channels(&raster, "spec"),
+            [
+                Some(Channel::Custom("spec.R".into())),
+                Some(Channel::Custom("spec.G".into())),
+                Some(Channel::Custom("spec.B".into())),
+                None
+            ],
+        );
+        let matte = || Some(Channel::Custom("matte.A".into()));
+        assert_eq!(
+            resolve_layer_channels(&raster, "matte.A"),
+            [matte(), matte(), matte(), None]
+        );
+        assert_eq!(
+            resolve_layer_channels(&raster, "unknown"),
+            RGBA_CHANNELS.clone().map(Some)
+        );
+
+        for name in ["motion.x", "motion.Y", "motion.R", "crypto.0", "mask"] {
+            raster.insert_channel(Channel::Custom(name.into()), ChannelPlane::new());
+        }
+        assert_eq!(
+            available_aov_layers(&raster),
+            [
+                "rgba", "crypto.0", "depth.Z", "mask", "matte.A", "motion", "spec"
+            ]
+        );
+        assert_eq!(
+            resolve_layer_channels(&raster, "motion"),
+            [
+                Some(Channel::Custom("motion.R".into())),
+                Some(Channel::Custom("motion.Y".into())),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn displays_depth_as_grayscale_and_spec_uses_the_existing_view_controls() {
+        let raster = aov_raster();
+        let mut viewer = ViewerPanel::default();
+        assert_eq!(
+            viewer.display_image(&raster).pixels[0].to_array(),
+            [0, 0, 0, 255]
+        );
+        viewer.set_active_layer("depth.Z");
+        assert_eq!(
+            viewer.display_image(&raster).pixels[0].to_array(),
+            [128, 128, 128, 255]
+        );
+        viewer.gain = 2.0;
+        assert_eq!(viewer.display_image(&raster).pixels[0].to_array(), [255; 4]);
+        viewer.gain = 1.0;
+        viewer.set_active_layer("spec");
+        assert_eq!(
+            viewer.display_image(&raster).pixels[0].to_array(),
+            [255, 0, 0, 255]
+        );
+        viewer.channel = ViewerChannel::Green;
+        assert_eq!(
+            viewer.display_image(&raster).pixels[0].to_array(),
+            [0, 0, 0, 255]
+        );
+        viewer.channel = ViewerChannel::Alpha;
+        assert_eq!(viewer.display_image(&raster).pixels[0].to_array(), [255; 4]);
+    }
+
+    #[test]
+    fn aov_selection_survives_missing_frames_and_scope_hooks_track_identity() {
+        let mut viewer = ViewerPanel::default();
+        let node = NodeId(1);
+        viewer.bind(Some(node));
+        viewer.set_active_layer("spec");
+        let packet = |raster| {
+            let mut packet = Packet::new();
+            packet.insert(raster);
+            Arc::new(packet)
+        };
+        let layered = packet(aov_raster());
+        viewer.set_frame(&FrameNotification::frame(node, 8, Arc::clone(&layered)));
+        assert_eq!(viewer.frame_epoch(), Some(8));
+        assert_eq!(viewer.current_raster_ptr(), Arc::as_ptr(&layered) as usize);
+        assert_eq!(viewer.effective_layer(), "spec");
+        assert_eq!(
+            viewer.active_layer_channels()[0],
+            Some(Channel::Custom("spec.R".into()))
+        );
+        assert_eq!(
+            viewer.active_layer_channel_refs()[0],
+            Some(&Channel::Custom("spec.R".into()))
+        );
+        assert_eq!(viewer.display_gain(), 1.0);
+        assert_eq!(viewer.display_gamma(), 1.0);
+        assert_eq!(viewer.display_transform(), DisplayTransform::Linear);
+
+        let plain = packet(Raster2D::for_format(tanova_render::Format::new(
+            "plain", 2, 2, 1.0,
+        )));
+        viewer.set_frame(&FrameNotification::frame(node, 9, Arc::clone(&plain)));
+        assert_eq!(viewer.frame_epoch(), Some(9));
+        assert_eq!(viewer.current_raster().unwrap().format.name, "plain");
+        assert_eq!(viewer.active_layer(), "spec");
+        assert_eq!(viewer.effective_layer(), "rgba");
+        assert_eq!(
+            viewer.active_layer_channels(),
+            RGBA_CHANNELS.clone().map(Some)
+        );
+        assert_ne!(viewer.current_raster_ptr(), Arc::as_ptr(&layered) as usize);
+
+        viewer.set_frame(&FrameNotification::frame(node, 10, layered));
+        assert_eq!(viewer.effective_layer(), "spec");
+        viewer.clear_frame();
+        assert_eq!(viewer.frame_epoch(), None);
+        assert!(viewer.current_raster().is_none());
+        assert_eq!(viewer.current_raster_ptr(), 0);
+        assert_eq!(viewer.active_layer(), "spec");
+    }
 
     #[test]
     fn viewer_display_image_preserves_premultiplied_rgb() {
@@ -1898,7 +2410,7 @@ mod tests {
             axis_constraint: None,
         });
 
-        // Screen +Y is down, Nuke +Y is up: an upward drag increases translate Y.
+        // Screen +Y is down, image +Y is up: an upward drag increases translate Y.
         let first = viewer.screen_delta_to_world(image_rect, format, Vec2::new(0.0, -10.0));
         let (before, after) = viewer
             .accumulate_jack_drag(node, first)
@@ -1999,11 +2511,11 @@ mod tests {
             .drop_without_applying_deltas();
         };
 
-        // Frame 1: pointer over the viewer, press `R` → solo red.
+        // Frame 1: pointer over the viewer, press `R` -> solo red.
         run_frame(&mut viewer, Key::R);
         assert_eq!(viewer.channel, ViewerChannel::Red);
 
-        // Frame 2: press `R` again → back to RGBA.
+        // Frame 2: press `R` again -> back to RGBA.
         run_frame(&mut viewer, Key::R);
         assert_eq!(viewer.channel, ViewerChannel::Rgba);
 
