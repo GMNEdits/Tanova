@@ -205,10 +205,12 @@ impl ScopesPanel {
 
         let available = ui.available_size();
         let footer_height = 22.0;
-        let plot_height = (available.y - footer_height).max(96.0);
-        let (plot_rect, _) =
-            ui.allocate_exact_size(vec2(available.x.max(96.0), plot_height), Sense::hover());
-        let painter = ui.painter_at(plot_rect);
+        let canvas_width = available.x.max(96.0);
+        let canvas_height = (available.y - footer_height).max(96.0);
+        let (canvas_rect, _) =
+            ui.allocate_exact_size(vec2(canvas_width, canvas_height), Sense::hover());
+        let plot_rect = plot_rect_for_mode(self.mode, canvas_rect);
+        let painter = ui.painter_at(canvas_rect);
         painter.rect_filled(plot_rect, 0.0, SCOPE_BG);
         painter.rect_stroke(
             plot_rect,
@@ -458,13 +460,10 @@ fn scaled_histogram_height(value: u32, max: u32, log_scale: bool) -> f32 {
     }
 }
 
-fn fit_trace_rect(rect: Rect, aspect: f32) -> Rect {
-    let area = Rect::from_min_max(
-        pos2(rect.left() + 28.0, rect.top() + 6.0),
-        pos2(rect.right() - 6.0, rect.bottom() - 6.0),
-    );
+/// Returns a centered rect with the requested aspect ratio inside `area`.
+fn centered_aspect_rect(area: Rect, aspect: f32) -> Rect {
     if !area.is_positive() || !aspect.is_finite() || aspect <= 0.0 {
-        return rect;
+        return area;
     }
     let area_aspect = area.width() / area.height().max(1.0);
     let size = if area_aspect > aspect {
@@ -473,6 +472,38 @@ fn fit_trace_rect(rect: Rect, aspect: f32) -> Rect {
         vec2(area.width(), area.width() / aspect)
     };
     Rect::from_center_size(area.center(), size)
+}
+
+/// Gives Waveform and RGB Parade a balanced, centered card that fills the
+/// available height up to a comfortable `1:1` aspect instead of leaving a
+/// tall strip of empty plot background.
+fn plot_rect_for_mode(mode: ScopeMode, canvas: Rect) -> Rect {
+    match mode {
+        ScopeMode::Waveform | ScopeMode::RgbParade => {
+            let canvas_aspect = canvas.width() / canvas.height().max(1.0);
+            let aspect = canvas_aspect.clamp(1.0, 2.0);
+            let padded = if canvas.width() > 8.0 && canvas.height() > 8.0 {
+                canvas.shrink(2.0)
+            } else {
+                canvas
+            };
+            centered_aspect_rect(padded, aspect)
+        }
+        _ => canvas,
+    }
+}
+
+fn fit_trace_rect(rect: Rect, native_aspect: f32) -> Rect {
+    let area = Rect::from_min_max(
+        pos2(rect.left() + 28.0, rect.top() + 6.0),
+        pos2(rect.right() - 6.0, rect.bottom() - 6.0),
+    );
+    if !area.is_positive() || !native_aspect.is_finite() || native_aspect <= 0.0 {
+        return rect;
+    }
+    let area_aspect = area.width() / area.height().max(1.0);
+    let display_aspect = area_aspect.clamp(1.0, native_aspect.max(1.0));
+    centered_aspect_rect(area, display_aspect)
 }
 
 fn paint_ire_graticule(painter: &Painter, trace_rect: Rect) {

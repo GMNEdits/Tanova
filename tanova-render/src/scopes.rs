@@ -31,6 +31,13 @@ const VECTORSCOPE_HEIGHT: usize = 256;
 const VECTORSCOPE_CENTER: f32 = 127.5;
 /// Maps normalized chroma so `|Cb|, |Cr| = 0.5` sits at `0.86` half-width.
 const VECTORSCOPE_UNIT_SCALE: f32 = 0.86 * 256.0;
+/// Inclusive bounds of the neutral center cluster excluded from vectorscope
+/// density normalization so a large black or gray plateau cannot crush the
+/// chromatic clusters.
+const VECTORSCOPE_CENTER_EXCLUDE_MIN: usize = 126;
+const VECTORSCOPE_CENTER_EXCLUDE_MAX: usize = 129;
+/// Bright reference luma used to reconstruct a luminous hue from chroma.
+const VECTORSCOPE_HUE_LUMA: f32 = 0.75;
 
 const TILE_STRIDE: usize = TILE_SIZE as usize;
 
@@ -803,14 +810,7 @@ impl VectorscopeCollector {
     }
 
     fn finish(self, stats: SampleStats) -> TraceImage {
-        trace_from_density(
-            self.density,
-            VECTORSCOPE_WIDTH,
-            VECTORSCOPE_HEIGHT,
-            self.settings.trace_gain,
-            stats,
-            vectorscope_color,
-        )
+        vectorscope_trace_from_density(self.density, self.settings.trace_gain, stats)
     }
 }
 
@@ -927,21 +927,88 @@ fn channel_phosphor_color(zone: usize, level: f32) -> [u8; 3] {
     }
 }
 
-fn vectorscope_hue_rgb(x: usize, y: usize) -> [f32; 3] {
-    let cb = (x as f32 - VECTORSCOPE_CENTER) / VECTORSCOPE_UNIT_SCALE;
-    let cr = (VECTORSCOPE_CENTER - y as f32) / VECTORSCOPE_UNIT_SCALE;
-    let r = 0.5 + 1.5748 * cr;
-    let b = 0.5 + 1.8556 * cb;
-    let g = (0.5 - 0.2126 * r - 0.0722 * b) / 0.7152;
-    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+fn vectorscope_center_bin(x: usize, y: usize) -> bool {
+    (VECTORSCOPE_CENTER_EXCLUDE_MIN..=VECTORSCOPE_CENTER_EXCLUDE_MAX).contains(&x)
+        && (VECTORSCOPE_CENTER_EXCLUDE_MIN..=VECTORSCOPE_CENTER_EXCLUDE_MAX).contains(&y)
 }
 
-fn vectorscope_color(x: usize, y: usize, level: f32) -> [u8; 3] {
-    let hue = vectorscope_hue_rgb(x, y);
-    let tint = [hue[0], hue[1], hue[2]];
-    let blend = |channel: f32| channel * 0.72 + 0.28;
-    let mixed = [blend(tint[0]), blend(tint[1]), blend(tint[2])];
-    mix_color(mixed, mixed, level)
+fn vectorscope_reference_max(density: &[u32], max_count: u32) -> u32 {
+    let mut reference = 0u32;
+    for y in 0..VECTORSCOPE_HEIGHT {
+        for x in 0..VECTORSCOPE_WIDTH {
+            if vectorscope_center_bin(x, y) {
+                continue;
+            }
+            let count = density[y * VECTORSCOPE_WIDTH + x];
+            reference = reference.max(count);
+        }
+    }
+    if reference == 0 { max_count } else { reference }
+}
+
+fn vectorscope_trace_from_density(
+    density: Vec<u32>,
+    trace_gain: f32,
+    stats: SampleStats,
+) -> TraceImage {
+    let max_count = density.iter().copied().max().unwrap_or(0);
+    let reference = vectorscope_reference_max(&density, max_count);
+    let gain = if trace_gain.is_finite() {
+        trace_gain.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let mut rgba = vec![0u8; VECTORSCOPE_WIDTH * VECTORSCOPE_HEIGHT * 4];
+    for (index, count) in density.into_iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let density_level = if reference > 0 {
+            ((1.0 + count as f32).ln() / (1.0 + reference as f32).ln()).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let intensity = (density_level.powf(0.65) * gain).clamp(0.18, 1.0);
+        let x = index % VECTORSCOPE_WIDTH;
+        let y = index / VECTORSCOPE_WIDTH;
+        let color = vectorscope_luminous_color(x, y, intensity);
+        let offset = index * 4;
+        rgba[offset] = (color[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+        rgba[offset + 1] = (color[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+        rgba[offset + 2] = (color[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+        rgba[offset + 3] = (intensity * 255.0).round().clamp(48.0, 255.0) as u8;
+    }
+    TraceImage {
+        width: VECTORSCOPE_WIDTH,
+        height: VECTORSCOPE_HEIGHT,
+        rgba,
+        sample_count: stats.sample_count,
+        clipped_low_pct: stats.clipped_low_pct(),
+        clipped_high_pct: stats.clipped_high_pct(),
+    }
+}
+
+fn vectorscope_luminous_color(x: usize, y: usize, intensity: f32) -> [f32; 3] {
+    let cb = (x as f32 - VECTORSCOPE_CENTER) / VECTORSCOPE_UNIT_SCALE;
+    let cr = (VECTORSCOPE_CENTER - y as f32) / VECTORSCOPE_UNIT_SCALE;
+    let r = VECTORSCOPE_HUE_LUMA + 1.5748 * cr;
+    let g = VECTORSCOPE_HUE_LUMA - 0.187_324 * cb - 0.468_124 * cr;
+    let b = VECTORSCOPE_HUE_LUMA + 1.8556 * cb;
+    let peak = r.max(g).max(b).max(0.0);
+    let intensity = intensity.clamp(0.0, 1.0);
+    let target = 0.75 + 0.25 * intensity;
+    let scale = if peak > 1.0e-4 { target / peak } else { 0.0 };
+    let hue = [
+        (r * scale).clamp(0.0, 1.0),
+        (g * scale).clamp(0.0, 1.0),
+        (b * scale).clamp(0.0, 1.0),
+    ];
+    let white_mix = (intensity.powf(1.5) * 0.3).clamp(0.0, 0.3);
+    [
+        hue[0] + (1.0 - hue[0]) * white_mix,
+        hue[1] + (1.0 - hue[1]) * white_mix,
+        hue[2] + (1.0 - hue[2]) * white_mix,
+    ]
 }
 
 #[cfg(test)]
@@ -949,7 +1016,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::coords::{BBox, EdgeMode, Format, TILE_PIXELS, TileCoord};
+    use crate::coords::{BBox, EdgeMode, Format, TILE_PIXELS, TILE_SIZE, TileCoord};
 
     fn uniform_raster(width: u32, height: u32, color: [f32; 3]) -> Raster2D {
         let format = Format::new("ScopeTest", width, height, 1.0);
@@ -1250,6 +1317,87 @@ mod tests {
         let gray_pixels = lit_vector_pixels(&gray);
         assert_eq!(gray_pixels.len(), 1);
         assert_eq!((gray_pixels[0].0, gray_pixels[0].1), (128, 128));
+    }
+
+    #[test]
+    fn vectorscope_night_scene_chromatic_clusters_stay_bright() {
+        let width = 64usize;
+        let height = 64usize;
+        let total = width * height;
+        let black_count = total * 85 / 100;
+        let orange_count = (total - black_count) / 2;
+
+        let mut r_data = vec![0.0_f32; TILE_PIXELS];
+        let mut g_data = vec![0.0_f32; TILE_PIXELS];
+        let mut b_data = vec![0.0_f32; TILE_PIXELS];
+        for y in 0..height {
+            for x in 0..width {
+                let pixel = y * width + x;
+                let (r, g, b) = if pixel < black_count {
+                    (0.0, 0.0, 0.0)
+                } else if pixel < black_count + orange_count {
+                    (0.9, 0.3, 0.02)
+                } else {
+                    (0.05, 0.2, 0.85)
+                };
+                let index = y * TILE_SIZE as usize + x;
+                r_data[index] = r;
+                g_data[index] = g;
+                b_data[index] = b;
+            }
+        }
+
+        let format = Format::new("ScopeNight", width as u32, height as u32, 1.0);
+        let bbox = format.to_bbox();
+        let mut raster = Raster2D::new(format, bbox, EdgeMode::BlackOutside);
+        for (channel, data) in [
+            (Channel::RgbaRed, r_data),
+            (Channel::RgbaGreen, g_data),
+            (Channel::RgbaBlue, b_data),
+        ] {
+            let buffer = Arc::new(TileBuffer::from_vec(data, None).expect("night scene tile"));
+            let mut plane = ChannelPlane::new();
+            plane.insert(TileCoord::new(0, 0), buffer);
+            raster.insert_channel(channel, plane);
+        }
+
+        let image = trace(compute_scope(
+            &raster,
+            ScopeSettings {
+                mode: ScopeMode::Vectorscope,
+                trace_gain: 1.0,
+                ..ScopeSettings::default()
+            },
+        ));
+        let mut chromatic_bins = 0;
+        for y in 0..image.height {
+            for x in 0..image.width {
+                if vectorscope_center_bin(x, y) {
+                    continue;
+                }
+                let offset = (y * image.width + x) * 4;
+                let alpha = image.rgba[offset + 3];
+                if alpha == 0 {
+                    continue;
+                }
+                let peak = image.rgba[offset]
+                    .max(image.rgba[offset + 1])
+                    .max(image.rgba[offset + 2]);
+                assert!(
+                    peak >= 140,
+                    "chromatic bin ({x}, {y}) is too dark: peak={peak}, alpha={alpha}"
+                );
+                assert!(
+                    alpha >= 80,
+                    "chromatic bin ({x}, {y}) is too transparent: alpha={alpha}"
+                );
+                chromatic_bins += 1;
+            }
+        }
+        assert!(
+            chromatic_bins >= 2,
+            "expected orange and blue clusters, found {chromatic_bins}"
+        );
     }
 
     #[test]
