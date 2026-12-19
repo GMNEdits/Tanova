@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ab_glyph.workspace = true
 tanova-io.workspace = true
 tanova-kernel.workspace = true
 tanova-render.workspace = true

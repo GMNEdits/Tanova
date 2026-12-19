@@ -142,8 +142,8 @@ pub fn is_settings_knob(kind: &str, knob_name: &str) -> bool {
     )
 }
 
-/// A request from the properties panel to open the media file browser
-/// for a `Read` or `Write` node's `file` knob.
+/// A request from the properties panel to open the file browser for a
+/// `Read`/`Write`/`CubeLUT` `file` knob or a `Text` `font_file` knob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileBrowseRequest {
     pub node_id: NodeId,
@@ -300,6 +300,8 @@ const TEXT_ANCHORS: &[&str] = &[
 const TEXT_ALIGNS: &[&str] = &["left", "center", "right"];
 /// Channel outputs for the `Text` node's `output` knob.
 const TEXT_OUTPUTS: &[&str] = &["rgba", "rgb", "alpha"];
+/// Font presets for the `Text` node's `font` knob.
+const TEXT_FONTS: &[&str] = &["sans", "serif", "mono", "bitmap"];
 /// Spatial reconstruction filters for `Transform`, `CornerPin2D`, and `STMap`.
 const FILTER_MODES: &[&str] = &["impulse", "bilinear", "cubic", "mitchell", "lanczos4"];
 /// Nuke's keyframe blue: the knob has a key on the current frame.
@@ -1468,13 +1470,15 @@ impl PropertiesPanel {
                                 } else {
                                     let reloadable = name == "file"
                                         && matches!(node.kind.as_str(), "Read" | "CubeLUT");
-                                    let layout = if reloadable {
+                                    let font_browse = name == "font_file" && node.kind == "Text";
+                                    let stacked = reloadable || font_browse;
+                                    let layout = if stacked {
                                         egui::Layout::top_down(egui::Align::Min)
                                     } else {
                                         egui::Layout::left_to_right(egui::Align::Center)
                                     };
                                     ui.with_layout(layout, |ui| {
-                                        let width = if reloadable {
+                                        let width = if stacked {
                                             (ui.clip_rect().right() - ui.cursor().left() - 8.0)
                                                 .clamp(24.0, 150.0)
                                         } else {
@@ -1491,7 +1495,9 @@ impl PropertiesPanel {
                                         let edit = ui.add(editor.desired_width(width));
                                         note(&edit);
                                         changed = edit.changed();
-                                        if name == "file" && (reloadable || node.kind == "Write") {
+                                        if (name == "file" && (reloadable || node.kind == "Write"))
+                                            || font_browse
+                                        {
                                             ui.horizontal(|ui| {
                                                 if ui.small_button("Browse...").clicked() {
                                                     self.pending_file_browse =
@@ -2527,6 +2533,7 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "anchor" if kind == "Text" => Some(TEXT_ANCHORS),
         "align" if kind == "Text" => Some(TEXT_ALIGNS),
         "output" if kind == "Text" => Some(TEXT_OUTPUTS),
+        "font" if kind == "Text" => Some(TEXT_FONTS),
         "missing_frames" if kind == "Read" => Some(MISSING_FRAMES_MODES),
         "filter" if kind == "Transform" || kind == "CornerPin2D" || kind == "STMap" => {
             Some(FILTER_MODES)
@@ -2692,6 +2699,10 @@ mod tests {
             choice_options("Text", "output"),
             Some(["rgba", "rgb", "alpha"].as_slice())
         );
+        assert_eq!(
+            choice_options("Text", "font"),
+            Some(["sans", "serif", "mono", "bitmap"].as_slice())
+        );
         for (knob, expected) in [
             ("size", (4.0, 512.0, 0.5)),
             ("box_padding", (0.0, 256.0, 0.5)),
@@ -2768,12 +2779,37 @@ mod tests {
         let text_graph = GraphMirror::from_dag(&text_dag, None, None);
         let mut text_panel = PropertiesPanel::default();
         let text_labels = properties_frame(&ctx, 480.0, &mut text_panel, &text_graph, vec![]);
-        for expected in ["text", "anchor", "align", "output", "pos_x", "pos_y"] {
+        for expected in [
+            "text",
+            "font",
+            "font_file",
+            "anchor",
+            "align",
+            "output",
+            "pos_x",
+            "pos_y",
+        ] {
             assert!(
                 text_labels.iter().any(|(label, _, _)| label == expected),
                 "Text.{expected} row must be visible on the Properties card"
             );
         }
+        let font_file_label = text_labels
+            .iter()
+            .find(|(label, _, _)| label == "font_file")
+            .expect("Text.font_file row");
+        let (_, browse_rect, browse_clip) = text_labels
+            .iter()
+            .find(|(label, _, _)| label == "Browse...")
+            .expect("Text.font_file Browse... button");
+        assert!(
+            browse_rect.top() > font_file_label.1.top(),
+            "Text.font_file Browse... must sit below the font_file row"
+        );
+        assert!(
+            browse_rect.right() <= browse_clip.right(),
+            "Text.font_file Browse... must not clip on the right edge"
+        );
     }
 
     fn screen() -> Rect {

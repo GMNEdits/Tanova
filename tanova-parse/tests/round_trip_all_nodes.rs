@@ -117,7 +117,7 @@ fn non_default_knob(kind: &str) -> &'static str {
         "HueShift" => "range_mode \"selective\"\n hue_rotation 45",
         "STMap" => "uv_channels \"ba\"\n filter \"lanczos4\"\n edge_mode \"mirror\"",
         "Text" => {
-            "text \"Slate\"\n size 36\n color {1 0.5 0 1}\n box_enabled true\n box_color {0 0 0 0.5}\n box_padding 12\n shadow false\n pos_x 0.25\n pos_y 0.75\n anchor \"top_right\"\n align \"center\"\n opacity 0.8\n line_spacing 1.5\n letter_spacing 2\n output \"alpha\"\n format_width 320\n format_height 180\n invert_mask true\n mix 0.5"
+            "text \"Slate\"\n font \"serif\"\n font_file \"/tmp/slate.otf\"\n size 36\n color {1 0.5 0 1}\n box_enabled true\n box_color {0 0 0 0.5}\n box_padding 12\n shadow false\n pos_x 0.25\n pos_y 0.75\n anchor \"top_right\"\n align \"center\"\n opacity 0.8\n line_spacing 1.5\n letter_spacing 2\n output \"alpha\"\n format_width 320\n format_height 180\n invert_mask true\n mix 0.5"
         }
         _ => "",
     }

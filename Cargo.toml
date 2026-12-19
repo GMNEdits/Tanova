@@ -20,6 +20,7 @@ repository = "https://github.com/GMNEdits/Tanova"
 
 [workspace.dependencies]
 # Kernel: blackboard, hashing, messaging, cartridge registry.
+ab_glyph = "0.2"
 blake3 = "1"
 crossbeam-channel = "0.5"
 indexmap = "2"

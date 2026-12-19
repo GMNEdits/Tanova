@@ -210,6 +210,12 @@ pub enum FileModalState {
         file_input: String,
         just_opened: bool,
     },
+    BrowseFont {
+        node_id: NodeId,
+        directory: PathBuf,
+        file_input: String,
+        just_opened: bool,
+    },
 }
 
 /// Outcome of one file-modal frame, resolved after `egui::Window` closes.
@@ -240,6 +246,10 @@ enum ModalOutcome {
         path: PathBuf,
     },
     ConfirmCubeLut {
+        node_id: NodeId,
+        path: PathBuf,
+    },
+    ConfirmFont {
         node_id: NodeId,
         path: PathBuf,
     },
@@ -4510,6 +4520,14 @@ impl TanovaApp {
                     just_opened: true,
                 });
             }
+            "Text" => {
+                self.file_modal = Some(FileModalState::BrowseFont {
+                    node_id: req.node_id,
+                    directory,
+                    file_input,
+                    just_opened: true,
+                });
+            }
             _ => {}
         }
     }
@@ -4558,7 +4576,10 @@ impl TanovaApp {
         let is_exr_write = matches!(modal, FileModalState::BrowseWriteExr { .. });
         let is_save_as = matches!(modal, FileModalState::SaveAs { .. });
         let is_cube = matches!(modal, FileModalState::BrowseCubeLut { .. });
-        let title = if is_cube {
+        let is_font = matches!(modal, FileModalState::BrowseFont { .. });
+        let title = if is_font {
+            "Select Font (.ttf, .otf)"
+        } else if is_cube {
             "Select Cube LUT (.cube)"
         } else if is_exr_read {
             "Select Read Media"
@@ -4584,7 +4605,9 @@ impl TanovaApp {
             .frame(modal_window_frame(&style))
             .show(ctx, |ui| {
                 ui.set_width(640.0);
-                let subtitle = if is_cube {
+                let subtitle = if is_font {
+                    "TrueType / OpenType font"
+                } else if is_cube {
                     "Adobe Cube LUT"
                 } else if is_exr_read || is_exr_write {
                     "Images (.exr, .png, .jpg, .tif)"
@@ -4607,6 +4630,12 @@ impl TanovaApp {
                         ..
                     }
                     | FileModalState::BrowseCubeLut {
+                        directory,
+                        file_input,
+                        just_opened,
+                        ..
+                    }
+                    | FileModalState::BrowseFont {
                         directory,
                         file_input,
                         just_opened,
@@ -4639,6 +4668,7 @@ impl TanovaApp {
                             is_save_as,
                             is_exr_read || is_exr_write,
                             is_cube,
+                            is_font,
                             new_folder_name,
                         )
                     })
@@ -4674,7 +4704,7 @@ impl TanovaApp {
                     |ui| {
                         let label = if is_save_as {
                             "Save"
-                        } else if is_cube || is_exr_read || is_exr_write {
+                        } else if is_cube || is_font || is_exr_read || is_exr_write {
                             "Select"
                         } else {
                             "Open"
@@ -4704,6 +4734,12 @@ impl TanovaApp {
                                 },
                                 FileModalState::BrowseCubeLut { node_id, .. } => {
                                     ModalOutcome::ConfirmCubeLut {
+                                        node_id: *node_id,
+                                        path,
+                                    }
+                                }
+                                FileModalState::BrowseFont { node_id, .. } => {
+                                    ModalOutcome::ConfirmFont {
                                         node_id: *node_id,
                                         path,
                                     }
@@ -4800,6 +4836,30 @@ impl TanovaApp {
                     self.last_script_error = None;
                 }
             }
+            ModalOutcome::ConfirmFont { node_id, path } => {
+                if !path.is_file() || !is_font_file(&path) {
+                    self.last_script_error = Some("Select an existing .ttf or .otf file.".into());
+                    self.file_modal = Some(modal);
+                } else if let Some(node) =
+                    self.graph.node(node_id).filter(|node| node.kind == "Text")
+                {
+                    let previous = node
+                        .knobs
+                        .get("font_file")
+                        .cloned()
+                        .unwrap_or_else(|| KnobValue::Text(String::new()));
+                    let value = KnobValue::Text(self.format_exr_knob_path(&path));
+                    if previous != value {
+                        self.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                            node: node_id,
+                            knob: "font_file".into(),
+                            value,
+                            previous,
+                        })]);
+                    }
+                    self.last_script_error = None;
+                }
+            }
             ModalOutcome::ConfirmWriteExr { node_id, path } => {
                 self.handle_confirm_write_exr(node_id, path);
             }
@@ -4818,6 +4878,7 @@ impl TanovaApp {
         is_save_as: bool,
         is_exr: bool,
         is_cube: bool,
+        is_font: bool,
         new_folder_name: Option<&mut String>,
     ) -> bool {
         use tanova_ui::modal_style::*;
@@ -4942,6 +5003,7 @@ impl TanovaApp {
                             if !is_save_as
                                 && !is_exr
                                 && !is_cube
+                                && !is_font
                                 && !self.recent_projects.is_empty()
                             {
                                 Self::paint_browser_columns(
@@ -4995,11 +5057,14 @@ impl TanovaApp {
                                     let script = is_supported_script_file(&path);
                                     let media = tanova_io::MediaFormat::from_path(&path);
                                     let cube = is_cube_lut_file(&path);
+                                    let font = is_font_file(&path);
                                     if !folder
                                         && !(if self.file_browser_show_all {
                                             path.is_file()
                                         } else if is_cube {
                                             cube
+                                        } else if is_font {
+                                            font
                                         } else if is_exr {
                                             media.is_some()
                                         } else {
@@ -5010,6 +5075,8 @@ impl TanovaApp {
                                     }
                                     let kind = if folder {
                                         "Folder"
+                                    } else if is_font && font {
+                                        "Font"
                                     } else if cube {
                                         "Cube LUT"
                                     } else if let Some(media) = media {
@@ -5077,6 +5144,7 @@ impl TanovaApp {
                                         *file_input = name.to_owned();
                                         self.last_script_error = None;
                                         if !is_cube
+                                            && !is_font
                                             && !is_exr
                                             && !is_save_as
                                             && script
@@ -5182,7 +5250,7 @@ impl TanovaApp {
             .inner;
         file_input.retain(|ch| ch != '\n' && ch != '\r');
         ui.horizontal(|ui| {
-            if is_exr || is_cube {
+            if is_exr || is_cube || is_font {
                 ui.add_enabled(
                     self.script_path.is_some(),
                     egui::Checkbox::new(
@@ -6316,6 +6384,11 @@ pub fn is_supported_script_file(path: &std::path::Path) -> bool {
 fn is_cube_lut_file(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cube"))
+}
+
+fn is_font_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"))
 }
 
 /// Returns `true` when `path` has a `.exr` extension (case-insensitive).
@@ -15915,6 +15988,95 @@ mod tests {
         );
         wait_for_project_event(&mut app, |app| {
             app.graph.node(lut).and_then(|node| node.knobs.get("file"))
+                == Some(&KnobValue::Text(String::new()))
+        });
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn browse_font_modal_filters_validates_and_updates_font_file_knob() {
+        tanova_nodes::ensure_linked();
+        let (_guard, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let root = std::env::temp_dir().join(format!("tanova-font-browser-{}", std::process::id()));
+        let fonts = root.join("fonts");
+        std::fs::create_dir_all(fonts.join("sub")).expect("font fixture dirs");
+        let script = root.join("font.tnv");
+        std::fs::write(&script, "Text {\n text \"Slate\"\n font \"bitmap\"\n}\n").expect("script");
+        std::fs::write(fonts.join("Slate.TTF"), b"font fixture").expect("font");
+        std::fs::write(fonts.join("bad.txt"), b"not a font").expect("other file");
+        app.execute_open_path(script).expect("open project");
+        let text = app
+            .graph
+            .nodes()
+            .iter()
+            .find(|node| node.kind == "Text")
+            .expect("Text node")
+            .id;
+        let ctx = egui::Context::default();
+        app.open_exr_browse_modal(tanova_ui::FileBrowseRequest {
+            node_id: text,
+            node_kind: "Text".into(),
+            current_path: fonts.join("Slate.TTF").to_string_lossy().into_owned(),
+        });
+        assert!(matches!(
+            app.file_modal,
+            Some(FileModalState::BrowseFont { .. })
+        ));
+        app.file_browser_show_all = true;
+        file_browser_control_position(&ctx, &mut app, "Slate.TTF");
+        file_browser_control_position(&ctx, &mut app, "bad.txt");
+        for name in ["bad.txt", "Slate.TTF"] {
+            let Some(FileModalState::BrowseFont { file_input, .. }) = &mut app.file_modal else {
+                panic!("font modal")
+            };
+            *file_input = name.into();
+            let pos = file_browser_control_position(&ctx, &mut app, "Select");
+            file_browser_pass(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)])
+                .drop_without_applying_deltas();
+            for pressed in [true, false] {
+                file_browser_pass(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                )
+                .drop_without_applying_deltas();
+            }
+            if name == "bad.txt" {
+                assert_eq!(
+                    app.last_script_error.as_deref(),
+                    Some("Select an existing .ttf or .otf file.")
+                );
+            }
+        }
+        assert!(app.file_modal.is_none());
+        assert_eq!(
+            app.graph
+                .node(text)
+                .and_then(|node| node.knobs.get("font_file")),
+            Some(&KnobValue::Text("fonts/Slate.TTF".into()))
+        );
+        run_app_frame(
+            &ctx,
+            &mut app,
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0)),
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl(),
+            }],
+        );
+        wait_for_project_event(&mut app, |app| {
+            app.graph
+                .node(text)
+                .and_then(|node| node.knobs.get("font_file"))
                 == Some(&KnobValue::Text(String::new()))
         });
         std::fs::remove_dir_all(root).expect("cleanup");

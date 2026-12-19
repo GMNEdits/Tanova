@@ -780,6 +780,7 @@ Text {
  inputs 0
  name Slate
  text {{=F[frame]}}
+ font "bitmap"
  size 16
  color {1 0.9 0.2 1}
  box_enabled false
@@ -854,25 +855,25 @@ Viewer {
         "frame-dependent text must render distinct frames: {frame_pixels:?}"
     );
 
-    // Fixed pixel checks catch font/layout drift: the top row of `1` has ink
-    // only at (160, 36) when the second character becomes `5` at frame 5.
+    // Fixed pixel checks catch font/layout drift: at size 16 the top-left
+    // cell of the second glyph is empty for `1` but inked for `5` at frame 5.
     let frame_one = evaluate(&mut dag, target, 1.0);
     let frame_five = evaluate(&mut dag, target, 5.0);
     assert_close(
         "text frame 1 F glyph",
-        frame_one.sample_rgba(32, 40),
+        frame_one.sample_rgba(13, 30),
         [1.0, 0.9, 0.2, 1.0],
         1e-6,
     );
     assert_close(
         "text frame 1 glyph 1 top row",
-        frame_one.sample_rgba(160, 36),
+        frame_one.sample_rgba(26, 38),
         [0.0, 0.0, 0.0, 0.0],
         1e-6,
     );
     assert_close(
         "text frame 5 glyph 5 top row",
-        frame_five.sample_rgba(160, 36),
+        frame_five.sample_rgba(26, 38),
         [1.0, 0.9, 0.2, 1.0],
         1e-6,
     );

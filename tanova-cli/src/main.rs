@@ -1488,6 +1488,7 @@ Text {
  inputs 0
  name Slate
  text {{=[frame]}}
+ font \"bitmap\"
  size 16
  color {1 0.9 0.2 1}
  shadow false
@@ -1506,17 +1507,17 @@ Viewer {
         let one = render_script(text_script, 1.0, None, None).expect("render Text frame 1");
         let ten = render_script(text_script, 10.0, None, None).expect("render Text frame 10");
         assert_eq!(
-            one.0.sample_rgba(48, 40),
+            one.0.sample_rgba(17, 30),
             [1.0, 0.9, 0.2, 1.0],
             "frame 1 must render the first digit glyph"
         );
         assert_eq!(
-            one.0.sample_rgba(132, 36),
+            one.0.sample_rgba(28, 38),
             [0.0, 0.0, 0.0, 0.0],
             "frame 1 has a single digit"
         );
         assert_eq!(
-            ten.0.sample_rgba(132, 36),
+            ten.0.sample_rgba(28, 38),
             [1.0, 0.9, 0.2, 1.0],
             "frame 10 must render the trailing zero"
         );
