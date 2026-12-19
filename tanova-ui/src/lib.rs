@@ -11,6 +11,7 @@ pub mod modal_style;
 pub mod overlay;
 pub mod properties;
 pub mod render_dialog;
+pub mod scope;
 pub mod theme;
 pub mod viewer;
 pub mod workflow;
@@ -38,6 +39,7 @@ pub use render_dialog::{
     RenderDialogAction, RenderDialogConfig, RenderDialogState, RenderRangePreset, RenderRequest,
     WriteNodeOption, show_render_dialog,
 };
+pub use scope::ScopesPanel;
 pub use theme::{
     NodeCategory, StudioTheme, ThemePalette, apply_theme_visuals, backdrop_tint_color,
     node_category, palette,

@@ -32,7 +32,7 @@ use tanova_ui::properties::{
 use tanova_ui::{
     ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, GraphMirror, NodeCanvas,
     NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig, RenderDialogState,
-    RotoWorkflowMode, StudioTheme, ViewerPanel, ViewerWorkflow, WriteNodeOption,
+    RotoWorkflowMode, ScopesPanel, StudioTheme, ViewerPanel, ViewerWorkflow, WriteNodeOption,
     apply_theme_visuals, compute_smart_paste_offset, is_backdrop_node, node_world_size,
     show_render_dialog, spawn_node_message_with_workflow,
 };
@@ -680,6 +680,10 @@ struct TanovaApp {
     pub workspace_prefs: WorkspacePreferences,
     preferences_path: Option<PathBuf>,
     pub properties_panel_visible: bool,
+    /// Whether the Viewer Scopes dock panel is open (zero resources when closed).
+    pub show_scopes: bool,
+    /// Cached scope widget and trace texture; released when `show_scopes` is false.
+    pub scopes: ScopesPanel,
     pub preferences_modal_open: bool,
     /// Action blocked by unsaved changes, if any.
     pub pending_unsaved: Option<PendingUnsavedAction>,
@@ -796,6 +800,8 @@ impl TanovaApp {
             workspace_prefs: WorkspacePreferences::default(),
             preferences_path: None,
             properties_panel_visible: true,
+            show_scopes: false,
+            scopes: ScopesPanel::default(),
             preferences_modal_open: false,
             pending_unsaved: None,
             allow_close: false,
@@ -2538,9 +2544,10 @@ impl TanovaApp {
         egui::Panel::top("tanova_status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 // Keep the bar on one row at 1280px, even when the project
-                // badge uses all 20 characters. Leave vertical spacing alone.
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding.x = 5.0;
+                // badge uses all 20 characters and the Scopes toggle is shown.
+                // Leave vertical spacing alone.
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().button_padding.x = 4.0;
                 self.draw_file_menu(ui);
                 ui.separator();
 
@@ -2695,6 +2702,48 @@ impl TanovaApp {
             self.dragging_properties_splitter = false;
         } else if dock_position == PropertiesDockPosition::RightRail {
             self.draw_properties_rail_and_splitter(ui, &dock_context);
+        }
+
+        if !self.show_scopes {
+            self.scopes.release_resources();
+        } else {
+            let palette = tanova_ui::palette(self.canvas.theme);
+            let active_viewer = if self.dual_viewer_enabled && self.active_viewer_pane == 2 {
+                &self.viewer2
+            } else {
+                &self.viewer
+            };
+            let mut close_scopes = false;
+            let scopes = &mut self.scopes;
+            egui::Panel::left("scopes_panel")
+                .resizable(true)
+                .default_size(280.0)
+                .min_size(220.0)
+                .max_size(520.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Scopes")
+                                .strong()
+                                .color(palette.viewer_badge_accent),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("x")
+                                .on_hover_text("Close Scopes panel")
+                                .clicked()
+                            {
+                                close_scopes = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    scopes.ui(ui, active_viewer, &palette);
+                });
+            if close_scopes {
+                self.show_scopes = false;
+                self.scopes.release_resources();
+            }
         }
 
         let mut viewer_hovered = false;
@@ -3845,6 +3894,16 @@ impl TanovaApp {
             .clicked()
         {
             self.properties_panel_visible = !self.properties_panel_visible;
+        }
+        if ui
+            .selectable_label(self.show_scopes, "Scopes")
+            .on_hover_text("Toggle Viewer Scopes panel")
+            .clicked()
+        {
+            self.show_scopes = !self.show_scopes;
+            if !self.show_scopes {
+                self.scopes.release_resources();
+            }
         }
         if ui.button("Purge").clicked() {
             let _ = self.kernel.send(KernelMessage::PurgeCache);
@@ -17207,6 +17266,61 @@ mod tests {
         assert!(app.properties.open_nodes.is_empty());
         assert!(app.properties.pinned_nodes.is_empty());
         assert!(app.properties.collapsed_nodes.is_empty());
+        app.shutdown();
+    }
+
+    #[test]
+    fn scopes_panel_defaults_closed_renders_all_modes_and_releases_on_close() {
+        use tanova_render::ScopeMode;
+
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.viewer.has_frame());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+
+        assert!(!app.show_scopes);
+        assert!(!app.scopes.has_cached_resources());
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert!(!app.show_scopes);
+        assert!(!app.scopes.has_cached_resources());
+
+        app.show_scopes = true;
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert!(app.scopes.cached_output.is_some());
+        assert_eq!(app.scopes.recompute_count, 1);
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert_eq!(app.scopes.recompute_count, 1);
+
+        for mode in [
+            ScopeMode::Waveform,
+            ScopeMode::RgbParade,
+            ScopeMode::Vectorscope,
+            ScopeMode::Histogram,
+        ] {
+            app.scopes.mode = mode;
+            run_app_frame(&ctx, &mut app, screen, vec![]);
+            match mode {
+                ScopeMode::Histogram => assert!(matches!(
+                    app.scopes.cached_output,
+                    Some(tanova_render::ScopeOutput::Histogram(_))
+                )),
+                _ => assert!(matches!(
+                    app.scopes.cached_output,
+                    Some(tanova_render::ScopeOutput::Trace(_))
+                )),
+            }
+        }
+        assert_eq!(app.scopes.recompute_count, 5);
+
+        app.show_scopes = false;
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert!(app.scopes.cached_output.is_none());
+        assert!(app.scopes.cached_key.is_none());
+        assert!(app.scopes.texture.is_none());
+        assert!(app.scopes.texture_size.is_none());
+        assert!(!app.scopes.has_cached_resources());
         app.shutdown();
     }
 }
