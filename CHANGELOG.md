@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 51 - Text Vector Typography, Font Browser & Merge2 AOV Routing
+
+**Smooth vector typography for Text with preset and file font selection plus an in-app font browser, crisp deterministic bitmap fallback, and multi-layer AOV routing for Merge2 `also_merge`.**
+
+### Added
+
+- **`Text` vector typography (`tanova-nodes/src/text.rs`, `Cargo.toml`, `tanova-nodes/Cargo.toml`):** Added `ab_glyph`-backed TrueType/OpenType rendering with smooth antialiased coverage, proportional glyph advances, upright multi-line layout, backing box, drop shadow, and optional masked inline compositing. The `font` knob selects `sans`, `serif`, `mono`, or `bitmap` presets that probe common system font locations, while `font_file` accepts an explicit font path resolved relative to the project directory. Unknown presets fall back to `sans`, and missing or malformed font files report `NodeError::InvalidKnob`. Parsed fonts are kept in a bounded 16-entry `(path, size, mtime)` cache and contribute to the evaluation cache salt. The embedded 5x7 `bitmap` font remains as a crisp deterministic path and minimal-system fallback, preserving non-RGBA AOV planes in inline mode.
+- **Properties and font browser (`tanova-ui/src/properties.rs`, `tanova-app/src/main.rs`):** `Text.font`, `anchor`, `align`, and `output` render as dropdowns, Text float ranges and `Controls`/`Settings` tab placement follow the inspector layout, and `font_file` exposes a second-row `Browse...` button that stays inside the card width. The app adds a `TrueType / OpenType font` modal with extension filtering, path validation, project-relative storage, and undoable `font_file` updates.
+- **`Merge2` `also_merge` AOV routing (`tanova-nodes/src/merge.rs`, `tanova-render/src/ops.rs`):** Added an `also_merge` text knob accepting `none`/`rgba` (default legacy behavior), `all`, or a comma-separated list of layer or channel names. Exact custom names, layer prefixes (for example `spec` matching `spec.R`), and `depth`/`depth.Z`/`z` aliases select non-RGBA channels; disjoint planes pass through by `Arc` clone, while shared planes respect the merge operation, mask, and mix. Non-default `also_merge` values serialize to `.nk` and round-trip through the parser.
+
+### Tests
+
+- Pinned `font "bitmap"` in Text golden and CLI scripts for deterministic pixel output, expanded `.tnv`/`.nk` round-trip coverage for `font`/`font_file` and `also_merge`, and added vector-vs-bitmap, invalid-font, relative-path/cache-salt, AOV preservation, `also_merge` routing, UI layout/dropdown, and font-browser modal tests.
+- All 8 verification gates green (`cargo fmt --check`, both clippy passes, targeted crate tests, workspace tests, CLI and app headless checks, release build).
+
 ### Milestone 50 - Daily FX Nodes (Noise, Grain, HueShift, STMap) & Categorized Spawn Menus
 
 **Deterministic procedural Noise, film/sensor Grain, HDR-safe HueShift grading, UV-warping STMap, categorized category-grouped spawn submenus, and hot-loop tile optimizations for interactive 1080p playback.**

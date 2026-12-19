@@ -303,6 +303,13 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Categorized spawn submenus:** category-grouped submenus (`I/O`, `Color`, `Merge`, `Filter`, `Transform`, `Viewer`, `Keyer`, `Util`, `All`) for canvas right-click `"Add node"` and top `"+ Add Node"` toolbar, derived from `spawnable_kinds(workflow)`.
 - [x] **Hot-loop tile optimizations:** direct per-tile `TileBuffer` reads in `STMap`/`HueShift`/`Grain`; `Noise` per-row lattice precompute and uniform-color collapse; bit-for-bit pixel parity preserved.
 
+### Milestone 51 - Text Vector Typography, Font Browser & Merge2 AOV Routing
+
+- [x] **`Text` vector typography (`tanova-nodes/src/text.rs`):** `ab_glyph` TrueType/OpenType rendering with smooth antialiased coverage, proportional advances, upright multi-line layout, backing box, drop shadow, and masked inline compositing; `font` presets (`sans`, `serif`, `mono`, `bitmap`), project-relative `font_file`, unknown-preset fallback, `InvalidKnob` on missing or malformed fonts, bounded 16-entry parsed-font cache, font mtime/size cache salt, and preserved non-RGBA AOV planes.
+- [x] **Crisp bitmap path and golden determinism:** embedded 5x7 bitmap font kept for deterministic golden/CLI output, crisp 1:1 glyph cells, and fallback when no system preset font exists.
+- [x] **Properties and font browser (`tanova-ui/src/properties.rs`, `tanova-app/src/main.rs`):** Text `font`/`anchor`/`align`/`output` dropdowns, inspector float ranges and `Controls`/`Settings` tab placement, second-row `Browse...` button below `font_file`, and a `TrueType / OpenType font` modal with filtering, validation, relative paths, and undoable updates.
+- [x] **`Merge2` `also_merge` AOV routing (`tanova-nodes/src/merge.rs`, `tanova-render/src/ops.rs`):** `none`/`all`/comma-list text knob with exact custom names, layer prefixes, and `depth`/`depth.Z`/`z` aliases; zero-copy `Arc` pass-through for disjoint planes, operation/mask/mix handling for shared planes, and `.nk` serialization of non-default values.
+
 ---
 
 ## 8. Current Shipped Baseline (`v0.8.0` + Post-Release Branding on `main`)
@@ -360,7 +367,7 @@ Every limitation audited at `v0.8.0`. Each must be either resolved or explicitly
 
 - [ ] **Windows Code Signing:** Sign the Windows `.exe` installer and shipped binaries to eliminate Windows SmartScreen unknown-publisher warnings.
 - [ ] **GPU Acceleration for `Defocus` & Higher-Order Spatial Filters:** Add `DEFOCUS_WGSL` and GPU paths for `impulse`, `cubic`, `mitchell`, and `lanczos4` on `Transform` / `CornerPin2D` (currently CPU-only for exact numerical parity).
-- [ ] **`Merge2` Multi-Layer Channel Routing (`also_merge`):** Support merging selected non-RGBA AOV layers in `Merge2` (currently RGBA-only, with non-RGBA planes passed through from the `B` pipe).
+- [x] **`Merge2` Multi-Layer Channel Routing (`also_merge`):** Added the `none`/`all`/comma-list `also_merge` knob with exact custom names, layer prefixes, and `depth`/`depth.Z`/`z` aliases; disjoint planes pass through by `Arc` clone and shared planes respect operation/mask/mix (Milestone 51).
 - [ ] **Weighted Cubic Bezier Curve Handles & Roto Curve Visibility:** Support independent horizontal Bezier handle weights (beyond slope-driven Hermite tangents) and surface Roto `[+Key Shape]` keyframe timing cleanly in the Dope Sheet / animation view.
 - [x] **Byte-Budgeted `PlaybackRamCache`:** Added an exact per-entry byte budget with `cached_bytes` accounting, LRU byte eviction, oversized single-frame skip protection, and synchronized `PlaybackCacheUpdated` timeline updates (beyond the 128-frame cap + 70% headroom rule).
 - [ ] **Expanded ROI Culling & Smart `Fit`:** Expand `ViewportRoi` culling beyond `Blur` / `Defocus` / `Glow` / `CheckerBoard2` and minimize full-frame `Fit` recomputes after zoomed `1:1` edits.
@@ -392,7 +399,7 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [x] **`Grain` & procedural `Noise`** — film-grain matching and organic mask breakup (Milestone 50).
 - [x] **`HueCorrect` / `HueShift` (or `ColorLookup`)** — selective hue/saturation grading and spill control (Milestone 50).
 - [x] **`STMap`** — 2-input UV warp for lens undistort/redistort workflows (Milestone 50).
-- [ ] **`Text`** (review slates & frame burn-in).
+- [x] **`Text`** (review slates & frame burn-in) with smooth `ab_glyph` TrueType/OpenType vector typography, `sans`/`serif`/`mono`/`bitmap` font presets, project-relative `font_file` and in-app font browser, bounded 16-entry font cache, and crisp 5x7 bitmap fallback (Milestone 51).
 - [x] **`StickyNote` / `NoOp`** (script annotation & rig controllers) with wire-free note cards, 6-color palette, `note_font_size` (9..=36), zero-copy `NoOp` passthrough, and lossless `.tnv`/`.nk` escaping.
 - [ ] **Basic `RotoPaint`** — clone / paint strokes for wire, tracking-marker, and rig removal.
 
