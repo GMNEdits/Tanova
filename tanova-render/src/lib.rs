@@ -15,6 +15,7 @@ pub mod matte_ops;
 pub mod ops;
 pub mod pool;
 pub mod roto;
+pub mod scopes;
 pub mod shader;
 pub mod tile;
 
@@ -40,6 +41,11 @@ pub use roto::{
     ROTO_WORLD_LIMIT, RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape,
     RotoShapeOp, clamp_roto_bounds, flatten_roto_shape, rasterize_roto_matte,
     rasterize_roto_matte_motion_blur, roto_shapes_bounds,
+};
+pub use scopes::{
+    HistogramData, ScopeMode, ScopeOutput, ScopeSettings, ScopeTransfer, TraceImage,
+    apply_scope_transfer, compute_scope, compute_scope_for_channels, rec709_cb_cr,
+    vectorscope_targets,
 };
 pub use shader::{
     BlurParams, DISPATCH_SIZE, EvalContextGpu, GpuComputeEngine, GradeParams, MergeParams,
