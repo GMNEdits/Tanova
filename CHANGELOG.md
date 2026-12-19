@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 52 - Viewer Scopes & Viewer AOV Layer Selector
+
+**Zero-idle-cost Viewer Scopes (Histogram, Waveform, RGB Parade, Vectorscope) plus an automatic Viewer AOV layer selector that feeds live scope analysis.**
+
+### Added
+
+- **Pure Viewer Scopes engine (`tanova-render/src/scopes.rs`):** Stride-capped sampling (`<= 262,144` samples/frame) with O(1) uniform-tile fast paths for `Histogram` (256-bin RGB + Luma, linear/log), `Waveform` (`256x128` Luma IRE trace), `RgbParade` (`258x128` R/G/B columns), and `Vectorscope` (`256x256` Rec.709 Cb/Cr trace with neutral-center-excluded normalization, luminous hue reconstruction, and exact `R/Y/G/C/B/M` target projection), plus clipping (`Clip <0` / `Clip >1`) and mean luma readouts.
+- **Zero-idle-cost `ScopesPanel` (`tanova-ui/src/scope.rs`):** Resizable left dock toggled from the top toolbar (`Scopes` next to `Props`), closed by default with zero startup cost, keyed by `(frame_epoch, raster_ptr, effective_layer, settings)` so idle repaints perform zero work, reusing `TextureHandle::set` on matching dimensions, and releasing all GPU textures and CPU buffers immediately on close (`release_resources()`). Supports `View LUT` sync or manual `Linear`/`sRGB`/`Rec.709` transfer, `Log` histogram, and trace `Gain` (`0.25..=4.0`).
+- **Viewer AOV layer selector (`tanova-ui/src/viewer.rs`):** Automatic AOV layer discovery (`rgba`, `depth.Z`, grouped multi-channel custom layers like `spec`, standalone custom channels) shown in the Viewer toolbar whenever non-RGBA layers exist, feeding the active AOV layer through Viewer exposure/gamma/channel-solo, pixel probe HUD, and live Scopes analysis with safe RGBA fallback when switching to nodes without that layer.
+
 ### Milestone 51 - Text Vector Typography, Font Browser & Merge2 AOV Routing
 
 **Smooth vector typography for Text with preset and file font selection plus an in-app font browser, crisp deterministic bitmap fallback, and multi-layer AOV routing for Merge2 `also_merge`.**

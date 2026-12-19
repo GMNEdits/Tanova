@@ -310,6 +310,12 @@ All budgets are measured on our daily reference laptop with the OS and browser t
 - [x] **Properties and font browser (`tanova-ui/src/properties.rs`, `tanova-app/src/main.rs`):** Text `font`/`anchor`/`align`/`output` dropdowns, inspector float ranges and `Controls`/`Settings` tab placement, second-row `Browse...` button below `font_file`, and a `TrueType / OpenType font` modal with filtering, validation, relative paths, and undoable updates.
 - [x] **`Merge2` `also_merge` AOV routing (`tanova-nodes/src/merge.rs`, `tanova-render/src/ops.rs`):** `none`/`all`/comma-list text knob with exact custom names, layer prefixes, and `depth`/`depth.Z`/`z` aliases; zero-copy `Arc` pass-through for disjoint planes, operation/mask/mix handling for shared planes, and `.nk` serialization of non-default values.
 
+### Milestone 52 - Viewer Scopes & Viewer AOV Layer Selector
+
+- [x] **Pure Viewer Scopes engine (`tanova-render/src/scopes.rs`):** stride-capped sampling (`<= 262,144` samples/frame) with O(1) uniform-tile fast paths for `Histogram` (256-bin RGB + Luma, linear/log), `Waveform` (`256x128` Luma IRE trace), `RgbParade` (`258x128` R/G/B columns), and `Vectorscope` (`256x256` Rec.709 Cb/Cr trace with neutral-center-excluded normalization, luminous hue reconstruction, and exact `R/Y/G/C/B/M` target projection), plus clipping (`Clip <0` / `Clip >1`) and mean luma readouts.
+- [x] **Zero-idle-cost `ScopesPanel` (`tanova-ui/src/scope.rs`):** resizable left dock toggled from the top toolbar (`Scopes` next to `Props`), closed by default with zero startup cost, keyed by `(frame_epoch, raster_ptr, effective_layer, settings)` so idle repaints perform zero work, reusing `TextureHandle::set` on matching dimensions, and releasing all GPU textures and CPU buffers immediately on close (`release_resources()`). Supports `View LUT` sync or manual `Linear`/`sRGB`/`Rec.709` transfer, `Log` histogram, and trace `Gain` (`0.25..=4.0`).
+- [x] **Viewer AOV layer selector (`tanova-ui/src/viewer.rs`):** automatic AOV layer discovery (`rgba`, `depth.Z`, grouped multi-channel custom layers like `spec`, standalone custom channels) shown in the Viewer toolbar whenever non-RGBA layers exist, feeding the active AOV layer through Viewer exposure/gamma/channel-solo, pixel probe HUD, and live Scopes analysis with safe RGBA fallback when switching to nodes without that layer.
+
 ---
 
 ## 8. Current Shipped Baseline (`v0.8.0` + Post-Release Branding on `main`)
@@ -412,7 +418,7 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [x] **Live Per-Frame Knob Expressions (`=` key)** wiring `tanova-parse/src/expr_tcl.rs` into `Dag::pull` so expressions re-evaluate every frame.
 - [x] **Node Graph Auto-Align (`L` key)** — topological layered alignment (canvas-scoped, isolated from Curve Editor `L`) plus an `[Align]` toolbar button, applied as one undoable batch.
 - [x] **Multi-Card Pinned Properties Inspector** — collapsible/pinned stacked bin, 2-row headers, canvas double-click re-open (Milestone 46).
-- [ ] **Viewer Scopes** — Histogram, Waveform, and Vectorscope.
+- [x] **Viewer Scopes** - Histogram, Waveform, RGB Parade, and Vectorscope, plus the Viewer AOV layer selector (Milestone 52).
 - [ ] **`Group` / Gizmo Sub-Graphs** — create, enter, expose user knobs, and save/load reusable sub-graphs.
 - [ ] **Dope Sheet Tab** — keyframe timing bar alongside the Curve Editor, surfacing both numeric `K` keys and `Roto` shape keys.
 - [x] **Dual Side-by-Side Viewer Panels (`Viewer 1 | Viewer 2`)** — simultaneous dual Viewer panes (Nuke/Natron workflow) with independent channels (`RGB`/`Alpha`), zoom/pan, and active slot bindings (Milestone 46).
