@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.8.6"
+  #define AppVersion "0.8.7"
 #endif
 #ifndef DistDir
   #define DistDir "..\..\dist"

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-19
+
+**Live Expressions, Daily FX Nodes, Vector Text, Merge2 AOVs, and Viewer Scopes**
+
 ### Milestone 52 - Viewer Scopes & Viewer AOV Layer Selector
 
 **Zero-idle-cost Viewer Scopes (Histogram, Waveform, RGB Parade, Vectorscope) plus an automatic Viewer AOV layer selector that feeds live scope analysis.**

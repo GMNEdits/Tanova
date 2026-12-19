@@ -1,6 +1,6 @@
 # Tanova V1 Feature and Architecture Plan
 
-Current release: `v0.8.6` (Phase 13 patch release, Milestones 41–46B), shipping 2026-12-16. See [the roadmap](ROADMAP.md#phase-13-v085-stability-4k-hardening-daily-io--core-workspace) and [release notes](CHANGELOG.md#086---2026-12-16).
+Current release: `v0.8.7` (Milestones 47-52), shipping 2026-12-19. See [the roadmap](ROADMAP.md#phase-13-v085-stability-4k-hardening-daily-io--core-workspace) and [release notes](CHANGELOG.md#087---2026-12-19).
 
 \> \*\*Purpose:\*\* A flexible master checklist of features, architectural upgrades, performance budgets, and known traps between \*\*\`v0.6.0\`\*\* and a rock-solid \*\*\`v1.0.0\`\*\*.
 
@@ -427,7 +427,7 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 
 ---
 
-## 12. Rolling Pre-`v1.0.0` Phase Map (`v0.8.6` → `v1.0.0`)
+## 12. Rolling Pre-`v1.0.0` Phase Map (`v0.8.7` → `v1.0.0`)
 
 Flexible by design — re-slice at each phase kickoff — but every `[ ]` item above has a home here so nothing is orphaned.
 
