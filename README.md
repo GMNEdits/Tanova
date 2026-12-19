@@ -7,32 +7,32 @@ Tanova is a lightweight, open-source, node-based 2D VFX compositor built in Rust
 
 Tanova is in active pre-1.0 development (`v0.8.7`). Pre-built installers and portable bundles are available for Windows and Linux on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest), or you can build it once with Rust from source.
 
-[Highlights](#highlights) · [Available nodes](#available-nodes-32) · [Download & install](#download--install-v087) · [Build from source](#build-from-source) · [Command-line render & benchmark](#command-line-render--benchmark) · [Current limitations](#current-limitations-v087) · [License](#license--trademark-notice) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
+[Highlights](#highlights) · [Available nodes](#available-nodes-43) · [Download & install](#download--install-v087) · [Build from source](#build-from-source) · [Command-line render & benchmark](#command-line-render--benchmark) · [Current limitations](#current-limitations-v087) · [License](#license--trademark-notice) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 ## Highlights
 
-- **Familiar node workflow:** Spawn nodes with single keys (`R`, `W`, `C`, `G`, `B`, `T`, `M`, `O`, `K`, `.`, `Z`), search with `Tab`, view two points at once with `1`/`2` comparison slots, bypass nodes with `D`, frame a selection with `F`, swap inputs with `Shift+X`, wrap a selection in a `BackdropNode` with `Shift+B`, and drop a node onto an existing wire to splice it in.
-- **Dual viewer modes & studio themes:** Toggle between `Viewer Node` mode and wire-free `Direct Target` mode, and choose from three themes: `Classic`, `Slate`, or `Midnight`. Viewer Node mode connects a `Viewer` node into your graph; Direct Target mode previews any node directly without wiring.
-- **Roto & ChromaKey:** Draw and edit Bezier masks in the Viewer with `Roto`, including multiple shapes, subtractive holes, feather, and shutter-sampled motion blur. Pull green/blue screens with `ChromaKey` (interactive source-plate eyedropper with `K`, screen color/gain/balance, clip black/white, edge softness, despill, and five diagnostic views).
-- **Color pipeline & `.cube` LUTs:** Pure-Rust `ColorSpace` transforms (`Linear`, `sRGB`, `Rec.709`, `Cineon`, `LogC3`, `ACEScg`), Adobe `.cube` 1D/3D LUT support via `CubeLUT`, and `colorspace` tags on `Read` and `Write`. Viewer display transforms (`Linear`, `sRGB`, `Rec.709`, `ACES`) with `R`/`G`/`B`/`A` channel soloing for quick channel checks.
-- **Animation & Curve Editor:** Live keyframe animation with `[+K]`/`[K]` indicators, an interactive Curve Editor tab for dragging keyframes and switching `Smooth`/`Linear`/`Constant` interpolation with Bezier tangent handles, atomic drag undo, per-knob and universal Properties `Reset`, and a Node Graph Minimap (`[Map]` toggle) for panning large graphs.
+- **Familiar node workflow:** Spawn nodes with single keys (`R`, `W`, `C`, `G`, `B`, `T`, `M`, `O`, `K`, `.`, `Z`), categorized `+ Add Node` / right-click menus, or `Tab` search; view two points at once with `1`/`2` comparison slots and A/B Wipe (`W`), bypass nodes with `D`, frame a selection with `F`, rename with `N`, auto-align with `L`, swap inputs with `Shift+X`, wrap a selection in a `BackdropNode` with `Shift+B`, and drop a node onto an existing wire to splice it in. Open Project Settings with `S`.
+- **Dual viewers, Viewer Scopes & studio themes:** Toggle `1V` / `2V` independent Viewer panes, switch between `Viewer Node` mode and wire-free `Direct Target` mode, and choose from three themes: `Classic`, `Slate`, or `Midnight`. Open the zero-idle-cost `Scopes` dock for live Histogram, Waveform, RGB Parade, and Vectorscope traces, and select non-RGBA AOV layers (`depth.Z` and custom pass groups) directly from the Viewer toolbar.
+- **Roto, Keying & Daily FX:** Draw and edit Bezier masks in the Viewer with `Roto`, including multiple shapes, subtractive holes, configurable workflow presets, feather, and shutter-sampled motion blur. Pull green/blue screens with `ChromaKey` and `Keyer`, refine mattes with `Erode` and `EdgeBlur`, and build daily FX with `Noise`, `Grain`, `HueShift`, `STMap`, and smooth `ab_glyph` vector `Text` typography (`sans`/`serif`/`mono`/`bitmap` presets plus an in-app font browser).
+- **Color pipeline, AOVs & `.cube` LUTs:** Pure-Rust `ColorSpace` transforms (`Linear`, `sRGB`, `Rec.709`, `Cineon`, `LogC3`, `ACEScg`), Adobe `.cube` 1D/3D LUT support via `CubeLUT`, `Copy` / `Shuffle` / `Merge2` `also_merge` multi-layer AOV routing, and `colorspace` tags on `Read` and `Write`. Viewer display transforms (`Linear`, `sRGB`, `Rec.709`, `ACES`) with `R`/`G`/`B`/`A` channel soloing for quick channel checks.
+- **Animation, Live Expressions & Curve Editor:** Live keyframe animation with `[+K]`/`[K]` indicators, kernel-side per-frame TCL expressions (`[frame]`, `[value ...]`), linked node cloning (`Alt+K`) with `Unlink`, an interactive Curve Editor tab for dragging keyframes and switching `Smooth`/`Linear`/`Constant` interpolation with Bezier tangent handles, atomic drag undo, per-knob and universal Properties `Reset`, and a Node Graph Minimap (`[Map]` toggle) for panning large graphs.
 - **Built for modest laptops:** Viewer Proxy at `1:1`, `1:2`, or `1:4` resolution (`Ctrl+P`) keeps playback smooth on HD footage, safe `N - 2` multi-threading leaves CPU threads free for your OS and browser, an automatic 1–2 GiB RAM cap with one-click `Purge` prevents runaway memory use, byte-aware GreedyDual-Size mid-graph `OpHash` caching (`512 MiB` default cap) reuses upstream nodes, and per-node render timing bars let you spot slow nodes at a glance.
-- **Projects, OpenEXR I/O & live export:** Native `.tnv` projects with versioned atomic saves and idle background auto-save plus crash recovery. A Recent Projects list and portable project-relative media paths keep graphs intact when folders move. Direct `.nk` script import keeps unsupported nodes intact as safe pass-throughs. Read and write multi-channel 32-bit float OpenEXR sequences. An interactive Write render dialog shows live progress, ETA, cancel, and resume.
+- **Projects, image I/O & live export:** Native `.tnv` projects with versioned atomic saves, Save / Save As overwrite protection, transactional open, and idle background auto-save plus confirmed autosave recovery. A Recent Projects list and portable project-relative media paths keep graphs intact when folders move. Direct `.nk` script import keeps unsupported nodes intact as safe pass-throughs. Read and write multi-channel 32-bit float OpenEXR sequences, including half-float output with `ZIP`/`PIZ`/`DWAA` compression controls, plus `PNG`, `JPEG`, and `TIFF` stills. An interactive Write render dialog shows live progress, ETA, cancel, and resume.
 - **Headless CLI & cross-platform desktop apps:** `tanova-cli` for headless rendering and the built-in `1920x1080` speed benchmark, `--version` flags on both `tanova-app` and `tanova-cli`, `.tnv` file-open support, and native Windows/Linux release packages.
 
-## Available Nodes (32)
+## Available Nodes (43)
 
 | Category | Nodes |
 |---|---|
-| I/O & Generators | `Read`, `Write`, `Constant`, `CheckerBoard2`, `Ramp` |
-| Color & Alpha | `Grade`, `ColorCorrect`, `Saturation`, `Clamp`, `Invert`, `Premult`, `Unpremult`, `Shuffle`, `Colorspace`, `CubeLUT` |
+| I/O & Generators | `Read`, `Write`, `Constant`, `CheckerBoard2`, `Ramp`, `Noise`, `Text` |
+| Color & Alpha | `Grade`, `ColorCorrect`, `HueShift`, `Saturation`, `Clamp`, `Invert`, `Premult`, `Unpremult`, `Copy`, `Shuffle`, `Colorspace`, `CubeLUT` |
 | Merge & Routing | `Merge2`, `Switch`, `Dot`, `Viewer` |
-| Spatial & Transform | `Transform`, `CornerPin2D`, `Crop`, `Reformat`, `Mirror` |
-| Filters & Effects | `Blur`, `Defocus`, `Glow` |
-| Time & Organization | `TimeOffset`, `FrameHold`, `BackdropNode` |
-| Keying & Masking | `Roto`, `ChromaKey` |
+| Spatial & Transform | `Transform`, `CornerPin2D`, `STMap`, `Crop`, `Reformat`, `Mirror` |
+| Filters & Effects | `Blur`, `Defocus`, `Glow`, `Erode`, `EdgeBlur`, `Grain` |
+| Time & Organization | `TimeOffset`, `FrameHold`, `BackdropNode`, `StickyNote`, `NoOp` |
+| Keying & Masking | `Roto`, `ChromaKey`, `Keyer` |
 
-Tanova registers 33 cartridges, including 32 artist-facing nodes and the internal `Dummy` cartridge.
+Tanova registers 44 cartridges, including 43 artist-facing nodes and the internal `Dummy` cartridge.
 
 Single-key spawn shortcuts: `R` Read, `W` Write, `C` Constant, `G` Grade, `B` Blur, `T` Transform, `M` Merge2, `O` Roto, `K` ChromaKey, `.` Dot, `Z` BackdropNode (also `Shift+B` to wrap a selection).
 
@@ -48,12 +48,12 @@ Tanova is an 8-crate workspace:
 
 | Crate | Purpose |
 |---|---|
-| `tanova-kernel/` | Node graph, undo/redo, cache, memory cap, and crash isolation |
-| `tanova-render/` | Tiled 32-bit image math, GPU compute shaders (`wgpu`), multi-threading, display transforms, and pure-Rust ColorSpace / `.cube` LUT engine |
-| `tanova-nodes/` | 33 registered cartridges, including 32 artist-facing nodes |
-| `tanova-io/` | OpenEXR image sequence reading/writing and background disk cache |
+| `tanova-kernel/` | Node graph, undo/redo, live TCL expressions, cache, memory cap, and crash isolation |
+| `tanova-render/` | Tiled 32-bit image math, GPU compute shaders (`wgpu`), multi-threading, Viewer Scopes engine, display transforms, and pure-Rust ColorSpace / `.cube` LUT engine |
+| `tanova-nodes/` | 44 registered cartridges, including 43 artist-facing nodes |
+| `tanova-io/` | OpenEXR image sequence and PNG/JPEG/TIFF still reading/writing and background disk cache |
 | `tanova-parse/` | `.tnv` and `.nk` script parser, expressions, and animation curves |
-| `tanova-ui/` | Node Graph, Viewer, Curve Editor, Properties panel, and themes (`egui`) |
+| `tanova-ui/` | Node Graph, Dual Viewers, Scopes, Curve Editor, Properties panel, and themes (`egui`) |
 | `tanova-app/` | Main desktop application |
 | `tanova-cli/` | Headless command-line renderer and 1080p speed benchmark |
 
@@ -181,10 +181,10 @@ Pre-built packages are the easiest way to run Tanova, but you can also build fro
 ## Current Limitations (v0.8.7)
 
 - **Unsigned Windows binaries:** Windows SmartScreen may show an unknown-publisher warning on first launch (click "More info → Run anyway").
-- **OpenEXR image sequences only:** No MP4, MOV, or ProRes video import/export yet.
+- **Image sequences & stills only (OpenEXR, PNG, JPEG, TIFF):** No MP4, MOV, or ProRes video import/export yet.
 - **No OpenColorIO (`.ocio`) or OpenFX (`.ofx`) plugins yet:** Built-in pure-Rust ColorSpace transforms and `.cube` 1D/3D LUTs are included; optional `.ocio` and sandboxed `.ofx` support are planned before `v1.0`.
 - **Curve Editor:** Numeric curves have slope-driven Hermite tangents. Roto shape keys are edited in the Viewer and Properties. A dedicated Dope Sheet is planned.
-- **Partial `.nk` compatibility:** Unsupported proprietary nodes are preserved safely as pass-through nodes, while `Group` sub-graphs and live Python/TCL scripting expressions are not yet active.
+- **Partial `.nk` compatibility:** Unsupported proprietary nodes are preserved safely as pass-through nodes. Live per-frame TCL expressions (`[frame]`, `[value ...]`) are now supported, while `Group` sub-graphs and Python scripting are not yet active.
 
 ## License & Trademark Notice
 
