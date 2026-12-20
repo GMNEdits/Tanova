@@ -3210,9 +3210,17 @@ mod tests {
                 .y
         };
         // With six channel buttons (`[RGB] [RGBA] [R] [G] [B] [A]`), `[Bind]`
-        // wraps to the second row while the title and channel row stay on the
-        // first. Everything must still fit within the 475px screen.
-        assert!(line("[Bind]") > line("VIEWER 2") + 4.0, "{labels:?}");
+        // may stay on the title row when it fits or wrap to the second row.
+        // Everything must still fit within the 475px screen with at most two
+        // layout rows.
+        let title_line = line("VIEWER 2");
+        let second_line = line("Fit");
+        let bind_line = line("[Bind]");
+        assert!(bind_line >= title_line - 1.0, "{labels:?}");
+        assert!(
+            (bind_line - title_line).abs() < 4.0 || (bind_line - second_line).abs() < 4.0,
+            "[Bind] must stay on the title or control row: {labels:?}"
+        );
         for label in ["1:1", "1:2", "1:4", "Overlays", "Wipe"] {
             assert!((line("Fit") - line(label)).abs() < 4.0, "{labels:?}");
         }

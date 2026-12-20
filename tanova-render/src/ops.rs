@@ -143,10 +143,10 @@ impl GradeOp {
     /// (no round-trip drift at mask `0.0`); `effective_mix >= 1.0` returns the
     /// processed result directly (no `orig + (res - orig)` precision loss).
     /// When `unpremult` is set, the RGB sequence is `unpremult -> process ->
-    /// premult`, and transparent (`alpha == 0` or non-finite) pixels always
-    /// grade to `[0, 0, 0, alpha]` so `offset`/`lift` can never leak RGB onto
-    /// transparent pixels. Alpha itself is only graded directly (without a
-    /// self-unpremultiply) when `channels` includes alpha.
+    /// premult`; `Rgb` repremultiplies by the input alpha while `Rgba`
+    /// repremultiplies by the graded alpha so RGB and alpha stay consistent.
+    /// Untouched channels are copied verbatim during mix blending so special
+    /// values such as infinity are never pulled through arithmetic.
     pub fn apply_pixel(&self, rgba: [f32; 4], mask: f32) -> [f32; 4] {
         let alpha = rgba[3];
         let effective_mix = (self.mix * mask).clamp(0.0, 1.0);
@@ -158,6 +158,12 @@ impl GradeOp {
         let alpha_invalid = alpha == 0.0 || !alpha.is_finite();
         let grade_rgb = matches!(self.channels, GradeChannels::Rgb | GradeChannels::Rgba);
         let grade_alpha = matches!(self.channels, GradeChannels::Rgba | GradeChannels::Alpha);
+
+        let graded_alpha = if grade_alpha {
+            self.grade_channel(3, alpha)
+        } else {
+            alpha
+        };
 
         let mut graded = rgba;
         if grade_rgb {
@@ -180,30 +186,41 @@ impl GradeOp {
             ];
 
             if unpremultiply {
-                // Always repremultiply: `offset`/`lift` can never leak RGB onto
-                // transparent (`alpha == 0`) or non-finite alpha pixels because
-                // the processed RGB is forced to `[0, 0, 0]` there.
-                rgb = if alpha_invalid {
-                    [0.0, 0.0, 0.0]
-                } else {
-                    [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha]
+                rgb = match self.channels {
+                    GradeChannels::Rgba => [
+                        rgb[0] * graded_alpha,
+                        rgb[1] * graded_alpha,
+                        rgb[2] * graded_alpha,
+                    ],
+                    _ if alpha_invalid => [0.0, 0.0, 0.0],
+                    _ => [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha],
                 };
             }
             graded[..3].copy_from_slice(&rgb);
         }
-
-        if grade_alpha {
-            graded[3] = self.grade_channel(3, alpha);
-        } else {
-            graded[3] = alpha;
-        }
+        graded[3] = graded_alpha;
 
         if effective_mix >= 1.0 {
             return graded;
         }
-        std::array::from_fn(|channel| {
-            rgba[channel] + (graded[channel] - rgba[channel]) * effective_mix
-        })
+        match self.channels {
+            GradeChannels::Rgb => {
+                let mut out = rgba;
+                for channel in 0..3 {
+                    out[channel] =
+                        rgba[channel] + (graded[channel] - rgba[channel]) * effective_mix;
+                }
+                out
+            }
+            GradeChannels::Alpha => {
+                let mut out = rgba;
+                out[3] = rgba[3] + (graded[3] - rgba[3]) * effective_mix;
+                out
+            }
+            GradeChannels::Rgba => std::array::from_fn(|channel| {
+                rgba[channel] + (graded[channel] - rgba[channel]) * effective_mix
+            }),
+        }
     }
 }
 
@@ -3263,6 +3280,100 @@ mod tests {
             out[0]
         );
         assert!(out.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn grade_rgba_unpremult_repremultiplies_by_graded_alpha_on_cpu_and_gpu() {
+        use crate::shader::{GradeParams, shared_test_engine};
+
+        let op = GradeOp {
+            channels: GradeChannels::Rgba,
+            unpremult: true,
+            multiply: [1.0, 1.0, 1.0, 0.5],
+            mix: 1.0,
+            ..GradeOp::default()
+        };
+        let input = [0.25_f32, 0.25, 0.25, 0.5];
+        let expected = [0.125_f32, 0.125, 0.125, 0.25];
+        let cpu = op.apply_pixel(input, 1.0);
+        for (actual, expected) in cpu.iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "CPU RGBA unpremult: {cpu:?} vs {expected}"
+            );
+        }
+        if let Some(engine) = shared_test_engine() {
+            let gpu = engine
+                .grade_tile(
+                    &input.repeat(TILE_PIXELS),
+                    &vec![1.0_f32; TILE_PIXELS],
+                    &GradeParams::new(&op),
+                )
+                .expect("grade dispatch");
+            for (actual, expected) in gpu[..4].iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() <= 1e-5,
+                    "GPU RGBA unpremult: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grade_unselected_channels_preserve_infinity_without_nan_on_cpu_and_gpu() {
+        use crate::shader::{GradeParams, shared_test_engine};
+
+        let rgb_op = GradeOp {
+            channels: GradeChannels::Rgb,
+            mix: 0.5,
+            ..GradeOp::default()
+        };
+        let rgb_input = [0.25_f32, 0.25, 0.25, f32::INFINITY];
+        let cpu_rgb = rgb_op.apply_pixel(rgb_input, 1.0);
+        assert!(
+            cpu_rgb[3].is_infinite() && cpu_rgb[3].is_sign_positive(),
+            "CPU RGB unselected alpha became non-positive-infinity: {cpu_rgb:?}"
+        );
+
+        let alpha_op = GradeOp {
+            channels: GradeChannels::Alpha,
+            mix: 0.5,
+            ..GradeOp::default()
+        };
+        let alpha_input = [f32::INFINITY, 0.25, 0.25, 0.5];
+        let cpu_alpha = alpha_op.apply_pixel(alpha_input, 1.0);
+        assert!(
+            cpu_alpha[0].is_infinite() && cpu_alpha[0].is_sign_positive(),
+            "CPU Alpha unselected red became non-positive-infinity: {cpu_alpha:?}"
+        );
+
+        if let Some(engine) = shared_test_engine() {
+            let gpu_rgb = engine
+                .grade_tile(
+                    &rgb_input.repeat(TILE_PIXELS),
+                    &vec![1.0_f32; TILE_PIXELS],
+                    &GradeParams::new(&rgb_op),
+                )
+                .expect("grade dispatch");
+            assert!(
+                gpu_rgb[3].is_infinite() && gpu_rgb[3].is_sign_positive(),
+                "GPU RGB unselected alpha became non-positive-infinity: {:?}",
+                &gpu_rgb[..4]
+            );
+
+            let gpu_alpha = engine
+                .grade_tile(
+                    &alpha_input.repeat(TILE_PIXELS),
+                    &vec![1.0_f32; TILE_PIXELS],
+                    &GradeParams::new(&alpha_op),
+                )
+                .expect("grade dispatch");
+            assert!(
+                gpu_alpha[0].is_infinite() && gpu_alpha[0].is_sign_positive(),
+                "GPU Alpha unselected red became non-positive-infinity: {:?}",
+                &gpu_alpha[..4]
+            );
+        }
     }
 
     #[test]
