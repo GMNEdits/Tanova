@@ -176,6 +176,20 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 
 **Milestone 52 (released in `v0.8.7`): Viewer Scopes & Viewer AOV Layer Selector.** Added the pure Viewer Scopes engine (`tanova-render/src/scopes.rs`) with stride-capped sampling (`<= 262,144` samples/frame), O(1) uniform-tile fast paths for Histogram (256-bin RGB + Luma, linear/log), Waveform (`256x128` Luma IRE), RGB Parade (`258x128` R/G/B zones), and Vectorscope (`256x256` Rec.709 Cb/Cr with neutral-center-excluded normalization, luminous hue reconstruction, and exact `R/Y/G/C/B/M` target projection), clipping and mean luma readouts. Added the zero-idle-cost resizable `ScopesPanel` left dock (`tanova-ui/src/scope.rs`) toggled from the top toolbar (`Scopes` next to `Props`), closed by default, keyed by `(frame_epoch, raster_ptr, effective_layer, settings)` for zero work on idle repaints, reusing `TextureHandle::set` on matching dimensions, releasing all GPU textures and CPU buffers on close, with `View LUT` sync or manual `Linear`/`sRGB`/`Rec.709` transfer, `Log` histogram, and trace `Gain` (`0.25..=4.0`). Added the automatic Viewer AOV layer selector (`tanova-ui/src/viewer.rs`) for `rgba`, `depth.Z`, grouped custom layers, and standalone custom channels, feeding exposure/gamma/channel-solo, the pixel probe HUD, and live Scopes analysis with safe RGBA fallback. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 52.
 
+# Phase 14 (v0.8.8): Compositor UX Parity & Viewer Accuracy
+
+**Complete (Milestone 53).**
+
+- [x] **Milestone 53 (Complete):** Compositor UX Parity & Viewer Accuracy — inline auto-splicing, `Grade` master slider + R/G/B/A vector split toggle + `channels`, opaque `[RGB]` default Viewer vs `[RGBA]` checkerboard. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 53.
+
+**Planned (Milestones 54–58).**
+
+- [ ] **Milestone 54:** Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles.
+- [ ] **Milestone 55:** Batched GPU Tile Dispatches, `TileStorage::GpuResident` & Expanded ROI / Smart `Fit`.
+- [ ] **Milestone 56:** GPU `Defocus` (`DEFOCUS_WGSL`), GPU Higher-Order Spatial Filters & Cooperative Mid-Encode EXR Cancel.
+- [ ] **Milestone 57:** 2D Patch Tracker (`Tracker` Node).
+- [ ] **Milestone 58:** Basic `RotoPaint` & `v0.8.8` Cross-Platform Release.
+
 # Phase 14–16 Pre-v1.0 Roadmap Pointer
 
 The remaining pre-`v1.0.0` work is tracked in `V1_BUCKET.md` §12 ("Rolling Pre-`v1.0.0` Phase Map"):

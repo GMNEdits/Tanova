@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 53 - Compositor UX Parity & Viewer Accuracy
+
+Inline auto-splicing on node spawn, Grade master slider plus R/G/B/A vector channel split toggle and channels mode, and opaque RGB default Viewer vs RGBA checkerboard.
+
+### Added
+
+- **Inline Auto-Splicing on Node Spawn (`tanova-ui/src/canvas.rs`, `tanova-app/src/main.rs`):** Extended automatic inline pipe-splicing from Dot/Blur to all main-trunk processing nodes (`input_port_count >= 1 && has_output_port`), connecting both `in` and `out` into the selected node's outgoing wire and shifting overlapping downstream nodes cleanly in one atomic Undo batch (while preserving CornerPin2D format stamping, BackdropNode wrapping, Roto workflows, and unconnected source spawning).
+- **Grade Single Master Slider, Vector R/G/B/A Split Toggle & channels Mode (`tanova-ui/src/properties.rs`, `tanova-nodes/src/grade.rs`, `tanova-render/src/ops.rs`, `tanova-render/src/shader.rs`, `tanova-render/src/lib.rs`):** Added `GradeChannels` (`rgb` default, `rgba`, `alpha`) across CPU and `GRADE_WGSL` (packed in `GradeParams.flags[3]` with zero buffer-size change) and exposed `Grade.channels` on the Settings tab with backward-compatible `.tnv`/`.nk` serialization. Collapsed Grade's 7 uniform grading knobs (`blackpoint`, `whitepoint`, `lift`, `gain`, `multiply`, `offset`, `gamma`) by default into a single linked master slider for neutral exposure adjustments without color shift, paired with a framed 18x18 pure-vector R/G/B/A 4-bar icon button right after the swatch to unfold/collapse per-channel R G B A controls (auto-unfolding when RGB channels differ).
+- **Opaque RGB Default Viewer vs RGBA Checkerboard Mode (`tanova-render/src/tile.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):** Added `ViewerChannel::Rgb` as the new default Viewer mode (opaque alpha 255 over solid dark background) so un-premultiplied Keyer alpha channels no longer bleed checkerboard through dark image regions before Premult is applied. Kept RGBA checkerboard transparency inspection right beside RGB RGBA R G B A in both 1V and 2V toolbars, with R/G/B/A solo hotkeys toggling back to RGB.
+
+### Tests
+
+- All 8 verification gates green (`cargo fmt --check`, both clippy passes, targeted crate tests, workspace tests, CLI and app headless checks, release build).
+
 ## [0.8.7] - 2026-12-19
 
 **Live Expressions, Daily FX Nodes, Vector Text, Merge2 AOVs, and Viewer Scopes**
