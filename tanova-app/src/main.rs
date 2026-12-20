@@ -11282,7 +11282,7 @@ mod tests {
             ],
         );
         assert_eq!(app.active_viewer_pane, 2);
-        assert_eq!(app.viewer.channel, tanova_render::ViewerChannel::Rgba);
+        assert_eq!(app.viewer.channel, tanova_render::ViewerChannel::Rgb);
         assert_eq!(app.viewer2.channel, tanova_render::ViewerChannel::Alpha);
 
         app.canvas.primary_selected = Some(CONSTANT);
@@ -12511,17 +12511,21 @@ mod tests {
         assert_eq!(blur.kind, "Blur");
         assert_eq!(transform.kind, "Transform");
 
-        // Vertical B-pipe spacing: y + 90, + 180, + 270. The third card would
-        // land on the seeded Viewer, so the overlap nudge moves it right.
+        // Grade now splices into Constant -> Grade #2, then Blur splices into
+        // Grade #4 -> Grade #2, then Transform splices into Blur #5 -> Grade #2.
+        // Each splice places the new card below its upstream at 38px spacing and
+        // pushes downstream cards down, so there are zero overlaps and no sideways
+        // nudge. Expected chain: Constant #1 -> Grade #4 -> Blur #5 -> Transform #6
+        // -> Grade #2 -> Viewer #3.
         assert_eq!(grade.x, start_x);
-        assert_eq!(grade.y, start_y + 90.0);
+        assert_eq!(grade.y, start_y + 110.0);
         assert_eq!(blur.x, start_x);
-        assert_eq!(blur.y, start_y + 180.0);
-        assert_eq!(transform.y, start_y + 270.0);
+        assert_eq!(blur.y, start_y + 220.0);
+        assert_eq!(transform.x, start_x);
         assert_eq!(
-            transform.x,
-            start_x + 140.0,
-            "the Transform must nudge aside instead of stacking on the Viewer"
+            transform.y,
+            start_y + 330.0,
+            "Transform splices below Blur without sideways nudge"
         );
 
         assert_eq!(
@@ -12576,6 +12580,141 @@ mod tests {
                 .map(|edge| edge.from_node),
             Some(NodeId(4)),
             "the earlier Grade -> Blur wire must survive the undo"
+        );
+
+        app.kernel.shutdown();
+    }
+
+    /// Spawning `Grade` below a wired `Merge2` splices it into the pipe:
+    /// `Merge2 -> Viewer` becomes `Merge2 -> Grade -> Viewer` in one atomic batch.
+    /// Undo restores `Merge2 -> Viewer`.
+    #[test]
+    fn spawning_grade_on_wired_merge2_splices_into_pipe_and_undoes() {
+        tanova_nodes::ensure_linked();
+
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+
+        let seed_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < seed_deadline && app.graph.node_count() != 3 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.graph.node_count(), 3, "starter comp must land");
+
+        let merge2 = NodeId(4);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Insert Merge2 #4 between Grade #2 and Viewer #3.
+        app.dispatch(vec![
+            KernelMessage::Execute(UndoableCommand::AddNode {
+                id: merge2,
+                kind: "Merge2".to_string(),
+                x: 40.0,
+                y: 164.0,
+            }),
+            KernelMessage::Execute(UndoableCommand::DisconnectEdge {
+                from_node: GRADE,
+                from_port: PortId(0),
+                to_node: VIEWER,
+                to_port: PortId(0),
+            }),
+            KernelMessage::Execute(UndoableCommand::ConnectEdge {
+                from_node: GRADE,
+                from_port: PortId(0),
+                to_node: merge2,
+                to_port: PortId(0),
+            }),
+            KernelMessage::Execute(UndoableCommand::ConnectEdge {
+                from_node: merge2,
+                from_port: PortId(0),
+                to_node: VIEWER,
+                to_port: PortId(0),
+            }),
+        ]);
+
+        let settle_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < settle_deadline {
+            app.pump();
+            if app.graph.node_count() == 4
+                && app
+                    .graph
+                    .incoming_edge(VIEWER, PortId(0))
+                    .map(|e| e.from_node)
+                    == Some(merge2)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.graph.node_count(), 4);
+        assert_eq!(
+            app.graph
+                .incoming_edge(VIEWER, PortId(0))
+                .map(|e| e.from_node),
+            Some(merge2),
+            "Grade #2 -> Merge2 #4 -> Viewer #3"
+        );
+
+        app.canvas.selected_nodes = HashSet::from([merge2]);
+        app.canvas.primary_selected = Some(merge2);
+
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::G, Modifiers::NONE);
+
+        let grade_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < grade_deadline && app.graph.node_count() != 5 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.graph.node_count(), 5, "Grade #5 must spawn");
+
+        let grade = app.graph.node(NodeId(5)).expect("spawned Grade #5");
+        assert_eq!(grade.kind, "Grade");
+
+        // Splice: Merge2 #4 -> Grade #5 -> Viewer #3.
+        assert_eq!(
+            app.graph
+                .incoming_edge(NodeId(5), PortId(0))
+                .map(|e| e.from_node),
+            Some(merge2),
+            "Merge2 #4 -> Grade #5"
+        );
+        assert_eq!(
+            app.graph
+                .incoming_edge(VIEWER, PortId(0))
+                .map(|e| e.from_node),
+            Some(NodeId(5)),
+            "Grade #5 -> Viewer #3"
+        );
+        assert_eq!(
+            app.graph
+                .incoming_edge(merge2, PortId(0))
+                .map(|e| e.from_node),
+            Some(GRADE),
+            "Grade #2 -> Merge2 #4"
+        );
+
+        // One undo restores Merge2 #4 -> Viewer #3.
+        app.dispatch(vec![KernelMessage::Undo]);
+        let undo_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < undo_deadline {
+            app.pump();
+            if app.graph.node_count() == 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(app.graph.node_count(), 4, "Grade #5 must be removed");
+        assert!(app.graph.node(NodeId(5)).is_none(), "Grade #5 must be gone");
+        assert_eq!(
+            app.graph
+                .incoming_edge(VIEWER, PortId(0))
+                .map(|e| e.from_node),
+            Some(merge2),
+            "undo restores Merge2 #4 -> Viewer #3"
         );
 
         app.kernel.shutdown();

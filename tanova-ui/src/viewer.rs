@@ -199,7 +199,7 @@ pub struct ViewerPanel {
     pub zoom: f32,
     /// Viewer display color transform (default `Linear`).
     pub display_transform: DisplayTransform,
-    /// Viewer channel solo (`Rgba`, `R`, `G`, `B`, `A`; default `Rgba`).
+    /// Viewer channel solo (`Rgb`, `Rgba`, `R`, `G`, `B`, `A`; default `Rgb`).
     pub channel: ViewerChannel,
     /// Requested proxy mode, independent of the image still on screen.
     pub proxy_scale: f32,
@@ -281,7 +281,7 @@ impl Default for ViewerPanel {
             pan: Vec2::ZERO,
             zoom: 1.0,
             display_transform: DisplayTransform::Linear,
-            channel: ViewerChannel::Rgba,
+            channel: ViewerChannel::Rgb,
             proxy_scale: 1.0,
             frame_proxy_scale: 1.0,
             current_frame: 1.0,
@@ -767,7 +767,9 @@ impl ViewerPanel {
             });
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0, VIEWER_BG);
-        draw_checkerboard(&painter, rect);
+        if self.channel == ViewerChannel::Rgba {
+            draw_checkerboard(&painter, rect);
+        }
         if self.compact_toolbar {
             ui.painter().line_segment(
                 [pane.left_top(), pane.right_top()],
@@ -808,7 +810,7 @@ impl ViewerPanel {
                 let mut toggle_channel = |key: Key, channel: ViewerChannel| {
                     if ui.input_mut(|input| consume_exact_key(input, Modifiers::NONE, key)) {
                         self.channel = if self.channel == channel {
-                            ViewerChannel::Rgba
+                            ViewerChannel::Rgb
                         } else {
                             channel
                         };
@@ -1379,10 +1381,11 @@ impl ViewerPanel {
                 self.set_active_layer(layer);
             }
         }
-        // Channel solo buttons: `[RGBA] [R] [G] [B] [A]`, highlighting
+        // Channel solo buttons: `[RGB] [RGBA] [R] [G] [B] [A]`, highlighting
         // the active channel. Clicking sets the channel; pressing the
-        // same pointer-scoped hotkey again returns to `[RGBA]`.
+        // same pointer-scoped hotkey again returns to `[RGB]`.
         for (label, channel) in [
+            ("[RGB]", ViewerChannel::Rgb),
             ("[RGBA]", ViewerChannel::Rgba),
             ("[R]", ViewerChannel::Red),
             ("[G]", ViewerChannel::Green),
@@ -1977,6 +1980,7 @@ fn write_aov_display(
             apply_viewer_display_rgb(rgba, f32::from_bits(gain), f32::from_bits(gamma), transform);
         let solo = |value| [value, value, value, 255];
         match channel {
+            ViewerChannel::Rgb => [unorm(rgb[0]), unorm(rgb[1]), unorm(rgb[2]), 255],
             ViewerChannel::Rgba => [unorm(rgb[0]), unorm(rgb[1]), unorm(rgb[2]), unorm(rgba[3])],
             ViewerChannel::Red => solo(unorm(rgb[0])),
             ViewerChannel::Green => solo(unorm(rgb[1])),
@@ -1984,11 +1988,13 @@ fn write_aov_display(
             ViewerChannel::Alpha => solo(unorm(rgba[3])),
         }
     };
+    let black = encode([0.0; 4]);
     if bbox.is_empty() {
-        scratch.fill(0);
+        for pixel in scratch.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&black);
+        }
         return;
     }
-    let black = encode([0.0; 4]);
     for pixel in scratch.chunks_exact_mut(4) {
         pixel.copy_from_slice(&black);
     }
@@ -2282,6 +2288,7 @@ mod tests {
         }
 
         let mut viewer = ViewerPanel::new();
+        viewer.channel = ViewerChannel::Rgba;
         let image = viewer.display_image(&raster);
         assert_eq!(image.size, [4, 1]);
         assert_eq!(image.pixels[0].to_array(), [209, 13, 140, 0]);
@@ -2301,6 +2308,81 @@ mod tests {
                 [expected, expected, expected, 255]
             );
         }
+    }
+
+    #[test]
+    fn viewer_rgb_default_is_opaque_while_rgba_reveals_keyed_alpha() {
+        tanova_nodes::ensure_linked();
+        let mut dag = tanova_kernel::Dag::new();
+        dag.add_node(NodeId(1), "Constant").expect("Constant");
+        dag.set_knob(NodeId(1), "color", KnobValue::Color([0.0, 0.8, 0.6, 1.0]))
+            .expect("color");
+        dag.set_knob(NodeId(1), "format_width", KnobValue::Int(4))
+            .expect("width");
+        dag.set_knob(NodeId(1), "format_height", KnobValue::Int(4))
+            .expect("height");
+        dag.add_node(NodeId(2), "Keyer").expect("Keyer");
+        dag.set_knob(NodeId(2), "operation", KnobValue::Text("red".into()))
+            .expect("operation");
+        dag.set_knob(NodeId(2), "output", KnobValue::Text("alpha".into()))
+            .expect("output");
+        dag.connect_edge(tanova_kernel::Edge::new(
+            NodeId(1),
+            tanova_kernel::PortId(0),
+            NodeId(2),
+            tanova_kernel::PortId(0),
+        ))
+        .expect("constant -> keyer");
+        let governor = tanova_kernel::MemoryGovernor::new(64 * 1024 * 1024);
+        let epoch = tanova_kernel::RenderEpoch::new();
+        let packet = dag
+            .evaluate_pull(
+                NodeId(2),
+                &tanova_kernel::EvalContext::new(),
+                &governor,
+                &epoch,
+                0,
+            )
+            .expect("keyer evaluates");
+        let raster = packet.get::<Raster2D>().expect("keyer raster");
+        let mut viewer = ViewerPanel::new();
+        assert_eq!(viewer.channel, ViewerChannel::Rgb);
+        // Default `[RGB]` stays opaque and keeps the unkeyed RGB planks.
+        assert_eq!(
+            viewer.display_image(raster).pixels[0].to_array(),
+            [0, 204, 153, 255]
+        );
+        // `[RGBA]` exposes the raw keyed alpha for transparency display.
+        viewer.channel = ViewerChannel::Rgba;
+        assert_eq!(
+            viewer.display_image(raster).pixels[0].to_array(),
+            [0, 204, 153, 0]
+        );
+
+        dag.add_node(NodeId(3), "Premult").expect("Premult");
+        dag.connect_edge(tanova_kernel::Edge::new(
+            NodeId(2),
+            tanova_kernel::PortId(0),
+            NodeId(3),
+            tanova_kernel::PortId(0),
+        ))
+        .expect("keyer -> premult");
+        let premulted = dag
+            .evaluate_pull(
+                NodeId(3),
+                &tanova_kernel::EvalContext::new(),
+                &governor,
+                &epoch,
+                0,
+            )
+            .expect("premult evaluates");
+        let premult_raster = premulted.get::<Raster2D>().expect("premult raster");
+        let mut viewer = ViewerPanel::new();
+        assert_eq!(
+            viewer.display_image(premult_raster).pixels[0].to_array(),
+            [0, 0, 0, 255],
+            "premultiplied transparent pixels are opaque black in [RGB]"
+        );
     }
 
     #[test]
@@ -2515,9 +2597,9 @@ mod tests {
         run_frame(&mut viewer, Key::R);
         assert_eq!(viewer.channel, ViewerChannel::Red);
 
-        // Frame 2: press `R` again -> back to RGBA.
+        // Frame 2: press `R` again -> back to RGB.
         run_frame(&mut viewer, Key::R);
-        assert_eq!(viewer.channel, ViewerChannel::Rgba);
+        assert_eq!(viewer.channel, ViewerChannel::Rgb);
 
         // `G` and `B` solo while hovered; `A` solos alpha.
         run_frame(&mut viewer, Key::G);
@@ -3109,7 +3191,9 @@ mod tests {
             })
             .collect();
         output.drop_without_applying_deltas();
-        for label in ["VIEWER 2", "[RGBA]", "[A]", "[Bind]", "Overlays", "Wipe"] {
+        for label in [
+            "VIEWER 2", "[RGB]", "[RGBA]", "[A]", "[Bind]", "Overlays", "Wipe",
+        ] {
             let (_, rect) = labels
                 .iter()
                 .find(|(text, _)| *text == label)
@@ -3125,10 +3209,10 @@ mod tests {
                 .center()
                 .y
         };
-        assert!(
-            (line("VIEWER 2") - line("[Bind]")).abs() < 4.0,
-            "{labels:?}"
-        );
+        // With six channel buttons (`[RGB] [RGBA] [R] [G] [B] [A]`), `[Bind]`
+        // wraps to the second row while the title and channel row stay on the
+        // first. Everything must still fit within the 475px screen.
+        assert!(line("[Bind]") > line("VIEWER 2") + 4.0, "{labels:?}");
         for label in ["1:1", "1:2", "1:4", "Overlays", "Wipe"] {
             assert!((line("Fit") - line(label)).abs() < 4.0, "{labels:?}");
         }

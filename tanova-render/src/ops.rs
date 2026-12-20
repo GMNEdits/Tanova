@@ -17,23 +17,64 @@ use crate::pool::{parallel_map_ordered, worker_thread_count};
 use crate::shader::{BlurParams, GpuComputeEngine, GradeParams, MergeParams, TransformParams};
 use crate::tile::{Channel, ChannelPlane, Raster2D, TileBuffer, extract_padded_tile};
 
+/// Which channels a `Grade` operation processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GradeChannels {
+    /// Grade RGB only; leave alpha untouched.
+    #[default]
+    Rgb,
+    /// Grade all four channels, using the fourth component for alpha.
+    Rgba,
+    /// Grade alpha only; leave RGB untouched.
+    Alpha,
+}
+
+impl GradeChannels {
+    /// Canonical lowercase knob spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rgb => "rgb",
+            Self::Rgba => "rgba",
+            Self::Alpha => "alpha",
+        }
+    }
+
+    /// Parses a channel selection case-insensitively.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Rgb, Self::Rgba, Self::Alpha]
+            .into_iter()
+            .find(|channels| name.eq_ignore_ascii_case(channels.as_str()))
+    }
+
+    /// Numeric code packed into the GPU uniform flag slot.
+    pub fn as_u32(&self) -> u32 {
+        match self {
+            Self::Rgb => 0,
+            Self::Rgba => 1,
+            Self::Alpha => 2,
+        }
+    }
+}
+
 /// `Grade` parameters in knob order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradeOp {
-    /// Input black point per RGB channel.
+    /// Input black point per channel.
     pub blackpoint: [f32; 4],
-    /// Input white point per RGB channel.
+    /// Input white point per channel.
     pub whitepoint: [f32; 4],
-    /// Output lift per RGB channel.
+    /// Output lift per channel.
     pub lift: [f32; 4],
-    /// Output gain per RGB channel.
+    /// Output gain per channel.
     pub gain: [f32; 4],
-    /// Overall multiply per RGB channel.
+    /// Overall multiply per channel.
     pub multiply: [f32; 4],
-    /// Post-slope offset per RGB channel.
+    /// Post-slope offset per channel.
     pub offset: [f32; 4],
-    /// Inverse gamma per RGB channel.
+    /// Inverse gamma per channel.
     pub gamma: [f32; 4],
+    /// Channel selection (`rgb`, `rgba`, or `alpha`).
+    pub channels: GradeChannels,
     /// Divide by alpha before grading and re-multiply afterwards.
     pub unpremult: bool,
     /// Clamp negative results to black.
@@ -54,6 +95,7 @@ impl Default for GradeOp {
             multiply: [1.0; 4],
             offset: [0.0; 4],
             gamma: [1.0; 4],
+            channels: GradeChannels::Rgb,
             unpremult: false,
             black_clamp: true,
             white_clamp: false,
@@ -63,15 +105,48 @@ impl Default for GradeOp {
 }
 
 impl GradeOp {
+    /// Grades one channel value through the slope/offset/gamma pipeline.
+    fn grade_channel(&self, channel: usize, input: f32) -> f32 {
+        let black = self.blackpoint[channel];
+        let white = self.whitepoint[channel];
+        let span = white - black;
+        let denom = if span.abs() < 1e-6 { 1e-6 } else { span };
+        let slope = self.multiply[channel] * (self.gain[channel] - self.lift[channel]) / denom;
+        let intercept = self.offset[channel] + self.lift[channel] - black * slope;
+
+        let mut value = slope * input + intercept;
+        if self.black_clamp {
+            value = value.max(0.0);
+        }
+        if self.white_clamp {
+            value = value.min(1.0);
+        }
+
+        let gamma = self.gamma[channel];
+        if value > 0.0 && gamma > 1e-6 && (gamma - 1.0).abs() > 1e-6 {
+            // Saturate before pow can overflow. The power-of-two ceiling
+            // leaves headroom for premultiplication and mix arithmetic.
+            let exponent = 1.0 / gamma;
+            const LOG2_GRADE_LIMIT: f32 = 120.0;
+            value = if value > 1.0 && value.log2() * exponent >= LOG2_GRADE_LIMIT {
+                f32::from_bits(0x7b80_0000) // 2^120
+            } else {
+                value.powf(exponent)
+            };
+        }
+        value
+    }
+
     /// Grades one premultiplied RGBA pixel with the given mask value.
     ///
     /// Exact endpoints: `effective_mix <= 0.0` returns the original pixel
     /// (no round-trip drift at mask `0.0`); `effective_mix >= 1.0` returns the
     /// processed result directly (no `orig + (res - orig)` precision loss).
-    /// When `unpremult` is set, the sequence is `unpremult -> process ->
+    /// When `unpremult` is set, the RGB sequence is `unpremult -> process ->
     /// premult`, and transparent (`alpha == 0` or non-finite) pixels always
     /// grade to `[0, 0, 0, alpha]` so `offset`/`lift` can never leak RGB onto
-    /// transparent pixels.
+    /// transparent pixels. Alpha itself is only graded directly (without a
+    /// self-unpremultiply) when `channels` includes alpha.
     pub fn apply_pixel(&self, rgba: [f32; 4], mask: f32) -> [f32; 4] {
         let alpha = rgba[3];
         let effective_mix = (self.mix * mask).clamp(0.0, 1.0);
@@ -81,70 +156,54 @@ impl GradeOp {
 
         let unpremultiply = self.unpremult;
         let alpha_invalid = alpha == 0.0 || !alpha.is_finite();
-        let mut work_rgb = [rgba[0], rgba[1], rgba[2]];
-        if unpremultiply {
-            if alpha_invalid {
-                work_rgb = [0.0, 0.0, 0.0];
-            } else {
-                work_rgb = std::array::from_fn(|c| {
-                    let q = rgba[c] / alpha;
-                    if q.is_finite() { q } else { rgba[c] }
-                });
-            }
-        }
+        let grade_rgb = matches!(self.channels, GradeChannels::Rgb | GradeChannels::Rgba);
+        let grade_alpha = matches!(self.channels, GradeChannels::Rgba | GradeChannels::Alpha);
 
-        let mut graded = [0.0f32; 3];
-        for channel in 0..3 {
-            let black = self.blackpoint[channel];
-            let white = self.whitepoint[channel];
-            let span = white - black;
-            let denom = if span.abs() < 1e-6 { 1e-6 } else { span };
-            let slope = self.multiply[channel] * (self.gain[channel] - self.lift[channel]) / denom;
-            let intercept = self.offset[channel] + self.lift[channel] - black * slope;
-
-            let mut value = slope * work_rgb[channel] + intercept;
-            if self.black_clamp {
-                value = value.max(0.0);
-            }
-            if self.white_clamp {
-                value = value.min(1.0);
-            }
-
-            let gamma = self.gamma[channel];
-            if value > 0.0 && gamma > 1e-6 && (gamma - 1.0).abs() > 1e-6 {
-                // Saturate before pow can overflow. The power-of-two ceiling
-                // leaves headroom for premultiplication and mix arithmetic.
-                let exponent = 1.0 / gamma;
-                const LOG2_GRADE_LIMIT: f32 = 120.0;
-                value = if value > 1.0 && value.log2() * exponent >= LOG2_GRADE_LIMIT {
-                    f32::from_bits(0x7b80_0000) // 2^120
+        let mut graded = rgba;
+        if grade_rgb {
+            let mut work_rgb = [rgba[0], rgba[1], rgba[2]];
+            if unpremultiply {
+                if alpha_invalid {
+                    work_rgb = [0.0, 0.0, 0.0];
                 } else {
-                    value.powf(exponent)
+                    work_rgb = std::array::from_fn(|c| {
+                        let q = rgba[c] / alpha;
+                        if q.is_finite() { q } else { rgba[c] }
+                    });
+                }
+            }
+
+            let mut rgb = [
+                self.grade_channel(0, work_rgb[0]),
+                self.grade_channel(1, work_rgb[1]),
+                self.grade_channel(2, work_rgb[2]),
+            ];
+
+            if unpremultiply {
+                // Always repremultiply: `offset`/`lift` can never leak RGB onto
+                // transparent (`alpha == 0`) or non-finite alpha pixels because
+                // the processed RGB is forced to `[0, 0, 0]` there.
+                rgb = if alpha_invalid {
+                    [0.0, 0.0, 0.0]
+                } else {
+                    [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha]
                 };
             }
-            graded[channel] = value;
+            graded[..3].copy_from_slice(&rgb);
         }
 
-        if unpremultiply {
-            // Always repremultiply: `offset`/`lift` can never leak RGB onto
-            // transparent (`alpha == 0`) or non-finite alpha pixels because the
-            // processed RGB is forced to `[0, 0, 0]` there.
-            graded = if alpha_invalid {
-                [0.0, 0.0, 0.0]
-            } else {
-                [graded[0] * alpha, graded[1] * alpha, graded[2] * alpha]
-            };
+        if grade_alpha {
+            graded[3] = self.grade_channel(3, alpha);
+        } else {
+            graded[3] = alpha;
         }
 
         if effective_mix >= 1.0 {
-            return [graded[0], graded[1], graded[2], alpha];
+            return graded;
         }
-        let mut out = [0.0f32; 4];
-        for channel in 0..3 {
-            out[channel] = rgba[channel] + (graded[channel] - rgba[channel]) * effective_mix;
-        }
-        out[3] = alpha;
-        out
+        std::array::from_fn(|channel| {
+            rgba[channel] + (graded[channel] - rgba[channel]) * effective_mix
+        })
     }
 }
 

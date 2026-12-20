@@ -3596,13 +3596,14 @@ pub fn spawn_node_message_with_workflow(
                 };
                 let x = up_node.x + (up_size.x - new_size.x) * 0.5;
 
-                // `Dot` and `Blur` are splice tools. When the selected card
-                // already feeds a downstream node on its main pipe, insert the
-                // new node into that wire instead of leaving the old wire
-                // dangling. Every other cartridge keeps the historical
-                // leaf/branch behavior so `G`/`B`/`T` chains stay at the 90px
-                // pitch the Milestone 17 tests pin down.
-                let splice = is_dot_node(kind) || kind == "Blur";
+                // Any processing node with both an input and an output is an
+                // inline splice tool. When the selected card already feeds a
+                // downstream node on its main pipe, insert the new node into
+                // that wire instead of leaving the old wire dangling. Sources
+                // (no inputs) and Viewer never reach this branch; a processor
+                // whose upstream has no downstream edge still chains below at
+                // the leaf/branch spacing.
+                let splice = input_port_count(kind) >= 1 && has_output_port(kind);
                 let downstream: Vec<CanvasEdge> = if splice {
                     mirror
                         .edges()
@@ -3651,6 +3652,24 @@ pub fn spawn_node_message_with_workflow(
                             to_node: edge.to_node,
                             to_port: edge.to_port,
                         });
+                    }
+                    if kind == "CornerPin2D"
+                        && let Some(size) = infer_upstream_format(mirror, up_id)
+                    {
+                        let spawn_size = mirror
+                            .project_format()
+                            .map_or((256, 256), |format| (format.width, format.height));
+                        commands.extend(
+                            corner_pin_format_knobs(size)
+                                .into_iter()
+                                .zip(corner_pin_format_knobs(spawn_size))
+                                .map(|((name, value), (_, previous))| UndoableCommand::SetKnob {
+                                    node: new_id,
+                                    knob: name.into(),
+                                    value,
+                                    previous,
+                                }),
+                        );
                     }
 
                     // Push the downstream column down so the freshly spliced

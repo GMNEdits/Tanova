@@ -54,7 +54,7 @@ pub struct GradeParams {
     pub offset: [f32; 4],
     /// Inverse gamma, per RGB channel.
     pub gamma: [f32; 4],
-    /// Flags: `[unpremult, black_clamp, white_clamp, 0]`.
+    /// Flags: `[unpremult, black_clamp, white_clamp, channel_mode]`.
     pub flags: [u32; 4],
     /// Blend: `[mix, 0, 0, 0]`.
     pub mix: [f32; 4],
@@ -75,7 +75,7 @@ impl GradeParams {
                 u32::from(op.unpremult),
                 u32::from(op.black_clamp),
                 u32::from(op.white_clamp),
-                0,
+                op.channels.as_u32(),
             ],
             mix: [op.mix, 0.0, 0.0, 0.0],
         }
@@ -968,6 +968,36 @@ fn is_finite(value: f32) -> bool {
     return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
 }
 
+fn grade_channel(channel: u32, input_value: f32) -> f32 {
+    let black = params.blackpoint[channel];
+    let white = params.whitepoint[channel];
+    var denom = white - black;
+    if (abs(denom) < 1e-6) {
+        denom = 1e-6;
+    }
+    let slope = params.multiply[channel] * (params.gain[channel] - params.lift[channel]) / denom;
+    let intercept = params.offset[channel] + params.lift[channel] - black * slope;
+    var value = slope * input_value + intercept;
+
+    if (params.flags.y != 0u) {
+        value = max(value, 0.0);
+    }
+    if (params.flags.z != 0u) {
+        value = min(value, 1.0);
+    }
+
+    let gamma = params.gamma[channel];
+    if (value > 0.0 && gamma > 1e-6 && abs(gamma - 1.0) > 1e-6) {
+        let exponent = 1.0 / gamma;
+        if (value > 1.0 && log2(value) * exponent >= 120.0) {
+            value = bitcast<f32>(0x7b800000u); // 2^120, matching the CPU.
+        } else {
+            value = pow(value, exponent);
+        }
+    }
+    return value;
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= 256u || id.y >= 256u) {
@@ -982,69 +1012,57 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
+    let channel_mode = params.flags.w;
+    let grade_rgb = channel_mode != 2u;
+    let grade_alpha = channel_mode != 0u;
     let unpremultiply = params.flags.x != 0u;
     let alpha_invalid = alpha == 0.0 || !is_finite(alpha);
-    var work_rgb = rgba.rgb;
-    var zero_processed = false;
-    if (unpremultiply) {
-        if (alpha_invalid) {
-            zero_processed = true;
-            work_rgb = vec3<f32>(0.0);
-        } else {
-            let divided = rgba.rgb / alpha;
-            work_rgb = vec3<f32>(
-                select(rgba.x, divided.x, is_finite(divided.x)),
-                select(rgba.y, divided.y, is_finite(divided.y)),
-                select(rgba.z, divided.z, is_finite(divided.z)),
-            );
-        }
-    }
 
-    var graded = vec3<f32>(0.0);
-    for (var channel = 0u; channel < 3u; channel = channel + 1u) {
-        let black = params.blackpoint[channel];
-        let white = params.whitepoint[channel];
-        var denom = white - black;
-        if (abs(denom) < 1e-6) {
-            denom = 1e-6;
-        }
-        let slope = params.multiply[channel] * (params.gain[channel] - params.lift[channel]) / denom;
-        let intercept = params.offset[channel] + params.lift[channel] - black * slope;
-        var value = slope * work_rgb[channel] + intercept;
-
-        if (params.flags.y != 0u) {
-            value = max(value, 0.0);
-        }
-        if (params.flags.z != 0u) {
-            value = min(value, 1.0);
-        }
-
-        let gamma = params.gamma[channel];
-        if (value > 0.0 && gamma > 1e-6 && abs(gamma - 1.0) > 1e-6) {
-            let exponent = 1.0 / gamma;
-            if (value > 1.0 && log2(value) * exponent >= 120.0) {
-                value = bitcast<f32>(0x7b800000u); // 2^120, matching the CPU.
+    var graded_rgb = rgba.rgb;
+    if (grade_rgb) {
+        var work_rgb = rgba.rgb;
+        var zero_processed = false;
+        if (unpremultiply) {
+            if (alpha_invalid) {
+                zero_processed = true;
+                work_rgb = vec3<f32>(0.0);
             } else {
-                value = pow(value, exponent);
+                let divided = rgba.rgb / alpha;
+                work_rgb = vec3<f32>(
+                    select(rgba.x, divided.x, is_finite(divided.x)),
+                    select(rgba.y, divided.y, is_finite(divided.y)),
+                    select(rgba.z, divided.z, is_finite(divided.z)),
+                );
             }
         }
-        graded[channel] = value;
+
+        graded_rgb = vec3<f32>(
+            grade_channel(0u, work_rgb.x),
+            grade_channel(1u, work_rgb.y),
+            grade_channel(2u, work_rgb.z),
+        );
+
+        if (unpremultiply) {
+            if (zero_processed) {
+                graded_rgb = vec3<f32>(0.0);
+            } else {
+                graded_rgb = graded_rgb * alpha;
+            }
+        }
     }
 
-    if (unpremultiply) {
-        if (zero_processed) {
-            graded = vec3<f32>(0.0);
-        } else {
-            graded = graded * alpha;
-        }
+    var graded_alpha = alpha;
+    if (grade_alpha) {
+        graded_alpha = grade_channel(3u, alpha);
     }
 
     if (effective_mix >= 1.0) {
-        output_pixels[index] = vec4<f32>(graded, alpha);
+        output_pixels[index] = vec4<f32>(graded_rgb, graded_alpha);
         return;
     }
-    let out_rgb = rgba.rgb + (graded - rgba.rgb) * effective_mix;
-    output_pixels[index] = vec4<f32>(out_rgb, alpha);
+    let original = vec4<f32>(rgba.rgb, alpha);
+    let graded = vec4<f32>(graded_rgb, graded_alpha);
+    output_pixels[index] = original + (graded - original) * effective_mix;
 }
 "#;
 
@@ -1433,6 +1451,7 @@ fn create_test_engine() -> Option<GpuComputeEngine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GradeChannels;
     use crate::ops::merge_pixel;
 
     fn ramp_rgba() -> Vec<f32> {
@@ -1522,6 +1541,7 @@ mod tests {
             multiply: [1.0, 1.05, 0.95, 1.0],
             offset: [0.0, 0.01, -0.01, 0.0],
             gamma: [2.2, 1.8, 1.0, 1.0],
+            channels: GradeChannels::Rgb,
             unpremult: true,
             black_clamp: true,
             white_clamp: false,
