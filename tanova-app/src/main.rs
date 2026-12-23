@@ -1538,6 +1538,15 @@ impl TanovaApp {
                 });
                 self.kernel.render_epoch().bump();
             }
+            if let KernelMessage::PreviewKnob { node, knob, value } = &message {
+                self.apply_optimistic_mirror_update(&UndoableCommand::SetKnob {
+                    node: *node,
+                    knob: knob.clone(),
+                    value: value.clone(),
+                    previous: value.clone(),
+                });
+                self.kernel.render_epoch().bump();
+            }
             if let KernelMessage::Execute(_) = &message {
                 self.is_dirty = true;
             }

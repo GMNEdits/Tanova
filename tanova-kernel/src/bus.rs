@@ -544,6 +544,13 @@ pub enum KernelMessage {
         name: String,
         curves: Vec<AnimationCurve>,
     },
+    /// Update a live knob value without recording undo or changing the saved
+    /// state.
+    PreviewKnob {
+        node: NodeId,
+        knob: String,
+        value: KnobValue,
+    },
     /// Undo the most recent command.
     Undo,
     /// Redo the most recently undone command.
@@ -1657,6 +1664,17 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
                 prior_curves.clone_from(curves);
                 true
             }
+            (
+                KernelMessage::PreviewKnob { node, knob, value },
+                Some(KernelMessage::PreviewKnob {
+                    node: prior_node,
+                    knob: prior_knob,
+                    value: prior_value,
+                }),
+            ) if node == prior_node && knob == prior_knob => {
+                *prior_value = value.clone();
+                true
+            }
             // Rapid scrubbing queues many frames while one render is in
             // flight. Only the newest requested frame matters, so collapse
             // consecutive `SetTime`s (non-`SetTime` messages keep their order).
@@ -2226,6 +2244,7 @@ fn invalidates_playback(message: &KernelMessage) -> bool {
     match message {
         KernelMessage::Execute(command) => !command.is_layout_only(),
         KernelMessage::PreviewKnobCurve { .. }
+        | KernelMessage::PreviewKnob { .. }
         | KernelMessage::Undo
         | KernelMessage::Redo
         | KernelMessage::RouteNukeViewer { .. }
@@ -2999,6 +3018,7 @@ fn apply_kernel_message(
             | KernelMessage::Shutdown
             | KernelMessage::Execute(_)
             | KernelMessage::PreviewKnobCurve { .. }
+            | KernelMessage::PreviewKnob { .. }
             | KernelMessage::Undo
             | KernelMessage::Redo
             | KernelMessage::NewScript
@@ -3074,6 +3094,13 @@ fn apply_kernel_message(
                 })
                 .is_ok()
             {
+                let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
+                *render_dirty = true;
+            }
+        }
+        KernelMessage::PreviewKnob { node, knob, value } => {
+            if dag.set_knob(node, knob, value).is_ok() {
+                dag.invalidate_downstream(node);
                 let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
                 *render_dirty = true;
             }
@@ -6001,6 +6028,61 @@ mod tests {
                 name: "value".into(),
                 curves: curve(9.0),
                 previous: original,
+            }))
+            .expect("commit");
+        assert_eq!(frame(), 9);
+        kernel.send(KernelMessage::Undo).expect("undo gesture");
+        assert_eq!(frame(), 2);
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn preview_knob_updates_dag_without_creating_undo_entry() {
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let node = NodeId(1);
+        let mut dag = Dag::new();
+        dag.add_node(node, "KnobEcho").expect("probe");
+        dag.apply_command(UndoableCommand::SetKnob {
+            node,
+            knob: "value".into(),
+            value: KnobValue::Float(2.0),
+            previous: KnobValue::Float(0.0),
+        })
+        .expect("initial knob");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(node),
+            })
+            .expect("graph");
+        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
+        let frame = || {
+            *kernel
+                .frames()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame")
+                .packet
+                .get::<u32>()
+                .expect("value")
+        };
+        assert_eq!(frame(), 2);
+        kernel
+            .send(KernelMessage::PreviewKnob {
+                node,
+                knob: "value".into(),
+                value: KnobValue::Float(9.0),
+            })
+            .expect("preview");
+        assert_eq!(frame(), 9);
+        kernel.send(KernelMessage::Undo).expect("empty undo");
+        kernel.send(KernelMessage::RequestRender).expect("barrier");
+        assert_eq!(frame(), 9);
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node,
+                knob: "value".into(),
+                value: KnobValue::Float(9.0),
+                previous: KnobValue::Float(2.0),
             }))
             .expect("commit");
         assert_eq!(frame(), 9);
