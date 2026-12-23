@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 54 - Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles
+
+Weighted cubic Bezier curve evaluation with `u`/`v` TCL round-trip, an interactive Dope Sheet tab spanning numeric and Roto shape keys, safe Roto key deletion, and live preview commits.
+
+### Added
+
+- **Weighted Cubic Bezier Curve Math & TCL Round-Trip (`tanova-kernel/src/types.rs`, `tanova-parse/src/curve.rs`, `tanova-ui/src/curve_editor.rs`):** Added optional `in_weight` / `out_weight` (`0.01..=0.98`, default unweighted Hermite `1/3`) to `Keyframe`, safeguarded Newton-Raphson + bisection weighted cubic Bezier evaluation (keeping unweighted curves bit-identical), lossless `u<in_weight>` / `v<out_weight>` TCL round-trip tokens, draggable weighted tangent handles with `WIn`/`WOut` telemetry in `CurveEditorPanel`, and `Auto (Z)` weight reset.
+- **Interactive `Dope Sheet` Tab & Roto Key Visibility (`tanova-ui/src/{dope_sheet.rs,lib.rs}`, `tanova-render/src/roto.rs`, `tanova-kernel/src/bus.rs`, `tanova-app/src/main.rs`):** Upgraded the bottom dock to 3 tabs (`Node Graph` | `Curve Editor` | `Dope Sheet`) surfacing both numeric `[K]` curves and animated `Roto` shape keys (`[Add]` / `[Hole]`) in one reload-stable timeline grid with `All` / `Selected` filtering, top `All Keys` summary row, ruler scrubbing, wheel zoom + pan + `Fit (F)`, high-contrast selected diamond highlights + row tinting, track-label click selection, marquee + `Shift` multi-select, direct summary & track key sliding, range-bracket proportional stretch/scale, and safe Roto key deletion (preserving remaining keys and shape geometry). Added coalesced non-undoable `KernelMessage::PreviewKnob` for 60 FPS live `Roto` retime previews paired with single-step atomic `UndoableCommand::Batch` commits on release.
+
+### Tests
+
+- Added focused Dope Sheet tests for numeric + Roto track collection/filtering, summary and track drag retiming with live previews and one atomic undo batch, reload-stable track ordering, safe Roto key deletion animation state, scale retiming, and app-level tab/undo integration; added Curve Editor weighted-handle drag and TCL round-trip coverage.
+- All 8 verification gates green (`cargo fmt --check`, both clippy passes, targeted crate tests, workspace tests, CLI and app headless checks, release build).
+
 ### Milestone 53 - Compositor UX Parity & Viewer Accuracy
 
 Inline auto-splicing on node spawn, Grade master slider plus R/G/B/A vector channel split toggle and channels mode, and opaque RGB default Viewer vs RGBA checkerboard.

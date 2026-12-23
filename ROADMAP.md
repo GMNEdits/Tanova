@@ -178,13 +178,13 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 
 # Phase 14 (v0.8.8): Compositor UX Parity & Viewer Accuracy
 
-**Complete (Milestone 53).**
+**Complete (Milestones 53-54).**
 
 - [x] **Milestone 53 (Complete):** Compositor UX Parity & Viewer Accuracy — inline auto-splicing, `Grade` master slider + R/G/B/A vector split toggle + `channels`, opaque `[RGB]` default Viewer vs `[RGBA]` checkerboard. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 53.
+- [x] **Milestone 54 (Complete):** Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles - interactive Dope Sheet tab for numeric and Roto keys, safe Roto key deletion, weighted Curve Editor Bezier handles with `u`/`v` TCL round-trip, and live `PreviewKnob` retiming. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 54.
 
-**Planned (Milestones 54–58).**
+**Planned (Milestones 55-58).**
 
-- [ ] **Milestone 54:** Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles.
 - [ ] **Milestone 55:** Batched GPU Tile Dispatches, `TileStorage::GpuResident` & Expanded ROI / Smart `Fit`.
 - [ ] **Milestone 56:** GPU `Defocus` (`DEFOCUS_WGSL`), GPU Higher-Order Spatial Filters & Cooperative Mid-Encode EXR Cancel.
 - [ ] **Milestone 57:** 2D Patch Tracker (`Tracker` Node).
