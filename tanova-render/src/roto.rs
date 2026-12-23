@@ -251,8 +251,11 @@ impl RotoShape {
     /// Removes every keyframe matching `selected_frames`, keeping at least one
     /// keyframe so the shape geometry is never deleted.
     ///
-    /// Returns `true` when at least one key was removed. Sets `animated =
-    /// false` when the remaining list has at most one keyframe.
+    /// Returns `true` when at least one selected keyframe matched. When any
+    /// keyframe survives, the shape stays `animated = true` so the remaining
+    /// key stays visible in the timeline and Dope Sheet. When every remaining
+    /// keyframe was selected, one keyframe is preserved for geometry and
+    /// `animated` is cleared back to a static shape.
     pub fn remove_keys_by_frame(&mut self, selected_frames: &[f64]) -> bool {
         if selected_frames.is_empty() || self.keyframes.is_empty() {
             return false;
@@ -270,16 +273,14 @@ impl RotoShape {
             .filter(|key| !frame_is_selected(key.frame, selected_frames))
             .count();
         if remaining == 0 {
-            if self.keyframes.len() <= 1 {
-                return false;
+            if self.keyframes.len() > 1 {
+                self.keyframes.truncate(1);
             }
-            self.keyframes.truncate(1);
+            self.animated = false;
         } else {
             self.keyframes
                 .retain(|key| !frame_is_selected(key.frame, selected_frames));
-        }
-        if self.keyframes.len() <= 1 {
-            self.animated = false;
+            self.animated = true;
         }
         true
     }
@@ -2017,13 +2018,36 @@ mod tests {
         let frames: Vec<f64> = all_scaled.keyframes.iter().map(|key| key.frame).collect();
         assert_eq!(frames, vec![2.0, 6.0, 10.0]);
 
-        // Removing keys keeps geometry and clears animated when only one key
-        // remains; removing every selected key preserves one keyframe.
+        // Removing one of two keys keeps the survivor visible and animated.
+        let mut two_keys = RotoShape {
+            op: RotoShapeOp::Add,
+            closed: true,
+            animated: true,
+            keyframes: vec![key_at(1.0), key_at(40.0)],
+        };
+        assert!(two_keys.remove_keys_by_frame(&[40.0]));
+        assert_eq!(two_keys.keyframes.len(), 1);
+        assert_eq!(two_keys.keyframes[0].frame, 1.0);
+        assert!(two_keys.animated);
+        assert_eq!(two_keys.keyframes[0].points[0].x, 1.0);
+
+        // Deleting the last remaining key keeps the keyframe geometry and
+        // clears animation back to a static shape.
+        assert!(two_keys.remove_keys_by_frame(&[1.0]));
+        assert_eq!(two_keys.keyframes.len(), 1);
+        assert_eq!(two_keys.keyframes[0].frame, 1.0);
+        assert!(!two_keys.animated);
+        assert_eq!(two_keys.keyframes[0].points.len(), 1);
+
+        // Removing all selected keys from a larger shape preserves geometry.
         let mut document = RotoDocument {
             shapes: vec![scaled.clone()],
         };
         assert!(document.has_animated_shapes());
         assert!(scaled.remove_keys_by_frame(&[8.0]));
+        assert_eq!(scaled.keyframes.len(), 1);
+        assert!(scaled.animated);
+        assert!(scaled.remove_keys_by_frame(&[2.0]));
         assert_eq!(scaled.keyframes.len(), 1);
         assert!(!scaled.animated);
         assert_eq!(scaled.keyframes[0].points.len(), 1);

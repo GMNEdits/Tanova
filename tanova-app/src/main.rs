@@ -30,12 +30,21 @@ use tanova_ui::properties::{
     PropertiesCardMode as UiCardMode, PropertiesKnobLayout as UiKnobLayout, PropertiesQuickStyle,
 };
 use tanova_ui::{
-    ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, GraphMirror, NodeCanvas,
-    NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig, RenderDialogState,
-    RotoWorkflowMode, ScopesPanel, StudioTheme, ViewerPanel, ViewerWorkflow, WriteNodeOption,
-    apply_theme_visuals, compute_smart_paste_offset, is_backdrop_node, node_world_size,
-    show_render_dialog, spawn_node_message_with_workflow,
+    ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, DopeSheetPanel, GraphMirror,
+    NodeCanvas, NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig,
+    RenderDialogState, RotoWorkflowMode, ScopesPanel, StudioTheme, ViewerPanel, ViewerWorkflow,
+    WriteNodeOption, apply_theme_visuals, compute_smart_paste_offset, is_backdrop_node,
+    node_world_size, show_render_dialog, spawn_node_message_with_workflow,
 };
+
+/// Selected tab in the bottom-left pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BottomDockTab {
+    #[default]
+    NodeGraph,
+    CurveEditor,
+    DopeSheet,
+}
 
 /// Errors crossing the app boundary (eframe requires `Send + Sync`).
 type AppError = Box<dyn Error + Send + Sync>;
@@ -718,9 +727,10 @@ struct TanovaApp {
     in_flight_knob_edits: u64,
     /// The interactive curve editor panel (bottom-left tab).
     pub curve_editor: CurveEditorPanel,
-    /// Whether the CentralPanel is showing the Curve Editor (`true`) or the
-    /// Node Graph (`false`).
-    pub curve_editor_view: bool,
+    /// The interactive Dope Sheet panel (bottom-left tab).
+    pub dope_sheet: DopeSheetPanel,
+    /// Active bottom-left tab: Node Graph, Curve Editor, or Dope Sheet.
+    pub bottom_dock_tab: BottomDockTab,
     /// Follow-up action to run once `ScriptSaved` confirms a save
     /// (e.g. save-then-quit). Only applied after the kernel confirms.
     pub pending_post_save: Option<PendingUnsavedAction>,
@@ -816,7 +826,8 @@ impl TanovaApp {
             last_sent_time: None,
             in_flight_knob_edits: 0,
             curve_editor: CurveEditorPanel::default(),
-            curve_editor_view: false,
+            dope_sheet: DopeSheetPanel::default(),
+            bottom_dock_tab: BottomDockTab::default(),
             pending_post_save: None,
             save_in_flight: false,
             recovery_dir: None,
@@ -994,7 +1005,7 @@ impl TanovaApp {
         // the rest of the session.
         if frame_received
             && !self.properties_knob_drag_active()
-            && !self.curve_editor.is_dragging_key()
+            && !self.is_dragging_animation_editor()
         {
             self.in_flight_knob_edits = 0;
         }
@@ -1200,7 +1211,7 @@ impl TanovaApp {
             self.in_flight_knob_edits = self.in_flight_knob_edits.saturating_sub(1);
             if self.in_flight_knob_edits > 0
                 || self.properties_knob_drag_active()
-                || self.curve_editor.is_dragging_key()
+                || self.is_dragging_animation_editor()
                 || self.viewer.is_dragging_overlay()
             {
                 return;
@@ -1272,7 +1283,7 @@ impl TanovaApp {
     /// Ctrl/Command modifiers are handled, so copy/paste works on every
     /// backend.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.curve_editor.is_dragging_key()
+        if self.is_dragging_animation_editor()
             || ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
             || self.edit_modal_open()
@@ -2850,15 +2861,16 @@ impl TanovaApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                // Bottom-left pane tabs: `[Node Graph]` | `[Curve Editor]`.
-                // Inline on the existing header row — no extra row, so the
-                // canvas Y-origin is unchanged and coordinate-click tests
-                // keep passing.
+                // Bottom-left pane tabs: `[Node Graph]` | `[Curve Editor]` |
+                // `[Dope Sheet]`. Inline on the existing header row - no extra
+                // row, so the canvas Y-origin is unchanged and coordinate-click
+                // tests keep passing.
                 ui.horizontal(|ui| {
-                    let mut show_curve = self.curve_editor_view;
-                    ui.selectable_value(&mut show_curve, false, "Node Graph");
-                    ui.selectable_value(&mut show_curve, true, "Curve Editor");
-                    self.curve_editor_view = show_curve;
+                    let mut tab = self.bottom_dock_tab;
+                    ui.selectable_value(&mut tab, BottomDockTab::NodeGraph, "Node Graph");
+                    ui.selectable_value(&mut tab, BottomDockTab::CurveEditor, "Curve Editor");
+                    ui.selectable_value(&mut tab, BottomDockTab::DopeSheet, "Dope Sheet");
+                    self.bottom_dock_tab = tab;
                     if let Some(status) = &self.last_render_status {
                         ui.separator();
                         ui.label(
@@ -2890,12 +2902,20 @@ impl TanovaApp {
                 });
                 ui.separator();
 
-                if (!self.curve_editor_view || modal_open || self.pending_recovery.is_some())
+                let blocked = modal_open || self.pending_recovery.is_some();
+                let mut cancel_messages = Vec::new();
+                if (self.bottom_dock_tab != BottomDockTab::CurveEditor || blocked)
                     && let Some(message) = self.curve_editor.cancel_gesture()
                 {
-                    self.dispatch(vec![message]);
+                    cancel_messages.push(message);
                 }
-                if self.curve_editor_view {
+                if self.bottom_dock_tab != BottomDockTab::DopeSheet || blocked {
+                    cancel_messages.extend(self.dope_sheet.cancel_gesture());
+                }
+                if !cancel_messages.is_empty() {
+                    self.dispatch(cancel_messages);
+                }
+                if self.bottom_dock_tab == BottomDockTab::CurveEditor {
                     self.curve_editor.current_frame = self.timeline.current;
                     // Sync the curve editor's selected curve from the same
                     // selected-node source that PropertiesPanel uses
@@ -2924,7 +2944,6 @@ impl TanovaApp {
                     } else {
                         self.curve_editor.selected_curve = None;
                     }
-                    let blocked = modal_open || self.pending_recovery.is_some();
                     let shortcuts_enabled = !blocked
                         && !viewer_hovered
                         && ui.rect_contains_pointer(ui.max_rect())
@@ -2935,6 +2954,32 @@ impl TanovaApp {
                         })
                         .inner;
                     if !blocked {
+                        self.dispatch(messages);
+                    }
+                } else if self.bottom_dock_tab == BottomDockTab::DopeSheet {
+                    let shortcuts_enabled = !blocked
+                        && !viewer_hovered
+                        && ui.rect_contains_pointer(ui.max_rect())
+                        && !ui.ctx().egui_wants_keyboard_input();
+                    let messages = ui
+                        .add_enabled_ui(!blocked, |ui| {
+                            self.dope_sheet.show(
+                                ui,
+                                &self.graph,
+                                &self.canvas.selected_nodes,
+                                self.timeline.start,
+                                self.timeline.end,
+                                self.timeline.current,
+                                shortcuts_enabled,
+                            )
+                        })
+                        .inner;
+                    if !blocked {
+                        for message in &messages {
+                            if let KernelMessage::SetTime(frame) = message {
+                                self.timeline.current = *frame;
+                            }
+                        }
                         self.dispatch(messages);
                     }
                 } else {
@@ -3018,7 +3063,7 @@ impl TanovaApp {
         // uploads are displayed the instant the worker finishes — even if the
         // mouse isn't moving and no new kernel messages are in flight.
         let is_dragging = self.properties_knob_drag_active()
-            || self.curve_editor.is_dragging_key()
+            || self.is_dragging_animation_editor()
             || self.viewer.is_dragging_overlay();
         if is_dragging || (self.awaiting_kernel && !self.timeline.playing) {
             ui.ctx().request_repaint();
@@ -3030,6 +3075,10 @@ impl TanovaApp {
 
     fn properties_knob_drag_active(&self) -> bool {
         self.properties_panel_visible && self.properties.is_dragging_knob()
+    }
+
+    fn is_dragging_animation_editor(&self) -> bool {
+        self.curve_editor.is_dragging_key() || self.dope_sheet.is_dragging()
     }
 
     fn draw_properties_rail_and_splitter(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -4367,7 +4416,7 @@ impl TanovaApp {
     }
 
     fn handle_file_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.curve_editor.is_dragging_key()
+        if self.is_dragging_animation_editor()
             || ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
             || self.edit_modal_open()
@@ -5687,7 +5736,7 @@ impl TanovaApp {
             return None;
         }
         let is_dragging = self.properties_knob_drag_active()
-            || self.curve_editor.is_dragging_key()
+            || self.is_dragging_animation_editor()
             || self.viewer.is_dragging_overlay();
         if is_dragging {
             return None;
@@ -14366,7 +14415,7 @@ mod tests {
         });
 
         // Switch to the Curve Editor tab and run one draw frame.
-        app.curve_editor_view = true;
+        app.bottom_dock_tab = BottomDockTab::CurveEditor;
         run_app_frame(&ctx, &mut app, screen, vec![]);
 
         // The Curve Editor must have auto-selected Grade #2's mix curve.
@@ -14375,6 +14424,217 @@ mod tests {
             Some((GRADE, "mix".to_string(), 0)),
             "curve editor must populate selected_curve from the inspected node's animated curves"
         );
+
+        app.kernel.shutdown();
+    }
+
+    #[test]
+    fn dope_sheet_tab_displays_numeric_and_roto_keys_and_undoes_retime_atomically() {
+        use std::collections::BTreeSet;
+        use tanova_kernel::{AnimationCurve, InterpMode};
+        use tanova_render::RotoShapeOp;
+        use tanova_ui::{DopeFilterMode, DopeKeyId, DopeTrackTarget, collect_tracks};
+
+        fn has_text(shape: &egui::Shape, wanted: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == wanted,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, wanted)),
+                _ => false,
+            }
+        }
+
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        let roto_id = NodeId(150);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: roto_id,
+            kind: "Roto".into(),
+            x: 420.0,
+            y: 10.0,
+        })]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(roto_id).is_some() && !app.awaiting_kernel
+        });
+
+        let points = vec![
+            RotoPoint {
+                x: 20.0,
+                y: 20.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 80.0,
+                y: 20.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 80.0,
+                y: 80.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 20.0,
+                y: 80.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+        ];
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                op: RotoShapeOp::Add,
+                closed: true,
+                animated: true,
+                keyframes: vec![
+                    RotoKeyframe {
+                        frame: 1.0,
+                        points: points.clone(),
+                    },
+                    RotoKeyframe {
+                        frame: 20.0,
+                        points: points.clone(),
+                    },
+                ],
+            }],
+        };
+        let mut mix_curve = AnimationCurve::new();
+        mix_curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        mix_curve.set_key(20.0, 1.0, InterpMode::Smooth);
+        app.dispatch(vec![
+            KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: roto_id,
+                knob: "roto_data".into(),
+                value: KnobValue::Text(doc.encode()),
+                previous: KnobValue::Text(String::new()),
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnobCurve {
+                node: GRADE,
+                name: "mix".into(),
+                curves: vec![mix_curve],
+                previous: Vec::new(),
+            }),
+        ]);
+
+        let numeric_frames = |app: &TanovaApp| -> Vec<f64> {
+            app.graph
+                .node(GRADE)
+                .and_then(|node| node.curves.get("mix"))
+                .map(|curves| curves[0].keys.iter().map(|key| key.frame).collect())
+                .unwrap_or_default()
+        };
+        let roto_frames = |app: &TanovaApp| -> Vec<f64> {
+            match app
+                .graph
+                .node(roto_id)
+                .and_then(|node| node.knobs.get("roto_data"))
+            {
+                Some(KnobValue::Text(text)) => RotoDocument::decode(text)
+                    .shapes
+                    .first()
+                    .map(|shape| shape.keyframes.iter().map(|key| key.frame).collect())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        };
+        wait_for_project_event(&mut app, |app| {
+            numeric_frames(app) == vec![1.0, 20.0]
+                && roto_frames(app) == vec![1.0, 20.0]
+                && !app.awaiting_kernel
+        });
+
+        app.bottom_dock_tab = BottomDockTab::DopeSheet;
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| ctx.root_ui(|ui| app.draw(ui)),
+        );
+        for label in ["Dope Sheet", "All Keys", "Grade.mix", "Roto Shape 1 [Add]"] {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| has_text(&shape.shape, label)),
+                "Dope Sheet tab must paint `{label}`"
+            );
+        }
+        output.drop_without_applying_deltas();
+        let tracks = collect_tracks(&app.graph, &HashSet::new(), DopeFilterMode::AllAnimated);
+        assert_eq!(
+            tracks.len(),
+            2,
+            "Dope Sheet must list numeric and Roto tracks"
+        );
+        assert!(tracks.iter().any(|track| !track.is_roto));
+        assert!(tracks.iter().any(|track| track.is_roto));
+
+        app.dope_sheet.selected_keys = BTreeSet::from([
+            DopeKeyId {
+                target: DopeTrackTarget::NumericCurve {
+                    node: GRADE,
+                    knob: "mix".into(),
+                    channel: 0,
+                },
+                frame_key: 20,
+            },
+            DopeKeyId {
+                target: DopeTrackTarget::RotoShape {
+                    node: roto_id,
+                    shape_index: 0,
+                },
+                frame_key: 20,
+            },
+        ]);
+        let messages = app.dope_sheet.slide_selected_keys(&app.graph, 5.0);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [KernelMessage::Execute(UndoableCommand::Batch(commands))] if commands.len() == 2
+            ),
+            "slide must produce one atomic batch covering numeric and Roto keys"
+        );
+        app.dispatch(messages);
+        wait_for_project_event(&mut app, |app| {
+            numeric_frames(app) == vec![1.0, 25.0]
+                && roto_frames(app) == vec![1.0, 25.0]
+                && !app.awaiting_kernel
+        });
+
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| {
+            numeric_frames(app) == vec![1.0, 20.0]
+                && roto_frames(app) == vec![1.0, 20.0]
+                && !app.awaiting_kernel
+        });
+        let restored_text = match app
+            .graph
+            .node(roto_id)
+            .and_then(|node| node.knobs.get("roto_data"))
+        {
+            Some(KnobValue::Text(text)) => text.clone(),
+            other => panic!("roto_data must stay text, got {other:?}"),
+        };
+        let restored = RotoDocument::decode(&restored_text);
+        assert_eq!(restored.shapes[0].keyframes[0].points, points);
+        assert_eq!(restored.shapes[0].keyframes[1].points, points);
 
         app.kernel.shutdown();
     }

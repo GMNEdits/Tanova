@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+use tanova_kernel::types::{MAX_BEZIER_WEIGHT, MIN_BEZIER_WEIGHT};
 use tanova_kernel::{AnimationCurve, InterpMode, KernelMessage, NodeId, UndoableCommand};
 
 use crate::canvas::GraphMirror;
@@ -467,14 +468,22 @@ impl CurveEditorPanel {
             } else if let Some(index) = self.primary_selected_key()
                 && let Some(key) = curve.keys.get(index)
             {
-                format!(
+                let mut readout = format!(
                     "F:{:.0}  V:{:.3}  In:{:.3}  Out:{:.3}{}",
                     key.frame,
                     key.value,
                     curve.effective_in_slope(index),
                     curve.effective_out_slope(index),
                     if key.broken { " [Broken]" } else { "" }
-                )
+                );
+                if key.in_weight.is_some() || key.out_weight.is_some() {
+                    readout.push_str(&format!(
+                        "  WIn:{:.2}  WOut:{:.2}",
+                        curve.effective_in_weight(index),
+                        curve.effective_out_weight(index)
+                    ));
+                }
+                readout
             } else {
                 String::new()
             };
@@ -980,6 +989,9 @@ impl CurveEditorPanel {
             / (self.view_frame_max - self.view_frame_min).max(MIN_FRAME_SPAN);
         let px_per_val =
             f64::from(rect.height()) / (self.view_val_max - self.view_val_min).max(MIN_VAL_SPAN);
+        let max_vertical_reach = f64::from(rect.height()) * 0.45;
+        let grip_min_y = f64::from(rect.top() + 2.0);
+        let grip_max_y = f64::from(rect.bottom() - 2.0).max(grip_min_y);
         for &idx in &self.selected_keys {
             let Some(key) = curve.keys.get(idx) else {
                 continue;
@@ -987,12 +999,14 @@ impl CurveEditorPanel {
             let left = idx.checked_sub(1).and_then(|left| curve.keys.get(left));
             let right = curve.keys.get(idx + 1);
             let center = positions[idx];
-            for (side, neighbor, sign, slope, enabled) in [
+            for (side, neighbor, sign, slope, weight, custom_weight, enabled) in [
                 (
                     TangentSide::In,
                     left,
                     -1.0,
                     curve.effective_in_slope(idx),
+                    curve.effective_in_weight(idx),
+                    key.in_weight.is_some(),
                     key.interp == InterpMode::Smooth
                         || left.is_some_and(|key| key.interp == InterpMode::Smooth),
                 ),
@@ -1001,30 +1015,55 @@ impl CurveEditorPanel {
                     right,
                     1.0,
                     curve.effective_out_slope(idx),
+                    curve.effective_out_weight(idx),
+                    key.out_weight.is_some(),
                     key.interp == InterpMode::Smooth,
                 ),
             ] {
                 if !enabled {
                     continue;
                 }
-                let cap = neighbor.map_or(5.0, |neighbor| 0.4 * (neighbor.frame - key.frame).abs());
-                let y = -slope * px_per_val;
-                let distance = (44.0 / px_per_frame.hypot(y)).min(cap);
-                let grip = center
-                    + Vec2::new(
-                        (sign * distance * px_per_frame) as f32,
-                        (sign * distance * y) as f32,
-                    );
+                let (dx_px, dy_px) = match neighbor {
+                    Some(neighbor) => {
+                        // True weighted cubic Bezier control point: the
+                        // horizontal arm spans `weight * dt` frames, with the
+                        // vertical reach clamped so steep slopes stay grabbable.
+                        let dt = (neighbor.frame - key.frame).abs();
+                        let dx_px = sign * weight * dt * px_per_frame;
+                        let dy_px = (-(sign * weight * dt * slope) * px_per_val)
+                            .clamp(-max_vertical_reach, max_vertical_reach);
+                        (dx_px, dy_px)
+                    }
+                    None => {
+                        // Endpoint with no segment on this side: keep the
+                        // cosmetic ~44 px / 5-frame arm.
+                        let y = -slope * px_per_val;
+                        let distance = (44.0 / px_per_frame.hypot(y)).min(5.0);
+                        (sign * distance * px_per_frame, sign * distance * y)
+                    }
+                };
+                let grip = Pos2::new(
+                    (f64::from(center.x) + dx_px) as f32,
+                    (f64::from(center.y) + dy_px).clamp(grip_min_y, grip_max_y) as f32,
+                );
                 let tint = if key.broken {
                     Color32::from_rgb(229, 174, 94)
                 } else {
                     Color32::from_rgb(163, 217, 224)
                 };
                 painter.line_segment([center, grip], Stroke::new(1.5, tint));
+                let radius = if custom_weight { 5.5 } else { 4.5 };
                 if key.broken {
-                    painter.circle_stroke(grip, 4.5, Stroke::new(1.5, tint));
+                    painter.circle_stroke(grip, radius, Stroke::new(1.5, tint));
                 } else {
-                    painter.circle_filled(grip, 4.5, tint);
+                    painter.circle_filled(grip, radius, tint);
+                }
+                if custom_weight {
+                    painter.circle_stroke(
+                        grip,
+                        radius + 1.5,
+                        Stroke::new(1.2, Color32::from_rgb(255, 206, 84)),
+                    );
                 }
                 handles.push((idx, side, grip));
             }
@@ -1231,6 +1270,7 @@ impl CurveDrag {
             }
             DragKind::Tangent(drag) => {
                 let key = curve.keys.get(drag.key_index)?;
+                let key_frame = key.frame;
                 drag.force_broken |= alt;
                 let broken = key.broken || drag.force_broken;
                 let slope = screen_tangent_slope(
@@ -1244,7 +1284,49 @@ impl CurveDrag {
                     (true, TangentSide::Out) => (curve.effective_in_slope(drag.key_index), slope),
                     (false, _) => (slope, slope),
                 };
+                let neighbor_span = match drag.side {
+                    TangentSide::In => drag
+                        .key_index
+                        .checked_sub(1)
+                        .and_then(|index| curve.keys.get(index))
+                        .map(|neighbor| (key_frame - neighbor.frame).abs()),
+                    TangentSide::Out => curve
+                        .keys
+                        .get(drag.key_index + 1)
+                        .map(|neighbor| (neighbor.frame - key_frame).abs()),
+                };
+                let existing_in_weight = key.in_weight;
+                let existing_out_weight = key.out_weight;
                 curve.set_key_slopes(drag.key_index, Some(incoming), Some(outgoing), broken);
+                if let Some(dt) = neighbor_span
+                    && dt > 1e-6
+                {
+                    let dframe = match drag.side {
+                        TangentSide::In => {
+                            f64::from((drag.key_screen_pos.x - pointer.x).max(6.0)) * frames_per_px
+                        }
+                        TangentSide::Out => {
+                            f64::from((pointer.x - drag.key_screen_pos.x).max(6.0)) * frames_per_px
+                        }
+                    };
+                    let new_weight = (dframe / dt).clamp(MIN_BEZIER_WEIGHT, MAX_BEZIER_WEIGHT);
+                    match drag.side {
+                        TangentSide::In => {
+                            curve.set_key_weights(
+                                drag.key_index,
+                                Some(new_weight),
+                                existing_out_weight,
+                            );
+                        }
+                        TangentSide::Out => {
+                            curve.set_key_weights(
+                                drag.key_index,
+                                existing_in_weight,
+                                Some(new_weight),
+                            );
+                        }
+                    }
+                }
             }
         }
         if curves == self.latest {
@@ -1498,6 +1580,80 @@ mod tests {
             start_curves,
             kind,
         }
+    }
+
+    #[test]
+    fn weighted_handle_drag_updates_single_side_weight_and_preserves_slope_and_undo() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(5.0, 1.0, InterpMode::Smooth);
+        curve.set_key_weights(0, Some(0.6), Some(0.2));
+        let start_curves = vec![curve];
+        let original = start_curves.clone();
+        let mut drag = CurveDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            latest: start_curves.clone(),
+            start_curves,
+            kind: DragKind::Tangent(ActiveTangentDrag {
+                key_index: 0,
+                key_screen_pos: Pos2::ZERO,
+                side: TangentSide::Out,
+                force_broken: false,
+            }),
+        };
+        let Some(KernelMessage::PreviewKnobCurve { curves, .. }) = drag.update(
+            Pos2::new(8.0, -16.0),
+            0.25,
+            0.1,
+            false,
+            &mut BTreeSet::new(),
+        ) else {
+            panic!("preview")
+        };
+        let key = &curves[0].keys[0];
+        assert!((key.out_weight.unwrap_or(0.0) - 0.5).abs() < 1e-9);
+        assert_eq!(key.in_weight, Some(0.6));
+        assert!((key.out_slope.unwrap_or(0.0) - 0.8).abs() < 1e-9);
+        assert!((key.in_slope.unwrap_or(0.0) - 0.8).abs() < 1e-9);
+        assert!(!key.broken);
+        let Some(KernelMessage::Execute(UndoableCommand::Batch(commands))) = drag.commit() else {
+            panic!("release commit")
+        };
+        assert!(
+            matches!(commands.as_slice(), [UndoableCommand::SetKnobCurve { previous, .. }] if *previous == original)
+        );
+    }
+
+    #[test]
+    fn batch_key_drag_preserves_custom_weights() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(5.0, 1.0, InterpMode::Smooth);
+        curve.set_key_weights(0, Some(0.25), Some(0.75));
+        curve.set_key_weights(1, Some(0.4), Some(0.6));
+        let start_curves = vec![curve];
+        let mut drag = CurveDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            latest: start_curves.clone(),
+            start_curves,
+            kind: DragKind::Keys(ActiveKeyDrag {
+                start_pointer: Pos2::ZERO,
+                start_selected_keys: vec![0, 1],
+            }),
+        };
+        let Some(KernelMessage::PreviewKnobCurve { curves, .. }) = drag.update(
+            Pos2::new(3.0, 0.0),
+            1.0,
+            0.1,
+            false,
+            &mut BTreeSet::from([0, 1]),
+        ) else {
+            panic!("preview")
+        };
+        assert_eq!(curves[0].keys[0].in_weight, Some(0.25));
+        assert_eq!(curves[0].keys[0].out_weight, Some(0.75));
+        assert_eq!(curves[0].keys[1].in_weight, Some(0.4));
+        assert_eq!(curves[0].keys[1].out_weight, Some(0.6));
     }
 
     #[test]
