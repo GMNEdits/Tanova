@@ -764,6 +764,8 @@ struct TanovaApp {
     pub recovery_snapshot_path: Option<PathBuf>,
     /// Snapshot awaiting a crash-restore decision, if any.
     pub pending_recovery: Option<PathBuf>,
+    /// Additional independent recovery snapshots queued behind `pending_recovery`.
+    pending_recovery_queue: Vec<PathBuf>,
 }
 
 impl TanovaApp {
@@ -847,6 +849,7 @@ impl TanovaApp {
             max_bytes: 0,
             recovery_snapshot_path: None,
             pending_recovery: None,
+            pending_recovery_queue: Vec::new(),
         };
         app.seed_graph();
         app
@@ -1946,11 +1949,15 @@ impl TanovaApp {
         }
     }
 
+    fn is_autosave_filename(name: &std::ffi::OsStr) -> bool {
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name == "autosave.tnv" || (name.starts_with("autosave_") && name.ends_with(".tnv"))
+    }
+
     pub fn record_recent_project(&mut self, path: &Path) {
-        if path
-            .file_name()
-            .is_some_and(|name| name == "autosave.tnv" || name == "autosave_v2.tnv")
-        {
+        if path.file_name().is_some_and(Self::is_autosave_filename) {
             return;
         }
         if let Ok(path) = std::path::absolute(path) {
@@ -5884,7 +5891,7 @@ impl TanovaApp {
                 let Some(recovery_dir) = &self.recovery_dir else {
                     return;
                 };
-                let path = recovery_dir.join(self.autosave_filename());
+                let path = self.next_autosave_path(recovery_dir);
                 let source_path = self.script_path.clone();
                 self.autosave_in_flight = true;
                 if self
@@ -5913,12 +5920,11 @@ impl TanovaApp {
     fn clear_recovery_snapshot(&mut self) {
         self.autosave_retry_after = None;
         self.discard_autosave_completion |= self.autosave_in_flight;
+        // Retire ONLY the recovery snapshot owned by this active session so
+        // independent crashed sessions or incompatible newer-schema snapshots
+        // are never deleted by saving another project or exiting cleanly.
         if let Some(path) = self.recovery_snapshot_path.take() {
             let _ = std::fs::remove_file(&path);
-        }
-        if let Some(recovery_dir) = &self.recovery_dir {
-            let _ = std::fs::remove_file(recovery_dir.join("autosave.tnv"));
-            let _ = std::fs::remove_file(recovery_dir.join("autosave_v2.tnv"));
         }
     }
 
@@ -5950,34 +5956,79 @@ impl TanovaApp {
         })
     }
 
-    fn autosave_filename(&self) -> &'static str {
-        if self.graph_requires_schema_v2() {
+    fn next_autosave_path(&self, recovery_dir: &Path) -> PathBuf {
+        let v2 = self.graph_requires_schema_v2();
+        let canonical = recovery_dir.join(if v2 {
             "autosave_v2.tnv"
         } else {
             "autosave.tnv"
+        });
+        if !canonical.exists()
+            || self.recovery_snapshot_path.as_deref() == Some(canonical.as_path())
+        {
+            return canonical;
+        }
+        // An unowned snapshot already occupies the canonical slot (for example,
+        // an independent session or incompatible newer-schema snapshot). Use a
+        // session-scoped filename so we never clobber it.
+        let prefix = if v2 { "autosave_v2" } else { "autosave_v1" };
+        let pid = std::process::id();
+        let candidate = recovery_dir.join(format!("{prefix}_{pid}.tnv"));
+        if !candidate.exists()
+            || self.recovery_snapshot_path.as_deref() == Some(candidate.as_path())
+        {
+            return candidate;
+        }
+        for suffix in 1u32..=10_000 {
+            let next = recovery_dir.join(format!("{prefix}_{pid}_{suffix}.tnv"));
+            if !next.exists() || self.recovery_snapshot_path.as_deref() == Some(next.as_path()) {
+                return next;
+            }
+        }
+        candidate
+    }
+
+    fn advance_pending_recovery(&mut self) {
+        if self.pending_recovery.is_some() {
+            return;
+        }
+        while !self.pending_recovery_queue.is_empty() {
+            let next = self.pending_recovery_queue.remove(0);
+            if next.exists() {
+                self.pending_recovery = Some(next);
+                break;
+            }
         }
     }
 
-    /// Stages a crash-recovery modal if an autosave snapshot exists at startup.
+    /// Stages crash-recovery modals for all independent autosave snapshots found
+    /// at startup (newest first), keeping each snapshot isolated.
     fn check_for_recovery_snapshot(&mut self) {
         let Some(recovery_dir) = &self.recovery_dir else {
             return;
         };
-        let v2 = recovery_dir.join("autosave_v2.tnv");
-        let v1 = recovery_dir.join("autosave.tnv");
-        self.pending_recovery = match (v2.exists(), v1.exists()) {
-            (true, false) => Some(v2),
-            (false, true) => Some(v1),
-            (true, true) => {
-                let mtime = |p: &Path| std::fs::metadata(p).and_then(|meta| meta.modified()).ok();
-                if mtime(&v1) > mtime(&v2) {
-                    Some(v1)
-                } else {
-                    Some(v2)
-                }
-            }
-            (false, false) => None,
+        let Ok(entries) = std::fs::read_dir(recovery_dir) else {
+            return;
         };
+        let mut snapshots: Vec<(Option<std::time::SystemTime>, PathBuf)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file() && path.file_name().is_some_and(Self::is_autosave_filename)
+            })
+            .map(|path| {
+                let modified = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok();
+                (modified, path)
+            })
+            .collect();
+        snapshots.sort_by(|(a_time, a_path), (b_time, b_path)| {
+            b_time.cmp(a_time).then_with(|| b_path.cmp(a_path))
+        });
+        let mut ordered = snapshots.into_iter().map(|(_, path)| path);
+        self.pending_recovery = ordered.next();
+        self.pending_recovery_queue = ordered.collect();
     }
 
     /// Restores the staged recovery snapshot to its `recovery_source` path, dirty.
@@ -5991,6 +6042,7 @@ impl TanovaApp {
         };
         let Ok(content) = std::fs::read_to_string(&snapshot) else {
             let _ = std::fs::remove_file(&snapshot);
+            self.advance_pending_recovery();
             return;
         };
         let mut dag = Dag::new();
@@ -6017,9 +6069,11 @@ impl TanovaApp {
                 self.last_script_error = None;
                 self.last_auto_save = None;
                 self.mark_autosave_dirty();
-                // Track the existing snapshot so it can be removed on save/new/
-                // open/exit; do NOT delete it here (second-crash safety).
+                // Track only this restored snapshot as owned by the active
+                // session; any other queued snapshots remain untouched on disk
+                // for a future session.
                 self.recovery_snapshot_path = Some(snapshot.clone());
+                self.pending_recovery_queue.clear();
                 let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
                 let _ = self.kernel.send(KernelMessage::ReplaceDag {
                     dag: Box::new(dag),
@@ -6048,6 +6102,7 @@ impl TanovaApp {
                 } else {
                     let _ = std::fs::remove_file(&snapshot);
                 }
+                self.advance_pending_recovery();
             }
         }
     }
@@ -6079,8 +6134,16 @@ impl TanovaApp {
                                 .allocate_exact_size(egui::vec2(20.0, 22.0), egui::Sense::hover());
                             paint_icon_file(ui.painter(), icon, style.text_secondary);
                             ui.vertical(|ui| {
+                                let heading = if self.pending_recovery_queue.is_empty() {
+                                    "Recovery snapshot available".to_string()
+                                } else {
+                                    format!(
+                                        "Recovery snapshot available ({} more waiting)",
+                                        self.pending_recovery_queue.len()
+                                    )
+                                };
                                 ui.label(tanova_ui::semibold_text(
-                                    "Recovery snapshot available",
+                                    heading,
                                     14.0,
                                     style.text_primary,
                                 ));
@@ -6120,15 +6183,18 @@ impl TanovaApp {
             });
         if dismiss {
             self.pending_recovery = None;
+            self.advance_pending_recovery();
         }
         if restore {
             self.restore_recovery_snapshot();
-            self.pending_recovery = None;
         }
         if discard {
             let _ = std::fs::remove_file(&snapshot);
+            if self.recovery_snapshot_path.as_deref() == Some(snapshot.as_path()) {
+                self.recovery_snapshot_path = None;
+            }
             self.pending_recovery = None;
-            self.recovery_snapshot_path = None;
+            self.advance_pending_recovery();
         }
     }
 

@@ -1201,7 +1201,22 @@ impl DopeSheetPanel {
                 .push(entry.clone());
         }
         for ((node, knob), (entries, mut curves, previous)) in numeric_groups {
+            let static_knob = graph
+                .node(node)
+                .and_then(|candidate| candidate.knobs.get(&knob))
+                .cloned();
+            let was_static = previous.is_empty() || previous.iter().all(AnimationCurve::is_empty);
+            let expands_channels =
+                was_static || entries.iter().any(|entry| entry.channel >= previous.len());
+            if expands_channels
+                && let Some(tanova_kernel::KnobValue::Color(base)) = static_knob
+                && curves.len() < base.len()
+            {
+                curves.resize_with(base.len(), AnimationCurve::new);
+            }
+            let mut pasted_channels = BTreeSet::new();
             for entry in &entries {
+                pasted_channels.insert(entry.channel);
                 let target_frame = current_frame + entry.offset;
                 if curves.len() <= entry.channel {
                     curves.resize_with(entry.channel + 1, AnimationCurve::new);
@@ -1241,7 +1256,32 @@ impl DopeSheetPanel {
                     ));
                 }
             }
+            // When recreating/expanding animation on a Color knob, pin any
+            // untouched empty channels to their existing static component value
+            // so `evaluated_knobs_at` does not fall back to channel 0.
+            if expands_channels && let Some(tanova_kernel::KnobValue::Color(base)) = static_knob {
+                for (ch, &base_value) in base.iter().enumerate() {
+                    if !pasted_channels.contains(&ch)
+                        && let Some(curve) = curves.get_mut(ch)
+                        && curve.is_empty()
+                    {
+                        curve.set_key(
+                            current_frame,
+                            f64::from(base_value),
+                            tanova_kernel::InterpMode::Linear,
+                        );
+                    }
+                }
+            }
             if curves != previous {
+                if was_static && let Some(static_value) = static_knob {
+                    commands.push(UndoableCommand::SetKnob {
+                        node,
+                        knob: knob.clone(),
+                        value: static_value.clone(),
+                        previous: static_value,
+                    });
+                }
                 commands.push(UndoableCommand::SetKnobCurve {
                     node,
                     name: knob,

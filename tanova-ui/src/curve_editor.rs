@@ -789,6 +789,9 @@ impl CurveEditorPanel {
                 .on_hover_text("Toggle the Bezier handle weight strip")
                 .clicked()
             {
+                if self.show_ease_panel {
+                    self.finalize_ease_drag(&mut messages);
+                }
                 self.show_ease_panel = !self.show_ease_panel;
             }
         });
@@ -1671,23 +1674,27 @@ impl CurveEditorPanel {
         // active (covers keyboard Enter, click-jump, scroll-wheel, blur).
         if self.ease_drag.is_some() && (drag_just_stopped || just_lost_focus || !any_slider_active)
         {
-            if let Some(drag) = self.ease_drag.take() {
-                if drag.latest != drag.start_curves {
-                    messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
-                        UndoableCommand::SetKnobCurve {
-                            node: drag.target.0,
-                            name: drag.target.1,
-                            curves: drag.latest,
-                            previous: drag.start_curves,
-                        },
-                    ])));
-                } else {
-                    messages.push(KernelMessage::PreviewKnobCurve {
+            self.finalize_ease_drag(messages);
+        }
+    }
+
+    fn finalize_ease_drag(&mut self, messages: &mut Vec<KernelMessage>) {
+        if let Some(drag) = self.ease_drag.take() {
+            if drag.latest != drag.start_curves {
+                messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
+                    UndoableCommand::SetKnobCurve {
                         node: drag.target.0,
                         name: drag.target.1,
-                        curves: drag.start_curves,
-                    });
-                }
+                        curves: drag.latest,
+                        previous: drag.start_curves,
+                    },
+                ])));
+            } else {
+                messages.push(KernelMessage::PreviewKnobCurve {
+                    node: drag.target.0,
+                    name: drag.target.1,
+                    curves: drag.start_curves,
+                });
             }
         }
     }
