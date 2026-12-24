@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use tanova_kernel::{
-    Dag, Edge, KnobTable, KnobValue, NodeId, PortId, ProjectFormat, find_cartridge,
+    Dag, Edge, KnobTable, KnobValue, NodeId, PortId, ProjectFeature, ProjectFormat, find_cartridge,
 };
 
 use crate::ParseError;
@@ -107,6 +107,10 @@ pub struct ParsedScript {
     /// `None` for legacy `.tnv` files (v0.4–v0.6) and for external `.nk`
     /// scripts, both of which keep loading exactly as before.
     pub schema_version: Option<u32>,
+    /// Features required by this script, parsed from `# tanova_features`.
+    ///
+    /// Empty for legacy scripts and scripts without a feature manifest.
+    pub required_features: Vec<ProjectFeature>,
     /// Original project path recorded in a recovery snapshot
     /// (`# tanova_recovery_source ...`), when present.
     ///
@@ -200,6 +204,37 @@ impl<'a> Machine<'a> {
                     ));
                 }
                 self.script.schema_version = Some(version);
+                index += 1;
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix("# tanova_features ") {
+                let mut features: Vec<ProjectFeature> = Vec::new();
+                let mut unknown: Vec<String> = Vec::new();
+                for token in rest.split_whitespace() {
+                    match ProjectFeature::from_token(token) {
+                        Some(feature) => {
+                            if !features.contains(&feature) {
+                                features.push(feature);
+                            }
+                        }
+                        None => {
+                            if !unknown.contains(&token.to_string()) {
+                                unknown.push(token.to_string());
+                            }
+                        }
+                    }
+                }
+                if !unknown.is_empty() {
+                    return Err(self.syntax(
+                        line_number,
+                        format!(
+                            "Unsupported project feature(s) required by this file: {}. Please open with a newer version of Tanova.",
+                            unknown.join(", ")
+                        ),
+                    ));
+                }
+                features.sort();
+                self.script.required_features = features;
                 index += 1;
                 continue;
             }
@@ -1705,7 +1740,7 @@ Grade {
     }
 
     #[test]
-    fn tanova_schema_header_accepts_v1_rejects_v0_and_v2() {
+    fn tanova_schema_header_accepts_v1_and_v2_rejects_v0_and_v3() {
         let body = "\
 set N1 [stack 0]
 Constant {
@@ -1714,10 +1749,15 @@ Constant {
 push $N1
 ";
 
-        // v1 (current) is accepted.
+        // v1 (legacy) is accepted.
         let parsed = parse_nk_script(&format!("version 15.0 v5\n# tanova_schema 1\n{body}"))
             .expect("schema v1 must load");
         assert_eq!(parsed.schema_version, Some(1));
+
+        // v2 (current max) is accepted.
+        let parsed = parse_nk_script(&format!("version 15.0 v5\n# tanova_schema 2\n{body}"))
+            .expect("schema v2 must load");
+        assert_eq!(parsed.schema_version, Some(2));
 
         // Missing header loads normally (legacy .tnv / external .nk).
         let parsed = parse_nk_script(&format!("version 15.0 v5\n{body}"))
@@ -1733,13 +1773,52 @@ push $N1
             "unexpected error: {err}"
         );
 
-        // v2 > max is rejected.
+        // v3 > max is rejected.
         let err =
-            parse_nk_script(&format!("version 15.0 v5\n# tanova_schema 2\n{body}")).unwrap_err();
+            parse_nk_script(&format!("version 15.0 v5\n# tanova_schema 3\n{body}")).unwrap_err();
         assert!(
             err.to_string()
-                .contains("Unsupported Tanova schema version 2 (max supported: 1)"),
+                .contains("Unsupported Tanova schema version 3"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn tanova_schema_2_accepts_known_features_and_rejects_unknown_future_features() {
+        let body = "\
+set N1 [stack 0]
+Constant {
+ color {0.2 0.4 0.6 1}
+}
+push $N1
+";
+
+        // Known features load cleanly and populate required_features.
+        let parsed = parse_nk_script(&format!(
+            "version 15.0 v5\n# tanova_schema 2\n# tanova_features grade_channels weighted_bezier\n{body}"
+        ))
+        .expect("schema v2 with known features must load");
+        assert_eq!(parsed.schema_version, Some(2));
+        assert_eq!(
+            parsed.required_features,
+            vec![
+                tanova_kernel::dag::ProjectFeature::GradeChannels,
+                tanova_kernel::dag::ProjectFeature::WeightedBezier,
+            ]
+        );
+
+        // Unknown future feature is rejected with a clear error naming it.
+        let err = parse_nk_script(&format!(
+            "version 15.0 v5\n# tanova_schema 2\n# tanova_features grade_channels future_ocio_v2\n{body}"
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("future_ocio_v2"),
+            "error must name the unknown feature: {err}"
+        );
+        assert!(
+            err.to_string().contains("newer version of Tanova"),
+            "error must suggest upgrading: {err}"
         );
     }
 

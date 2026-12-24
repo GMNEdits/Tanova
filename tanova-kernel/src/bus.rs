@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 
 use crate::command::{EdgeSnapshot, GroupMetadata, GroupSource};
-use crate::dag::{Dag, OpHash, ProjectSettings, TANOVA_SCHEMA_VERSION};
+use crate::dag::{Dag, OpHash, ProjectSettings};
 use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
 use crate::registry::find_cartridge;
@@ -131,18 +131,22 @@ fn tcl_with_recovery_source(tcl: &str, source: &std::path::Path) -> String {
         .chars()
         .filter(|character| *character != '\r' && *character != '\n')
         .collect();
-    let marker = format!("# tanova_schema {TANOVA_SCHEMA_VERSION}\n");
-    match tcl.find(&marker) {
-        Some(position) => {
-            let insert_at = position + marker.len();
-            let mut out = String::with_capacity(tcl.len() + sanitized.len() + 32);
-            out.push_str(&tcl[..insert_at]);
-            out.push_str(&format!("# tanova_recovery_source {sanitized}\n"));
-            out.push_str(&tcl[insert_at..]);
-            out
-        }
-        None => format!("# tanova_recovery_source {sanitized}\n{tcl}"),
+    let recovery_line = format!("# tanova_recovery_source {sanitized}\n");
+    // Insert the recovery source line immediately after whichever schema
+    // header is present (`# tanova_schema 1` or `# tanova_schema 2`), so it
+    // is never stripped, duplicated, or placed before the schema marker.
+    if let Some(pos) = tcl.find("# tanova_schema ") {
+        let end_of_line = tcl[pos..]
+            .find('\n')
+            .map(|n| pos + n + 1)
+            .unwrap_or(tcl.len());
+        let mut out = String::with_capacity(tcl.len() + recovery_line.len());
+        out.push_str(&tcl[..end_of_line]);
+        out.push_str(&recovery_line);
+        out.push_str(&tcl[end_of_line..]);
+        return out;
     }
+    format!("{recovery_line}{tcl}")
 }
 
 /// A state change the UI asks the kernel to perform.
