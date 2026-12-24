@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tanova_io::{
-    DiskCache, PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout,
-    PropertiesStylePreset, ResolvedPropertiesLayout, RotoWorkflowPreset, WorkspacePreferences,
-    resolve_project_path, resolve_sequence_path,
+    AnimationKeymapPreset, DiskCache, PropertiesCardMode, PropertiesDockPosition,
+    PropertiesKnobLayout, PropertiesStylePreset, ResolvedPropertiesLayout, RotoWorkflowPreset,
+    WorkspacePreferences, resolve_project_path, resolve_sequence_path,
 };
 use tanova_kernel::command::GroupMetadata;
 use tanova_kernel::dag::ProjectSettings;
@@ -30,11 +30,11 @@ use tanova_ui::properties::{
     PropertiesCardMode as UiCardMode, PropertiesKnobLayout as UiKnobLayout, PropertiesQuickStyle,
 };
 use tanova_ui::{
-    ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, DopeSheetPanel, GraphMirror,
-    NodeCanvas, NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig,
-    RenderDialogState, RotoWorkflowMode, ScopesPanel, StudioTheme, ViewerPanel, ViewerWorkflow,
-    WriteNodeOption, apply_theme_visuals, compute_smart_paste_offset, is_backdrop_node,
-    node_world_size, show_render_dialog, spawn_node_message_with_workflow,
+    AnimationKeymap, ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, DopeSheetPanel,
+    GraphMirror, NodeCanvas, NodeCanvasState, PropertiesPanel, RenderDialogAction,
+    RenderDialogConfig, RenderDialogState, RotoWorkflowMode, ScopesPanel, StudioTheme, ViewerPanel,
+    ViewerWorkflow, WriteNodeOption, apply_theme_visuals, compute_smart_paste_offset,
+    is_backdrop_node, node_world_size, show_render_dialog, spawn_node_message_with_workflow,
 };
 
 /// Selected tab in the bottom-left pane.
@@ -727,6 +727,10 @@ struct TanovaApp {
     in_flight_knob_edits: u64,
     /// The interactive curve editor panel (bottom-left tab).
     pub curve_editor: CurveEditorPanel,
+    /// Last Node Graph selection node synced into the Curve Editor, so
+    /// sidebar curve picks are not overwritten while the graph selection
+    /// stays unchanged.
+    last_curve_sync_node: Option<NodeId>,
     /// The interactive Dope Sheet panel (bottom-left tab).
     pub dope_sheet: DopeSheetPanel,
     /// Active bottom-left tab: Node Graph, Curve Editor, or Dope Sheet.
@@ -826,6 +830,7 @@ impl TanovaApp {
             last_sent_time: None,
             in_flight_knob_edits: 0,
             curve_editor: CurveEditorPanel::default(),
+            last_curve_sync_node: None,
             dope_sheet: DopeSheetPanel::default(),
             bottom_dock_tab: BottomDockTab::default(),
             pending_post_save: None,
@@ -1296,12 +1301,13 @@ impl TanovaApp {
             return;
         }
 
+        let animation_hovered = self.pointer_over_animation_editor(ctx);
         let plain_key = |key| {
             ctx.input_mut(|input| {
                 tanova_ui::canvas::consume_exact_key(input, egui::Modifiers::NONE, key)
             })
         };
-        if plain_key(egui::Key::S) {
+        if !animation_hovered && plain_key(egui::Key::S) {
             self.open_project_settings();
             return;
         }
@@ -2930,38 +2936,72 @@ impl TanovaApp {
                     self.curve_editor.current_frame = self.timeline.current;
                     // Sync the curve editor's selected curve from the same
                     // selected-node source that PropertiesPanel uses
-                    // (canvas.primary_selected). This keeps the Curve Editor
-                    // in sync with the inspected node even when the artist
-                    // switches tabs.
-                    if let Some(node) = self
+                    // (canvas.primary_selected), but only when the Node Graph
+                    // selection materially changed or the active curve is
+                    // stale. Sidebar and plot clicks own the selection until
+                    // the Node Graph selection changes again.
+                    let primary_node = self
                         .canvas
                         .primary_selected
                         .and_then(|id| {
                             self.graph
                                 .node(self.graph.resolve_clone_root(id).unwrap_or(id))
                         })
-                        .filter(|node| !node.curves.is_empty())
-                    {
-                        if self
+                        .filter(|node| !node.curves.is_empty());
+                    let primary_node_id = primary_node.map(|node| node.id);
+                    let primary_curve = primary_node.and_then(|node| {
+                        node.curves.iter().find_map(|(knob, curves)| {
+                            curves
+                                .iter()
+                                .enumerate()
+                                .find(|(_, curve)| !curve.keys.is_empty())
+                                .map(|(channel, _)| (node.id, knob.clone(), channel))
+                        })
+                    });
+                    let node_changed = self.last_curve_sync_node != primary_node_id;
+                    let selected_valid = self.curve_editor.selected_curve.as_ref().is_some_and(
+                        |(node_id, knob, channel)| {
+                            self.graph
+                                .node(*node_id)
+                                .and_then(|node| node.curves.get(knob))
+                                .and_then(|curves| curves.get(*channel))
+                                .is_some_and(|curve| !curve.keys.is_empty())
+                        },
+                    );
+                    let all_mode = self.curve_editor.show_all_curves;
+                    if let Some(primary_id) = primary_node_id {
+                        let belongs_to_primary = self
                             .curve_editor
                             .selected_curve
                             .as_ref()
-                            .is_none_or(|curve| curve.0 != node.id)
-                            && let Some((knob, curves)) = node.curves.iter().next()
-                            && curves.first().is_some_and(|curve| !curve.is_empty())
-                        {
-                            self.curve_editor.selected_curve = Some((node.id, knob.clone(), 0));
+                            .is_some_and(|(node_id, _, _)| *node_id == primary_id);
+                        let should_seed =
+                            !selected_valid || node_changed || (!all_mode && !belongs_to_primary);
+                        if should_seed {
+                            self.curve_editor.selected_curve = primary_curve.clone();
+                        }
+                    } else if all_mode {
+                        if !selected_valid {
+                            self.curve_editor.selected_curve = None;
                         }
                     } else {
                         self.curve_editor.selected_curve = None;
                     }
+                    self.curve_editor.active_node = primary_node_id;
+                    self.last_curve_sync_node = primary_node_id;
                     let shortcuts_enabled = !blocked
                         && !viewer_hovered
                         && ui.rect_contains_pointer(ui.max_rect())
                         && !ui.ctx().egui_wants_keyboard_input();
+                    let keymap = self.resolved_animation_keymap();
                     let messages = ui
                         .add_enabled_ui(!blocked, |ui| {
-                            self.curve_editor.show(ui, &self.graph, shortcuts_enabled)
+                            self.curve_editor.show_with_keymap(
+                                ui,
+                                &self.graph,
+                                shortcuts_enabled,
+                                keymap,
+                            )
                         })
                         .inner;
                     if !blocked {
@@ -2972,9 +3012,10 @@ impl TanovaApp {
                         && !viewer_hovered
                         && ui.rect_contains_pointer(ui.max_rect())
                         && !ui.ctx().egui_wants_keyboard_input();
+                    let keymap = self.resolved_animation_keymap();
                     let messages = ui
                         .add_enabled_ui(!blocked, |ui| {
-                            self.dope_sheet.show(
+                            self.dope_sheet.show_with_keymap(
                                 ui,
                                 &self.graph,
                                 &self.canvas.selected_nodes,
@@ -2982,6 +3023,7 @@ impl TanovaApp {
                                 self.timeline.end,
                                 self.timeline.current,
                                 shortcuts_enabled,
+                                keymap,
                             )
                         })
                         .inner;
@@ -3085,6 +3127,17 @@ impl TanovaApp {
 
     fn is_dragging_animation_editor(&self) -> bool {
         self.curve_editor.is_dragging_key() || self.dope_sheet.is_dragging()
+    }
+
+    fn pointer_over_animation_editor(&self, ctx: &egui::Context) -> bool {
+        let Some(pointer) = ctx.input(|input| input.pointer.hover_pos()) else {
+            return false;
+        };
+        match self.bottom_dock_tab {
+            BottomDockTab::CurveEditor => self.curve_editor.pointer_over(pointer),
+            BottomDockTab::DopeSheet => self.dope_sheet.pointer_over(pointer),
+            BottomDockTab::NodeGraph => false,
+        }
     }
 
     fn draw_properties_rail_and_splitter(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3293,6 +3346,18 @@ impl TanovaApp {
             .resolve_roto_workflow(self.canvas.theme == StudioTheme::Midnight)
     }
 
+    pub fn resolved_animation_keymap(&self) -> AnimationKeymap {
+        match self
+            .workspace_prefs
+            .resolve_animation_keymap(self.canvas.theme == StudioTheme::Midnight)
+        {
+            AnimationKeymapPreset::Spline => AnimationKeymap::Spline,
+            AnimationKeymapPreset::FollowTheme | AnimationKeymapPreset::Standard => {
+                AnimationKeymap::Standard
+            }
+        }
+    }
+
     fn canvas_roto_workflow(&self) -> RotoWorkflowMode {
         match self.resolved_roto_workflow() {
             RotoWorkflowPreset::DirectMaskPin => RotoWorkflowMode::DirectMaskPin,
@@ -3381,6 +3446,25 @@ impl TanovaApp {
                         ui.colored_label(
                             style.text_secondary,
                             "Follow Theme: Classic / Slate use Merge Branch. Midnight uses Direct Mask Pin.",
+                        );
+                        ui.add_space(4.0);
+                        ui.label("Animation Keys");
+                        let mut animation_keymap = prefs.animation_keymap;
+                        ui.horizontal_wrapped(|ui| {
+                            for (choice, label) in [
+                                (AnimationKeymapPreset::FollowTheme, "Follow Theme"),
+                                (AnimationKeymapPreset::Standard, "Standard"),
+                                (AnimationKeymapPreset::Spline, "Spline"),
+                            ] {
+                                ui.selectable_value(&mut animation_keymap, choice, label);
+                            }
+                        });
+                        if animation_keymap != prefs.animation_keymap {
+                            prefs.animation_keymap = animation_keymap;
+                        }
+                        ui.colored_label(
+                            style.text_secondary,
+                            "Follow Theme: Classic / Slate use Standard. Midnight uses Spline.",
                         );
                         ui.separator();
                         let before = prefs.resolve(is_midnight);
@@ -4434,6 +4518,7 @@ impl TanovaApp {
         {
             return;
         }
+        let animation_hovered = self.pointer_over_animation_editor(ctx);
         let input = ctx.input(|i| i.clone());
         for event in &input.events {
             if let egui::Event::Key {
@@ -4445,6 +4530,9 @@ impl TanovaApp {
             } = event
             {
                 if !(modifiers.command || modifiers.ctrl) {
+                    continue;
+                }
+                if animation_hovered && *key == egui::Key::S {
                     continue;
                 }
                 match key {
@@ -14435,6 +14523,137 @@ mod tests {
     }
 
     #[test]
+    fn curve_editor_sidebar_switch_persists_while_node_graph_selection_is_unchanged() {
+        use tanova_kernel::{AnimationCurve, InterpMode, Keyframe};
+
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        let blur_id = NodeId(4);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: blur_id,
+            kind: "Blur".into(),
+            x: 420.0,
+            y: 10.0,
+        })]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(blur_id).is_some() && !app.awaiting_kernel
+        });
+
+        let keyed = AnimationCurve {
+            keys: vec![
+                Keyframe::new(1.0, 0.0, InterpMode::Smooth),
+                Keyframe::new(10.0, 1.0, InterpMode::Smooth),
+            ],
+        };
+        app.apply_optimistic_mirror_update(&UndoableCommand::SetKnobCurve {
+            node: GRADE,
+            name: "gain".into(),
+            curves: vec![keyed.clone(), keyed.clone(), keyed.clone(), keyed.clone()],
+            previous: Vec::new(),
+        });
+        app.apply_optimistic_mirror_update(&UndoableCommand::SetKnobCurve {
+            node: blur_id,
+            name: "size".into(),
+            curves: vec![keyed],
+            previous: Vec::new(),
+        });
+
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        app.canvas.primary_selected = Some(GRADE);
+        app.bottom_dock_tab = BottomDockTab::CurveEditor;
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((GRADE, "gain".into(), 0))
+        );
+
+        let pass = |app: &mut TanovaApp, events: Vec<egui::Event>| {
+            fn collect_labels(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            collect_labels(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            let mut labels = Vec::new();
+            for shape in &output.shapes {
+                collect_labels(&shape.shape, &mut labels);
+            }
+            output.drop_without_applying_deltas();
+            labels
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let click = |app: &mut TanovaApp, label: &str| {
+            let labels = pass(app, vec![]);
+            let pos = labels
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("missing sidebar label '{label}'"));
+            let _ = pass(app, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+            let _ = pass(app, vec![button(pos, false)]);
+            let _ = pass(app, vec![]);
+        };
+
+        click(&mut app, "All");
+        assert!(app.curve_editor.show_all_curves);
+        click(&mut app, "size #4 ch0");
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((blur_id, "size".into(), 0)),
+            "clicking Blur size in All mode must switch the active curve"
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((blur_id, "size".into(), 0)),
+            "sidebar Blur selection must not snap back while Node Graph selection is unchanged"
+        );
+
+        click(&mut app, "gain #2 ch2");
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((GRADE, "gain".into(), 2)),
+            "clicking Grade gain ch2 must switch channels"
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((GRADE, "gain".into(), 2)),
+            "sidebar Grade channel selection must not snap back to ch0"
+        );
+
+        app.kernel.shutdown();
+    }
+
+    #[test]
     fn dope_sheet_tab_displays_numeric_and_roto_keys_and_undoes_retime_atomically() {
         use std::collections::BTreeSet;
         use tanova_kernel::{AnimationCurve, InterpMode};
@@ -14593,21 +14812,21 @@ mod tests {
         assert!(tracks.iter().any(|track| track.is_roto));
 
         app.dope_sheet.selected_keys = BTreeSet::from([
-            DopeKeyId {
-                target: DopeTrackTarget::NumericCurve {
+            DopeKeyId::new(
+                DopeTrackTarget::NumericCurve {
                     node: GRADE,
                     knob: "mix".into(),
                     channel: 0,
                 },
-                frame_key: 20_000,
-            },
-            DopeKeyId {
-                target: DopeTrackTarget::RotoShape {
+                20.0,
+            ),
+            DopeKeyId::new(
+                DopeTrackTarget::RotoShape {
                     node: roto_id,
                     shape_index: 0,
                 },
-                frame_key: 20_000,
-            },
+                20.0,
+            ),
         ]);
         let messages = app.dope_sheet.slide_selected_keys(&app.graph, 5.0);
         assert!(
@@ -17394,6 +17613,34 @@ mod tests {
             saved.contains("roto_workflow=direct_mask_pin\n"),
             "roto workflow must persist immediately: {saved}"
         );
+        assert!(find_in_modal(&mut app, "Animation Keys").x > 0.0);
+        let spline_pos = find_in_modal(&mut app, "Spline");
+        for pressed in [true, false] {
+            run_app_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(spline_pos),
+                    egui::Event::PointerButton {
+                        pos: spline_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(
+            app.workspace_prefs.animation_keymap,
+            AnimationKeymapPreset::Spline
+        );
+        assert_eq!(app.resolved_animation_keymap(), AnimationKeymap::Spline);
+        let saved = std::fs::read_to_string(&preferences_path).expect("preferences persisted");
+        assert!(
+            saved.contains("animation_keymap=spline\n"),
+            "animation keymap must persist immediately: {saved}"
+        );
 
         let reset_pos = find_in_modal(&mut app, "Reset to Follow Theme");
         for pressed in [true, false] {
@@ -17421,13 +17668,16 @@ mod tests {
             app.resolved_roto_workflow(),
             RotoWorkflowPreset::DirectMaskPin
         );
+        assert_eq!(app.resolved_animation_keymap(), AnimationKeymap::Spline);
         app.canvas.theme = StudioTheme::Classic;
         assert_eq!(
             app.resolved_roto_workflow(),
             RotoWorkflowPreset::MergeBranch
         );
+        assert_eq!(app.resolved_animation_keymap(), AnimationKeymap::Standard);
         let saved = std::fs::read_to_string(&preferences_path).expect("reset persisted");
         assert!(saved.contains("roto_workflow=follow_theme\n"), "{saved}");
+        assert!(saved.contains("animation_keymap=follow_theme\n"), "{saved}");
         let _ = std::fs::remove_file(&preferences_path);
         app.shutdown();
     }

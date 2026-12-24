@@ -24,7 +24,7 @@ pub use canvas::{
     nuke_workflow_binding_message, printable_node_label, spawn_node_message,
     spawn_node_message_with_workflow, viewer_message,
 };
-pub use curve_editor::CurveEditorPanel;
+pub use curve_editor::{AnimationKeymap, CurveEditorPanel};
 pub use dope_sheet::{
     DopeFilterMode, DopeKeyId, DopeSheetPanel, DopeTrack, DopeTrackTarget, collect_tracks,
 };
