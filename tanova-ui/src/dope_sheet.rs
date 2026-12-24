@@ -1164,16 +1164,22 @@ impl DopeSheetPanel {
             ),
         > = std::collections::BTreeMap::new();
         for entry in &self.clipboard.numeric {
+            let Some(candidate) = graph.node(entry.node) else {
+                continue;
+            };
+            if !candidate.knobs.contains_key(&entry.knob)
+                && !candidate.curves.contains_key(&entry.knob)
+            {
+                continue;
+            }
             numeric_groups
                 .entry((entry.node, entry.knob.clone()))
                 .or_insert_with(|| {
-                    let Some(previous) = graph
-                        .node(entry.node)
-                        .and_then(|candidate| candidate.curves.get(&entry.knob))
+                    let previous = candidate
+                        .curves
+                        .get(&entry.knob)
                         .cloned()
-                    else {
-                        return (Vec::new(), Vec::new(), Vec::new());
-                    };
+                        .unwrap_or_default();
                     let curves = previous.clone();
                     (Vec::new(), curves, previous)
                 })
@@ -1183,6 +1189,9 @@ impl DopeSheetPanel {
         for ((node, knob), (entries, mut curves, previous)) in numeric_groups {
             for entry in &entries {
                 let target_frame = current_frame + entry.offset;
+                if curves.len() <= entry.channel {
+                    curves.resize_with(entry.channel + 1, AnimationCurve::new);
+                }
                 let Some(curve) = curves.get_mut(entry.channel) else {
                     continue;
                 };
@@ -1731,12 +1740,14 @@ impl DopeSheetPanel {
             {
                 action_copy = true;
             }
-            let paste_ready = !self.clipboard.numeric.is_empty() || !self.clipboard.roto.is_empty();
+            let paste_ready = available_to_edit
+                && (!self.clipboard.numeric.is_empty() || !self.clipboard.roto.is_empty());
             if ui
                 .add_enabled(paste_ready, egui::Button::new("Paste"))
                 .on_hover_text("Paste copied keys at playhead frame")
                 .clicked()
-                || (shortcuts_enabled
+                || (paste_ready
+                    && shortcuts_enabled
                     && ui.input_mut(|input| {
                         KeymapRegistry::consume_action(
                             input,

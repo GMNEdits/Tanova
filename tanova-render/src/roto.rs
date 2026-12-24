@@ -256,6 +256,42 @@ impl RotoShape {
     ///
     /// Returns `false` when the shape is not animated, `indices` is empty,
     /// `delta_frames` is non-finite or near zero, or no key matched.
+    fn retime_key_indices(&mut self, indices: &[usize], remap: impl Fn(f64) -> f64) -> Vec<f64> {
+        let selected_set: std::collections::BTreeSet<usize> = indices.iter().copied().collect();
+        let mut moved: Vec<RotoKeyframe> = Vec::new();
+        let mut stationary: Vec<RotoKeyframe> = Vec::new();
+        for (idx, mut key) in self.keyframes.drain(..).enumerate() {
+            if selected_set.contains(&idx) && key.frame.is_finite() {
+                key.frame = remap(key.frame).round();
+                moved.push(key);
+            } else {
+                stationary.push(key);
+            }
+        }
+        if moved.is_empty() {
+            self.keyframes = stationary;
+            return Vec::new();
+        }
+        // Sort and deduplicate only among moved keys collapsing onto the same destination.
+        moved.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        moved.dedup_by(|a, b| (a.frame - b.frame).abs() <= 1e-6);
+
+        // Selected keys win collisions regardless of direction; unrelated close
+        // stationary keys outside the touched destination frames stay untouched.
+        stationary.retain(|key| {
+            !moved
+                .iter()
+                .any(|moved_key| (key.frame - moved_key.frame).abs() <= 1e-6)
+        });
+
+        let destinations: Vec<f64> = moved.iter().map(|key| key.frame).collect();
+        let mut merged = stationary;
+        merged.extend(moved);
+        merged.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        self.keyframes = merged;
+        destinations
+    }
+
     pub fn move_key_indices_by_frame(&mut self, indices: &[usize], delta_frames: f64) -> Vec<f64> {
         if !self.animated
             || indices.is_empty()
@@ -264,28 +300,7 @@ impl RotoShape {
         {
             return Vec::new();
         }
-        let mut destinations: Vec<f64> = Vec::new();
-        let mut changed = false;
-        for &idx in indices {
-            if let Some(key) = self.keyframes.get_mut(idx) {
-                if !key.frame.is_finite() {
-                    continue;
-                }
-                key.frame = (key.frame + delta_frames).round();
-                destinations.push(key.frame);
-                changed = true;
-            }
-        }
-        if changed {
-            self.keyframes.sort_by(|a, b| {
-                a.frame
-                    .partial_cmp(&b.frame)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            self.keyframes
-                .dedup_by(|a, b| (a.frame - b.frame).abs() <= 1e-6);
-        }
-        destinations
+        self.retime_key_indices(indices, |frame| frame + delta_frames)
     }
 
     /// Scales keyframes at the exact given indices around `pivot_frame` by `scale`,
@@ -311,28 +326,7 @@ impl RotoShape {
         {
             return Vec::new();
         }
-        let mut destinations: Vec<f64> = Vec::new();
-        let mut changed = false;
-        for &idx in indices {
-            if let Some(key) = self.keyframes.get_mut(idx) {
-                if !key.frame.is_finite() {
-                    continue;
-                }
-                key.frame = (pivot_frame + (key.frame - pivot_frame) * scale).round();
-                destinations.push(key.frame);
-                changed = true;
-            }
-        }
-        if changed {
-            self.keyframes.sort_by(|a, b| {
-                a.frame
-                    .partial_cmp(&b.frame)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            self.keyframes
-                .dedup_by(|a, b| (a.frame - b.frame).abs() <= 1e-6);
-        }
-        destinations
+        self.retime_key_indices(indices, |frame| pivot_frame + (frame - pivot_frame) * scale)
     }
 
     /// Removes every keyframe matching `selected_frames`, keeping at least one

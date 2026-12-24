@@ -709,14 +709,20 @@ impl Dag {
         let mut features: Vec<ProjectFeature> = Vec::new();
         for node in self.nodes.values() {
             if node.kind == "Grade" {
-                if let Some(KnobValue::Text(channels)) = node.knobs.get("channels") {
-                    let trimmed = channels.trim();
-                    if !trimmed.is_empty()
-                        && !trimmed.eq_ignore_ascii_case("rgb")
-                        && !features.contains(&ProjectFeature::GradeChannels)
-                    {
-                        features.push(ProjectFeature::GradeChannels);
-                    }
+                let has_non_default_channels = matches!(
+                    node.knobs.get("channels"),
+                    Some(KnobValue::Text(channels))
+                        if !channels.trim().is_empty()
+                            && !channels.trim().eq_ignore_ascii_case("rgb")
+                );
+                let has_channels_expr = node
+                    .expressions
+                    .get("channels")
+                    .is_some_and(|expr| !expr.trim().is_empty());
+                if (has_non_default_channels || has_channels_expr)
+                    && !features.contains(&ProjectFeature::GradeChannels)
+                {
+                    features.push(ProjectFeature::GradeChannels);
                 }
             }
             for curves in node.curves.values() {

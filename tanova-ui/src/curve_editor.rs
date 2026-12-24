@@ -678,8 +678,10 @@ impl CurveEditorPanel {
             self.selection_target.clone_from(&self.selected_curve);
         }
         let mut action = None;
-        let available_to_edit =
-            self.drag.is_none() && self.ease_drag.is_none() && self.marquee.is_none();
+        let available_to_edit = self.drag.is_none()
+            && self.ease_drag.is_none()
+            && self.stretch_drag.is_none()
+            && self.marquee.is_none();
         let curve_controls: &[(EditorAction, &'static str, &'static str)] = &[
             (
                 EditorAction::Fit,
@@ -769,6 +771,16 @@ impl CurveEditorPanel {
                 .add_enabled(reverse_enabled, egui::Button::new(&reverse_label))
                 .on_hover_text("Reverse timing and tangents of selected keys")
                 .clicked()
+                || (reverse_enabled
+                    && shortcuts_enabled
+                    && ui.input_mut(|input| {
+                        KeymapRegistry::consume_action(
+                            input,
+                            KeymapContext::CurveEditor,
+                            keymap,
+                            EditorAction::ReverseKeys,
+                        )
+                    }))
             {
                 action = Some(CurveAction::Reverse);
             }
@@ -1491,13 +1503,16 @@ impl CurveEditorPanel {
 
     pub fn cancel_gesture(&mut self) -> Option<KernelMessage> {
         self.marquee = None;
-        if let Some(drag) = self.drag.take() {
+        let drag = self.drag.take();
+        let ease_drag = self.ease_drag.take();
+        let stretch_drag = self.stretch_drag.take();
+        if let Some(drag) = drag {
             self.selected_keys = drag.start_selected_keys.iter().copied().collect();
             if drag.latest != drag.start_curves {
                 return Some(drag.restore());
             }
         }
-        if let Some(drag) = self.ease_drag.take()
+        if let Some(drag) = ease_drag
             && drag.latest != drag.start_curves
         {
             return Some(KernelMessage::PreviewKnobCurve {
@@ -1505,6 +1520,12 @@ impl CurveEditorPanel {
                 name: drag.target.1,
                 curves: drag.start_curves,
             });
+        }
+        if let Some(stretch) = stretch_drag {
+            self.selected_keys = stretch.start_selected_keys.clone();
+            if stretch.previewed || stretch.latest != stretch.start_curves {
+                return Some(stretch.restore());
+            }
         }
         None
     }
@@ -1947,6 +1968,9 @@ impl CurveEditorPanel {
                     .collect();
                 selected.sort_by(|a, b| a.frame.total_cmp(&b.frame));
                 let m = selected.len();
+                if m < 2 {
+                    return None;
+                }
                 let min_frame = selected[0].frame;
                 let max_frame = selected[m - 1].frame;
 
