@@ -76,6 +76,7 @@ enum TangentSide {
 struct ActiveTangentDrag {
     key_index: usize,
     key_screen_pos: Pos2,
+    start_pointer: Pos2,
     side: TangentSide,
     force_broken: bool,
 }
@@ -770,6 +771,7 @@ impl CurveEditorPanel {
                             Some(DragKind::Tangent(ActiveTangentDrag {
                                 key_index,
                                 key_screen_pos: positions[key_index],
+                                start_pointer: pointer,
                                 side,
                                 force_broken: modifiers.alt,
                             }))
@@ -1023,16 +1025,16 @@ impl CurveEditorPanel {
                 if !enabled {
                     continue;
                 }
-                let (dx_px, dy_px) = match neighbor {
+                let (mut dx_px, mut dy_px) = match neighbor {
                     Some(neighbor) => {
                         // True weighted cubic Bezier control point: the
                         // horizontal arm spans `weight * dt` frames, with the
                         // vertical reach clamped so steep slopes stay grabbable.
                         let dt = (neighbor.frame - key.frame).abs();
-                        let dx_px = sign * weight * dt * px_per_frame;
-                        let dy_px = (-(sign * weight * dt * slope) * px_per_val)
-                            .clamp(-max_vertical_reach, max_vertical_reach);
-                        (dx_px, dy_px)
+                        (
+                            sign * weight * dt * px_per_frame,
+                            -(sign * weight * dt * slope) * px_per_val,
+                        )
                     }
                     None => {
                         // Endpoint with no segment on this side: keep the
@@ -1042,9 +1044,23 @@ impl CurveEditorPanel {
                         (sign * distance * px_per_frame, sign * distance * y)
                     }
                 };
+                if dy_px.abs() > max_vertical_reach {
+                    let scale = max_vertical_reach / dy_px.abs();
+                    dx_px *= scale;
+                    dy_px *= scale;
+                }
+                let center_y = f64::from(center.y);
+                let target_y = center_y + dy_px;
+                let clamped_y = target_y.clamp(grip_min_y, grip_max_y);
+                if (clamped_y - target_y).abs() > f64::EPSILON && dy_px.abs() > f64::EPSILON {
+                    let allowed = (clamped_y - center_y).abs();
+                    let scale = (allowed / dy_px.abs()).clamp(0.0, 1.0);
+                    dx_px *= scale;
+                    dy_px *= scale;
+                }
                 let grip = Pos2::new(
                     (f64::from(center.x) + dx_px) as f32,
-                    (f64::from(center.y) + dy_px).clamp(grip_min_y, grip_max_y) as f32,
+                    (center_y + dy_px) as f32,
                 );
                 let tint = if key.broken {
                     Color32::from_rgb(229, 174, 94)
@@ -1228,6 +1244,13 @@ impl CurveDrag {
         alt: bool,
         selection: &mut BTreeSet<usize>,
     ) -> Option<KernelMessage> {
+        let start_pointer = match &self.kind {
+            DragKind::Keys(drag) => drag.start_pointer,
+            DragKind::Tangent(drag) => drag.start_pointer,
+        };
+        if (pointer - start_pointer).length_sq() <= 0.25 {
+            return None;
+        }
         let mut curves = self.start_curves.clone();
         let curve = curves.get_mut(self.target.2)?;
         match &mut self.kind {
@@ -1597,6 +1620,7 @@ mod tests {
             kind: DragKind::Tangent(ActiveTangentDrag {
                 key_index: 0,
                 key_screen_pos: Pos2::ZERO,
+                start_pointer: Pos2::ZERO,
                 side: TangentSide::Out,
                 force_broken: false,
             }),
@@ -1781,6 +1805,7 @@ mod tests {
             let mut drag = drag_fixture(DragKind::Tangent(ActiveTangentDrag {
                 key_index: 0,
                 key_screen_pos: Pos2::ZERO,
+                start_pointer: Pos2::ZERO,
                 side: TangentSide::Out,
                 force_broken: force,
             }));
@@ -1797,6 +1822,64 @@ mod tests {
             assert_eq!(curves[0].keys[0].out_slope, Some(4.0));
             assert_eq!(curves[0].keys[0].broken, broken || force);
         }
+    }
+
+    #[test]
+    fn clicking_clipped_handle_without_moving_commits_no_change() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(5.0, 1.0, InterpMode::Smooth);
+        assert!(curve.set_key_slopes(0, Some(80.0), Some(80.0), false));
+        let start_curves = vec![curve.clone()];
+        let panel = CurveEditorPanel {
+            selected_keys: BTreeSet::from([0]),
+            ..Default::default()
+        };
+        let rect = Rect::from_min_max(Pos2::new(50.0, 50.0), Pos2::new(250.0, 150.0));
+        let positions: Vec<Pos2> = curve
+            .keys
+            .iter()
+            .map(|key| panel.plot_point(&rect, key.frame, key.value))
+            .collect();
+        let ctx = egui::Context::default();
+        let mut handles = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    handles = panel.paint_handles(ui.painter(), &rect, &curve, &positions);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        let (key_index, side, grip) = *handles
+            .iter()
+            .find(|(_, side, _)| matches!(side, TangentSide::Out))
+            .expect("outgoing tangent handle must be painted");
+        assert!(
+            rect.contains(grip),
+            "clipped steep handle must stay inside the plot: {grip:?}"
+        );
+        let key_screen_pos = positions[key_index];
+        let mut drag = CurveDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            latest: start_curves.clone(),
+            start_curves: start_curves.clone(),
+            kind: DragKind::Tangent(ActiveTangentDrag {
+                key_index,
+                key_screen_pos,
+                start_pointer: grip,
+                side,
+                force_broken: false,
+            }),
+        };
+        let mut selection = BTreeSet::new();
+        assert!(drag.update(grip, 1.0, 0.1, false, &mut selection).is_none());
+        assert_eq!(drag.latest, start_curves);
+        assert!(drag.commit().is_none());
     }
 
     #[test]

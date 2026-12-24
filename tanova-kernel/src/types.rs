@@ -667,18 +667,23 @@ impl AnimationCurve {
         }
         let mut out = String::from("{curve");
         for (i, key) in self.keys.iter().enumerate() {
-            match key.interp {
-                InterpMode::Linear => out.push_str(" l"),
-                InterpMode::Constant => out.push_str(" k"),
-                InterpMode::Smooth => {}
+            let incoming_slope = key.in_slope.filter(|slope| slope.is_finite());
+            let incoming_weight = key.in_weight.filter(|weight| weight.is_finite());
+            let custom_non_smooth_incoming = key.interp != InterpMode::Smooth
+                && (incoming_slope.is_some() || incoming_weight.is_some());
+            // Legacy keys keep their prefix interpolation token untouched.
+            if !custom_non_smooth_incoming {
+                match key.interp {
+                    InterpMode::Linear => out.push_str(" l"),
+                    InterpMode::Constant => out.push_str(" k"),
+                    InterpMode::Smooth => {}
+                }
             }
             out.push_str(&format!(
                 " x{} {}",
                 format_curve_scalar(key.frame),
                 format_curve_scalar(key.value)
             ));
-            // Emit custom slope and weight tokens only for Smooth keys,
-            // preserving byte-identical output when no custom handles exist.
             if key.interp == InterpMode::Smooth {
                 if key.in_slope.is_some() || key.out_slope.is_some() || key.broken {
                     if !key.broken && key.in_slope == key.out_slope {
@@ -713,6 +718,27 @@ impl AnimationCurve {
                         format_curve_scalar(weight.clamp(MIN_BEZIER_WEIGHT, MAX_BEZIER_WEIGHT))
                     ));
                 }
+            } else if custom_non_smooth_incoming {
+                // The incoming tangent of a non-smooth key still shapes the
+                // preceding smooth segment. Emit the mode as a postfix token
+                // so a preceding smooth key is not reclassified by the parser,
+                // then emit the incoming slope/weight and reset the parser's
+                // pending interpolation mode for the next key.
+                match key.interp {
+                    InterpMode::Linear => out.push_str(" l"),
+                    InterpMode::Constant => out.push_str(" k"),
+                    InterpMode::Smooth => {}
+                }
+                if let Some(slope) = incoming_slope {
+                    out.push_str(&format!(" s{}", format_curve_scalar(slope)));
+                }
+                if let Some(weight) = incoming_weight {
+                    out.push_str(&format!(
+                        " u{}",
+                        format_curve_scalar(weight.clamp(MIN_BEZIER_WEIGHT, MAX_BEZIER_WEIGHT))
+                    ));
+                }
+                out.push_str(" s");
             }
         }
         out.push('}');
@@ -1305,6 +1331,34 @@ mod tests {
             weighted.effective_in_weight(0),
             DEFAULT_BEZIER_WEIGHT,
             "non-finite weights sanitize to the default"
+        );
+    }
+
+    #[test]
+    fn non_smooth_key_preserves_incoming_weight_through_tcl_round_trip() {
+        let mut legacy = AnimationCurve::new();
+        legacy.set_key(1.0, 0.0, InterpMode::Smooth);
+        legacy.set_key(11.0, 100.0, InterpMode::Linear);
+        assert_eq!(legacy.to_nuke_tcl(), "{curve x1 0 l x11 100}");
+
+        let mut weighted = legacy.clone();
+        assert!(weighted.set_key_weights(1, Some(0.75), None));
+        assert!(weighted.set_key_slopes(1, Some(4.0), None, false));
+        let tcl = weighted.to_nuke_tcl();
+        assert!(
+            tcl.contains(" u0.75"),
+            "expected in-weight token, got: {tcl}"
+        );
+        assert!(tcl.contains(" s4"), "expected in-slope token, got: {tcl}");
+        assert!(tcl.contains(" x11 100"), "expected key coordinates: {tcl}");
+
+        let mut non_finite = legacy;
+        assert!(non_finite.set_key_weights(1, Some(f64::NAN), None));
+        assert!(non_finite.set_key_slopes(1, Some(f64::INFINITY), None, false));
+        assert_eq!(
+            non_finite.to_nuke_tcl(),
+            "{curve x1 0 l x11 100}",
+            "non-finite incoming weights/slopes keep legacy output"
         );
     }
 }

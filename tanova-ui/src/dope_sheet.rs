@@ -17,6 +17,9 @@ use crate::canvas::{GraphMirror, printable_node_label};
 const DEFAULT_FRAME_MIN: f64 = 1.0;
 const DEFAULT_FRAME_MAX: f64 = 100.0;
 const MIN_FRAME_SPAN: f64 = 1.0;
+const FRAME_KEY_SCALE: f64 = 1000.0;
+const FRAME_KEY_MATCH_EPSILON: f64 = 1e-4;
+const VISIBLE_FRAME_EPSILON: f64 = 1e-6;
 
 const LIST_WIDTH: f32 = 170.0;
 const RULER_HEIGHT: f32 = 24.0;
@@ -105,8 +108,20 @@ enum DragTransform {
 impl DragTransform {
     fn apply_frame(self, frame: f64) -> f64 {
         match self {
-            DragTransform::Slide { delta } => (frame + delta).round(),
-            DragTransform::Scale { pivot, scale } => (pivot + (frame - pivot) * scale).round(),
+            DragTransform::Slide { delta } => {
+                if delta.abs() <= 1e-9 {
+                    frame
+                } else {
+                    frame + delta
+                }
+            }
+            DragTransform::Scale { pivot, scale } => {
+                if (scale - 1.0).abs() <= 1e-9 {
+                    frame
+                } else {
+                    pivot + (frame - pivot) * scale
+                }
+            }
         }
     }
 }
@@ -134,7 +149,8 @@ struct DopeDrag {
     start_selected: BTreeSet<DopeKeyId>,
     snapshot: DragSnapshot,
     transform: DragTransform,
-    latest_changed: bool,
+    previewed_numeric: BTreeSet<(NodeId, String)>,
+    previewed_roto: BTreeSet<NodeId>,
 }
 
 struct Marquee {
@@ -161,12 +177,6 @@ struct RotoUpdate {
 struct DragOutcome {
     numeric: Vec<NumericUpdate>,
     roto: Vec<RotoUpdate>,
-}
-
-impl DragOutcome {
-    fn is_empty(&self) -> bool {
-        self.numeric.is_empty() && self.roto.is_empty()
-    }
 }
 
 /// State for the interactive Dope Sheet panel.
@@ -217,7 +227,42 @@ fn channel_suffix(index: usize) -> String {
 fn sort_frames(frames: &mut Vec<f64>) {
     frames.retain(|frame| frame.is_finite());
     frames.sort_by(f64::total_cmp);
-    frames.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    frames.dedup_by(|a, b| (*a - *b).abs() < FRAME_KEY_MATCH_EPSILON);
+}
+
+fn quantize_frame_key(frame: f64) -> i64 {
+    (frame * FRAME_KEY_SCALE).round() as i64
+}
+
+fn frame_key_to_frame(frame_key: i64) -> f64 {
+    frame_key as f64 / FRAME_KEY_SCALE
+}
+
+fn frame_matches_key(frame: f64, frame_key: i64) -> bool {
+    frame.is_finite()
+        && (quantize_frame_key(frame) == frame_key
+            || (frame - frame_key_to_frame(frame_key)).abs() <= FRAME_KEY_MATCH_EPSILON)
+}
+
+fn frame_is_visible(frame: f64, frame_min: f64, frame_max: f64) -> bool {
+    frame.is_finite()
+        && frame >= frame_min - VISIBLE_FRAME_EPSILON
+        && frame <= frame_max + VISIBLE_FRAME_EPSILON
+}
+
+fn frame_matches_selected(frame: f64, selected: &BTreeSet<i64>) -> bool {
+    selected
+        .iter()
+        .any(|frame_key| frame_matches_key(frame, *frame_key))
+}
+
+fn format_frame_label(frame: f64) -> String {
+    if (frame - frame.round()).abs() <= 1e-6 {
+        format!("{:.0}", frame)
+    } else {
+        let text = format!("{:.3}", frame);
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
 }
 
 /// Collects deterministic track rows from the graph mirror.
@@ -233,55 +278,60 @@ pub fn collect_tracks(
 ) -> Vec<DopeTrack> {
     let mut nodes: Vec<_> = graph.nodes().iter().collect();
     nodes.sort_by_key(|node| node.id.0);
+    let effective_selected: HashSet<NodeId> = selected_nodes
+        .iter()
+        .map(|id| graph.resolve_clone_root(*id).unwrap_or(*id))
+        .collect();
     type TrackSortKey = (String, String, bool, String, usize, u64);
     let mut keyed: Vec<(TrackSortKey, DopeTrack)> = Vec::new();
     for node in nodes {
-        if filter_mode == DopeFilterMode::SelectedOnly && !selected_nodes.contains(&node.id) {
+        if filter_mode == DopeFilterMode::SelectedOnly && !effective_selected.contains(&node.id) {
+            continue;
+        }
+        if node.clone_source.is_some() {
             continue;
         }
         let display_title = node.display_title();
         let title_sort = display_title.to_ascii_lowercase();
         let kind_sort = node.kind.to_ascii_lowercase();
         let title = printable_node_label(&display_title);
-        if node.clone_source.is_none() {
-            for (knob, curves) in &node.curves {
-                for (channel, curve) in curves.iter().enumerate() {
-                    if curve.keys.is_empty() {
-                        continue;
-                    }
-                    let mut frames: Vec<f64> = curve.keys.iter().map(|key| key.frame).collect();
-                    sort_frames(&mut frames);
-                    if frames.is_empty() {
-                        continue;
-                    }
-                    let label = if curves.len() > 1 {
-                        format!("{title}.{knob}.{}", channel_suffix(channel))
-                    } else {
-                        format!("{title}.{knob}")
-                    };
-                    let sort_key = (
-                        title_sort.clone(),
-                        kind_sort.clone(),
-                        false,
-                        knob.to_ascii_lowercase(),
-                        channel,
-                        node.id.0,
-                    );
-                    keyed.push((
-                        sort_key,
-                        DopeTrack {
-                            target: DopeTrackTarget::NumericCurve {
-                                node: node.id,
-                                knob: knob.clone(),
-                                channel,
-                            },
-                            label: printable_node_label(&label),
-                            node_id: node.id,
-                            is_roto: false,
-                            frames,
-                        },
-                    ));
+        for (knob, curves) in &node.curves {
+            for (channel, curve) in curves.iter().enumerate() {
+                if curve.keys.is_empty() {
+                    continue;
                 }
+                let mut frames: Vec<f64> = curve.keys.iter().map(|key| key.frame).collect();
+                sort_frames(&mut frames);
+                if frames.is_empty() {
+                    continue;
+                }
+                let label = if curves.len() > 1 {
+                    format!("{title}.{knob}.{}", channel_suffix(channel))
+                } else {
+                    format!("{title}.{knob}")
+                };
+                let sort_key = (
+                    title_sort.clone(),
+                    kind_sort.clone(),
+                    false,
+                    knob.to_ascii_lowercase(),
+                    channel,
+                    node.id.0,
+                );
+                keyed.push((
+                    sort_key,
+                    DopeTrack {
+                        target: DopeTrackTarget::NumericCurve {
+                            node: node.id,
+                            knob: knob.clone(),
+                            channel,
+                        },
+                        label: printable_node_label(&label),
+                        node_id: node.id,
+                        is_roto: false,
+                        frames,
+                    },
+                ));
             }
         }
         if node.kind == "Roto"
@@ -336,7 +386,7 @@ fn keys_at_frame(tracks: &[DopeTrack], frame_key: i64) -> Vec<DopeKeyId> {
         let matched = track
             .frames
             .iter()
-            .any(|frame| frame.is_finite() && frame.round() as i64 == frame_key);
+            .any(|frame| frame.is_finite() && quantize_frame_key(*frame) == frame_key);
         if matched {
             ids.push(DopeKeyId {
                 target: track.target.clone(),
@@ -352,7 +402,7 @@ fn track_has_selected_keys(track: &DopeTrack, selected: &BTreeSet<DopeKeyId>) ->
         frame.is_finite()
             && selected.contains(&DopeKeyId {
                 target: track.target.clone(),
-                frame_key: frame.round() as i64,
+                frame_key: quantize_frame_key(*frame),
             })
     })
 }
@@ -374,7 +424,7 @@ fn summary_frames(tracks: &[DopeTrack]) -> Vec<(i64, f64)> {
             if !frame.is_finite() {
                 continue;
             }
-            let frame_key = frame.round() as i64;
+            let frame_key = quantize_frame_key(frame);
             map.entry(frame_key).or_insert(frame);
         }
     }
@@ -389,12 +439,12 @@ fn transform_channel(
     let mut moved: Vec<Keyframe> = Vec::new();
     let mut stationary: Vec<Keyframe> = Vec::new();
     for key in &curve.keys {
-        if selected.contains(&(key.frame.round() as i64)) {
+        if frame_matches_selected(key.frame, selected) {
             let mut moved_key = key.clone();
             moved_key.frame = transform.apply_frame(key.frame);
             if !moved
                 .iter()
-                .any(|other| (other.frame - moved_key.frame).abs() <= 1e-4)
+                .any(|other| (other.frame - moved_key.frame).abs() <= FRAME_KEY_MATCH_EPSILON)
             {
                 moved.push(moved_key);
             }
@@ -407,7 +457,7 @@ fn transform_channel(
         .filter(|key| {
             !moved
                 .iter()
-                .any(|moved_key| (moved_key.frame - key.frame).abs() <= 1e-4)
+                .any(|moved_key| (moved_key.frame - key.frame).abs() <= FRAME_KEY_MATCH_EPSILON)
         })
         .collect();
     keys.extend(moved);
@@ -444,7 +494,7 @@ fn evaluate_snapshot(snapshot: &DragSnapshot, transform: DragTransform) -> DragO
                 .keyframes
                 .iter()
                 .map(|key| key.frame)
-                .filter(|frame| selected.contains(&(frame.round() as i64)))
+                .filter(|frame| frame_matches_selected(*frame, selected))
                 .collect();
             if selected_frames.is_empty() {
                 continue;
@@ -520,6 +570,53 @@ fn commit_messages(outcome: &DragOutcome) -> Vec<KernelMessage> {
     }
 }
 
+fn restore_preview_messages(
+    drag: &DopeDrag,
+    numeric_targets: &BTreeSet<(NodeId, String)>,
+    roto_targets: &BTreeSet<NodeId>,
+) -> Vec<KernelMessage> {
+    let mut messages = Vec::new();
+    for target in numeric_targets {
+        if let Some(source) = drag
+            .snapshot
+            .numeric
+            .iter()
+            .find(|source| source.node == target.0 && source.knob == target.1)
+        {
+            messages.push(KernelMessage::PreviewKnobCurve {
+                node: source.node,
+                name: source.knob.clone(),
+                curves: source.previous.clone(),
+            });
+        }
+    }
+    for node in roto_targets {
+        if let Some(source) = drag
+            .snapshot
+            .roto
+            .iter()
+            .find(|source| source.node == *node)
+        {
+            messages.push(KernelMessage::PreviewKnob {
+                node: source.node,
+                knob: source.knob.clone(),
+                value: source.previous.clone(),
+            });
+        }
+    }
+    messages
+}
+
+fn changed_targets(outcome: &DragOutcome) -> (BTreeSet<(NodeId, String)>, BTreeSet<NodeId>) {
+    let numeric = outcome
+        .numeric
+        .iter()
+        .map(|update| (update.node, update.knob.clone()))
+        .collect();
+    let roto = outcome.roto.iter().map(|update| update.node).collect();
+    (numeric, roto)
+}
+
 impl DopeSheetPanel {
     /// Returns `true` while a keyframe slide or range scale drag is active.
     pub fn is_dragging(&self) -> bool {
@@ -536,25 +633,9 @@ impl DopeSheetPanel {
         let Some(drag) = self.drag.take() else {
             return Vec::new();
         };
+        let messages =
+            restore_preview_messages(&drag, &drag.previewed_numeric, &drag.previewed_roto);
         self.selected_keys = drag.start_selected;
-        if !drag.latest_changed {
-            return Vec::new();
-        }
-        let mut messages = Vec::new();
-        for source in &drag.snapshot.numeric {
-            messages.push(KernelMessage::PreviewKnobCurve {
-                node: source.node,
-                name: source.knob.clone(),
-                curves: source.previous.clone(),
-            });
-        }
-        for source in &drag.snapshot.roto {
-            messages.push(KernelMessage::PreviewKnob {
-                node: source.node,
-                knob: source.knob.clone(),
-                value: source.previous.clone(),
-            });
-        }
         messages
     }
 
@@ -610,7 +691,8 @@ impl DopeSheetPanel {
         self.selected_keys = start_selected
             .into_iter()
             .map(|mut key| {
-                key.frame_key = transform.apply_frame(key.frame_key as f64).round() as i64;
+                key.frame_key =
+                    quantize_frame_key(transform.apply_frame(frame_key_to_frame(key.frame_key)));
                 key
             })
             .collect();
@@ -667,7 +749,7 @@ impl DopeSheetPanel {
                 let remaining: Vec<Keyframe> = curve
                     .keys
                     .iter()
-                    .filter(|key| !frames.contains(&(key.frame.round() as i64)))
+                    .filter(|key| !frame_matches_selected(key.frame, &frames))
                     .cloned()
                     .collect();
                 if remaining.is_empty() {
@@ -709,7 +791,7 @@ impl DopeSheetPanel {
                     .keyframes
                     .iter()
                     .map(|key| key.frame)
-                    .filter(|frame| frames.contains(&(frame.round() as i64)))
+                    .filter(|frame| frame_matches_selected(*frame, &frames))
                     .collect();
                 if selected_frames.is_empty() {
                     continue;
@@ -809,7 +891,7 @@ impl DopeSheetPanel {
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         for key in &self.selected_keys {
-            let frame = key.frame_key as f64;
+            let frame = frame_key_to_frame(key.frame_key);
             min = min.min(frame);
             max = max.max(frame);
         }
@@ -835,7 +917,8 @@ impl DopeSheetPanel {
             start_selected: self.selected_keys.clone(),
             snapshot,
             transform: DragTransform::Slide { delta: 0.0 },
-            latest_changed: false,
+            previewed_numeric: BTreeSet::new(),
+            previewed_roto: BTreeSet::new(),
         });
     }
 
@@ -867,7 +950,8 @@ impl DopeSheetPanel {
             start_selected: self.selected_keys.clone(),
             snapshot,
             transform: DragTransform::Scale { pivot, scale: 1.0 },
-            latest_changed: false,
+            previewed_numeric: BTreeSet::new(),
+            previewed_roto: BTreeSet::new(),
         });
     }
 
@@ -924,16 +1008,31 @@ impl DopeSheetPanel {
         }
         drag.transform = transform;
         let outcome = evaluate_snapshot(&drag.snapshot, transform);
-        drag.latest_changed |= !outcome.is_empty();
+        let (changed_numeric, changed_roto) = changed_targets(&outcome);
+        let restored_numeric: BTreeSet<(NodeId, String)> = drag
+            .previewed_numeric
+            .difference(&changed_numeric)
+            .cloned()
+            .collect();
+        let restored_roto: BTreeSet<NodeId> = drag
+            .previewed_roto
+            .difference(&changed_roto)
+            .copied()
+            .collect();
+        let mut messages = restore_preview_messages(drag, &restored_numeric, &restored_roto);
+        messages.extend(preview_messages(&outcome));
+        drag.previewed_numeric = changed_numeric;
+        drag.previewed_roto = changed_roto;
         let start_selected = drag.start_selected.clone();
         self.selected_keys = start_selected
             .into_iter()
             .map(|mut key| {
-                key.frame_key = transform.apply_frame(key.frame_key as f64).round() as i64;
+                key.frame_key =
+                    quantize_frame_key(transform.apply_frame(frame_key_to_frame(key.frame_key)));
                 key
             })
             .collect();
-        preview_messages(&outcome)
+        messages
     }
 
     fn release_active_drag(&mut self) -> Vec<KernelMessage> {
@@ -941,12 +1040,25 @@ impl DopeSheetPanel {
             return Vec::new();
         };
         let outcome = evaluate_snapshot(&drag.snapshot, drag.transform);
-        commit_messages(&outcome)
+        let (changed_numeric, changed_roto) = changed_targets(&outcome);
+        let restored_numeric: BTreeSet<(NodeId, String)> = drag
+            .previewed_numeric
+            .difference(&changed_numeric)
+            .cloned()
+            .collect();
+        let restored_roto: BTreeSet<NodeId> = drag
+            .previewed_roto
+            .difference(&changed_roto)
+            .copied()
+            .collect();
+        let mut messages = restore_preview_messages(&drag, &restored_numeric, &restored_roto);
+        messages.extend(commit_messages(&outcome));
+        messages
     }
 
     fn frame_to_x(&self, grid: Rect, frame: f64) -> f32 {
         let span = (self.frame_max - self.frame_min).max(MIN_FRAME_SPAN);
-        let t = ((frame - self.frame_min) / span).clamp(0.0, 1.0) as f32;
+        let t = ((frame - self.frame_min) / span) as f32;
         grid.left() + t * grid.width()
     }
 
@@ -988,8 +1100,8 @@ impl DopeSheetPanel {
             format!(
                 "{} keys selected (F:{}..{})",
                 self.selected_keys.len(),
-                min,
-                max
+                format_frame_label(frame_key_to_frame(min)),
+                format_frame_label(frame_key_to_frame(max))
             )
         }
     }
@@ -1169,18 +1281,23 @@ impl DopeSheetPanel {
         let frames_per_px = (self.frame_max - self.frame_min).max(MIN_FRAME_SPAN)
             / f64::from(grid.width().max(1.0));
 
-        let key_positions = track_key_positions(&tracks, tracks_rect, self.track_scroll, |frame| {
-            self.frame_to_x(grid, frame)
-        });
+        let key_positions = track_key_positions(
+            &tracks,
+            tracks_rect,
+            self.track_scroll,
+            self.frame_min,
+            self.frame_max,
+            |frame| self.frame_to_x(grid, frame),
+        );
         let summary_items = summary_frames(&tracks);
         let summary_positions: Vec<(i64, Pos2)> = summary_items
             .iter()
+            .filter(|(_, frame)| frame_is_visible(*frame, self.frame_min, self.frame_max))
             .map(|&(frame_key, frame)| {
-                (
-                    frame_key,
-                    Pos2::new(self.frame_to_x(grid, frame), summary.center().y),
-                )
+                let x = self.frame_to_x(grid, frame);
+                (frame_key, Pos2::new(x, summary.center().y))
             })
+            .filter(|(_, pos)| pos.x >= grid.left() && pos.x <= grid.right())
             .collect();
         let range_bounds = self.selected_frame_span();
         let hover_summary_diamond = pointer_pos.is_some_and(|hover| {
@@ -1214,7 +1331,7 @@ impl DopeSheetPanel {
                             track.frames.iter().filter(|frame| frame.is_finite()).map(
                                 move |frame| DopeKeyId {
                                     target: track.target.clone(),
-                                    frame_key: frame.round() as i64,
+                                    frame_key: quantize_frame_key(*frame),
                                 },
                             )
                         })
@@ -1247,7 +1364,7 @@ impl DopeSheetPanel {
                     .filter(|frame| frame.is_finite())
                     .map(|frame| DopeKeyId {
                         target: track.target.clone(),
-                        frame_key: frame.round() as i64,
+                        frame_key: quantize_frame_key(*frame),
                     })
                     .collect();
                 if modifiers.shift {
@@ -1277,7 +1394,9 @@ impl DopeSheetPanel {
                     let hit = summary_positions
                         .iter()
                         .filter(|(_, pos)| {
-                            (pointer - *pos).length_sq() <= KEY_HIT_RADIUS * KEY_HIT_RADIUS
+                            pos.x >= grid.left()
+                                && pos.x <= grid.right()
+                                && (pointer - *pos).length_sq() <= KEY_HIT_RADIUS * KEY_HIT_RADIUS
                         })
                         .min_by(|(_, a), (_, b)| {
                             a.distance_sq(pointer).total_cmp(&b.distance_sq(pointer))
@@ -1327,7 +1446,11 @@ impl DopeSheetPanel {
                     let hit = key_positions
                         .iter()
                         .filter(|(_, pos)| {
-                            (pointer - *pos).length_sq() <= KEY_HIT_RADIUS * KEY_HIT_RADIUS
+                            pos.x >= grid.left()
+                                && pos.x <= grid.right()
+                                && pos.y >= tracks_rect.top()
+                                && pos.y <= tracks_rect.bottom()
+                                && (pointer - *pos).length_sq() <= KEY_HIT_RADIUS * KEY_HIT_RADIUS
                         })
                         .min_by(|(_, a), (_, b)| {
                             a.distance_sq(pointer).total_cmp(&b.distance_sq(pointer))
@@ -1412,7 +1535,11 @@ impl DopeSheetPanel {
                             self.update_active_drag(pointer, frames_per_px, pointer_frame);
                         messages.extend(previews);
                     } else {
-                        let _ = self.update_active_drag(pointer, frames_per_px, pointer_frame);
+                        messages.extend(self.update_active_drag(
+                            pointer,
+                            frames_per_px,
+                            pointer_frame,
+                        ));
                         messages.extend(self.release_active_drag());
                     }
                 } else {
@@ -1579,7 +1706,7 @@ impl DopeSheetPanel {
             );
         }
 
-        if current_frame >= self.frame_min && current_frame <= self.frame_max {
+        if frame_is_visible(current_frame, self.frame_min, self.frame_max) {
             let x = self.frame_to_x(grid, current_frame);
             grid_painter.line_segment(
                 [Pos2::new(x, ruler.top()), Pos2::new(x, outer.bottom())],
@@ -1637,7 +1764,7 @@ impl DopeSheetPanel {
         }
 
         for &(frame_key, pos) in &summary_positions {
-            if pos.x < grid.left() - 2.0 || pos.x > grid.right() + 2.0 {
+            if pos.x < grid.left() || pos.x > grid.right() {
                 continue;
             }
             let frame_ids = keys_at_frame(&tracks, frame_key);
@@ -1661,18 +1788,16 @@ impl DopeSheetPanel {
             }
             let center_y = (top + bottom) * 0.5;
             for &frame in &track.frames {
-                if !frame.is_finite() {
+                if !frame_is_visible(frame, self.frame_min, self.frame_max) {
                     continue;
                 }
                 let x = self.frame_to_x(grid, frame);
-                if x < tracks_rect.left() - SELECTED_HALO_HALF
-                    || x > tracks_rect.right() + SELECTED_HALO_HALF
-                {
+                if x < tracks_rect.left() || x > tracks_rect.right() {
                     continue;
                 }
                 let key_id = DopeKeyId {
                     target: track.target.clone(),
-                    frame_key: frame.round() as i64,
+                    frame_key: quantize_frame_key(frame),
                 };
                 let center = Pos2::new(x, center_y);
                 if self.selected_keys.contains(&key_id) {
@@ -1726,7 +1851,7 @@ fn prune_selection(selected: &mut BTreeSet<DopeKeyId>, tracks: &[DopeTrack]) {
                 && track
                     .frames
                     .iter()
-                    .any(|frame| frame.round() as i64 == key.frame_key)
+                    .any(|frame| frame_matches_key(*frame, key.frame_key))
         })
     });
 }
@@ -1740,6 +1865,8 @@ fn track_key_positions<F: Fn(f64) -> f32>(
     tracks: &[DopeTrack],
     tracks_rect: Rect,
     scroll: f32,
+    frame_min: f64,
+    frame_max: f64,
     frame_to_x: F,
 ) -> Vec<(DopeKeyId, Pos2)> {
     let mut positions = Vec::new();
@@ -1749,16 +1876,23 @@ fn track_key_positions<F: Fn(f64) -> f32>(
             continue;
         }
         let center_y = (top + bottom) * 0.5;
+        if !(tracks_rect.top()..=tracks_rect.bottom()).contains(&center_y) {
+            continue;
+        }
         for frame in &track.frames {
-            if !frame.is_finite() {
+            if !frame_is_visible(*frame, frame_min, frame_max) {
+                continue;
+            }
+            let x = frame_to_x(*frame);
+            if x < tracks_rect.left() || x > tracks_rect.right() {
                 continue;
             }
             positions.push((
                 DopeKeyId {
                     target: track.target.clone(),
-                    frame_key: frame.round() as i64,
+                    frame_key: quantize_frame_key(*frame),
                 },
-                Pos2::new(frame_to_x(*frame), center_y),
+                Pos2::new(x, center_y),
             ));
         }
     }
@@ -2008,14 +2142,14 @@ mod tests {
                         knob: "mix".into(),
                         channel: 0,
                     },
-                    frame_key: 10,
+                    frame_key: quantize_frame_key(10.0),
                 },
                 DopeKeyId {
                     target: DopeTrackTarget::RotoShape {
                         node: NodeId(2),
                         shape_index: 0,
                     },
-                    frame_key: 10,
+                    frame_key: quantize_frame_key(10.0),
                 },
             ]),
             ..Default::default()
@@ -2052,7 +2186,12 @@ mod tests {
             }
         }
         assert!(saw_curve && saw_roto);
-        assert!(panel.selected_keys.iter().all(|key| key.frame_key == 15));
+        assert!(
+            panel
+                .selected_keys
+                .iter()
+                .all(|key| key.frame_key == quantize_frame_key(15.0))
+        );
 
         let mut scaled_panel = DopeSheetPanel {
             selected_keys: BTreeSet::from([
@@ -2062,7 +2201,7 @@ mod tests {
                         knob: "mix".into(),
                         channel: 0,
                     },
-                    frame_key: 1,
+                    frame_key: quantize_frame_key(1.0),
                 },
                 DopeKeyId {
                     target: DopeTrackTarget::NumericCurve {
@@ -2070,21 +2209,21 @@ mod tests {
                         knob: "mix".into(),
                         channel: 0,
                     },
-                    frame_key: 10,
+                    frame_key: quantize_frame_key(10.0),
                 },
                 DopeKeyId {
                     target: DopeTrackTarget::RotoShape {
                         node: NodeId(2),
                         shape_index: 0,
                     },
-                    frame_key: 1,
+                    frame_key: quantize_frame_key(1.0),
                 },
                 DopeKeyId {
                     target: DopeTrackTarget::RotoShape {
                         node: NodeId(2),
                         shape_index: 0,
                     },
-                    frame_key: 10,
+                    frame_key: quantize_frame_key(10.0),
                 },
             ]),
             ..Default::default()
@@ -2142,21 +2281,21 @@ mod tests {
                         knob: "mix".into(),
                         channel: 0,
                     },
-                    frame_key: 10,
+                    frame_key: quantize_frame_key(10.0),
                 },
                 DopeKeyId {
                     target: DopeTrackTarget::RotoShape {
                         node: NodeId(2),
                         shape_index: 0,
                     },
-                    frame_key: 1,
+                    frame_key: quantize_frame_key(1.0),
                 },
                 DopeKeyId {
                     target: DopeTrackTarget::RotoShape {
                         node: NodeId(2),
                         shape_index: 0,
                     },
-                    frame_key: 10,
+                    frame_key: quantize_frame_key(10.0),
                 },
             ]),
             ..Default::default()
@@ -2195,7 +2334,7 @@ mod tests {
                     node: NodeId(2),
                     shape_index: 0,
                 },
-                frame_key: 10,
+                frame_key: quantize_frame_key(10.0),
             }]),
             ..Default::default()
         };
@@ -2224,7 +2363,7 @@ mod tests {
                         knob: "mix".into(),
                         channel: 0,
                     },
-                    frame_key: 1,
+                    frame_key: quantize_frame_key(1.0),
                 },
                 DopeKeyId {
                     target: DopeTrackTarget::NumericCurve {
@@ -2232,7 +2371,7 @@ mod tests {
                         knob: "mix".into(),
                         channel: 0,
                     },
-                    frame_key: 10,
+                    frame_key: quantize_frame_key(10.0),
                 },
             ]),
             ..Default::default()
@@ -2313,7 +2452,7 @@ mod tests {
         assert_eq!(tracks[2].label, "Roto Shape 1 [Add]");
         assert!(tracks.iter().all(|track| track.frames == vec![1.0, 40.0]));
 
-        let frame_ids = keys_at_frame(&tracks, 40);
+        let frame_ids = keys_at_frame(&tracks, quantize_frame_key(40.0));
         assert_eq!(frame_ids.len(), 3);
         let mut panel = DopeSheetPanel {
             selected_keys: frame_ids.into_iter().collect(),
@@ -2387,7 +2526,12 @@ mod tests {
             }
         }
         assert!(saw_commit_curve && saw_commit_roto);
-        assert!(panel.selected_keys.iter().all(|key| key.frame_key == 55));
+        assert!(
+            panel
+                .selected_keys
+                .iter()
+                .all(|key| key.frame_key == quantize_frame_key(55.0))
+        );
         assert!(!panel.is_dragging());
     }
 
@@ -2478,7 +2622,7 @@ mod tests {
                     node: NodeId(2),
                     shape_index: 0,
                 },
-                frame_key: 10,
+                frame_key: quantize_frame_key(10.0),
             }]),
             ..Default::default()
         };
@@ -2510,7 +2654,7 @@ mod tests {
                 node: NodeId(2),
                 shape_index: 0,
             },
-            frame_key: 1,
+            frame_key: quantize_frame_key(1.0),
         }]);
         let messages = panel.delete_selected_keys(&graph);
         assert_eq!(messages.len(), 1);
@@ -2544,5 +2688,322 @@ mod tests {
         empty.fit_view(&[], 1, 100);
         assert!(empty.frame_min < 1.0);
         assert!(empty.frame_max > 100.0);
+    }
+
+    #[test]
+    fn dope_sheet_skips_roto_clones_and_resolves_selected_clone_to_root() {
+        let mut graph = sample_graph();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(3),
+            kind: "Grade".into(),
+            x: 20.0,
+            y: 20.0,
+        });
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(3),
+            name: "mix".into(),
+            curves: vec![AnimationCurve {
+                keys: vec![
+                    Keyframe::new(1.0, 0.0, InterpMode::Smooth),
+                    Keyframe::new(10.0, 1.0, InterpMode::Smooth),
+                ],
+            }],
+            previous: Vec::new(),
+        });
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(4),
+            kind: "Roto".into(),
+            x: 160.0,
+            y: 20.0,
+        });
+        let clone_doc = RotoDocument {
+            shapes: vec![RotoShape {
+                op: RotoShapeOp::Add,
+                closed: true,
+                animated: true,
+                keyframes: vec![
+                    RotoKeyframe {
+                        frame: 1.0,
+                        points: sample_points(),
+                    },
+                    RotoKeyframe {
+                        frame: 10.0,
+                        points: sample_points(),
+                    },
+                ],
+            }],
+        };
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(4),
+            knob: "roto_data".into(),
+            value: KnobValue::Text(clone_doc.encode()),
+            previous: KnobValue::Text(String::new()),
+        });
+        for (node, source) in [(NodeId(3), NodeId(1)), (NodeId(4), NodeId(2))] {
+            graph.apply_command(&UndoableCommand::SetCloneSource {
+                node,
+                source: Some(source),
+                previous: None,
+            });
+        }
+
+        let all = collect_tracks(&graph, &HashSet::new(), DopeFilterMode::AllAnimated);
+        assert_eq!(all.len(), 2, "linked clones must not duplicate tracks");
+        assert!(all.iter().all(|track| track.node_id != NodeId(3)));
+        assert!(all.iter().all(|track| track.node_id != NodeId(4)));
+
+        let selected_clone_roto = collect_tracks(
+            &graph,
+            &HashSet::from([NodeId(4)]),
+            DopeFilterMode::SelectedOnly,
+        );
+        assert_eq!(selected_clone_roto.len(), 1);
+        assert_eq!(
+            selected_clone_roto[0].target,
+            DopeTrackTarget::RotoShape {
+                node: NodeId(2),
+                shape_index: 0,
+            }
+        );
+
+        let selected_clone_numeric = collect_tracks(
+            &graph,
+            &HashSet::from([NodeId(3)]),
+            DopeFilterMode::SelectedOnly,
+        );
+        assert_eq!(selected_clone_numeric.len(), 1);
+        assert_eq!(
+            selected_clone_numeric[0].target,
+            DopeTrackTarget::NumericCurve {
+                node: NodeId(1),
+                knob: "mix".into(),
+                channel: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn dope_sheet_drag_returning_to_origin_emits_restore_preview_and_no_undo() {
+        let graph = sample_graph();
+        let initial_selection = BTreeSet::from([
+            DopeKeyId {
+                target: DopeTrackTarget::NumericCurve {
+                    node: NodeId(1),
+                    knob: "mix".into(),
+                    channel: 0,
+                },
+                frame_key: quantize_frame_key(10.0),
+            },
+            DopeKeyId {
+                target: DopeTrackTarget::RotoShape {
+                    node: NodeId(2),
+                    shape_index: 0,
+                },
+                frame_key: quantize_frame_key(10.0),
+            },
+        ]);
+        let mut panel = DopeSheetPanel {
+            selected_keys: initial_selection.clone(),
+            ..Default::default()
+        };
+        panel.start_slide_drag(&graph, Pos2::new(100.0, 20.0));
+        let moved = panel.update_active_drag(Pos2::new(115.0, 20.0), 1.0, 0.0);
+        assert_eq!(moved.len(), 2, "moving drag must preview both sources");
+        let restored = panel.update_active_drag(Pos2::new(100.0, 20.0), 1.0, 0.0);
+        assert_eq!(
+            restored.len(),
+            2,
+            "returning to origin must restore both previewed sources"
+        );
+        let mut saw_curve_restore = false;
+        let mut saw_roto_restore = false;
+        for message in &restored {
+            match message {
+                KernelMessage::PreviewKnobCurve { curves, .. } => {
+                    saw_curve_restore = true;
+                    let frames: Vec<f64> = curves[0].keys.iter().map(|key| key.frame).collect();
+                    assert_eq!(frames, vec![1.0, 10.0]);
+                }
+                KernelMessage::PreviewKnob { value, .. } => {
+                    saw_roto_restore = true;
+                    let KnobValue::Text(text) = value else {
+                        panic!("roto restore preview must be text");
+                    };
+                    let doc = RotoDocument::decode(text);
+                    let frames: Vec<f64> = doc.shapes[0]
+                        .keyframes
+                        .iter()
+                        .map(|key| key.frame)
+                        .collect();
+                    assert_eq!(frames, vec![1.0, 10.0]);
+                }
+                other => panic!("unexpected restore message {other:?}"),
+            }
+        }
+        assert!(saw_curve_restore && saw_roto_restore);
+        let release = panel.release_active_drag();
+        assert!(
+            release
+                .iter()
+                .all(|message| !matches!(message, KernelMessage::Execute(_))),
+            "return-to-origin release must not emit an undo command: {release:?}"
+        );
+        assert_eq!(panel.selected_keys, initial_selection);
+
+        // A release with no net change after a preview must restore the live
+        // mirror and still emit zero undo commands.
+        panel.start_slide_drag(&graph, Pos2::new(100.0, 20.0));
+        let moved = panel.update_active_drag(Pos2::new(111.0, 20.0), 1.0, 0.0);
+        assert_eq!(moved.len(), 2);
+        if let Some(drag) = panel.drag.as_mut() {
+            drag.transform = DragTransform::Slide { delta: 0.0 };
+        }
+        let release = panel.release_active_drag();
+        assert_eq!(release.len(), 2);
+        assert!(
+            release
+                .iter()
+                .all(|message| !matches!(message, KernelMessage::Execute(_))),
+            "no-net-change release must not emit an undo command"
+        );
+    }
+
+    #[test]
+    fn dope_sheet_subframe_keys_keep_distinct_identities() {
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "Grade".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "mix".into(),
+            curves: vec![AnimationCurve {
+                keys: vec![
+                    Keyframe::new(1.25, 0.0, InterpMode::Smooth),
+                    Keyframe::new(1.75, 1.0, InterpMode::Smooth),
+                ],
+            }],
+            previous: Vec::new(),
+        });
+        let tracks = collect_tracks(&graph, &HashSet::new(), DopeFilterMode::AllAnimated);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].frames, vec![1.25, 1.75]);
+
+        let first_key = quantize_frame_key(1.25);
+        let second_key = quantize_frame_key(1.75);
+        assert_ne!(first_key, second_key);
+        assert_eq!(keys_at_frame(&tracks, first_key).len(), 1);
+        assert_eq!(keys_at_frame(&tracks, second_key).len(), 1);
+        let summary = summary_frames(&tracks);
+        assert_eq!(summary.len(), 2);
+        assert!(
+            summary
+                .iter()
+                .any(|(key, frame)| *key == first_key && *frame == 1.25)
+        );
+        assert!(
+            summary
+                .iter()
+                .any(|(key, frame)| *key == second_key && *frame == 1.75)
+        );
+
+        let mut panel = DopeSheetPanel {
+            selected_keys: keys_at_frame(&tracks, first_key).into_iter().collect(),
+            ..Default::default()
+        };
+        let messages = panel.slide_selected_keys(&graph, 2.0);
+        let KernelMessage::Execute(UndoableCommand::Batch(commands)) = &messages[0] else {
+            panic!("expected one atomic slide batch");
+        };
+        let UndoableCommand::SetKnobCurve { curves, .. } = &commands[0] else {
+            panic!("expected curve update");
+        };
+        let frames: Vec<f64> = curves[0].keys.iter().map(|key| key.frame).collect();
+        assert_eq!(frames, vec![1.75, 3.25]);
+        assert!(
+            panel
+                .selected_keys
+                .iter()
+                .all(|key| key.frame_key == quantize_frame_key(3.25))
+        );
+
+        let mut delete_panel = DopeSheetPanel {
+            selected_keys: keys_at_frame(&tracks, first_key).into_iter().collect(),
+            ..Default::default()
+        };
+        let messages = delete_panel.delete_selected_keys(&graph);
+        let KernelMessage::Execute(UndoableCommand::Batch(commands)) = &messages[0] else {
+            panic!("expected one atomic delete batch");
+        };
+        let UndoableCommand::SetKnobCurve { curves, .. } = &commands[0] else {
+            panic!("expected curve update");
+        };
+        assert_eq!(curves[0].keys.len(), 1);
+        assert!((curves[0].keys[0].frame - 1.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dope_sheet_off_range_keys_do_not_hijack_boundary_hits() {
+        let panel = DopeSheetPanel {
+            frame_min: 0.0,
+            frame_max: 10.0,
+            ..Default::default()
+        };
+        let grid = Rect::from_min_size(Pos2::new(100.0, 0.0), Vec2::new(100.0, 50.0));
+        assert!((panel.frame_to_x(grid, 0.0) - 100.0).abs() < 1e-3);
+        assert!((panel.frame_to_x(grid, 10.0) - 200.0).abs() < 1e-3);
+        let before = panel.frame_to_x(grid, -5.0);
+        let after = panel.frame_to_x(grid, 15.0);
+        assert!(
+            before < grid.left(),
+            "off-range left key must not clamp onto grid"
+        );
+        assert!(
+            after > grid.right(),
+            "off-range right key must not clamp onto grid"
+        );
+
+        let track = DopeTrack {
+            target: DopeTrackTarget::NumericCurve {
+                node: NodeId(1),
+                knob: "mix".into(),
+                channel: 0,
+            },
+            label: "Grade.mix".into(),
+            node_id: NodeId(1),
+            is_roto: false,
+            frames: vec![-5.0, 1.0, 5.0, 15.0],
+        };
+        let positions = track_key_positions(
+            std::slice::from_ref(&track),
+            grid,
+            0.0,
+            0.0,
+            10.0,
+            |frame| panel.frame_to_x(grid, frame),
+        );
+        assert_eq!(positions.len(), 2);
+        assert!(positions.iter().all(|(id, pos)| pos.x >= grid.left()
+            && pos.x <= grid.right()
+            && id.frame_key != quantize_frame_key(-5.0)
+            && id.frame_key != quantize_frame_key(15.0)));
+        let summary: Vec<_> = summary_frames(std::slice::from_ref(&track))
+            .into_iter()
+            .filter(|(_, frame)| frame_is_visible(*frame, 0.0, 10.0))
+            .filter_map(|(frame_key, frame)| {
+                let pos = Pos2::new(panel.frame_to_x(grid, frame), 25.0);
+                (pos.x >= grid.left() && pos.x <= grid.right()).then_some((frame_key, pos))
+            })
+            .collect();
+        assert_eq!(summary.len(), 2);
+        assert!(
+            frame_is_visible(0.0, 0.0, 10.0)
+                && frame_is_visible(10.0, 0.0, 10.0)
+                && !frame_is_visible(-1.0, 0.0, 10.0)
+                && !frame_is_visible(11.0, 0.0, 10.0)
+        );
     }
 }

@@ -1728,6 +1728,17 @@ impl TanovaApp {
         self.playback_accumulator_secs = 0.0;
     }
 
+    fn apply_dope_sheet_messages(&mut self, messages: Vec<KernelMessage>) {
+        for message in &messages {
+            if let KernelMessage::SetTime(frame) = message {
+                self.timeline.current = *frame;
+                self.timeline.playing = false;
+                self.reset_playback_clock();
+            }
+        }
+        self.dispatch(messages);
+    }
+
     /// Advances playback from elapsed wall time, independently of UI redraws.
     fn advance_timeline(&mut self, ctx: &egui::Context, now: Instant) {
         if !self.timeline.playing {
@@ -2975,12 +2986,7 @@ impl TanovaApp {
                         })
                         .inner;
                     if !blocked {
-                        for message in &messages {
-                            if let KernelMessage::SetTime(frame) = message {
-                                self.timeline.current = *frame;
-                            }
-                        }
-                        self.dispatch(messages);
+                        self.apply_dope_sheet_messages(messages);
                     }
                 } else {
                     if !modal_open && self.pending_recovery.is_none() {
@@ -14593,14 +14599,14 @@ mod tests {
                     knob: "mix".into(),
                     channel: 0,
                 },
-                frame_key: 20,
+                frame_key: 20_000,
             },
             DopeKeyId {
                 target: DopeTrackTarget::RotoShape {
                     node: roto_id,
                     shape_index: 0,
                 },
-                frame_key: 20,
+                frame_key: 20_000,
             },
         ]);
         let messages = app.dope_sheet.slide_selected_keys(&app.graph, 5.0);
@@ -14636,6 +14642,107 @@ mod tests {
         assert_eq!(restored.shapes[0].keyframes[0].points, points);
         assert_eq!(restored.shapes[0].keyframes[1].points, points);
 
+        app.kernel.shutdown();
+    }
+
+    #[test]
+    fn dope_sheet_ruler_scrub_pauses_active_playback() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+        app.timeline = TimelineState {
+            start: 1,
+            end: 100,
+            current: 10.0,
+            playing: true,
+            fps: 24.0,
+        };
+        app.playback_last_tick = Some(Instant::now());
+        app.playback_accumulator_secs = 0.05;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let mut baseline_messages = Vec::new();
+        let baseline = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    baseline_messages = app.dope_sheet.show(
+                        ui,
+                        &app.graph,
+                        &app.canvas.selected_nodes,
+                        app.timeline.start,
+                        app.timeline.end,
+                        app.timeline.current,
+                        false,
+                    );
+                });
+            },
+        );
+        fn find_text_pos(shape: &egui::Shape, wanted: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == wanted => Some(text.pos),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| find_text_pos(shape, wanted))
+                }
+                _ => None,
+            }
+        }
+        let frame_label_pos = baseline
+            .shapes
+            .iter()
+            .find_map(|shape| find_text_pos(&shape.shape, "Frame"))
+            .expect("Dope Sheet ruler must paint its Frame label");
+        baseline.drop_without_applying_deltas();
+        assert!(baseline_messages.is_empty());
+
+        let pointer = Pos2::new(frame_label_pos.x + 250.0, frame_label_pos.y);
+        let mut messages = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::PointerButton {
+                        pos: pointer,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    messages = app.dope_sheet.show(
+                        ui,
+                        &app.graph,
+                        &app.canvas.selected_nodes,
+                        app.timeline.start,
+                        app.timeline.end,
+                        app.timeline.current,
+                        false,
+                    );
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, KernelMessage::SetTime(_))),
+            "ruler press must emit SetTime: {messages:?}"
+        );
+        app.apply_dope_sheet_messages(messages);
+        assert!(!app.timeline.playing);
+        assert_eq!(app.playback_last_tick, None);
+        assert_eq!(app.playback_accumulator_secs, 0.0);
+        assert!((1.0..=100.0).contains(&app.timeline.current));
         app.kernel.shutdown();
     }
 
