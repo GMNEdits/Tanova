@@ -1302,6 +1302,10 @@ impl TanovaApp {
         }
 
         let animation_hovered = self.pointer_over_animation_editor(ctx);
+        let dope_sheet_hovered = self.bottom_dock_tab == BottomDockTab::DopeSheet
+            && ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| self.dope_sheet.pointer_over(p));
         let plain_key = |key| {
             ctx.input_mut(|input| {
                 tanova_ui::canvas::consume_exact_key(input, egui::Modifiers::NONE, key)
@@ -1413,49 +1417,59 @@ impl TanovaApp {
             }
         });
 
-        // --- Copy: Ctrl+C / Cmd+C, either as a key event or as egui's
-        // --- native `Event::Copy` (Linux eframe translates Ctrl+C into this).
-        let copy_triggered = ctx.input_mut(|i| {
-            let key_copy = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
-                || i.consume_key(egui::Modifiers::CTRL, egui::Key::C);
-            let mut event_copy = false;
-            i.events.retain(|e| {
-                if matches!(e, egui::Event::Copy) {
-                    event_copy = true;
-                    false
-                } else {
-                    true
-                }
-            });
-            key_copy || event_copy
-        });
+        // --- Copy: Ctrl+C / Cmd+C (skipped when hovering Dope Sheet so the
+        // --- panel can handle keyframe copy/paste internally).
+        let copy_triggered = if !dope_sheet_hovered {
+            ctx.input_mut(|i| {
+                let key_copy = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::C);
+                let mut event_copy = false;
+                i.events.retain(|e| {
+                    if matches!(e, egui::Event::Copy) {
+                        event_copy = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                key_copy || event_copy
+            })
+        } else {
+            false
+        };
 
         if copy_triggered {
             do_copy = true;
         }
 
-        // --- Paste: Ctrl+V / Cmd+V, either as a key event or as egui's
-        // --- native `Event::Paste(String)` (Linux eframe translates Ctrl+V
-        // --- into this). Drain any `Event::Paste` from the queue so it is
-        // --- not processed twice.
-        let pasted_event_text = ctx.input_mut(|i| {
-            let mut pasted = None;
-            i.events.retain(|e| {
-                if let egui::Event::Paste(s) = e {
-                    if pasted.is_none() {
-                        pasted = Some(s.clone());
+        // --- Paste: Ctrl+V / Cmd+V (skipped when hovering Dope Sheet so the
+        // --- panel can handle keyframe copy/paste internally).
+        let pasted_event_text = if !dope_sheet_hovered {
+            ctx.input_mut(|i| {
+                let mut pasted = None;
+                i.events.retain(|e| {
+                    if let egui::Event::Paste(s) = e {
+                        if pasted.is_none() {
+                            pasted = Some(s.clone());
+                        }
+                        false
+                    } else {
+                        true
                     }
-                    false
-                } else {
-                    true
-                }
-            });
-            pasted
-        });
-        let key_v_pressed = ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)
-                || i.consume_key(egui::Modifiers::CTRL, egui::Key::V)
-        });
+                });
+                pasted
+            })
+        } else {
+            None
+        };
+        let key_v_pressed = if !dope_sheet_hovered {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::V)
+            })
+        } else {
+            false
+        };
 
         if pasted_event_text.is_some() || key_v_pressed {
             do_paste = true;
@@ -4518,7 +4532,6 @@ impl TanovaApp {
         {
             return;
         }
-        let animation_hovered = self.pointer_over_animation_editor(ctx);
         let input = ctx.input(|i| i.clone());
         for event in &input.events {
             if let egui::Event::Key {
@@ -4530,9 +4543,6 @@ impl TanovaApp {
             } = event
             {
                 if !(modifiers.command || modifiers.ctrl) {
-                    continue;
-                }
-                if animation_hovered && *key == egui::Key::S {
                     continue;
                 }
                 match key {
@@ -6851,7 +6861,8 @@ mod tests {
 
     use super::*;
     use egui::{Modifiers, PointerButton, Pos2, Rect, Vec2};
-    use tanova_render::{Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape};
+    use tanova_kernel::types::{AnimationCurve, InterpMode};
+    use tanova_render::{Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, RotoShapeOp};
     use tanova_ui::{DOT_SIZE, NODE_SIZE, spawn_node_message};
 
     /// Serializes GPU-backed tests.
@@ -18087,5 +18098,613 @@ mod tests {
         assert!(app.scopes.texture_size.is_none());
         assert!(!app.scopes.has_cached_resources());
         app.shutdown();
+    }
+
+    #[test]
+    fn ctrl_s_still_saves_while_hovering_animation_editors_and_dope_sheet_copy_does_not_copy_nodes()
+    {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let preferences_path =
+            std::env::temp_dir().join(format!("tanova-ctrl-s-test-{}.tnv", std::process::id()));
+        let temp_script_path =
+            std::env::temp_dir().join(format!("tanova-ctrl-s-script-{}.tnv", std::process::id()));
+        let _ = std::fs::remove_file(&preferences_path);
+        let _ = std::fs::remove_file(&temp_script_path);
+        app.preferences_path = Some(preferences_path.clone());
+        app.script_path = Some(temp_script_path.clone());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Wait for starter comp.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && app.graph.node_count() < 3 {
+            run_app_frame(&ctx, &mut app, screen, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.graph.node_count(), 3);
+
+        // Make the project dirty via kernel dispatch.
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: GRADE,
+            knob: "mix".into(),
+            value: KnobValue::Float(0.5),
+            previous: KnobValue::Float(1.0),
+        })]);
+        let dirty_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dirty_deadline && !app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.is_dirty, "app must be dirty after edit");
+
+        // --- Ctrl+S saves while hovering Curve Editor ---
+        app.bottom_dock_tab = BottomDockTab::CurveEditor;
+        // Position pointer over curve editor panel BEFORE sending the key event,
+        // so pointer_over is strictly populated prior to the key event.
+        let pointer = Pos2::new(100.0, 600.0);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::S, ctrl())]);
+        // Wait for save to complete (is_dirty cleared).
+        let save_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < save_deadline && app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !app.is_dirty,
+            "project must be clean after Ctrl+S over Curve Editor"
+        );
+        assert!(temp_script_path.exists(), "saved .tnv must exist");
+
+        // --- Ctrl+S saves while hovering Dope Sheet ---
+        // Make dirty again.
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: GRADE,
+            knob: "mix".into(),
+            value: KnobValue::Float(0.7),
+            previous: KnobValue::Float(0.5),
+        })]);
+        let dirty_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dirty_deadline && !app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.is_dirty, "app must be dirty after edit");
+        app.bottom_dock_tab = BottomDockTab::DopeSheet;
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::S, ctrl())]);
+        // Wait for save to complete (is_dirty cleared).
+        let save_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < save_deadline && app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !app.is_dirty,
+            "project must be clean after Ctrl+S over Dope Sheet"
+        );
+
+        // --- Plain S does NOT open Project Settings while hovering animation editor ---
+        app.bottom_dock_tab = BottomDockTab::CurveEditor;
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: Some(egui::Key::S),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            app.project_settings_modal.is_none(),
+            "plain S must not open Project Settings over Curve Editor"
+        );
+
+        // --- Ctrl+C while hovering Dope Sheet does NOT copy nodes ---
+        app.bottom_dock_tab = BottomDockTab::DopeSheet;
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        app.canvas.primary_selected = Some(GRADE);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![egui::Event::Copy]);
+        app.pump();
+        assert!(
+            app.test_clipboard.is_none(),
+            "Ctrl+C over Dope Sheet must not populate node clipboard"
+        );
+        assert!(
+            app.internal_clipboard.is_none(),
+            "Ctrl+C over Dope Sheet must not populate internal clipboard"
+        );
+
+        app.kernel.shutdown();
+        let _ = std::fs::remove_file(&preferences_path);
+        let _ = std::fs::remove_file(&temp_script_path);
+    }
+
+    #[test]
+    fn cross_workflow_tnv_round_trip_is_bit_identical_and_isolates_preferences() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let temp_dir =
+            std::env::temp_dir().join(format!("tanova-cross-workflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let temp_a = temp_dir.join("workstation_a.tnv");
+        let temp_b = temp_dir.join("workstation_b.tnv");
+
+        let gpu_b = gpu.clone();
+        let mut app_a = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && app_a.graph.node_count() < 3 {
+            run_app_frame(&ctx, &mut app_a, screen, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_a.graph.node_count(), 3);
+
+        app_a.canvas.theme = StudioTheme::Midnight;
+        app_a.workspace_prefs.style_preset = PropertiesStylePreset::Focus;
+        app_a.workspace_prefs.roto_workflow = RotoWorkflowPreset::DirectMaskPin;
+        app_a.workspace_prefs.animation_keymap = AnimationKeymapPreset::Spline;
+
+        let grade_node_id = app_a
+            .graph
+            .nodes()
+            .iter()
+            .find(|n| n.kind == "Grade")
+            .map(|n| n.id)
+            .expect("Grade node");
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: grade_node_id,
+            knob: "channels".into(),
+            value: KnobValue::Text("rgba".into()),
+            previous: KnobValue::Text("rgb".into()),
+        })]);
+        let gd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < gd {
+            app_a.pump();
+            let k = app_a
+                .graph
+                .node(grade_node_id)
+                .and_then(|n| n.knobs.get("channels"));
+            if k == Some(&KnobValue::Text("rgba".into())) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: grade_node_id,
+            knob: "unpremult".into(),
+            value: KnobValue::Bool(true),
+            previous: KnobValue::Bool(false),
+        })]);
+        let ud = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < ud {
+            app_a.pump();
+            let k = app_a
+                .graph
+                .node(grade_node_id)
+                .and_then(|n| n.knobs.get("unpremult"));
+            if k == Some(&KnobValue::Bool(true)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut curve = AnimationCurve::new();
+        curve.set_key(10.0, 0.0, InterpMode::Smooth);
+        curve.set_key(20.0, 1.0, InterpMode::Smooth);
+        assert!(curve.set_key_weights(0, Some(0.80), Some(0.65)));
+        app_a.dispatch(vec![KernelMessage::Execute(
+            UndoableCommand::SetKnobCurve {
+                node: grade_node_id,
+                name: "mix".into(),
+                curves: vec![curve.clone()],
+                previous: Vec::new(),
+            },
+        )]);
+
+        let roto_id = NodeId(150);
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: roto_id,
+            kind: "Roto".into(),
+            x: 420.0,
+            y: 10.0,
+        })]);
+        let rd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd && app_a.graph.node(roto_id).is_none() {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app_a.graph.node(roto_id).is_some());
+        let points = vec![
+            RotoPoint {
+                x: 20.0,
+                y: 20.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 80.0,
+                y: 20.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+        ];
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                op: RotoShapeOp::Add,
+                closed: true,
+                animated: true,
+                keyframes: vec![
+                    RotoKeyframe {
+                        frame: 10.0,
+                        points: points.clone(),
+                    },
+                    RotoKeyframe {
+                        frame: 20.0,
+                        points: points.clone(),
+                    },
+                ],
+            }],
+        };
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::ConnectEdge {
+            from_node: roto_id,
+            from_port: PortId(0),
+            to_node: grade_node_id,
+            to_port: PortId(1),
+        })]);
+        let cd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < cd {
+            app_a.pump();
+            if app_a
+                .graph
+                .edges()
+                .iter()
+                .any(|e| e.from_node == roto_id && e.to_node == grade_node_id)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app_a
+                .graph
+                .edges()
+                .iter()
+                .any(|e| e.from_node == roto_id && e.to_node == grade_node_id)
+        );
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: roto_id,
+            knob: "roto_data".into(),
+            value: KnobValue::Text(doc.encode()),
+            previous: KnobValue::Text(String::new()),
+        })]);
+
+        let rd2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd2 && app_a.awaiting_kernel {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_a.dispatch(vec![KernelMessage::SetTime(15.0)]);
+        let rd3 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd3 && app_a.awaiting_kernel {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels_a = app_a
+            .last_frame
+            .as_ref()
+            .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
+            .expect("Workstation A must produce a frame at t=15.0");
+
+        app_a.execute_save_to_path(temp_a.clone(), None);
+        let sd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < sd && !temp_a.exists() {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(temp_a.exists(), "temp_a.tnv must exist");
+        let saved_a = std::fs::read_to_string(&temp_a).expect("read saved .tnv");
+        assert!(
+            saved_a.contains("# tanova_schema 2"),
+            "saved .tnv must contain schema 2"
+        );
+        assert!(
+            saved_a.contains("# tanova_features grade_channels weighted_bezier"),
+            "saved .tnv must contain features"
+        );
+        for pk in [
+            "style_preset",
+            "roto_workflow",
+            "animation_keymap",
+            "dock_position",
+            "card_mode",
+            "knob_layout",
+            "fusion_flat_chrome",
+            "hide_empty_viewer_cards",
+        ] {
+            assert!(!saved_a.contains(pk), "saved .tnv must not contain '{pk}'");
+        }
+
+        let mut app_b = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu_b.clone());
+        app_b.canvas.theme = StudioTheme::Classic;
+        app_b.workspace_prefs.style_preset = PropertiesStylePreset::Stack;
+        app_b.workspace_prefs.roto_workflow = RotoWorkflowPreset::MergeBranch;
+        app_b.workspace_prefs.animation_keymap = AnimationKeymapPreset::Standard;
+        let app_b_boot_ctx = egui::Context::default();
+        let app_b_boot_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let app_b_boot_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < app_b_boot_deadline
+            && (app_b.graph.node_count() < 3 || app_b.awaiting_kernel)
+        {
+            run_app_frame(&app_b_boot_ctx, &mut app_b, app_b_boot_screen, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_b.execute_new_script();
+        let nd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < nd && app_b.graph.node_count() != 0 {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_b.graph.node_count(), 0);
+        app_b
+            .execute_open_path(temp_a.clone())
+            .expect("open workstation A .tnv");
+        let od = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < od && !app_b.graph.nodes().iter().any(|n| n.kind == "Roto") {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app_b.graph.nodes().iter().any(|n| n.kind == "Roto"),
+            "Roto node must load"
+        );
+        let sd2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < sd2 && app_b.awaiting_kernel {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_b.canvas.theme, StudioTheme::Classic);
+        assert_eq!(
+            app_b.workspace_prefs.style_preset,
+            PropertiesStylePreset::Stack
+        );
+        assert_eq!(
+            app_b.workspace_prefs.roto_workflow,
+            RotoWorkflowPreset::MergeBranch
+        );
+        assert_eq!(
+            app_b.workspace_prefs.animation_keymap,
+            AnimationKeymapPreset::Standard
+        );
+
+        app_b.dispatch(vec![KernelMessage::SetTime(15.0)]);
+        let rd4 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd4 && app_b.awaiting_kernel {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels_b = app_b
+            .last_frame
+            .as_ref()
+            .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
+            .expect("Workstation B must produce a frame at t=15.0");
+
+        let raster_a = pixels_a;
+        let raster_b = pixels_b;
+        assert_eq!(
+            raster_a.bbox.width(),
+            raster_b.bbox.width(),
+            "raster width must match"
+        );
+        assert_eq!(
+            raster_a.bbox.height(),
+            raster_b.bbox.height(),
+            "raster height must match"
+        );
+        let w_a = raster_a.bbox.width();
+        let h_a = raster_a.bbox.height();
+        let mut samples_a = Vec::with_capacity((w_a * h_a) as usize);
+        for y in 0..h_a {
+            for x in 0..w_a {
+                samples_a.push(raster_a.sample_rgba(x, y));
+            }
+        }
+        let w_b = raster_b.bbox.width();
+        let h_b = raster_b.bbox.height();
+        let mut samples_b = Vec::with_capacity((w_b * h_b) as usize);
+        for y in 0..h_b {
+            for x in 0..w_b {
+                samples_b.push(raster_b.sample_rgba(x, y));
+            }
+        }
+        assert_eq!(samples_a, samples_b, "pixels must be bit-for-bit identical");
+
+        app_b.execute_save_to_path(temp_b.clone(), None);
+        let sd3 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < sd3 && !temp_b.exists() {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(temp_b.exists(), "temp_b.tnv must exist");
+        let saved_b = std::fs::read_to_string(&temp_b).expect("read saved .tnv");
+        assert!(
+            saved_b.contains("# tanova_schema 2"),
+            "saved .tnv must contain schema 2"
+        );
+        assert!(
+            saved_b.contains("# tanova_features grade_channels weighted_bezier"),
+            "saved .tnv must contain features"
+        );
+        for pk in [
+            "style_preset",
+            "roto_workflow",
+            "animation_keymap",
+            "dock_position",
+            "card_mode",
+            "knob_layout",
+            "fusion_flat_chrome",
+            "hide_empty_viewer_cards",
+        ] {
+            assert!(
+                !saved_b.contains(pk),
+                "re-saved .tnv must not contain '{pk}'"
+            );
+        }
+
+        let mut app_a2 = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu_b.clone());
+        app_a2.canvas.theme = StudioTheme::Midnight;
+        app_a2.workspace_prefs.style_preset = PropertiesStylePreset::Focus;
+        app_a2.workspace_prefs.roto_workflow = RotoWorkflowPreset::DirectMaskPin;
+        app_a2.workspace_prefs.animation_keymap = AnimationKeymapPreset::Spline;
+        let app_a2_boot_ctx = egui::Context::default();
+        let app_a2_boot_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let app_a2_boot_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < app_a2_boot_deadline
+            && (app_a2.graph.node_count() < 3 || app_a2.awaiting_kernel)
+        {
+            run_app_frame(&app_a2_boot_ctx, &mut app_a2, app_a2_boot_screen, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_a2.execute_new_script();
+        let nd2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < nd2 && app_a2.graph.node_count() != 0 {
+            app_a2.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_a2.graph.node_count(), 0);
+        app_a2
+            .execute_open_path(temp_b.clone())
+            .expect("open workstation B .tnv");
+        let od2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < od2 && !app_a2.graph.nodes().iter().any(|n| n.kind == "Roto") {
+            app_a2.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app_a2.graph.nodes().iter().any(|n| n.kind == "Roto"),
+            "Roto node must load on reopen"
+        );
+        let sd5 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < sd5 && app_a2.awaiting_kernel {
+            app_a2.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_a2.canvas.theme, StudioTheme::Midnight);
+        assert_eq!(
+            app_a2.workspace_prefs.style_preset,
+            PropertiesStylePreset::Focus
+        );
+        assert_eq!(
+            app_a2.workspace_prefs.roto_workflow,
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        assert_eq!(
+            app_a2.workspace_prefs.animation_keymap,
+            AnimationKeymapPreset::Spline
+        );
+
+        let grade_node_id_a2 = app_a2
+            .graph
+            .nodes()
+            .iter()
+            .find(|n| n.kind == "Grade")
+            .map(|n| n.id)
+            .expect("Grade node");
+        let grade = app_a2.graph.node(grade_node_id_a2).expect("Grade node");
+        let channels = grade.knobs.get("channels").and_then(|v| match v {
+            KnobValue::Text(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(channels, Some("rgba".into()), "Grade.channels must be rgba");
+        let unpremult = grade.knobs.get("unpremult").and_then(|v| match v {
+            KnobValue::Bool(b) => Some(*b),
+            _ => None,
+        });
+        assert_eq!(unpremult, Some(true), "Grade.unpremult must be true");
+        let mix_curves = grade.curves.get("mix").expect("mix curves must exist");
+        let key0 = mix_curves[0].keys.first().expect("key 0 must exist");
+        assert!(
+            (key0.in_weight.unwrap_or(0.0) - 0.80).abs() < 1e-4,
+            "in_weight must be preserved"
+        );
+        assert!(
+            (key0.out_weight.unwrap_or(0.0) - 0.65).abs() < 1e-4,
+            "out_weight must be preserved"
+        );
+
+        app_a2.dispatch(vec![KernelMessage::SetTime(15.0)]);
+        let rd5 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd5 && app_a2.awaiting_kernel {
+            app_a2.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels_c = app_a2
+            .last_frame
+            .as_ref()
+            .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
+            .expect("Workstation A2 must produce a frame at t=15.0");
+
+        let raster_c = pixels_c;
+        let mut samples_c =
+            Vec::with_capacity((raster_c.bbox.width() * raster_c.bbox.height()) as usize);
+        for y in 0..raster_c.bbox.height() {
+            for x in 0..raster_c.bbox.width() {
+                samples_c.push(raster_c.sample_rgba(x, y));
+            }
+        }
+        assert_eq!(
+            samples_a, samples_c,
+            "pixels must be bit-for-bit identical across round trip"
+        );
+
+        let roto_node_a2 = app_a2
+            .graph
+            .nodes()
+            .iter()
+            .find(|n| n.kind == "Roto")
+            .expect("Roto node must exist");
+        if let Some(roto_text) = roto_node_a2.knobs.get("roto_data").and_then(|v| match v {
+            KnobValue::Text(t) => Some(t.clone()),
+            _ => None,
+        }) {
+            let doc = RotoDocument::decode(&roto_text);
+            let roto_frames: Vec<f64> = doc.shapes[0].keyframes.iter().map(|k| k.frame).collect();
+            assert!(roto_frames.contains(&10.0), "Roto key at 10.0 must survive");
+            assert!(roto_frames.contains(&20.0), "Roto key at 20.0 must survive");
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

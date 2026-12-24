@@ -12,6 +12,7 @@ use tanova_kernel::types::{DEFAULT_BEZIER_WEIGHT, MAX_BEZIER_WEIGHT, MIN_BEZIER_
 use tanova_kernel::{AnimationCurve, InterpMode, KernelMessage, NodeId, UndoableCommand};
 
 use crate::canvas::GraphMirror;
+use crate::keymap::{AnimationKeymap, EditorAction, KeymapContext, KeymapRegistry};
 
 /// Default visible frame range.
 const DEFAULT_FRAME_MIN: f64 = 1.0;
@@ -86,9 +87,11 @@ struct ActiveKeyDrag {
     start_selected_keys: Vec<usize>,
 }
 
+#[allow(dead_code)]
 enum DragKind {
     Tangent(ActiveTangentDrag),
     Keys(ActiveKeyDrag),
+    Stretch(StretchDrag),
 }
 
 struct CurveDrag {
@@ -113,14 +116,151 @@ struct Marquee {
     original_selection: BTreeSet<usize>,
 }
 
-/// Keyboard layout used by the animation editors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AnimationKeymap {
-    /// Classic Tanova single-key shortcuts.
-    #[default]
-    Standard,
-    /// Spline-style shortcuts with `Ctrl+F` Fit and `S` Smooth.
-    Spline,
+/// Which edge of the stretch box is being dragged.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StretchEdge {
+    Left,
+    Right,
+}
+
+/// State for a proportional range-stretch drag on the active curve.
+#[allow(dead_code)]
+struct StretchDrag {
+    target: (NodeId, String, usize),
+    start_curves: Vec<AnimationCurve>,
+    latest: Vec<AnimationCurve>,
+    start_selected_keys: BTreeSet<usize>,
+    start_pointer: Pos2,
+    pivot_frame: f64,
+    edge: StretchEdge,
+    orig_edge_frame: f64,
+    previewed: bool,
+}
+
+impl StretchDrag {
+    fn update_for_frame(
+        &mut self,
+        pointer_frame: f64,
+        selected_keys: &mut BTreeSet<usize>,
+    ) -> Option<KernelMessage> {
+        let signed_span = self.orig_edge_frame - self.pivot_frame;
+        if signed_span.abs() <= 1e-6 {
+            return None;
+        }
+        let scale = ((pointer_frame - self.pivot_frame) / signed_span).max(0.05);
+        if (scale - 1.0).abs() <= 1e-6 {
+            if self.previewed {
+                self.previewed = false;
+                self.latest = self.start_curves.clone();
+                *selected_keys = self.start_selected_keys.clone();
+                return Some(KernelMessage::PreviewKnobCurve {
+                    node: self.target.0,
+                    name: self.target.1.clone(),
+                    curves: self.start_curves.clone(),
+                });
+            }
+            return None;
+        }
+
+        let mut curves = self.start_curves.clone();
+        if let Some(curve) = curves.get_mut(self.target.2) {
+            let tagged: Vec<(tanova_kernel::Keyframe, bool)> = curve
+                .keys
+                .drain(..)
+                .enumerate()
+                .map(|(index, key)| {
+                    let mut key = key;
+                    if self.start_selected_keys.contains(&index) {
+                        let new_frame = self.pivot_frame + (key.frame - self.pivot_frame) * scale;
+                        key.frame = new_frame;
+                        key.in_slope = key.in_slope.map(|s| s / scale);
+                        key.out_slope = key.out_slope.map(|s| s / scale);
+                    }
+                    (key, self.start_selected_keys.contains(&index))
+                })
+                .collect();
+
+            // Remove unselected stationary keys colliding within 1e-6 of stretched keys.
+            let stretched_frames: Vec<f64> = tagged
+                .iter()
+                .filter(|(_, is_selected)| *is_selected)
+                .map(|(k, _)| k.frame)
+                .collect();
+            let mut all_keys: Vec<(tanova_kernel::Keyframe, bool)> = Vec::new();
+            for (key, is_selected) in tagged {
+                if is_selected {
+                    all_keys.push((key, true));
+                } else {
+                    let collides = stretched_frames
+                        .iter()
+                        .any(|&rf| (key.frame - rf).abs() <= 1e-6);
+                    if !collides {
+                        all_keys.push((key, false));
+                    }
+                }
+            }
+
+            // Sort ascending by frame.
+            all_keys.sort_by(|(a, _), (b, _)| a.frame.total_cmp(&b.frame));
+
+            // Deduplicate adjacent keys within 1e-6, preferring stretched keys.
+            let mut deduped: Vec<(tanova_kernel::Keyframe, bool)> = Vec::new();
+            for (key, is_stretched) in all_keys {
+                if let Some((last, last_stretched)) = deduped.last_mut() {
+                    if (key.frame - last.frame).abs() <= 1e-6 {
+                        if is_stretched && !*last_stretched {
+                            *last = key;
+                            *last_stretched = true;
+                        }
+                        continue;
+                    }
+                }
+                deduped.push((key, is_stretched));
+            }
+            all_keys = deduped;
+
+            // Remap selected_keys to exact post-sort indices of stretched keys.
+            let mut new_selected_keys: BTreeSet<usize> = BTreeSet::new();
+            for (index, (_, is_stretched)) in all_keys.iter().enumerate() {
+                if *is_stretched {
+                    new_selected_keys.insert(index);
+                }
+            }
+            *selected_keys = new_selected_keys;
+            curve.keys = all_keys.into_iter().map(|(key, _)| key).collect();
+        }
+        self.latest = curves;
+        self.previewed = true;
+        Some(KernelMessage::PreviewKnobCurve {
+            node: self.target.0,
+            name: self.target.1.clone(),
+            curves: self.latest.clone(),
+        })
+    }
+
+    fn commit(self) -> Option<KernelMessage> {
+        if self.latest != self.start_curves {
+            Some(KernelMessage::Execute(UndoableCommand::Batch(vec![
+                UndoableCommand::SetKnobCurve {
+                    node: self.target.0,
+                    name: self.target.1.clone(),
+                    curves: self.latest,
+                    previous: self.start_curves,
+                },
+            ])))
+        } else {
+            None
+        }
+    }
+
+    fn restore(&self) -> KernelMessage {
+        KernelMessage::PreviewKnobCurve {
+            node: self.target.0,
+            name: self.target.1.clone(),
+            curves: self.start_curves.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +296,7 @@ pub struct CurveEditorPanel {
     pub show_ease_panel: bool,
     drag: Option<CurveDrag>,
     ease_drag: Option<EaseDrag>,
+    stretch_drag: Option<StretchDrag>,
     marquee: Option<Marquee>,
     selection_target: Option<(NodeId, String, usize)>,
     last_rect: Rect,
@@ -194,6 +335,7 @@ impl Default for CurveEditorPanel {
             show_ease_panel: false,
             drag: None,
             ease_drag: None,
+            stretch_drag: None,
             marquee: None,
             selection_target: None,
             last_rect: Rect::NOTHING,
@@ -298,38 +440,6 @@ fn curve_hit_distance_sq(pointer: Pos2, samples: &[Pos2]) -> f32 {
         .fold(f32::INFINITY, f32::min)
 }
 
-fn consume_plain_key(
-    input: &mut egui::InputState,
-    modifiers: egui::Modifiers,
-    key: egui::Key,
-) -> bool {
-    crate::canvas::consume_exact_key(input, modifiers, key)
-}
-
-/// Consumes `key` with either no modifiers or Ctrl/Cmd (for Spline-style Fit).
-fn consume_animation_key(input: &mut egui::InputState, ctrl_or_cmd: bool, key: egui::Key) -> bool {
-    let mut pressed = false;
-    input.events.retain(|event| {
-        let matches = matches!(
-            event,
-            egui::Event::Key {
-                key: event_key,
-                pressed: true,
-                modifiers,
-                ..
-            } if *event_key == key
-                && if ctrl_or_cmd {
-                    (modifiers.ctrl || modifiers.command) && !modifiers.alt
-                } else {
-                    modifiers.is_none()
-                }
-        );
-        pressed |= matches;
-        !matches
-    });
-    pressed
-}
-
 /// Pick a nice grid step so that adjacent gridlines are at least
 /// `TARGET_GRID_SPACING` px apart across `screen_span` px showing `data_span`.
 fn nice_step(data_span: f64, screen_span: f32, candidates: &[f64]) -> f64 {
@@ -345,7 +455,7 @@ fn nice_step(data_span: f64, screen_span: f32, candidates: &[f64]) -> f64 {
 impl CurveEditorPanel {
     /// Returns `true` while a keyframe marker or ease weight slider is being dragged.
     pub fn is_dragging_key(&self) -> bool {
-        self.drag.is_some() || self.ease_drag.is_some()
+        self.drag.is_some() || self.ease_drag.is_some() || self.stretch_drag.is_some()
     }
 
     /// True while the pointer hovers inside the panel bounds recorded on the
@@ -567,105 +677,96 @@ impl CurveEditorPanel {
             self.selected_keys.clear();
             self.selection_target.clone_from(&self.selected_curve);
         }
-        let ctrl_fit = keymap == AnimationKeymap::Spline;
-        let auto_label = if ctrl_fit { "Smooth (S)" } else { "Auto (Z)" };
-        let auto_key = if ctrl_fit { egui::Key::S } else { egui::Key::Z };
-        let flat_label = if ctrl_fit { "Flat (F)" } else { "Flat (H)" };
-        let flat_key = if ctrl_fit { egui::Key::F } else { egui::Key::H };
-        let fit_label = if ctrl_fit { "Fit (Ctrl+F)" } else { "Fit (F)" };
-        let controls = [
-            (
-                fit_label,
-                egui::Key::F,
-                ctrl_fit,
-                CurveAction::Fit,
-                "Fit the view to the active curve or selected keys",
-            ),
-            (
-                "+ Key",
-                egui::Key::Plus,
-                false,
-                CurveAction::Insert,
-                "Insert a key at the playhead",
-            ),
-            (
-                auto_label,
-                auto_key,
-                false,
-                CurveAction::Auto,
-                "Smooth selected keys with automatic tangents",
-            ),
-            (
-                flat_label,
-                flat_key,
-                false,
-                CurveAction::Flat,
-                "Flatten selected keys to horizontal tangents",
-            ),
-            (
-                "Linear (L)",
-                egui::Key::L,
-                false,
-                CurveAction::Interp(InterpMode::Linear),
-                "Set selected keys to linear interpolation",
-            ),
-            (
-                "Const (K)",
-                egui::Key::K,
-                false,
-                CurveAction::Interp(InterpMode::Constant),
-                "Set selected keys to constant interpolation",
-            ),
-            (
-                "Break / Unify (B)",
-                egui::Key::B,
-                false,
-                CurveAction::Break,
-                "Toggle broken tangents on selected Smooth keys",
-            ),
-            (
-                "Delete",
-                egui::Key::Delete,
-                false,
-                CurveAction::Delete,
-                "Delete selected keys",
-            ),
-        ];
         let mut action = None;
         let available_to_edit =
             self.drag.is_none() && self.ease_drag.is_none() && self.marquee.is_none();
+        let curve_controls: &[(EditorAction, &'static str, &'static str)] = &[
+            (
+                EditorAction::Fit,
+                "Fit",
+                "Fit the view to the active curve or selected keys",
+            ),
+            (
+                EditorAction::InsertKey,
+                "+ Key",
+                "Insert a key at the playhead",
+            ),
+            (
+                EditorAction::AutoTangent,
+                if keymap == AnimationKeymap::Spline {
+                    "Smooth"
+                } else {
+                    "Auto"
+                },
+                "Smooth selected keys with automatic tangents",
+            ),
+            (
+                EditorAction::FlatTangent,
+                "Flat",
+                "Flatten selected keys to horizontal tangents",
+            ),
+            (
+                EditorAction::LinearInterp,
+                "Linear",
+                "Set selected keys to linear interpolation",
+            ),
+            (
+                EditorAction::ConstantInterp,
+                "Const",
+                "Set selected keys to constant interpolation",
+            ),
+            (
+                EditorAction::BreakOrUnify,
+                "Break / Unify",
+                "Toggle broken tangents on selected Smooth keys",
+            ),
+            (EditorAction::Delete, "Delete", "Delete selected keys"),
+        ];
         ui.horizontal_wrapped(|ui| {
-            for (label, key, needs_ctrl, edit, tooltip) in controls {
+            for (edit, base_label, tooltip) in curve_controls {
+                let label = KeymapRegistry::button_label(
+                    base_label,
+                    KeymapContext::CurveEditor,
+                    keymap,
+                    *edit,
+                );
                 let response = ui
-                    .add_enabled(available_to_edit, egui::Button::new(label))
-                    .on_hover_text(tooltip);
+                    .add_enabled(available_to_edit, egui::Button::new(&label))
+                    .on_hover_text(*tooltip);
                 if response.clicked()
                     || (available_to_edit
                         && shortcuts_enabled
                         && ui.input_mut(|input| {
-                            consume_animation_key(input, needs_ctrl, key)
-                                || (key == egui::Key::Delete
-                                    && consume_animation_key(input, false, egui::Key::Backspace))
-                                || (key == egui::Key::Plus
-                                    && consume_plain_key(
-                                        input,
-                                        egui::Modifiers::NONE,
-                                        egui::Key::Plus,
-                                    ))
-                                || (key == egui::Key::Plus
-                                    && consume_plain_key(
-                                        input,
-                                        egui::Modifiers::SHIFT,
-                                        egui::Key::Plus,
-                                    ))
+                            KeymapRegistry::consume_action(
+                                input,
+                                KeymapContext::CurveEditor,
+                                keymap,
+                                *edit,
+                            )
                         }))
                 {
-                    action = Some(edit);
+                    action = Some(match edit {
+                        EditorAction::Fit => CurveAction::Fit,
+                        EditorAction::InsertKey => CurveAction::Insert,
+                        EditorAction::AutoTangent => CurveAction::Auto,
+                        EditorAction::FlatTangent => CurveAction::Flat,
+                        EditorAction::LinearInterp => CurveAction::Interp(InterpMode::Linear),
+                        EditorAction::ConstantInterp => CurveAction::Interp(InterpMode::Constant),
+                        EditorAction::BreakOrUnify => CurveAction::Break,
+                        EditorAction::Delete => CurveAction::Delete,
+                        _ => continue,
+                    });
                 }
             }
             let reverse_enabled = available_to_edit && self.selected_keys.len() >= 2;
+            let reverse_label = KeymapRegistry::button_label(
+                "Reverse",
+                KeymapContext::CurveEditor,
+                keymap,
+                EditorAction::ReverseKeys,
+            );
             if ui
-                .add_enabled(reverse_enabled, egui::Button::new("Reverse"))
+                .add_enabled(reverse_enabled, egui::Button::new(&reverse_label))
                 .on_hover_text("Reverse timing and tangents of selected keys")
                 .clicked()
             {
@@ -993,6 +1094,137 @@ impl CurveEditorPanel {
                             Stroke::new(1.0, Color32::WHITE),
                         ));
                     }
+                    // --- Stretch box: proportional range stretch when >= 2
+                    // --- keys spanning > 0 frames are selected.
+                    let mut stretch_grips: Option<(Rect, Rect, f32, f32, f64, f64)> = None;
+                    if self.selected_keys.len() >= 2 {
+                        let selected_frames: Vec<f64> = self
+                            .selected_keys
+                            .iter()
+                            .filter_map(|&index| curve.keys.get(index).map(|k| k.frame))
+                            .collect();
+                        let stretch_min = selected_frames
+                            .iter()
+                            .copied()
+                            .fold(f64::INFINITY, f64::min);
+                        let stretch_max = selected_frames
+                            .iter()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        if stretch_max - stretch_min > 1e-4 {
+                            let stretch_left = self.frame_to_x(&plot_rect, stretch_min);
+                            let stretch_right = self.frame_to_x(&plot_rect, stretch_max);
+                            let stretch_top = plot_rect.top() + 2.0;
+                            let stretch_bottom = plot_rect.top() + 14.0;
+                            let accent = Color32::from_rgb(255, 148, 36);
+                            // Translucent bracket across the top strip.
+                            painter.rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(stretch_left, stretch_top),
+                                    Pos2::new(stretch_right, stretch_bottom),
+                                ),
+                                2.0,
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    60,
+                                ),
+                            );
+                            painter.rect_stroke(
+                                Rect::from_min_max(
+                                    Pos2::new(stretch_left, stretch_top),
+                                    Pos2::new(stretch_right, stretch_bottom),
+                                ),
+                                2.0,
+                                Stroke::new(1.0, accent),
+                                StrokeKind::Inside,
+                            );
+                            // Left and right edge grips (hit-tested via plot_rect so
+                            // plot_rect never steals pointer presses from the grips).
+                            let hit_half = 8.0;
+                            let vis_half = 3.0;
+                            let grip_rect_for = |raw_x: f32| -> (Rect, Option<Rect>) {
+                                if raw_x < plot_rect.left() - 2.0 || raw_x > plot_rect.right() + 2.0
+                                {
+                                    return (Rect::NOTHING, None);
+                                }
+                                let cx = raw_x.clamp(
+                                    plot_rect.left() + vis_half + 1.0,
+                                    plot_rect.right() - vis_half - 1.0,
+                                );
+                                let hit_rect = Rect::from_min_max(
+                                    Pos2::new(
+                                        (cx - hit_half).max(plot_rect.left()),
+                                        plot_rect.top(),
+                                    ),
+                                    Pos2::new(
+                                        (cx + hit_half).min(plot_rect.right()),
+                                        stretch_bottom + 4.0,
+                                    ),
+                                );
+                                let vis_rect = Rect::from_min_max(
+                                    Pos2::new(cx - vis_half, stretch_top - 1.0),
+                                    Pos2::new(cx + vis_half, stretch_bottom + 1.0),
+                                );
+                                (hit_rect, Some(vis_rect))
+                            };
+                            let (left_hit, left_vis) = grip_rect_for(stretch_left);
+                            let (right_hit, right_vis) = grip_rect_for(stretch_right);
+                            let left_hovered = pointer_pos.is_some_and(|p| left_hit.contains(p))
+                                || matches!(
+                                    self.stretch_drag.as_ref().map(|d| d.edge),
+                                    Some(StretchEdge::Left)
+                                );
+                            let right_hovered = pointer_pos.is_some_and(|p| right_hit.contains(p))
+                                || matches!(
+                                    self.stretch_drag.as_ref().map(|d| d.edge),
+                                    Some(StretchEdge::Right)
+                                );
+                            if left_hovered || right_hovered {
+                                plot_ui
+                                    .ctx()
+                                    .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            }
+                            for (vis, active) in
+                                [(left_vis, left_hovered), (right_vis, right_hovered)]
+                            {
+                                if let Some(vis_rect) = vis {
+                                    let fill = if active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+                                    };
+                                    painter.rect_filled(vis_rect, 2.0, fill);
+                                }
+                            }
+                            stretch_grips = Some((
+                                left_hit,
+                                right_hit,
+                                stretch_left,
+                                stretch_right,
+                                stretch_min,
+                                stretch_max,
+                            ));
+                            // Vertical guide lines through the plot.
+                            let guide_color = Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                40,
+                            );
+                            for gx in [stretch_left, stretch_right] {
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(gx, plot_rect.top()),
+                                        Pos2::new(gx, plot_rect.bottom()),
+                                    ],
+                                    Stroke::new(1.0, guide_color),
+                                );
+                            }
+                        }
+                    }
+
                     let response = plot_ui.interact(
                         plot_rect,
                         plot_ui.next_auto_id(),
@@ -1011,6 +1243,49 @@ impl CurveEditorPanel {
                         .or(pointer_pos);
                     if pressed
                         && response.contains_pointer()
+                        && self.stretch_drag.is_none()
+                        && let Some(pointer) = pointer
+                        && let Some((left_hit, right_hit, left_x, right_x, s_min, s_max)) =
+                            stretch_grips
+                    {
+                        let hit = |pos: Pos2| {
+                            (pos - pointer).length_sq() <= 81.0 && plot_rect.contains(pos)
+                        };
+                        let near_key_or_handle = positions.iter().any(|pos| hit(*pos))
+                            || handles.iter().any(|(_, _, pos)| hit(*pos));
+                        if !near_key_or_handle {
+                            let hit_left = left_hit.contains(pointer);
+                            let hit_right = right_hit.contains(pointer);
+                            let stretch_hit = match (hit_left, hit_right) {
+                                (true, true) => {
+                                    if (pointer.x - left_x).abs() <= (pointer.x - right_x).abs() {
+                                        Some((StretchEdge::Left, s_min, s_max))
+                                    } else {
+                                        Some((StretchEdge::Right, s_max, s_min))
+                                    }
+                                }
+                                (true, false) => Some((StretchEdge::Left, s_min, s_max)),
+                                (false, true) => Some((StretchEdge::Right, s_max, s_min)),
+                                (false, false) => None,
+                            };
+                            if let Some((edge, orig_edge_frame, pivot_frame)) = stretch_hit {
+                                self.stretch_drag = Some(StretchDrag {
+                                    target: (node, name.clone(), channel),
+                                    start_curves: curves.to_vec(),
+                                    latest: curves.to_vec(),
+                                    start_selected_keys: self.selected_keys.clone(),
+                                    start_pointer: pointer,
+                                    pivot_frame,
+                                    edge,
+                                    orig_edge_frame,
+                                    previewed: false,
+                                });
+                            }
+                        }
+                    }
+                    if pressed
+                        && response.contains_pointer()
+                        && self.stretch_drag.is_none()
                         && let Some(pointer) = pointer
                     {
                         let hit = |pos: Pos2| {
@@ -1096,6 +1371,8 @@ impl CurveEditorPanel {
                                 values_per_px,
                                 modifiers.alt,
                                 &mut self.selected_keys,
+                                plot_rect.min.x,
+                                self.view_frame_min,
                             ) {
                                 messages.push(message);
                             }
@@ -1106,6 +1383,46 @@ impl CurveEditorPanel {
                             self.drag = Some(drag);
                         } else if drag.latest != drag.start_curves {
                             messages.push(drag.restore());
+                        }
+                    }
+                    // --- Stretch drag: proportional range stretch of selected keys.
+                    if let Some(mut stretch) = self.stretch_drag.take() {
+                        plot_ui
+                            .ctx()
+                            .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        if let Some(pointer) = pointer
+                            && (down || released)
+                        {
+                            let frames_per_px = (self.view_frame_max - self.view_frame_min)
+                                / f64::from(plot_rect.width());
+                            let start_frame = self.view_frame_min
+                                + (f64::from(stretch.start_pointer.x) - f64::from(plot_rect.min.x))
+                                    * frames_per_px;
+                            let grab_offset_frames = stretch.orig_edge_frame - start_frame;
+                            let effective_frame =
+                                if (pointer.x - stretch.start_pointer.x).abs() <= 2.0 {
+                                    stretch.orig_edge_frame
+                                } else {
+                                    let pointer_frame = self.view_frame_min
+                                        + (f64::from(pointer.x) - f64::from(plot_rect.min.x))
+                                            * frames_per_px;
+                                    pointer_frame + grab_offset_frames
+                                };
+                            if let Some(message) =
+                                stretch.update_for_frame(effective_frame, &mut self.selected_keys)
+                            {
+                                messages.push(message);
+                            }
+                        }
+                        if released {
+                            if let Some(message) = stretch.commit() {
+                                messages.push(message);
+                            }
+                        } else if down {
+                            self.stretch_drag = Some(stretch);
+                        } else if stretch.previewed {
+                            self.selected_keys = stretch.start_selected_keys.clone();
+                            messages.push(stretch.restore());
                         }
                     }
                     if let Some(mut marquee) = self.marquee.take() {
@@ -1238,23 +1555,30 @@ impl CurveEditorPanel {
         let mut in_changed = false;
         let mut out_changed = false;
         let mut preset = None;
+        let mut drag_just_stopped = false;
+        let mut just_lost_focus = false;
+        let mut any_slider_active = false;
         ui.horizontal(|ui| {
             ui.label("In:");
-            in_changed = ui
-                .add_enabled(
-                    enabled,
-                    egui::Slider::new(&mut in_weight, MIN_BEZIER_WEIGHT..=MAX_BEZIER_WEIGHT)
-                        .step_by(0.01),
-                )
-                .changed();
+            let in_resp = ui.add_enabled(
+                enabled,
+                egui::Slider::new(&mut in_weight, MIN_BEZIER_WEIGHT..=MAX_BEZIER_WEIGHT)
+                    .step_by(0.01),
+            );
+            in_changed = in_resp.changed();
+            drag_just_stopped |= in_resp.drag_stopped();
+            just_lost_focus |= in_resp.lost_focus();
+            any_slider_active |= in_resp.dragged() || in_resp.has_focus();
             ui.label("Out:");
-            out_changed = ui
-                .add_enabled(
-                    enabled,
-                    egui::Slider::new(&mut out_weight, MIN_BEZIER_WEIGHT..=MAX_BEZIER_WEIGHT)
-                        .step_by(0.01),
-                )
-                .changed();
+            let out_resp = ui.add_enabled(
+                enabled,
+                egui::Slider::new(&mut out_weight, MIN_BEZIER_WEIGHT..=MAX_BEZIER_WEIGHT)
+                    .step_by(0.01),
+            );
+            out_changed = out_resp.changed();
+            drag_just_stopped |= out_resp.drag_stopped();
+            just_lost_focus |= out_resp.lost_focus();
+            any_slider_active |= out_resp.dragged() || out_resp.has_focus();
             for (label, weight) in [
                 ("1/3", DEFAULT_BEZIER_WEIGHT),
                 ("0.60", 0.60),
@@ -1322,7 +1646,10 @@ impl CurveEditorPanel {
                 }
             }
         }
-        if self.ease_drag.is_some() && ui.input(|input| input.pointer.primary_released()) {
+        // Finalize ease edits on drag stop, focus loss, or when no slider is
+        // active (covers keyboard Enter, click-jump, scroll-wheel, blur).
+        if self.ease_drag.is_some() && (drag_just_stopped || just_lost_focus || !any_slider_active)
+        {
             if let Some(drag) = self.ease_drag.take() {
                 if drag.latest != drag.start_curves {
                     messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
@@ -1609,46 +1936,97 @@ impl CurveEditorPanel {
             }
             CurveAction::Fit => return None,
             CurveAction::Reverse => {
-                let selected_frames: Vec<f64> = self
-                    .selected_keys
-                    .iter()
-                    .filter_map(|&index| curve.keys.get(index).map(|key| key.frame))
-                    .collect();
-                if selected_frames.len() < 2 {
+                if self.selected_keys.len() < 2 {
                     return None;
                 }
-                let min_frame = selected_frames
+                // Collect selected keys in ascending frame order.
+                let mut selected: Vec<tanova_kernel::Keyframe> = self
+                    .selected_keys
                     .iter()
-                    .copied()
-                    .fold(f64::INFINITY, f64::min);
-                let max_frame = selected_frames
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let mut tagged: Vec<(tanova_kernel::Keyframe, bool)> = curve
-                    .keys
-                    .drain(..)
-                    .enumerate()
-                    .map(|(index, mut key)| {
-                        let selected = self.selected_keys.contains(&index);
-                        if selected {
-                            key.frame = min_frame + max_frame - key.frame;
-                            let old_in = key.in_slope;
-                            let old_out = key.out_slope;
-                            key.in_slope = old_out.map(|slope| -slope);
-                            key.out_slope = old_in.map(|slope| -slope);
-                            std::mem::swap(&mut key.in_weight, &mut key.out_weight);
+                    .filter_map(|&index| curve.keys.get(index).cloned())
+                    .collect();
+                selected.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+                let m = selected.len();
+                let min_frame = selected[0].frame;
+                let max_frame = selected[m - 1].frame;
+
+                // Build reversed keys: r[j] takes value/broken from s[m-1-j].
+                let mut reversed: Vec<(tanova_kernel::Keyframe, bool)> = Vec::with_capacity(m);
+                for j in 0..m {
+                    let src = &selected[m - 1 - j];
+                    let key = tanova_kernel::Keyframe {
+                        frame: min_frame + max_frame - src.frame,
+                        value: src.value,
+                        interp: src.interp, // remapped below
+                        in_slope: src.out_slope.map(|slope| -slope),
+                        out_slope: src.in_slope.map(|slope| -slope),
+                        in_weight: src.out_weight,
+                        out_weight: src.in_weight,
+                        broken: src.broken,
+                    };
+                    reversed.push((key, true)); // true = from reversal
+                }
+
+                // Remap segment interpolation: r[j].interp = s[m-2-j].interp
+                // for internal segments; r[m-1].interp = s[m-1].interp for
+                // the trailing key (preserving the trailing key's interp).
+                for j in 0..m.saturating_sub(1) {
+                    reversed[j].0.interp = selected[m - 2 - j].interp;
+                }
+                reversed[m - 1].0.interp = selected[m - 1].interp;
+
+                // Destination frames of reversed keys for collision detection.
+                let reversed_frames: Vec<f64> = reversed.iter().map(|(k, _)| k.frame).collect();
+
+                // Remove unselected stationary keys whose frame collides with
+                // any reversed key's destination frame (within 1e-6).
+                let mut all_keys: Vec<(tanova_kernel::Keyframe, bool)> = Vec::new();
+                for (index, key) in curve.keys.iter().enumerate() {
+                    if self.selected_keys.contains(&index) {
+                        continue; // selected keys are replaced by reversed keys
+                    }
+                    let collides = reversed_frames
+                        .iter()
+                        .any(|&rf| (key.frame - rf).abs() <= 1e-6);
+                    if !collides {
+                        all_keys.push((key.clone(), false)); // false = stationary
+                    }
+                }
+
+                // Add reversed keys (will deduplicate after sorting).
+                for pair in reversed {
+                    all_keys.push(pair);
+                }
+
+                // Sort ascending by frame.
+                all_keys.sort_by(|(a, _), (b, _)| a.frame.total_cmp(&b.frame));
+
+                // Deduplicate adjacent keys within 1e-6, preferring reversed keys.
+                let mut deduped: Vec<(tanova_kernel::Keyframe, bool)> = Vec::new();
+                for (key, is_reversed) in all_keys {
+                    if let Some((last, last_reversed)) = deduped.last_mut() {
+                        if (key.frame - last.frame).abs() <= 1e-6 {
+                            if is_reversed && !*last_reversed {
+                                *last = key;
+                                *last_reversed = true;
+                            }
+                            continue;
                         }
-                        (key, selected)
-                    })
-                    .collect();
-                tagged.sort_by(|(a, _), (b, _)| a.frame.total_cmp(&b.frame));
-                self.selected_keys = tagged
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, (_, selected))| selected.then_some(index))
-                    .collect();
-                curve.keys = tagged.into_iter().map(|(key, _)| key).collect();
+                    }
+                    deduped.push((key, is_reversed));
+                }
+                all_keys = deduped;
+
+                // Remap selected_keys to exact post-sort indices of reversed keys.
+                let mut new_selected_keys: BTreeSet<usize> = BTreeSet::new();
+                for (index, (_, is_reversed)) in all_keys.iter().enumerate() {
+                    if *is_reversed {
+                        new_selected_keys.insert(index);
+                    }
+                }
+                self.selected_keys = new_selected_keys;
+                curve.keys = all_keys.into_iter().map(|(key, _)| key).collect();
+
                 return (curves != previous).then(|| {
                     KernelMessage::Execute(UndoableCommand::Batch(vec![
                         UndoableCommand::SetKnobCurve {
@@ -1787,6 +2165,7 @@ fn screen_tangent_slope(
 }
 
 impl CurveDrag {
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         pointer: Pos2,
@@ -1794,10 +2173,13 @@ impl CurveDrag {
         values_per_px: f64,
         alt: bool,
         selection: &mut BTreeSet<usize>,
+        plot_left_x: f32,
+        view_frame_min: f64,
     ) -> Option<KernelMessage> {
         let start_pointer = match &self.kind {
             DragKind::Keys(drag) => drag.start_pointer,
             DragKind::Tangent(drag) => drag.start_pointer,
+            DragKind::Stretch(drag) => drag.start_pointer,
         };
         if (pointer - start_pointer).length_sq() <= 0.25 {
             if !self.previewed {
@@ -1912,6 +2294,96 @@ impl CurveDrag {
                         }
                     }
                 }
+            }
+            DragKind::Stretch(drag) => {
+                let pointer_frame = view_frame_min
+                    + (f64::from(pointer.x) - f64::from(plot_left_x)) * frames_per_px;
+                let span = (drag.orig_edge_frame - drag.pivot_frame).abs();
+                if span <= 1e-6 {
+                    return None;
+                }
+                let scale = ((pointer_frame - drag.pivot_frame) / span).max(0.05);
+                if (scale - 1.0).abs() <= 1e-6 {
+                    if self.previewed {
+                        self.latest = self.start_curves.clone();
+                        self.previewed = false;
+                        selection.clear();
+                        selection.extend(self.start_selected_keys.iter().copied());
+                        return Some(KernelMessage::PreviewKnobCurve {
+                            node: self.target.0,
+                            name: self.target.1.clone(),
+                            curves: self.start_curves.clone(),
+                        });
+                    }
+                    return None;
+                }
+                // Stretch selected keys proportionally around the pivot.
+                let mut moved_frames: Vec<(usize, f64)> = Vec::new();
+                for &idx in &self.start_selected_keys {
+                    let Some(key) = curve.keys.get(idx) else {
+                        continue;
+                    };
+                    let new_frame = drag.pivot_frame + (key.frame - drag.pivot_frame) * scale;
+                    moved_frames.push((idx, new_frame));
+                }
+                // Collision check: unselected stationary keys within 1e-6 of
+                // any moved destination block the stretch at that point.
+                let mut clamped_scale = scale;
+                for &(_, new_frame) in &moved_frames {
+                    for (idx, key) in curve.keys.iter().enumerate() {
+                        if self.start_selected_keys.contains(&idx) {
+                            continue;
+                        }
+                        if (key.frame - new_frame).abs() <= 1e-6 {
+                            // Compute the scale that would place this key exactly
+                            // at the stationary key's frame, then clamp.
+                            let stationary_scale = (key.frame - drag.pivot_frame) / span;
+                            if stationary_scale > 0.05 && stationary_scale < clamped_scale {
+                                clamped_scale = stationary_scale;
+                            }
+                        }
+                    }
+                }
+                let scale = clamped_scale;
+                if (scale - 1.0).abs() <= 1e-6 {
+                    if self.previewed {
+                        self.latest = self.start_curves.clone();
+                        self.previewed = false;
+                        selection.clear();
+                        selection.extend(self.start_selected_keys.iter().copied());
+                        return Some(KernelMessage::PreviewKnobCurve {
+                            node: self.target.0,
+                            name: self.target.1.clone(),
+                            curves: self.start_curves.clone(),
+                        });
+                    }
+                    return None;
+                }
+                // Apply stretch: new_frame, scaled slopes, preserved weights.
+                let mut tagged: Vec<(tanova_kernel::Keyframe, bool)> = curve
+                    .keys
+                    .drain(..)
+                    .enumerate()
+                    .map(|(index, mut key)| {
+                        if self.start_selected_keys.contains(&index) {
+                            let new_frame =
+                                drag.pivot_frame + (key.frame - drag.pivot_frame) * scale;
+                            key.frame = new_frame;
+                            key.in_slope = key.in_slope.map(|s| s / scale);
+                            key.out_slope = key.out_slope.map(|s| s / scale);
+                            // in_weight/out_weight preserved verbatim.
+                        }
+                        (key, self.start_selected_keys.contains(&index))
+                    })
+                    .collect();
+                tagged.sort_by(|(a, _), (b, _)| a.frame.total_cmp(&b.frame));
+                selection.clear();
+                for (index, (_, is_selected)) in tagged.iter().enumerate() {
+                    if *is_selected {
+                        selection.insert(index);
+                    }
+                }
+                curve.keys = tagged.into_iter().map(|(key, _)| key).collect();
             }
         }
         if curves == self.latest {
@@ -2198,6 +2670,8 @@ mod tests {
             0.1,
             false,
             &mut BTreeSet::new(),
+            0.0,
+            0.0,
         ) else {
             panic!("preview")
         };
@@ -2240,6 +2714,8 @@ mod tests {
             0.1,
             false,
             &mut BTreeSet::from([0, 1]),
+            0.0,
+            0.0,
         ) else {
             panic!("preview")
         };
@@ -2257,9 +2733,15 @@ mod tests {
         }));
         let original = drag.start_curves.clone();
         let mut selected = BTreeSet::from([0, 1]);
-        let Some(KernelMessage::PreviewKnobCurve { curves, .. }) =
-            drag.update(Pos2::new(3.0, -2.0), 1.0, 0.1, false, &mut selected)
-        else {
+        let Some(KernelMessage::PreviewKnobCurve { curves, .. }) = drag.update(
+            Pos2::new(3.0, -2.0),
+            1.0,
+            0.1,
+            false,
+            &mut selected,
+            0.0,
+            0.0,
+        ) else {
             panic!("preview")
         };
         assert_eq!(
@@ -2379,9 +2861,15 @@ mod tests {
                 force_broken: force,
             }));
             drag.start_curves[0].set_key_slopes(0, Some(2.0), Some(2.0), broken);
-            let Some(KernelMessage::PreviewKnobCurve { curves, .. }) =
-                drag.update(Pos2::new(8.0, -32.0), 1.0, 1.0, false, &mut BTreeSet::new())
-            else {
+            let Some(KernelMessage::PreviewKnobCurve { curves, .. }) = drag.update(
+                Pos2::new(8.0, -32.0),
+                1.0,
+                1.0,
+                false,
+                &mut BTreeSet::new(),
+                0.0,
+                0.0,
+            ) else {
                 panic!("preview")
             };
             assert_eq!(
@@ -2448,7 +2936,10 @@ mod tests {
             }),
         };
         let mut selection = BTreeSet::new();
-        assert!(drag.update(grip, 1.0, 0.1, false, &mut selection).is_none());
+        assert!(
+            drag.update(grip, 1.0, 0.1, false, &mut selection, 0.0, 0.0)
+                .is_none()
+        );
         assert_eq!(drag.latest, start_curves);
         assert!(drag.commit().is_none());
     }
@@ -2591,16 +3082,22 @@ mod tests {
         }));
         let start_curves = drag.start_curves.clone();
         let mut selection = BTreeSet::from([0]);
-        let Some(KernelMessage::PreviewKnobCurve { curves, .. }) =
-            drag.update(Pos2::new(3.0, -2.0), 1.0, 0.1, false, &mut selection)
-        else {
+        let Some(KernelMessage::PreviewKnobCurve { curves, .. }) = drag.update(
+            Pos2::new(3.0, -2.0),
+            1.0,
+            0.1,
+            false,
+            &mut selection,
+            0.0,
+            0.0,
+        ) else {
             panic!("moving drag must preview");
         };
         assert_ne!(curves, start_curves);
         assert!(drag.previewed);
         let Some(KernelMessage::PreviewKnobCurve {
             curves: restored, ..
-        }) = drag.update(Pos2::ZERO, 1.0, 0.1, false, &mut selection)
+        }) = drag.update(Pos2::ZERO, 1.0, 0.1, false, &mut selection, 0.0, 0.0)
         else {
             panic!("returning to origin must restore preview");
         };
@@ -2977,6 +3474,338 @@ mod tests {
             panel.selected_curve,
             Some((NodeId(2), "gain".into(), 0)),
             "switching back to Selected mode must return to the active node"
+        );
+    }
+
+    #[test]
+    fn reverse_keys_resolves_frame_collisions_and_remaps_segment_interpolation() {
+        // Build a curve with mixed interpolation: Smooth at 1.0, Linear at 5.0,
+        // Constant at 10.0.
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "Grade".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(5.0, 0.5, InterpMode::Linear);
+        curve.set_key(10.0, 1.0, InterpMode::Constant);
+        assert!(curve.set_key_weights(0, Some(0.2), Some(0.3)));
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "mix".into(),
+            curves: vec![curve.clone()],
+            previous: Vec::new(),
+        });
+
+        // --- Reverse all 3 keys: verify interp remapping ---
+        let mut panel = CurveEditorPanel {
+            selected_curve: Some((NodeId(1), "mix".into(), 0)),
+            selected_keys: BTreeSet::from([0, 1, 2]),
+            ..Default::default()
+        };
+        let Some(KernelMessage::Execute(UndoableCommand::Batch(commands))) =
+            panel.edit_keys(&graph, CurveAction::Reverse, None)
+        else {
+            panic!("reverse must commit as one atomic batch");
+        };
+        assert_eq!(commands.len(), 1);
+        let UndoableCommand::SetKnobCurve { curves, .. } = &commands[0] else {
+            panic!("reverse batch must contain a curve edit");
+        };
+        let keys = &curves[0].keys;
+        // Frames reversed: 1->10, 5->6, 10->1, sorted ascending: 1, 6, 10.
+        assert_eq!(
+            keys.iter().map(|k| k.frame).collect::<Vec<_>>(),
+            vec![1.0, 6.0, 10.0]
+        );
+        // Interp remapped: r[0] gets s[1].interp=Linear, r[1] gets s[0].interp=Smooth,
+        // r[2] keeps s[2].interp=Constant (trailing key keeps its own interp).
+        assert_eq!(keys[0].interp, InterpMode::Linear);
+        assert_eq!(keys[1].interp, InterpMode::Smooth);
+        assert_eq!(keys[2].interp, InterpMode::Constant);
+        // Slopes swapped and negated, weights swapped:
+        // r[0] from s[2] (no weights), r[1] from s[1] (no weights),
+        // r[2] from s[0] (in=0.2, out=0.3 -> swapped).
+        assert_eq!(keys[0].in_weight, None);
+        assert_eq!(keys[0].out_weight, None);
+        assert_eq!(keys[1].in_weight, None);
+        assert_eq!(keys[1].out_weight, None);
+        assert_eq!(keys[2].in_weight, Some(0.3));
+        assert_eq!(keys[2].out_weight, Some(0.2));
+        assert!(panel.selected_keys == BTreeSet::from([0, 1, 2]));
+
+        // --- Reverse a subset whose destination collides with a stationary key ---
+        // Curve now: frame 1.0 (Linear), 5.0 (Smooth), 10.0 (Constant).
+        // Select only key at 5.0 (index 1). Reversed destination: 1+10-5 = 6.0.
+        // Reverse a subset whose destination collides with a stationary key.
+        // Curve: keys at 1.0, 4.0, 7.0, 10.0.
+        // Select keys at 1.0, 4.0, 10.0 (indices 0, 1, 3).
+        // s1 = 1.0, sn = 10.0.
+        // Reverse: 1.0 -> 10.0 (selected key at 10.0),
+        //          4.0 -> 7.0 (COLLIDES with stationary key at 7.0!),
+        //          10.0 -> 1.0 (selected key at 1.0).
+        // Stationary key at 7.0 removed, reversed key takes precedence.
+        // Result: keys at 1.0, 7.0, 10.0.
+        let mut graph2 = GraphMirror::default();
+        graph2.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "Grade".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let mut curve2 = AnimationCurve::new();
+        curve2.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve2.set_key(4.0, 0.5, InterpMode::Linear);
+        curve2.set_key(7.0, 0.7, InterpMode::Smooth);
+        curve2.set_key(10.0, 1.0, InterpMode::Constant);
+        graph2.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "mix".into(),
+            curves: vec![curve2.clone()],
+            previous: Vec::new(),
+        });
+        let mut panel2 = CurveEditorPanel {
+            selected_curve: Some((NodeId(1), "mix".into(), 0)),
+            selected_keys: BTreeSet::from([0, 1, 3]), // keys at 1.0, 4.0, 10.0
+            ..Default::default()
+        };
+        let Some(KernelMessage::Execute(UndoableCommand::Batch(commands))) =
+            panel2.edit_keys(&graph2, CurveAction::Reverse, None)
+        else {
+            panic!("reverse must commit as one atomic batch");
+        };
+        assert_eq!(commands.len(), 1);
+        let UndoableCommand::SetKnobCurve { curves, .. } = &commands[0] else {
+            panic!("reverse batch must contain a curve edit");
+        };
+        let keys2 = &curves[0].keys;
+        // Stationary key at 7.0 removed (collided with reversed key from 4.0).
+        // Selected keys at 1.0 and 10.0 swap places.
+        // Reversed key from 4.0 lands at 7.0, taking precedence over stationary key.
+        // Sorted: 1.0, 7.0, 10.0.
+        let frames: Vec<f64> = keys2.iter().map(|k| k.frame).collect();
+        assert_eq!(
+            frames,
+            vec![1.0, 7.0, 10.0],
+            "frames after reverse collision: {frames:?}"
+        );
+        assert!(
+            frames.windows(2).all(|w| w[1] - w[0] > 1e-6),
+            "no duplicate frames within 1e-6: {frames:?}"
+        );
+        assert!(
+            panel2.selected_keys == BTreeSet::from([0, 1, 2]),
+            "selected_keys should contain all reversed key indices: {:?}",
+            panel2.selected_keys
+        );
+    }
+
+    #[test]
+    fn ease_edit_without_pointer_release_commits_atomic_undo_batch() {
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "Grade".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(10.0, 1.0, InterpMode::Smooth);
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "mix".into(),
+            curves: vec![curve.clone()],
+            previous: Vec::new(),
+        });
+        let mut panel = CurveEditorPanel {
+            selected_curve: Some((NodeId(1), "mix".into(), 0)),
+            selected_keys: BTreeSet::from([0]),
+            show_ease_panel: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 480.0));
+        let pass = |panel: &mut CurveEditorPanel, events: Vec<egui::Event>| {
+            let mut messages = Vec::new();
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        messages =
+                            panel.show_with_keymap(ui, &graph, true, AnimationKeymap::Standard);
+                    });
+                },
+            );
+            output.drop_without_applying_deltas();
+            messages
+        };
+        let _ = pass(&mut panel, vec![]);
+        assert!(panel.ease_drag.is_none(), "no ease drag initially");
+
+        // Simulate changing ease weight via slider changed() without pointer release.
+        // We trigger by directly setting ease_drag (as the slider would) and then
+        // running a frame with no pointer activity, which should finalize.
+        panel.ease_drag = Some(super::EaseDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            start_curves: graph
+                .node(NodeId(1))
+                .unwrap()
+                .curves
+                .get("mix")
+                .unwrap()
+                .clone(),
+            latest: graph
+                .node(NodeId(1))
+                .unwrap()
+                .curves
+                .get("mix")
+                .unwrap()
+                .clone(),
+            selected_keys: vec![0],
+        });
+        if let Some(drag) = panel.ease_drag.as_mut() {
+            if let Some(curve) = drag.latest.get_mut(0) {
+                curve.set_key_weights(0, Some(0.85), Some(0.85));
+            }
+        }
+        let messages = pass(&mut panel, vec![]);
+        // Should commit one atomic UndoableCommand::Batch with SetKnobCurve.
+        assert!(
+            messages.iter().any(|m| matches!(m, KernelMessage::Execute(UndoableCommand::Batch(cmds)) if cmds.len()==1 && matches!(&cmds[0], UndoableCommand::SetKnobCurve { node, name, .. } if *node==NodeId(1) && name=="mix"))),
+            "ease edit without pointer release must commit atomic undo batch: {messages:?}"
+        );
+        assert!(
+            panel.ease_drag.is_none(),
+            "ease drag must be cleared after commit"
+        );
+    }
+
+    #[test]
+    fn curve_editor_stretch_box_scales_frames_and_slopes_and_restores_on_scale_one() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(5.0, 0.5, InterpMode::Linear);
+        curve.set_key(10.0, 1.0, InterpMode::Constant);
+        assert!(curve.set_key_slopes(0, Some(2.0), Some(4.0), true));
+        assert!(curve.set_key_slopes(1, Some(-1.0), Some(2.0), true));
+        assert!(curve.set_key_weights(0, Some(0.2), Some(0.3)));
+
+        // Right-edge stretch (scale 2.0 around pivot 1.0: 1->1, 5->9, 10->19, slopes / 2).
+        let mut selected = BTreeSet::from([0, 1, 2]);
+        let mut right_drag = super::StretchDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            start_curves: vec![curve.clone()],
+            latest: vec![curve.clone()],
+            start_selected_keys: selected.clone(),
+            start_pointer: Pos2::ZERO,
+            pivot_frame: 1.0,
+            edge: super::StretchEdge::Right,
+            orig_edge_frame: 10.0,
+            previewed: false,
+        };
+        let preview = right_drag
+            .update_for_frame(19.0, &mut selected)
+            .expect("right-edge stretch at scale 2.0 must emit preview");
+        let KernelMessage::PreviewKnobCurve { curves, .. } = preview else {
+            panic!("expected PreviewKnobCurve");
+        };
+        let keys = &curves[0].keys;
+        assert_eq!(keys.len(), 3);
+        assert!((keys[0].frame - 1.0).abs() < 1e-6);
+        assert!((keys[1].frame - 9.0).abs() < 1e-6);
+        assert!((keys[2].frame - 19.0).abs() < 1e-6);
+        assert_eq!(keys[0].in_slope, Some(1.0));
+        assert_eq!(keys[0].out_slope, Some(2.0));
+        assert_eq!(keys[1].in_slope, Some(-0.5));
+        assert_eq!(keys[1].out_slope, Some(1.0));
+        assert_eq!(keys[2].in_slope, None);
+        assert_eq!(keys[2].out_slope, None);
+        assert_eq!(keys[0].in_weight, Some(0.2));
+        assert_eq!(keys[0].out_weight, Some(0.3));
+        assert_eq!(selected, BTreeSet::from([0, 1, 2]));
+
+        let commit = right_drag
+            .commit()
+            .expect("release at scale 2.0 must commit one atomic batch");
+        let KernelMessage::Execute(UndoableCommand::Batch(cmds)) = commit else {
+            panic!("expected Execute(Batch)");
+        };
+        assert_eq!(cmds.len(), 1);
+        let UndoableCommand::SetKnobCurve { node, curves, .. } = &cmds[0] else {
+            panic!("expected SetKnobCurve");
+        };
+        assert_eq!(*node, NodeId(1));
+        assert!((curves[0].keys[1].frame - 9.0).abs() < 1e-6);
+        assert!((curves[0].keys[2].frame - 19.0).abs() < 1e-6);
+        assert_eq!(curves[0].keys[0].in_weight, Some(0.2));
+        assert_eq!(curves[0].keys[0].out_weight, Some(0.3));
+
+        // Left-edge stretch (scale 2.0 around pivot 10.0: 1->-8, 5->0, 10->10, slopes / 2).
+        let mut left_selected = BTreeSet::from([0, 1, 2]);
+        let mut left_drag = super::StretchDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            start_curves: vec![curve.clone()],
+            latest: vec![curve.clone()],
+            start_selected_keys: left_selected.clone(),
+            start_pointer: Pos2::ZERO,
+            pivot_frame: 10.0,
+            edge: super::StretchEdge::Left,
+            orig_edge_frame: 1.0,
+            previewed: false,
+        };
+        let left_preview = left_drag
+            .update_for_frame(-8.0, &mut left_selected)
+            .expect("left-edge stretch at scale 2.0 must emit preview");
+        let KernelMessage::PreviewKnobCurve { curves, .. } = left_preview else {
+            panic!("expected PreviewKnobCurve");
+        };
+        assert!((curves[0].keys[0].frame - (-8.0)).abs() < 1e-6);
+        assert!((curves[0].keys[1].frame - 0.0).abs() < 1e-6);
+        assert!((curves[0].keys[2].frame - 10.0).abs() < 1e-6);
+        assert_eq!(curves[0].keys[0].in_slope, Some(1.0));
+        assert_eq!(curves[0].keys[0].out_slope, Some(2.0));
+
+        // Drag away then return to scale 1.0 -> restores preview and emits zero Undo.
+        let mut restore_selected = BTreeSet::from([0, 1, 2]);
+        let mut restore_drag = super::StretchDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            start_curves: vec![curve.clone()],
+            latest: vec![curve.clone()],
+            start_selected_keys: restore_selected.clone(),
+            start_pointer: Pos2::ZERO,
+            pivot_frame: 1.0,
+            edge: super::StretchEdge::Right,
+            orig_edge_frame: 10.0,
+            previewed: false,
+        };
+        assert!(
+            restore_drag
+                .update_for_frame(19.0, &mut restore_selected)
+                .is_some()
+        );
+        let restore_msg = restore_drag
+            .update_for_frame(10.0, &mut restore_selected)
+            .expect("returning to scale 1.0 after preview must restore curves");
+        let KernelMessage::PreviewKnobCurve { curves, .. } = restore_msg else {
+            panic!("expected restore PreviewKnobCurve");
+        };
+        assert!((curves[0].keys[0].frame - 1.0).abs() < 1e-6);
+        assert!((curves[0].keys[1].frame - 5.0).abs() < 1e-6);
+        assert!((curves[0].keys[2].frame - 10.0).abs() < 1e-6);
+        assert_eq!(curves[0].keys[0].in_slope, Some(2.0));
+        assert_eq!(curves[0].keys[0].out_slope, Some(4.0));
+        assert_eq!(restore_selected, BTreeSet::from([0, 1, 2]));
+        assert!(
+            restore_drag.commit().is_none(),
+            "releasing back at scale 1.0 must emit zero Undo"
         );
     }
 }

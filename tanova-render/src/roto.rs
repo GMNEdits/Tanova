@@ -237,6 +237,7 @@ impl RotoShape {
             || !pivot_frame.is_finite()
             || !scale.is_finite()
             || scale <= 0.0
+            || (scale - 1.0).abs() < 1e-6
         {
             return false;
         }
@@ -246,6 +247,92 @@ impl RotoShape {
         });
         self.keyframes = retimed;
         changed
+    }
+
+    /// Moves keyframes at the exact given indices by `delta_frames` frames,
+    /// returning the exact actual destination frames stored in `self.keyframes`.
+    /// Unlike `move_keys_by_frame`, this matches by index rather than frame
+    /// tolerance, so unselected stationary keys are never affected.
+    ///
+    /// Returns `false` when the shape is not animated, `indices` is empty,
+    /// `delta_frames` is non-finite or near zero, or no key matched.
+    pub fn move_key_indices_by_frame(&mut self, indices: &[usize], delta_frames: f64) -> Vec<f64> {
+        if !self.animated
+            || indices.is_empty()
+            || !delta_frames.is_finite()
+            || delta_frames.abs() < 1e-6
+        {
+            return Vec::new();
+        }
+        let mut destinations: Vec<f64> = Vec::new();
+        let mut changed = false;
+        for &idx in indices {
+            if let Some(key) = self.keyframes.get_mut(idx) {
+                if !key.frame.is_finite() {
+                    continue;
+                }
+                key.frame = (key.frame + delta_frames).round();
+                destinations.push(key.frame);
+                changed = true;
+            }
+        }
+        if changed {
+            self.keyframes.sort_by(|a, b| {
+                a.frame
+                    .partial_cmp(&b.frame)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            self.keyframes
+                .dedup_by(|a, b| (a.frame - b.frame).abs() <= 1e-6);
+        }
+        destinations
+    }
+
+    /// Scales keyframes at the exact given indices around `pivot_frame` by `scale`,
+    /// returning the exact actual destination frames stored in `self.keyframes`.
+    /// Unlike `scale_keys_around`, this matches by index rather than frame
+    /// tolerance, so unselected stationary keys are never affected.
+    ///
+    /// Returns an empty vector when the shape is not animated, `indices` is empty,
+    /// `pivot_frame` or `scale` is non-finite, `scale <= 0.0`,
+    /// `(scale - 1.0).abs() < 1e-6`, or no key matched.
+    pub fn scale_key_indices_around(
+        &mut self,
+        indices: &[usize],
+        pivot_frame: f64,
+        scale: f64,
+    ) -> Vec<f64> {
+        if !self.animated
+            || indices.is_empty()
+            || !pivot_frame.is_finite()
+            || !scale.is_finite()
+            || scale <= 0.0
+            || (scale - 1.0).abs() < 1e-6
+        {
+            return Vec::new();
+        }
+        let mut destinations: Vec<f64> = Vec::new();
+        let mut changed = false;
+        for &idx in indices {
+            if let Some(key) = self.keyframes.get_mut(idx) {
+                if !key.frame.is_finite() {
+                    continue;
+                }
+                key.frame = (pivot_frame + (key.frame - pivot_frame) * scale).round();
+                destinations.push(key.frame);
+                changed = true;
+            }
+        }
+        if changed {
+            self.keyframes.sort_by(|a, b| {
+                a.frame
+                    .partial_cmp(&b.frame)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            self.keyframes
+                .dedup_by(|a, b| (a.frame - b.frame).abs() <= 1e-6);
+        }
+        destinations
     }
 
     /// Removes every keyframe matching `selected_frames`, keeping at least one

@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use tanova_kernel::{AnimationCurve, KernelMessage, Keyframe, KnobValue, NodeId, UndoableCommand};
-use tanova_render::{RotoDocument, RotoShapeOp};
+use tanova_render::{RotoDocument, RotoKeyframe, RotoShapeOp};
 
 use crate::canvas::{GraphMirror, printable_node_label};
-use crate::curve_editor::AnimationKeymap;
 use crate::fonts::SEMIBOLD_FAMILY;
+use crate::keymap::{AnimationKeymap, EditorAction, KeymapContext, KeymapRegistry};
 
 const DEFAULT_FRAME_MIN: f64 = 1.0;
 const DEFAULT_FRAME_MAX: f64 = 100.0;
@@ -233,6 +233,35 @@ struct DragOutcome {
     roto: Vec<RotoUpdate>,
 }
 
+/// One numeric keyframe copied to the internal Dope Sheet clipboard.
+#[derive(Clone, Debug)]
+struct NumericKeyClipboardEntry {
+    node: NodeId,
+    knob: String,
+    channel: usize,
+    key: Keyframe,
+    offset: f64,
+}
+
+/// One Roto keyframe copied to the internal Dope Sheet clipboard.
+#[derive(Clone, Debug)]
+struct RotoKeyClipboardEntry {
+    node: NodeId,
+    shape_index: usize,
+    key: RotoKeyframe,
+    offset: f64,
+}
+
+/// Internal Dope Sheet clipboard for keyframe copy/paste.
+/// Never touches the OS text clipboard or Node Graph clipboard.
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+struct DopeKeyClipboard {
+    anchor_frame: f64,
+    numeric: Vec<NumericKeyClipboardEntry>,
+    roto: Vec<RotoKeyClipboardEntry>,
+}
+
 /// State for the interactive Dope Sheet panel.
 pub struct DopeSheetPanel {
     /// Track filter mode.
@@ -245,6 +274,8 @@ pub struct DopeSheetPanel {
     pub frame_min: f64,
     /// Visible frame range end.
     pub frame_max: f64,
+    /// Internal clipboard for keyframe copy/paste.
+    clipboard: DopeKeyClipboard,
     track_scroll: f32,
     drag: Option<DopeDrag>,
     marquee: Option<Marquee>,
@@ -262,6 +293,7 @@ impl Default for DopeSheetPanel {
             selected_keys: BTreeSet::new(),
             frame_min: DEFAULT_FRAME_MIN,
             frame_max: DEFAULT_FRAME_MAX,
+            clipboard: DopeKeyClipboard::default(),
             track_scroll: 0.0,
             drag: None,
             marquee: None,
@@ -619,21 +651,24 @@ fn transform_channel(
         if frame_matches_selected(key.frame, selected) {
             let mut moved_key = key.clone();
             moved_key.frame = transform.apply_frame(key.frame);
-            if !moved.iter().any(|other| {
-                canonical_frame_bits(other.frame) == canonical_frame_bits(moved_key.frame)
-            }) {
+            // Deduplicate moved keys at 1e-6 epsilon (matching set_key's epsilon).
+            if !moved
+                .iter()
+                .any(|other| (other.frame - moved_key.frame).abs() <= 1e-6)
+            {
                 moved.push(moved_key);
             }
         } else {
             stationary.push(key.clone());
         }
     }
+    // Remove stationary keys that collide with moved destinations at 1e-6 epsilon.
     let mut keys: Vec<Keyframe> = stationary
         .into_iter()
         .filter(|key| {
-            !moved.iter().any(|moved_key| {
-                canonical_frame_bits(moved_key.frame) == canonical_frame_bits(key.frame)
-            })
+            !moved
+                .iter()
+                .any(|moved_key| (moved_key.frame - key.frame).abs() <= 1e-6)
         })
         .collect();
     keys.extend(moved);
@@ -666,22 +701,43 @@ fn evaluate_snapshot(snapshot: &DragSnapshot, transform: DragTransform) -> DragO
             let Some(shape) = document.shapes.get_mut(*shape_index) else {
                 continue;
             };
-            let selected_frames: Vec<f64> = shape
+            // Match key indices by exact canonical frame_bits, never tolerance.
+            let selected_indices: Vec<usize> = shape
                 .keyframes
                 .iter()
-                .map(|key| key.frame)
-                .filter(|frame| frame_matches_selected(*frame, selected))
+                .enumerate()
+                .filter_map(|(idx, key)| {
+                    selected
+                        .contains(&canonical_frame_bits(key.frame))
+                        .then_some(idx)
+                })
                 .collect();
-            if selected_frames.is_empty() {
+            if selected_indices.is_empty() {
                 continue;
             }
-            let did_change = match transform {
-                DragTransform::Slide { delta } => shape.move_keys_by_frame(&selected_frames, delta),
+            let destinations: Vec<f64> = match transform {
+                DragTransform::Slide { delta } => {
+                    if delta.abs() < 1e-6 {
+                        Vec::new()
+                    } else {
+                        shape.move_key_indices_by_frame(&selected_indices, delta)
+                    }
+                }
                 DragTransform::Scale { pivot, scale } => {
-                    shape.scale_keys_around(&selected_frames, pivot, scale)
+                    if (scale - 1.0).abs() < 1e-6 {
+                        Vec::new()
+                    } else {
+                        shape.scale_key_indices_around(&selected_indices, pivot, scale)
+                    }
                 }
             };
-            changed |= did_change;
+            if !destinations.is_empty() {
+                changed = true;
+            }
+            // Update selected_keys from exact actual destination frames.
+            // This is done by the caller via transform_selected_keys with
+            // actual destinations, but here we just track that a change occurred.
+            let _ = destinations;
         }
         if changed {
             let previous_text = match &source.previous {
@@ -985,6 +1041,263 @@ impl DopeSheetPanel {
             }
         }
         self.selected_keys.clear();
+        if commands.is_empty() {
+            Vec::new()
+        } else {
+            vec![KernelMessage::Execute(UndoableCommand::Batch(commands))]
+        }
+    }
+
+    /// Builds an internal clipboard from the currently selected keys.
+    /// Returns `None` when there is nothing to copy.
+    fn build_clipboard(
+        &self,
+        graph: &GraphMirror,
+        _tracks: &[DopeTrack],
+    ) -> Option<DopeKeyClipboard> {
+        if self.selected_keys.is_empty() {
+            return None;
+        }
+        // Anchor frame = minimum frame across all selected keys.
+        let anchor_frame = self
+            .selected_keys
+            .iter()
+            .map(DopeKeyId::frame)
+            .fold(f64::INFINITY, f64::min);
+
+        let mut numeric: Vec<NumericKeyClipboardEntry> = Vec::new();
+        let mut roto: Vec<RotoKeyClipboardEntry> = Vec::new();
+
+        for key_id in &self.selected_keys {
+            match &key_id.target {
+                DopeTrackTarget::NumericCurve {
+                    node,
+                    knob,
+                    channel,
+                } => {
+                    let Some(curve) = graph
+                        .node(*node)
+                        .and_then(|candidate| candidate.curves.get(knob))
+                        .and_then(|curves| curves.get(*channel))
+                    else {
+                        continue;
+                    };
+                    let Some(key) = curve
+                        .keys
+                        .iter()
+                        .find(|k| canonical_frame_bits(k.frame) == key_id.frame_bits)
+                    else {
+                        continue;
+                    };
+                    numeric.push(NumericKeyClipboardEntry {
+                        node: *node,
+                        knob: knob.clone(),
+                        channel: *channel,
+                        key: key.clone(),
+                        offset: key.frame - anchor_frame,
+                    });
+                }
+                DopeTrackTarget::RotoShape { node, shape_index } => {
+                    let Some(previous) = graph
+                        .node(*node)
+                        .and_then(|candidate| candidate.knobs.get("roto_data"))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let text = match &previous {
+                        KnobValue::Text(text) => text.clone(),
+                        _ => continue,
+                    };
+                    let document = RotoDocument::decode(&text);
+                    let Some(shape) = document.shapes.get(*shape_index) else {
+                        continue;
+                    };
+                    let Some(key) = shape
+                        .keyframes
+                        .iter()
+                        .find(|k| canonical_frame_bits(k.frame) == key_id.frame_bits)
+                    else {
+                        continue;
+                    };
+                    roto.push(RotoKeyClipboardEntry {
+                        node: *node,
+                        shape_index: *shape_index,
+                        key: key.clone(),
+                        offset: key.frame - anchor_frame,
+                    });
+                }
+            }
+        }
+
+        if numeric.is_empty() && roto.is_empty() {
+            return None;
+        }
+
+        Some(DopeKeyClipboard {
+            anchor_frame,
+            numeric,
+            roto,
+        })
+    }
+
+    /// Pastes the clipboard at `current_frame`, selecting newly pasted keys.
+    /// Commits one atomic `UndoableCommand::Batch` containing all changes.
+    fn paste_clipboard(&mut self, graph: &GraphMirror, current_frame: f64) -> Vec<KernelMessage> {
+        if self.clipboard.numeric.is_empty() && self.clipboard.roto.is_empty() {
+            return Vec::new();
+        }
+
+        let mut commands = Vec::new();
+        let mut new_selected_keys: BTreeSet<DopeKeyId> = BTreeSet::new();
+
+        // Paste numeric keys, grouped by (node, knob) — every channel pasted
+        // into one cloned Vec so pasting multi-channel knobs (e.g. Grade.gain
+        // R/G/B/A) never overwrites earlier channels!
+        #[allow(clippy::type_complexity)]
+        let mut numeric_groups: std::collections::BTreeMap<
+            (NodeId, String),
+            (
+                Vec<NumericKeyClipboardEntry>,
+                Vec<AnimationCurve>,
+                Vec<AnimationCurve>,
+            ),
+        > = std::collections::BTreeMap::new();
+        for entry in &self.clipboard.numeric {
+            numeric_groups
+                .entry((entry.node, entry.knob.clone()))
+                .or_insert_with(|| {
+                    let Some(previous) = graph
+                        .node(entry.node)
+                        .and_then(|candidate| candidate.curves.get(&entry.knob))
+                        .cloned()
+                    else {
+                        return (Vec::new(), Vec::new(), Vec::new());
+                    };
+                    let curves = previous.clone();
+                    (Vec::new(), curves, previous)
+                })
+                .0
+                .push(entry.clone());
+        }
+        for ((node, knob), (entries, mut curves, previous)) in numeric_groups {
+            for entry in &entries {
+                let target_frame = current_frame + entry.offset;
+                let Some(curve) = curves.get_mut(entry.channel) else {
+                    continue;
+                };
+                // Replace any key within 1e-6 of the target frame.
+                let mut replaced = false;
+                for existing in &mut curve.keys {
+                    if (existing.frame - target_frame).abs() <= 1e-6 {
+                        *existing = entry.key.clone();
+                        existing.frame = target_frame;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    let mut new_key = entry.key.clone();
+                    new_key.frame = target_frame;
+                    curve.keys.push(new_key);
+                    curve.keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+                }
+                // Find the pasted key index for selection.
+                if curve
+                    .keys
+                    .iter()
+                    .any(|k| (k.frame - target_frame).abs() <= 1e-6)
+                {
+                    new_selected_keys.insert(DopeKeyId::new(
+                        DopeTrackTarget::NumericCurve {
+                            node,
+                            knob: knob.clone(),
+                            channel: entry.channel,
+                        },
+                        target_frame,
+                    ));
+                }
+            }
+            if curves != previous {
+                commands.push(UndoableCommand::SetKnobCurve {
+                    node,
+                    name: knob,
+                    curves: curves.clone(),
+                    previous: previous.clone(),
+                });
+            }
+        }
+
+        // Paste Roto keys, grouped by node — every pasted shape applied onto
+        // one decoded document so pasting 2+ Roto keys on the same node never
+        // wipes out earlier pasted keys!
+        let mut roto_groups: std::collections::BTreeMap<
+            NodeId,
+            (Vec<RotoKeyClipboardEntry>, KnobValue, RotoDocument),
+        > = std::collections::BTreeMap::new();
+        for entry in &self.clipboard.roto {
+            roto_groups
+                .entry(entry.node)
+                .or_insert_with(|| {
+                    let Some(previous) = graph
+                        .node(entry.node)
+                        .and_then(|candidate| candidate.knobs.get("roto_data"))
+                        .cloned()
+                    else {
+                        return (
+                            Vec::new(),
+                            KnobValue::Text(String::new()),
+                            RotoDocument::default(),
+                        );
+                    };
+                    let text = match &previous {
+                        KnobValue::Text(text) => text.clone(),
+                        _ => {
+                            return (
+                                Vec::new(),
+                                KnobValue::Text(String::new()),
+                                RotoDocument::default(),
+                            );
+                        }
+                    };
+                    let document = RotoDocument::decode(&text);
+                    (Vec::new(), previous, document)
+                })
+                .0
+                .push(entry.clone());
+        }
+        for (node, (entries, previous, mut document)) in roto_groups {
+            for entry in &entries {
+                let target_frame = (current_frame + entry.offset).round();
+                let Some(shape) = document.shapes.get_mut(entry.shape_index) else {
+                    continue;
+                };
+                shape.set_key(target_frame, entry.key.points.clone());
+                new_selected_keys.insert(DopeKeyId::new(
+                    DopeTrackTarget::RotoShape {
+                        node,
+                        shape_index: entry.shape_index,
+                    },
+                    target_frame,
+                ));
+            }
+            let new_text = document.encode();
+            let previous_text = match &previous {
+                KnobValue::Text(text) => text.clone(),
+                _ => String::new(),
+            };
+            if new_text != previous_text {
+                commands.push(UndoableCommand::SetKnob {
+                    node,
+                    knob: "roto_data".to_string(),
+                    value: KnobValue::Text(new_text),
+                    previous,
+                });
+            }
+        }
+
+        self.selected_keys = new_selected_keys;
+
         if commands.is_empty() {
             Vec::new()
         } else {
@@ -1352,6 +1665,8 @@ impl DopeSheetPanel {
         let mut action_fit = false;
         let mut action_delete = false;
         let mut action_toggle_filter = false;
+        let mut action_copy = false;
+        let mut action_paste = false;
         let available_to_edit = self.drag.is_none() && self.marquee.is_none();
         let telemetry = self.telemetry_text(&tracks);
         let spline_fit = keymap == AnimationKeymap::Spline;
@@ -1399,6 +1714,40 @@ impl DopeSheetPanel {
             {
                 action_delete = true;
             }
+            let copy_ready = !self.selected_keys.is_empty();
+            if ui
+                .add_enabled(copy_ready, egui::Button::new("Copy"))
+                .on_hover_text("Copy selected keys to internal clipboard")
+                .clicked()
+                || (shortcuts_enabled
+                    && ui.input_mut(|input| {
+                        KeymapRegistry::consume_action(
+                            input,
+                            KeymapContext::DopeSheet,
+                            keymap,
+                            EditorAction::CopyKeys,
+                        )
+                    }))
+            {
+                action_copy = true;
+            }
+            let paste_ready = !self.clipboard.numeric.is_empty() || !self.clipboard.roto.is_empty();
+            if ui
+                .add_enabled(paste_ready, egui::Button::new("Paste"))
+                .on_hover_text("Paste copied keys at playhead frame")
+                .clicked()
+                || (shortcuts_enabled
+                    && ui.input_mut(|input| {
+                        KeymapRegistry::consume_action(
+                            input,
+                            KeymapContext::DopeSheet,
+                            keymap,
+                            EditorAction::PasteKeys,
+                        )
+                    }))
+            {
+                action_paste = true;
+            }
             ui.add(
                 egui::Label::new(egui::RichText::new(telemetry).monospace().weak())
                     .selectable(false)
@@ -1420,6 +1769,14 @@ impl DopeSheetPanel {
         }
         if action_delete {
             messages.extend(self.delete_selected_keys(graph));
+        }
+        if action_copy {
+            if let Some(clipboard) = self.build_clipboard(graph, &tracks) {
+                self.clipboard = clipboard;
+            }
+        }
+        if action_paste {
+            messages.extend(self.paste_clipboard(graph, current_frame));
         }
         let (headers, rows) = build_dope_rows(graph, &tracks, &self.collapsed_nodes);
 
@@ -3557,5 +3914,298 @@ mod tests {
                 && !frame_is_visible(-1.0, 0.0, 10.0)
                 && !frame_is_visible(11.0, 0.0, 10.0)
         );
+    }
+
+    #[test]
+    fn dope_sheet_scale_one_and_slide_zero_leave_fractional_roto_and_subframe_numeric_untouched() {
+        let mut graph = sample_graph();
+        // Add a fractional Roto key at 14.4 to the Roto shape.
+        let roto_text = graph
+            .node(NodeId(2))
+            .and_then(|n| n.knobs.get("roto_data"))
+            .and_then(|v| match v {
+                KnobValue::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("roto_data must be text");
+        let mut doc = RotoDocument::decode(&roto_text);
+        doc.shapes[0].keyframes.push(RotoKeyframe {
+            frame: 14.4,
+            points: sample_points(),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(2),
+            knob: "roto_data".into(),
+            value: KnobValue::Text(doc.encode()),
+            previous: KnobValue::Text(roto_text.clone()),
+        });
+
+        // Add subframe numeric keys 1.0001 and 1.0004 to Grade mix.
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0001, 0.0, InterpMode::Smooth);
+        curve.set_key(1.0004, 1.0, InterpMode::Smooth);
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "mix".into(),
+            curves: vec![curve],
+            previous: Vec::new(),
+        });
+
+        // Also add an unselected numeric key at 6.0004 for collision test.
+        let mut curve2 = AnimationCurve::new();
+        curve2.set_key(1.0001, 0.0, InterpMode::Smooth);
+        curve2.set_key(1.0004, 1.0, InterpMode::Smooth);
+        curve2.set_key(6.0004, 0.5, InterpMode::Smooth);
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "mix".into(),
+            curves: vec![curve2.clone()],
+            previous: Vec::new(),
+        });
+
+        // --- Scale at 1.0: zero Undo, fractional Roto and subframe numeric untouched ---
+        let mut panel = DopeSheetPanel {
+            selected_keys: BTreeSet::from([
+                DopeKeyId::new(
+                    DopeTrackTarget::RotoShape {
+                        node: NodeId(2),
+                        shape_index: 0,
+                    },
+                    14.4,
+                ),
+                DopeKeyId::new(
+                    DopeTrackTarget::NumericCurve {
+                        node: NodeId(1),
+                        knob: "mix".into(),
+                        channel: 0,
+                    },
+                    1.0001,
+                ),
+                DopeKeyId::new(
+                    DopeTrackTarget::NumericCurve {
+                        node: NodeId(1),
+                        knob: "mix".into(),
+                        channel: 0,
+                    },
+                    1.0004,
+                ),
+            ]),
+            ..Default::default()
+        };
+        panel.start_scale_drag(&graph, 14.4, ScaleEdge::Right);
+        let previews = panel.update_active_drag(Pos2::ZERO, 0.1, 14.4);
+        assert!(
+            previews.is_empty(),
+            "scale at 1.0 must emit zero previews: {previews:?}"
+        );
+        let commit = panel.release_active_drag();
+        assert!(
+            commit.is_empty(),
+            "scale at 1.0 must emit zero commits: {commit:?}"
+        );
+        // Verify Roto key at 14.4 is untouched.
+        let roto_text = graph
+            .node(NodeId(2))
+            .and_then(|n| n.knobs.get("roto_data"))
+            .and_then(|v| match v {
+                KnobValue::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("roto_data must be text");
+        let doc = RotoDocument::decode(&roto_text);
+        let roto_frames: Vec<f64> = doc.shapes[0].keyframes.iter().map(|k| k.frame).collect();
+        assert!(
+            roto_frames.contains(&14.4),
+            "fractional Roto key at 14.4 must survive scale 1.0: {roto_frames:?}"
+        );
+
+        // --- Slide at 0.0: zero Undo ---
+        let messages = panel.slide_selected_keys(&graph, 0.0);
+        assert!(
+            messages.is_empty(),
+            "slide at 0.0 must emit zero messages: {messages:?}"
+        );
+
+        // --- Slide 1.0001 by +5.0: must NOT delete unselected key at 6.0004 ---
+        // Select only key at 1.0001.
+        let mut panel2 = DopeSheetPanel {
+            selected_keys: BTreeSet::from([DopeKeyId::new(
+                DopeTrackTarget::NumericCurve {
+                    node: NodeId(1),
+                    knob: "mix".into(),
+                    channel: 0,
+                },
+                1.0001,
+            )]),
+            ..Default::default()
+        };
+        let messages = panel2.slide_selected_keys(&graph, 5.0);
+        assert_eq!(messages.len(), 1);
+        let KernelMessage::Execute(UndoableCommand::Batch(commands)) = &messages[0] else {
+            panic!("expected one atomic batch for slide");
+        };
+        assert_eq!(commands.len(), 1);
+        let UndoableCommand::SetKnobCurve { curves, .. } = &commands[0] else {
+            panic!("slide batch must contain SetKnobCurve");
+        };
+        let frames: Vec<f64> = curves[0].keys.iter().map(|k| k.frame).collect();
+        // 1.0001 + 5.0 = 6.0001. Unselected key at 6.0004 must NOT be deleted
+        // (strict 1e-6 matching: |6.0001 - 6.0004| = 0.0003 > 1e-6).
+        assert!(
+            frames.contains(&6.0001),
+            "moved key at 6.0001 must exist: {frames:?}"
+        );
+        assert!(
+            frames.contains(&6.0004),
+            "unselected stationary key at 6.0004 must NOT be deleted: {frames:?}"
+        );
+        assert!(
+            !frames.contains(&1.0001),
+            "original key at 1.0001 must be gone: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn dope_sheet_copy_and_paste_numeric_and_roto_keys_relative_to_playhead_in_single_undo() {
+        let mut graph = sample_graph();
+        // Add a weighted Grade mix key at frame 10.
+        let mut curve = AnimationCurve::new();
+        curve.set_key(10.0, 0.0, InterpMode::Smooth);
+        curve.set_key(20.0, 1.0, InterpMode::Smooth);
+        assert!(curve.set_key_weights(0, Some(0.80), Some(0.65)));
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "mix".into(),
+            curves: vec![curve.clone()],
+            previous: Vec::new(),
+        });
+
+        // Add Roto keyframes at frames 10 and 20.
+        let roto_text = graph
+            .node(NodeId(2))
+            .and_then(|n| n.knobs.get("roto_data"))
+            .and_then(|v| match v {
+                KnobValue::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("roto_data must be text");
+        let mut doc = RotoDocument::decode(&roto_text);
+        // document already has keys at 1.0 and 10.0 from sample_graph; add key at 20.0.
+        doc.shapes[0].keyframes.push(RotoKeyframe {
+            frame: 20.0,
+            points: sample_points(),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(2),
+            knob: "roto_data".into(),
+            value: KnobValue::Text(doc.encode()),
+            previous: KnobValue::Text(roto_text.clone()),
+        });
+
+        // Select Grade mix keys at 10.0 and 20.0, and Roto shape key at 10.0.
+        let mut panel = DopeSheetPanel {
+            selected_keys: BTreeSet::from([
+                DopeKeyId::new(
+                    DopeTrackTarget::NumericCurve {
+                        node: NodeId(1),
+                        knob: "mix".into(),
+                        channel: 0,
+                    },
+                    10.0,
+                ),
+                DopeKeyId::new(
+                    DopeTrackTarget::NumericCurve {
+                        node: NodeId(1),
+                        knob: "mix".into(),
+                        channel: 0,
+                    },
+                    20.0,
+                ),
+                DopeKeyId::new(
+                    DopeTrackTarget::RotoShape {
+                        node: NodeId(2),
+                        shape_index: 0,
+                    },
+                    10.0,
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        // --- Copy ---
+        let tracks = collect_tracks(&graph, &HashSet::new(), DopeFilterMode::AllAnimated);
+        if let Some(clipboard) = panel.build_clipboard(&graph, &tracks) {
+            assert_eq!(clipboard.anchor_frame, 10.0);
+            assert_eq!(clipboard.numeric.len(), 2);
+            assert_eq!(clipboard.roto.len(), 1);
+            assert!((clipboard.numeric[0].offset - 0.0).abs() < 1e-6);
+            assert!((clipboard.numeric[1].offset - 10.0).abs() < 1e-6);
+            assert!((clipboard.roto[0].offset - 0.0).abs() < 1e-6);
+            panel.clipboard = clipboard;
+        } else {
+            panic!("copy must produce a clipboard");
+        }
+
+        // --- Paste at current_frame = 50.0 ---
+        let messages = panel.paste_clipboard(&graph, 50.0);
+        // --- Paste at current_frame = 50.0 ---
+        let _messages = panel.paste_clipboard(&graph, 50.0);
+        assert_eq!(_messages.len(), 1);
+        let KernelMessage::Execute(UndoableCommand::Batch(commands)) = &messages[0] else {
+            panic!("paste must commit one atomic batch");
+        };
+        // 1 numeric command (both keys in one SetKnobCurve) + 1 Roto command = 2 commands.
+        assert_eq!(commands.len(), 2);
+        let mut saw_curve = false;
+        let mut saw_roto = false;
+        for command in commands {
+            match command {
+                UndoableCommand::SetKnobCurve { node, curves, .. } if *node == NodeId(1) => {
+                    saw_curve = true;
+                    let frames: Vec<f64> = curves[0].keys.iter().map(|k| k.frame).collect();
+                    // Keys at 50.0 and 60.0 (10.0+40, 20.0+40).
+                    assert!(
+                        frames.contains(&50.0),
+                        "pasted numeric key at 50.0: {frames:?}"
+                    );
+                    assert!(
+                        frames.contains(&60.0),
+                        "pasted numeric key at 60.0: {frames:?}"
+                    );
+                    // Weights preserved.
+                    let key50 = curves[0]
+                        .keys
+                        .iter()
+                        .find(|k| (k.frame - 50.0).abs() < 1e-6)
+                        .expect("key at 50.0");
+                    assert_eq!(key50.in_weight, Some(0.80));
+                    assert_eq!(key50.out_weight, Some(0.65));
+                }
+                UndoableCommand::SetKnob { node, value, .. } if *node == NodeId(2) => {
+                    saw_roto = true;
+                    let KnobValue::Text(text) = value else {
+                        panic!("roto value must be text");
+                    };
+                    let doc = RotoDocument::decode(text);
+                    let frames: Vec<f64> =
+                        doc.shapes[0].keyframes.iter().map(|k| k.frame).collect();
+                    assert!(
+                        frames.contains(&50.0),
+                        "pasted roto key at 50.0: {frames:?}"
+                    );
+                }
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
+        assert!(saw_curve && saw_roto);
+        // selected_keys updated to pasted keys.
+        assert!(panel
+            .selected_keys
+            .iter()
+            .any(|k| matches!(k.target, DopeTrackTarget::NumericCurve { node, .. } if node == NodeId(1) && (k.frame() - 50.0).abs() < 1e-6)));
+        assert!(panel
+            .selected_keys
+            .iter()
+            .any(|k| matches!(k.target, DopeTrackTarget::RotoShape { node, .. } if node == NodeId(2) && (k.frame() - 50.0).abs() < 1e-6)));
     }
 }
