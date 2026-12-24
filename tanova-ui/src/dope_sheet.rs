@@ -850,6 +850,20 @@ fn changed_targets(outcome: &DragOutcome) -> (BTreeSet<(NodeId, String)>, BTreeS
 }
 
 impl DopeSheetPanel {
+    /// Clears project-bound state (clipboard, key selection, collapsed node IDs,
+    /// and active gestures) when replacing or resetting a script so keys copied
+    /// in one project cannot overwrite matching node IDs in another.
+    pub fn reset_for_script(&mut self) {
+        self.clipboard = DopeKeyClipboard::default();
+        self.selected_keys.clear();
+        self.collapsed_nodes.clear();
+        self.drag = None;
+        self.marquee = None;
+        self.panning = false;
+        self.ruler_dragging = false;
+        self.ruler_last_frame = None;
+    }
+
     /// Returns `true` while a keyframe slide or range scale drag is active.
     pub fn is_dragging(&self) -> bool {
         self.drag.is_some()

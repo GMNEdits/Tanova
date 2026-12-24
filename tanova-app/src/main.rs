@@ -1053,7 +1053,11 @@ impl TanovaApp {
                     }
                 } else if *ok {
                     self.last_auto_save = Some(Instant::now());
-                    self.recovery_snapshot_path = Some(path.clone());
+                    if let Some(previous) = self.recovery_snapshot_path.replace(path.clone())
+                        && previous != *path
+                    {
+                        let _ = std::fs::remove_file(previous);
+                    }
                     self.autosave_retry_after = None;
                     if *generation == self.autosave_generation {
                         self.autosave_dirty = false;
@@ -1805,9 +1809,10 @@ impl TanovaApp {
 
     fn reset_script_view(&mut self, viewer_target: Option<NodeId>) {
         self.canvas.reset_for_script(&self.graph);
-        // Scripts never share stacked/pinned Properties Bin cards: a card from
-        // the previous project must not linger over the new graph.
+        // Scripts never share stacked/pinned Properties Bin cards or
+        // project-bound Dope Sheet clipboard/selection state.
         self.properties.reset_bin();
+        self.dope_sheet.reset_for_script();
         self.viewer2_node = None;
         self.active_viewer_pane = 1;
         self.dragging_viewer_splitter = false;
@@ -1942,7 +1947,10 @@ impl TanovaApp {
     }
 
     pub fn record_recent_project(&mut self, path: &Path) {
-        if path.file_name().is_some_and(|name| name == "autosave.tnv") {
+        if path
+            .file_name()
+            .is_some_and(|name| name == "autosave.tnv" || name == "autosave_v2.tnv")
+        {
             return;
         }
         if let Ok(path) = std::path::absolute(path) {
@@ -5876,7 +5884,7 @@ impl TanovaApp {
                 let Some(recovery_dir) = &self.recovery_dir else {
                     return;
                 };
-                let path = recovery_dir.join("autosave.tnv");
+                let path = recovery_dir.join(self.autosave_filename());
                 let source_path = self.script_path.clone();
                 self.autosave_in_flight = true;
                 if self
@@ -5908,6 +5916,46 @@ impl TanovaApp {
         if let Some(path) = self.recovery_snapshot_path.take() {
             let _ = std::fs::remove_file(&path);
         }
+        if let Some(recovery_dir) = &self.recovery_dir {
+            let _ = std::fs::remove_file(recovery_dir.join("autosave.tnv"));
+            let _ = std::fs::remove_file(recovery_dir.join("autosave_v2.tnv"));
+        }
+    }
+
+    /// Returns true when the live graph uses schema-2 features (`Grade.channels`
+    /// override/expression or weighted Bezier curve weights). Schema-2 autosaves
+    /// write to `autosave_v2.tnv` so rolling back to an older schema-1 binary
+    /// never mistakes a valid newer autosave for corrupt data and deletes it.
+    fn graph_requires_schema_v2(&self) -> bool {
+        self.graph.nodes().iter().any(|node| {
+            let grade_channels = node.kind == "Grade"
+                && (matches!(
+                    node.knobs.get("channels"),
+                    Some(KnobValue::Text(channels))
+                        if !channels.trim().is_empty()
+                            && !channels.trim().eq_ignore_ascii_case("rgb")
+                ) || node
+                    .expressions
+                    .get("channels")
+                    .is_some_and(|expr| !expr.trim().is_empty()));
+            let weighted_bezier = node.curves.values().any(|curves| {
+                curves.iter().any(|curve| {
+                    curve
+                        .keys
+                        .iter()
+                        .any(|key| key.in_weight.is_some() || key.out_weight.is_some())
+                })
+            });
+            grade_channels || weighted_bezier
+        })
+    }
+
+    fn autosave_filename(&self) -> &'static str {
+        if self.graph_requires_schema_v2() {
+            "autosave_v2.tnv"
+        } else {
+            "autosave.tnv"
+        }
     }
 
     /// Stages a crash-recovery modal if an autosave snapshot exists at startup.
@@ -5915,10 +5963,21 @@ impl TanovaApp {
         let Some(recovery_dir) = &self.recovery_dir else {
             return;
         };
-        let snapshot = recovery_dir.join("autosave.tnv");
-        if snapshot.exists() {
-            self.pending_recovery = Some(snapshot);
-        }
+        let v2 = recovery_dir.join("autosave_v2.tnv");
+        let v1 = recovery_dir.join("autosave.tnv");
+        self.pending_recovery = match (v2.exists(), v1.exists()) {
+            (true, false) => Some(v2),
+            (false, true) => Some(v1),
+            (true, true) => {
+                let mtime = |p: &Path| std::fs::metadata(p).and_then(|meta| meta.modified()).ok();
+                if mtime(&v1) > mtime(&v2) {
+                    Some(v1)
+                } else {
+                    Some(v2)
+                }
+            }
+            (false, false) => None,
+        };
     }
 
     /// Restores the staged recovery snapshot to its `recovery_source` path, dirty.
@@ -5936,47 +5995,60 @@ impl TanovaApp {
         };
         let mut dag = Dag::new();
         dag.set_project_format(self.graph.project_format());
-        if let Ok(parsed) = load_nk_into_dag(&content, &mut dag) {
-            let recovery_source = parsed.recovery_source;
-            let source_dir = recovery_source.as_deref().and_then(project_directory);
-            let viewer_target = match self.workflow {
-                ViewerWorkflow::Nuke => dag
-                    .nodes()
-                    .find(|node| node.kind == "Viewer")
-                    .map(|node| node.id),
-                ViewerWorkflow::Fusion => None,
-            };
-            self.group_sources = collect_group_sources(&dag);
-            self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
-            self.reset_script_view(viewer_target);
-            let clamped_frame = parsed
-                .project_settings
-                .and_then(|settings| self.update_project_settings(settings));
-            self.script_path = recovery_source;
-            self.is_dirty = true;
-            self.last_script_error = None;
-            self.last_auto_save = None;
-            self.mark_autosave_dirty();
-            // Track the existing snapshot so it can be removed on save/new/
-            // open/exit; do NOT delete it here (second-crash safety).
-            self.recovery_snapshot_path = Some(snapshot.clone());
-            let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
-            let _ = self.kernel.send(KernelMessage::ReplaceDag {
-                dag: Box::new(dag),
-                viewer_target,
-            });
-            // Replacing a graph resets its undo state. Record recovered edits in
-            // the kernel too so its clean-state echo cannot clear recovery.
-            let mut messages = vec![KernelMessage::SetProjectSettings {
-                settings: parsed.project_settings,
-                mark_dirty: true,
-            }];
-            if let Some(frame) = clamped_frame {
-                messages.push(KernelMessage::SetTime(frame));
+        match load_nk_into_dag(&content, &mut dag) {
+            Ok(parsed) => {
+                let recovery_source = parsed.recovery_source;
+                let source_dir = recovery_source.as_deref().and_then(project_directory);
+                let viewer_target = match self.workflow {
+                    ViewerWorkflow::Nuke => dag
+                        .nodes()
+                        .find(|node| node.kind == "Viewer")
+                        .map(|node| node.id),
+                    ViewerWorkflow::Fusion => None,
+                };
+                self.group_sources = collect_group_sources(&dag);
+                self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
+                self.reset_script_view(viewer_target);
+                let clamped_frame = parsed
+                    .project_settings
+                    .and_then(|settings| self.update_project_settings(settings));
+                self.script_path = recovery_source;
+                self.is_dirty = true;
+                self.last_script_error = None;
+                self.last_auto_save = None;
+                self.mark_autosave_dirty();
+                // Track the existing snapshot so it can be removed on save/new/
+                // open/exit; do NOT delete it here (second-crash safety).
+                self.recovery_snapshot_path = Some(snapshot.clone());
+                let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
+                let _ = self.kernel.send(KernelMessage::ReplaceDag {
+                    dag: Box::new(dag),
+                    viewer_target,
+                });
+                // Replacing a graph resets its undo state. Record recovered edits in
+                // the kernel too so its clean-state echo cannot clear recovery.
+                let mut messages = vec![KernelMessage::SetProjectSettings {
+                    settings: parsed.project_settings,
+                    mark_dirty: true,
+                }];
+                if let Some(frame) = clamped_frame {
+                    messages.push(KernelMessage::SetTime(frame));
+                }
+                self.dispatch(messages);
             }
-            self.dispatch(messages);
-        } else {
-            let _ = std::fs::remove_file(&snapshot);
+            Err(error) => {
+                let message = error.to_string();
+                let incompatible_schema = message.contains("schema")
+                    || message.contains("feature")
+                    || message.contains("newer");
+                if incompatible_schema {
+                    self.last_script_error = Some(format!(
+                        "Recovery snapshot requires a newer Tanova version: {message}"
+                    ));
+                } else {
+                    let _ = std::fs::remove_file(&snapshot);
+                }
+            }
         }
     }
 
@@ -18318,6 +18390,25 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: grade_node_id,
+            knob: "gain".into(),
+            value: KnobValue::Color([2.2, 1.4, 0.6, 1.0]),
+            previous: KnobValue::Color([1.0, 1.0, 1.0, 1.0]),
+        })]);
+        let gd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < gd {
+            app_a.pump();
+            if app_a
+                .graph
+                .node(grade_node_id)
+                .and_then(|n| n.knobs.get("gain"))
+                == Some(&KnobValue::Color([2.2, 1.4, 0.6, 1.0]))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let mut curve = AnimationCurve::new();
         curve.set_key(10.0, 0.0, InterpMode::Smooth);
         curve.set_key(20.0, 1.0, InterpMode::Smooth);
@@ -18344,24 +18435,42 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(app_a.graph.node(roto_id).is_some());
-        let points = vec![
-            RotoPoint {
-                x: 20.0,
-                y: 20.0,
-                in_dx: 0.0,
-                in_dy: 0.0,
-                out_dx: 0.0,
-                out_dy: 0.0,
-            },
-            RotoPoint {
-                x: 80.0,
-                y: 20.0,
-                in_dx: 0.0,
-                in_dy: 0.0,
-                out_dx: 0.0,
-                out_dy: 0.0,
-            },
-        ];
+        let make_square = |x0, y0, x1, y1| {
+            vec![
+                RotoPoint {
+                    x: x0,
+                    y: y0,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                },
+                RotoPoint {
+                    x: x1,
+                    y: y0,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                },
+                RotoPoint {
+                    x: x1,
+                    y: y1,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                },
+                RotoPoint {
+                    x: x0,
+                    y: y1,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                },
+            ]
+        };
         let doc = RotoDocument {
             shapes: vec![RotoShape {
                 op: RotoShapeOp::Add,
@@ -18370,11 +18479,11 @@ mod tests {
                 keyframes: vec![
                     RotoKeyframe {
                         frame: 10.0,
-                        points: points.clone(),
+                        points: make_square(20.0, 20.0, 120.0, 120.0),
                     },
                     RotoKeyframe {
                         frame: 20.0,
-                        points: points.clone(),
+                        points: make_square(100.0, 100.0, 220.0, 220.0),
                     },
                 ],
             }],
@@ -18417,9 +18526,23 @@ mod tests {
             app_a.pump();
             std::thread::sleep(Duration::from_millis(10));
         }
+        app_a.last_frame = None;
+        app_a.dispatch(vec![KernelMessage::SetTime(10.0)]);
+        let rd_t10 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd_t10 && (app_a.last_frame.is_none() || app_a.awaiting_kernel) {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels_a_t10 = app_a
+            .last_frame
+            .as_ref()
+            .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
+            .expect("Workstation A must produce a frame at t=10.0");
+
+        app_a.last_frame = None;
         app_a.dispatch(vec![KernelMessage::SetTime(15.0)]);
         let rd3 = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < rd3 && app_a.awaiting_kernel {
+        while Instant::now() < rd3 && (app_a.last_frame.is_none() || app_a.awaiting_kernel) {
             app_a.pump();
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -18428,6 +18551,23 @@ mod tests {
             .as_ref()
             .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
             .expect("Workstation A must produce a frame at t=15.0");
+
+        let mut control_diff = false;
+        for y in 0..pixels_a.bbox.height() {
+            for x in 0..pixels_a.bbox.width() {
+                if pixels_a.sample_rgba(x, y) != pixels_a_t10.sample_rgba(x, y) {
+                    control_diff = true;
+                    break;
+                }
+            }
+            if control_diff {
+                break;
+            }
+        }
+        assert!(
+            control_diff,
+            "animated Grade mix and Roto mask must produce observable pixel change between t=10.0 and t=15.0"
+        );
 
         app_a.execute_save_to_path(temp_a.clone(), None);
         let sd = Instant::now() + Duration::from_secs(10);

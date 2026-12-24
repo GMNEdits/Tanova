@@ -304,7 +304,10 @@ impl KeymapRegistry {
                             pressed: true,
                             modifiers,
                             ..
-                        } if modifiers.shift && !modifiers.command && !modifiers.alt
+                        } if (modifiers.shift
+                            && !modifiers.ctrl
+                            && !modifiers.command
+                            && !modifiers.alt)
                             || modifiers.is_none()
                     );
                     pressed |= matches;

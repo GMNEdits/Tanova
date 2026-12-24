@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 54C - Forward-Safe Schema v2, Central Animation Keymap, Stretch Box & Dope Sheet Copy/Paste
+
+Forward-safe conditional `tanova_schema 2` feature manifests, isolated schema-2 crash-recovery snapshots, centralized animation shortcut routing, Curve Editor stretch-box retiming, Dope Sheet keyframe copy/paste, and cross-workflow round-trip verification.
+
+### Added
+
+- **Conditional `tanova_schema 2` & `tanova_features` Manifest (`tanova-kernel/src/dag.rs`, `tanova-parse/src/nk_stack.rs`, `tanova-app/src/main.rs`):** Standard projects remain `# tanova_schema 1` for backward compatibility, while projects using non-default `Grade.channels` (including live channel expressions) or weighted Bezier curve handles emit `# tanova_schema 2` and `# tanova_features grade_channels weighted_bezier` and reject unknown future schema features cleanly. Schema-2 crash-recovery autosaves write to an isolated `autosave_v2.tnv` snapshot so rolling back to an older binary cannot delete newer unsaved work.
+- **Centralized `KeymapRegistry` & Shortcut Isolation (`tanova-ui/src/{keymap.rs,lib.rs,curve_editor.rs,dope_sheet.rs}`, `tanova-app/src/main.rs`):** Unified `Standard` and `Spline` animation keymaps with zero intra-context collisions, kept `Ctrl+S` saving while hovering Curve Editor and Dope Sheet, blocked plain `S` from opening Project Settings over animation panels, wired `Reverse (R)` shortcut consumption, and isolated Dope Sheet `Ctrl+C` / `Ctrl+V` from the Node Graph clipboard.
+- **Curve Editor Stretch Box & Gesture Safety (`tanova-ui/src/curve_editor.rs`):** Added a top translucent stretch bracket with left/right resize grips (with horizontal resize cursor and key/handle hit priority) for proportional range stretching with inverse slope scaling (`slope / scale`), weight preservation, zero-undo return-to-origin restore, full gesture cancellation cleanup, and safe Reverse selection/interpolation handling.
+- **Dope Sheet Keyframe Copy/Paste & Roto Collision Priority (`tanova-ui/src/dope_sheet.rs`, `tanova-render/src/roto.rs`, `tanova-app/src/main.rs`):** Added playhead-relative Copy/Paste for numeric curves (initializing missing channels when pasting onto reset knobs) and animated Roto shapes in one atomic Undo batch, cleared project-bound Dope Sheet clipboard state on script replacement, and partitioned Roto index retiming so moved keys win collisions in both directions without disturbing unrelated stationary keys.
+
+### Milestone 54B - Collapsible Dope Sheet Node Span Bars, Curve Editor Ease/Reverse/All & Animation Keys Preset
+
+Collapsible Dope Sheet node headers with direct span-bar slipping, Curve Editor `Ease` weight controls, `Reverse` timing flip, `All` multi-node curve view, and workstation-local `Animation Keys` (`Standard` / `Spline`) preset.
+
+### Added
+
+- **Collapsible Dope Sheet Node Span Bars (`tanova-ui/src/dope_sheet.rs`, `tanova-render/src/roto.rs`):** Added collapsible node rows displaying full-node span bars that slide all child numeric and Roto keyframes in a single Undo batch, plus subframe-preserving numeric retiming and index-based Roto key retiming.
+- **Curve Editor `Ease`, `Reverse` & `All` Mode (`tanova-ui/src/curve_editor.rs`):** Added numeric `In`/`Out` Bezier handle weight strip with blur/Enter atomic Undo commits, multi-key `Reverse` mirroring timing, slopes, weights, and segment interpolation, and `All` mode to inspect curves across the entire graph.
+- **Workstation `Animation Keys` Preference (`tanova-io/src/preferences.rs`, `tanova-app/src/main.rs`):** Added local `Standard` and `Spline` animation keymap presets in Preferences (`Ctrl+,`), decoupled from `.tnv` project files and verified by the cross-workflow bit-identical round-trip contract test.
+
 ### Milestone 54 - Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles
 
 Weighted cubic Bezier curve evaluation with `u`/`v` TCL round-trip, an interactive Dope Sheet tab spanning numeric and Roto shape keys, safe Roto key deletion, and live preview commits.
