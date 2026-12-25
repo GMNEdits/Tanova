@@ -13,7 +13,7 @@ use tanova_kernel::{
 };
 use tanova_render::{
     Channel, ChannelPlane, EvalContextGpu, Mat3x3, Raster2D, SampleFilter, TILE_SIZE, TileBuffer,
-    TileCoord, TransformChain, transform_gathered_tile,
+    TileCoord, TransformChain, TransformParams, transform_gathered_tile,
 };
 
 use crate::util::{color_knob, float_knob, format_color, format_float, raster_input, text_knob};
@@ -171,6 +171,7 @@ impl NodeTrait for TransformNode {
                 let mut blue = ChannelPlane::new();
                 let mut alpha = ChannelPlane::new();
 
+                let mut pending_gpu: Vec<(TileCoord, Vec<f32>, TransformParams)> = Vec::new();
                 for tile in output_bbox.tile_coords() {
                     let (origin_x, origin_y) = tile.origin_world();
                     let Some((gx0, gy0, gx1, gy1)) =
@@ -199,20 +200,46 @@ impl NodeTrait for TransformNode {
                         .mul(&inverse)
                         .mul(&Mat3x3::translate(origin_x as f32, origin_y as f32));
 
-                    let pixels = transform_gathered_tile(
-                        &gathered,
-                        gathered_width,
-                        gathered_height,
-                        &tile_inverse,
-                        filter,
-                        gpu,
-                    )?;
-                    insert_dense(
-                        [&mut red, &mut green, &mut blue, &mut alpha],
-                        tile,
-                        &pixels,
-                        governor,
-                    )?;
+                    if filter == SampleFilter::Bilinear && gpu.is_some() {
+                        pending_gpu.push((
+                            tile,
+                            gathered,
+                            TransformParams::new(&tile_inverse, gathered_width, gathered_height),
+                        ));
+                    } else {
+                        let pixels = transform_gathered_tile(
+                            &gathered,
+                            gathered_width,
+                            gathered_height,
+                            &tile_inverse,
+                            filter,
+                            None,
+                        )?;
+                        insert_dense(
+                            [&mut red, &mut green, &mut blue, &mut alpha],
+                            tile,
+                            &pixels,
+                            governor,
+                        )?;
+                    }
+                }
+
+                if let Some(engine) = gpu
+                    && !pending_gpu.is_empty()
+                {
+                    let jobs: Vec<(&[f32], TransformParams)> = pending_gpu
+                        .iter()
+                        .map(|(_, gathered, params)| (gathered.as_slice(), *params))
+                        .collect();
+                    let batch_outputs = engine.transform_tiles(&jobs)?;
+                    for ((tile, _, _), pixels) in pending_gpu.into_iter().zip(batch_outputs) {
+                        insert_dense(
+                            [&mut red, &mut green, &mut blue, &mut alpha],
+                            tile,
+                            &pixels,
+                            governor,
+                        )?;
+                    }
                 }
 
                 output.insert_channel(Channel::RgbaRed, red);

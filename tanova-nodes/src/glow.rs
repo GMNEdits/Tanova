@@ -151,6 +151,7 @@ impl GlowOp {
 
 enum BloomTile {
     Uniform([f32; 3]),
+    GpuPending(Vec<[f32; 4]>),
     Gpu(Vec<f32>),
     Cpu(Vec<[f32; 4]>),
 }
@@ -195,13 +196,11 @@ impl BloomTile {
         let padded: Vec<_> = padded.collect();
         if radius == 0 {
             Ok(Self::Cpu(padded))
+        } else if ctx.gpu().is_some() {
+            Ok(Self::GpuPending(padded))
         } else {
             let params = BlurParams::new(radius, sigma, TILE_SIZE + 2 * radius, false);
-            if let Some(engine) = ctx.gpu() {
-                engine.blur_tile(&padded, &params).map(Self::Gpu)
-            } else {
-                Ok(Self::Cpu(blur_padded_rgba_serial(&padded, &params)))
-            }
+            Ok(Self::Cpu(blur_padded_rgba_serial(&padded, &params)))
         }
     }
 
@@ -216,6 +215,7 @@ impl BloomTile {
                 let i = index * 4;
                 [pixels[i], pixels[i + 1], pixels[i + 2]]
             }
+            Self::GpuPending(_) => [0.0; 3],
         }
     }
 }
@@ -295,11 +295,34 @@ impl NodeTrait for GlowNode {
         let roi = crate::blur::effective_roi(ctx, input.format.to_bbox());
         let tiles = tanova_render::tile_coords_for_roi(bbox, roi);
         let bloom = |&tile: &TileCoord| BloomTile::new(&highlights, tile, radius, sigma, ctx);
-        let blooms = if ctx.gpu().is_none() {
+        let mut blooms = if tiles.len() >= 2 {
             parallel_map_ordered(&tiles, bloom)?
         } else {
             tiles.iter().map(bloom).collect::<Result<Vec<_>, _>>()?
         };
+        if radius > 0
+            && let Some(engine) = ctx.gpu()
+        {
+            let params = BlurParams::new(radius, sigma, TILE_SIZE + 2 * radius, false);
+            let pending_indices: Vec<usize> = blooms
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, tile)| matches!(tile, BloomTile::GpuPending(_)).then_some(idx))
+                .collect();
+            if !pending_indices.is_empty() {
+                let padded_refs: Vec<&[[f32; 4]]> = pending_indices
+                    .iter()
+                    .filter_map(|&idx| match &blooms[idx] {
+                        BloomTile::GpuPending(padded) => Some(padded.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                let gpu_outputs = engine.blur_tiles(&padded_refs, &params)?;
+                for (idx, pixels) in pending_indices.into_iter().zip(gpu_outputs) {
+                    blooms[idx] = BloomTile::Gpu(pixels);
+                }
+            }
+        }
         let mask_plane = mask.and_then(|mask| {
             mask.channel(&Channel::RgbaAlpha)
                 .or_else(|| mask.channel(&Channel::RgbaRed))

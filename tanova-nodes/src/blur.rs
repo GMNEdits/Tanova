@@ -219,17 +219,17 @@ impl NodeTrait for BlurNode {
 
             let params = BlurParams::new(radius, sigma, padded_width, true);
             let planes = [&red_values[..], &green_values, &blue_values, &alpha_values];
-            if let Some(engine) = gpu {
+            if gpu.is_some() {
                 let padded: Vec<_> = (0..padded_pixels)
                     .map(|index| planes.map(|plane| plane[index]))
                     .collect();
-                engine.blur_tile(&padded, &params).map(BlurTile::Gpu)
+                Ok(BlurTile::GpuPending(padded))
             } else {
                 Ok(BlurTile::Cpu(blur_padded_planes_serial(planes, &params)))
             }
         };
 
-        let results = if gpu.is_none() && tiles.len() >= 2 {
+        let mut results = if tiles.len() >= 2 {
             parallel_map_ordered(&tiles, compute_tile)?
         } else {
             tiles
@@ -237,6 +237,28 @@ impl NodeTrait for BlurNode {
                 .map(compute_tile)
                 .collect::<Result<Vec<_>, _>>()?
         };
+
+        if let Some(engine) = gpu {
+            let params = BlurParams::new(radius, sigma, padded_width, true);
+            let pending_indices: Vec<usize> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, tile)| matches!(tile, BlurTile::GpuPending(_)).then_some(idx))
+                .collect();
+            if !pending_indices.is_empty() {
+                let padded_refs: Vec<&[[f32; 4]]> = pending_indices
+                    .iter()
+                    .filter_map(|&idx| match &results[idx] {
+                        BlurTile::GpuPending(padded) => Some(padded.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                let gpu_outputs = engine.blur_tiles(&padded_refs, &params)?;
+                for (idx, pixels) in pending_indices.into_iter().zip(gpu_outputs) {
+                    results[idx] = BlurTile::Gpu(pixels);
+                }
+            }
+        }
         for (tile, result) in tiles.into_iter().zip(results) {
             let planes = [&mut red, &mut green, &mut blue, &mut alpha];
             match result {
@@ -246,6 +268,11 @@ impl NodeTrait for BlurNode {
                     }
                 }
                 BlurTile::Gpu(pixels) => insert_dense(planes, tile, &pixels, governor)?,
+                BlurTile::GpuPending(_) => {
+                    return Err(NodeError::Other(
+                        "internal error: unresolved GPU blur tile".to_string(),
+                    ));
+                }
                 BlurTile::Cpu(pixels) => {
                     for (plane, values) in planes.into_iter().zip(pixels) {
                         let buffer = TileBuffer::from_vec_or_uniform(values, governor)?;
@@ -271,6 +298,7 @@ impl NodeTrait for BlurNode {
 
 enum BlurTile {
     Uniform([f32; 4]),
+    GpuPending(Vec<[f32; 4]>),
     Gpu(Vec<f32>),
     Cpu([Vec<f32>; 4]),
 }

@@ -709,23 +709,79 @@ impl GpuComputeEngine {
 
     /// Runs the separable Gaussian `Blur` over one padded RGBA tile.
     ///
-    /// A horizontal 1D pass writes an intermediate buffer, then a vertical 1D
-    /// pass writes the dense output. `padded` is `padded_width^2` interleaved
-    /// pixels (the 256x256 tile plus an `apron` halo). The output is one dense
-    /// 256x256 interleaved RGBA tile.
+    /// Thin compatibility wrapper over [`Self::blur_tiles`].
     pub fn blur_tile(
         &self,
         padded: &[[f32; 4]],
         params: &BlurParams,
     ) -> Result<Vec<f32>, NodeError> {
+        self.blur_tiles(&[padded], params)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NodeError::Other("blur batch returned no output tile".to_string()))
+    }
+
+    /// Runs the separable Gaussian `Blur` over a batch of padded RGBA tiles
+    /// sharing the same `BlurParams`.
+    ///
+    /// All horizontal and vertical passes plus output copies for a chunk are
+    /// encoded into one command encoder, submitted once, and read back with a
+    /// single map and device poll.
+    pub fn blur_tiles(
+        &self,
+        padded_tiles: &[&[[f32; 4]]],
+        params: &BlurParams,
+    ) -> Result<Vec<Vec<f32>>, NodeError> {
+        if padded_tiles.is_empty() {
+            return Ok(Vec::new());
+        }
         let padded_width = params.padded_width as usize;
-        let expected = padded_width * padded_width;
-        if padded.len() != expected {
+        let expected = padded_width
+            .checked_mul(padded_width)
+            .ok_or_else(|| NodeError::Other("blur padded dimensions overflow".to_string()))?;
+        for (index, padded) in padded_tiles.iter().enumerate() {
+            if padded.len() != expected {
+                return Err(NodeError::Other(format!(
+                    "blur tile {index} input needs {expected} pixels, got {}",
+                    padded.len()
+                )));
+            }
+        }
+
+        let padded_bytes = (expected as u64)
+            .checked_mul(4 * std::mem::size_of::<f32>() as u64)
+            .ok_or_else(|| NodeError::Other("blur padded byte size overflow".to_string()))?;
+        let intermediate_pixels = padded_width
+            .checked_mul(TILE_SIZE as usize)
+            .ok_or_else(|| NodeError::Other("blur intermediate dimensions overflow".to_string()))?;
+        let intermediate_bytes = (intermediate_pixels as u64)
+            .checked_mul(4 * std::mem::size_of::<f32>() as u64)
+            .ok_or_else(|| NodeError::Other("blur intermediate byte size overflow".to_string()))?;
+
+        let device = &self.inner.device;
+        let limits = device.limits();
+        let max_binding = limits.max_storage_buffer_binding_size;
+        let max_buffer = limits.max_buffer_size;
+        if padded_bytes > max_binding || padded_bytes > max_buffer {
             return Err(NodeError::Other(format!(
-                "blur input needs {expected} pixels, got {}",
-                padded.len()
+                "blur padded tile ({padded_bytes} bytes) exceeds device storage limit"
             )));
         }
+        if intermediate_bytes > max_binding || intermediate_bytes > max_buffer {
+            return Err(NodeError::Other(format!(
+                "blur intermediate tile ({intermediate_bytes} bytes) exceeds device storage limit"
+            )));
+        }
+
+        let storage_align = u64::from(limits.min_storage_buffer_offset_alignment).max(1);
+        let input_stride = align_up(padded_bytes, storage_align);
+        let intermediate_stride = align_up(intermediate_bytes, storage_align);
+        let output_stride = align_up(TILE_RGBA_BYTES, storage_align);
+        let max_stride = input_stride
+            .max(intermediate_stride)
+            .max(output_stride)
+            .max(1);
+        let max_tiles = (max_buffer / max_stride).clamp(1, MAX_BATCH_TILES as u64) as usize;
 
         let passes = self.passes()?;
         let mut scratch = self
@@ -733,105 +789,200 @@ impl GpuComputeEngine {
             .dispatch_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let device = &self.inner.device;
-        let padded_height = padded_width; // input is square
-        let intermediate_pixels = padded_height * TILE_SIZE as usize;
-        let intermediate_bytes =
-            (intermediate_pixels * 4) as u64 * std::mem::size_of::<f32>() as u64;
-
-        let input = upload_buffer(
-            &mut scratch.input,
-            device,
-            &self.inner.queue,
-            padded,
-            wgpu::BufferUsages::STORAGE,
-        )
-        .clone();
+        let queue = &self.inner.queue;
         let uniform = upload_buffer(
             &mut scratch.uniform,
             device,
-            &self.inner.queue,
+            queue,
             std::slice::from_ref(params),
             wgpu::BufferUsages::UNIFORM,
         )
         .clone();
-        let intermediate = scratch_buffer(
-            &mut scratch.intermediate,
-            device,
-            "tanova-blur-intermediate",
-            intermediate_bytes,
-            wgpu::BufferUsages::STORAGE,
-        )
-        .clone();
-        let output = scratch_buffer(
-            &mut scratch.output,
-            device,
-            "tanova-compute-output",
-            TILE_RGBA_BYTES,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        )
-        .clone();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("tanova-compute-encoder"),
-        });
 
-        // Pass 1: horizontal 1D convolution -> intermediate (padded_height x TILE_SIZE).
-        let h_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tanova-blur-h-bind-group"),
-            layout: &passes.blur_h.layout,
-            entries: &[
-                binding(0, &input),
-                binding(1, &uniform),
-                binding(2, &intermediate),
-            ],
-        });
-        let h_dispatch_y = (padded_height as u32).div_ceil(WORKGROUP_SIZE);
-        Self::encode_dispatch(
-            &mut encoder,
-            &passes.blur_h.pipeline,
-            &h_bind_group,
-            h_dispatch_y,
-        );
+        let h_dispatch_y = (padded_width as u32).div_ceil(WORKGROUP_SIZE);
+        let mut outputs = Vec::with_capacity(padded_tiles.len());
+        for chunk in padded_tiles.chunks(max_tiles) {
+            let tile_count = chunk.len();
+            let input_span = input_stride * tile_count as u64;
+            let intermediate_span = intermediate_stride * tile_count as u64;
+            let output_span = output_stride * tile_count as u64;
 
-        // Pass 2: vertical 1D convolution -> dense output (TILE_SIZE x TILE_SIZE).
-        let v_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tanova-blur-v-bind-group"),
-            layout: &passes.blur_v.layout,
-            entries: &[
-                binding(0, &intermediate),
-                binding(1, &uniform),
-                binding(2, &output),
-            ],
-        });
-        Self::encode_dispatch(
-            &mut encoder,
-            &passes.blur_v.pipeline,
-            &v_bind_group,
-            DISPATCH_SIZE,
-        );
+            let input = scratch_buffer(
+                &mut scratch.input,
+                device,
+                "tanova-blur-batch-input",
+                input_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let intermediate = scratch_buffer(
+                &mut scratch.intermediate,
+                device,
+                "tanova-blur-batch-intermediate",
+                intermediate_span,
+                wgpu::BufferUsages::STORAGE,
+            )
+            .clone();
+            let output = scratch_buffer(
+                &mut scratch.output,
+                device,
+                "tanova-blur-batch-output",
+                output_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+            .clone();
+            for (index, padded) in chunk.iter().enumerate() {
+                queue.write_buffer(
+                    &input,
+                    index as u64 * input_stride,
+                    bytemuck::cast_slice(padded),
+                );
+            }
 
-        self.readback(encoder, &output, &mut scratch.staging)
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-blur-batch-encoder"),
+            });
+            for index in 0..tile_count {
+                let offset = index as u64;
+                let h_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tanova-blur-h-batch-bind-group"),
+                    layout: &passes.blur_h.layout,
+                    entries: &[
+                        binding_range(0, &input, offset * input_stride, padded_bytes),
+                        binding(1, &uniform),
+                        binding_range(
+                            2,
+                            &intermediate,
+                            offset * intermediate_stride,
+                            intermediate_bytes,
+                        ),
+                    ],
+                });
+                Self::encode_dispatch(
+                    &mut encoder,
+                    &passes.blur_h.pipeline,
+                    &h_bind_group,
+                    h_dispatch_y,
+                );
+
+                let v_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tanova-blur-v-batch-bind-group"),
+                    layout: &passes.blur_v.layout,
+                    entries: &[
+                        binding_range(
+                            0,
+                            &intermediate,
+                            offset * intermediate_stride,
+                            intermediate_bytes,
+                        ),
+                        binding(1, &uniform),
+                        binding_range(2, &output, offset * output_stride, TILE_RGBA_BYTES),
+                    ],
+                });
+                Self::encode_dispatch(
+                    &mut encoder,
+                    &passes.blur_v.pipeline,
+                    &v_bind_group,
+                    DISPATCH_SIZE,
+                );
+            }
+
+            let staging_span = TILE_RGBA_BYTES * tile_count as u64;
+            let staging = scratch_buffer(
+                &mut scratch.staging,
+                device,
+                "tanova-batch-readback",
+                staging_span,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            )
+            .clone();
+            for index in 0..tile_count {
+                let offset = index as u64;
+                encoder.copy_buffer_to_buffer(
+                    &output,
+                    offset * output_stride,
+                    &staging,
+                    offset * TILE_RGBA_BYTES,
+                    TILE_RGBA_BYTES,
+                );
+            }
+            outputs.extend(self.submit_batch_readback(encoder, &staging, tile_count)?);
+        }
+        Ok(outputs)
     }
 
     /// Runs inverse-sampled bilinear `Transform` over one gathered input tile.
     ///
-    /// `gathered` is `width * height` interleaved RGBA pixels covering the
-    /// inverse-mapped footprint of one output tile. `params` maps output-local
-    /// coordinates into that gathered region. The output is one dense 256x256
-    /// interleaved RGBA tile; samples outside the gathered region read as zero.
+    /// Thin compatibility wrapper over [`Self::transform_tiles`].
     pub fn transform_tile(
         &self,
         gathered: &[f32],
         params: &TransformParams,
     ) -> Result<Vec<f32>, NodeError> {
-        let width = params.input_size[0] as usize;
-        let height = params.input_size[1] as usize;
-        let expected = width * height * 4;
-        if gathered.len() != expected {
-            return Err(NodeError::Other(format!(
-                "transform input needs {expected} floats, got {}",
-                gathered.len()
-            )));
+        self.transform_tiles(&[(gathered, *params)])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NodeError::Other("transform batch returned no output tile".to_string()))
+    }
+
+    /// Runs inverse-sampled bilinear `Transform` over a batch of gathered input
+    /// tiles, each with its own `TransformParams` uniform.
+    ///
+    /// Variable-sized gathered regions are packed with storage-buffer offset
+    /// alignment and per-tile uniforms are packed with uniform-buffer offset
+    /// alignment into one command encoder, submitted once, and read back with a
+    /// single map and device poll per chunk.
+    pub fn transform_tiles(
+        &self,
+        jobs: &[(&[f32], TransformParams)],
+    ) -> Result<Vec<Vec<f32>>, NodeError> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let device = &self.inner.device;
+        let limits = device.limits();
+        let storage_align = u64::from(limits.min_storage_buffer_offset_alignment).max(1);
+        let uniform_align = u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
+        let max_binding = limits.max_storage_buffer_binding_size;
+        let max_buffer = limits.max_buffer_size;
+
+        let uniform_bytes = std::mem::size_of::<TransformParams>() as u64;
+        let uniform_stride = align_up(uniform_bytes, uniform_align);
+        let output_stride = align_up(TILE_RGBA_BYTES, storage_align);
+
+        let mut job_bytes = Vec::with_capacity(jobs.len());
+        for (index, (gathered, params)) in jobs.iter().enumerate() {
+            let width = params.input_size[0] as usize;
+            let height = params.input_size[1] as usize;
+            let expected = width
+                .checked_mul(height)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| {
+                    NodeError::Other(format!("transform tile {index} dimensions overflow"))
+                })?;
+            if gathered.len() != expected {
+                return Err(NodeError::Other(format!(
+                    "transform tile {index} input needs {expected} floats, got {}",
+                    gathered.len()
+                )));
+            }
+            let bytes = (expected as u64)
+                .checked_mul(std::mem::size_of::<f32>() as u64)
+                .ok_or_else(|| {
+                    NodeError::Other(format!("transform tile {index} byte size overflow"))
+                })?;
+            if bytes == 0 {
+                return Err(NodeError::Other(format!(
+                    "transform tile {index} gathered input is empty"
+                )));
+            }
+            if bytes > max_binding || bytes > max_buffer {
+                return Err(NodeError::Other(format!(
+                    "transform tile {index} input ({bytes} bytes) exceeds device storage limit"
+                )));
+            }
+            job_bytes.push(bytes);
         }
 
         let passes = self.passes()?;
@@ -840,52 +991,118 @@ impl GpuComputeEngine {
             .dispatch_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let device = &self.inner.device;
-        let input = upload_buffer(
-            &mut scratch.input,
-            device,
-            &self.inner.queue,
-            gathered,
-            wgpu::BufferUsages::STORAGE,
-        )
-        .clone();
-        let uniform = upload_buffer(
-            &mut scratch.uniform,
-            device,
-            &self.inner.queue,
-            std::slice::from_ref(params),
-            wgpu::BufferUsages::UNIFORM,
-        )
-        .clone();
-        let output = scratch_buffer(
-            &mut scratch.output,
-            device,
-            "tanova-compute-output",
-            TILE_RGBA_BYTES,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        )
-        .clone();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("tanova-compute-encoder"),
-        });
+        let queue = &self.inner.queue;
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tanova-transform-bind-group"),
-            layout: &passes.transform.layout,
-            entries: &[
-                binding(0, &input),
-                binding(1, &uniform),
-                binding(2, &output),
-            ],
-        });
+        let mut outputs = Vec::with_capacity(jobs.len());
+        let mut start = 0usize;
+        while start < jobs.len() {
+            let mut end = start;
+            let mut input_span = 0u64;
+            let mut input_offsets = Vec::new();
+            while end < jobs.len() && (end - start) < MAX_BATCH_TILES {
+                let next_count = (end - start + 1) as u64;
+                let aligned_size = align_up(job_bytes[end], storage_align);
+                let next_input_span = input_span.saturating_add(aligned_size);
+                let next_output_span = output_stride.saturating_mul(next_count);
+                let next_uniform_span = uniform_stride.saturating_mul(next_count);
+                let next_staging_span = TILE_RGBA_BYTES.saturating_mul(next_count);
+                if end > start
+                    && (next_input_span > max_buffer
+                        || next_output_span > max_buffer
+                        || next_uniform_span > max_buffer
+                        || next_staging_span > max_buffer)
+                {
+                    break;
+                }
+                input_offsets.push((input_span, job_bytes[end]));
+                input_span = next_input_span;
+                end += 1;
+            }
 
-        Self::encode_dispatch(
-            &mut encoder,
-            &passes.transform.pipeline,
-            &bind_group,
-            DISPATCH_SIZE,
-        );
-        self.readback(encoder, &output, &mut scratch.staging)
+            let tile_count = end - start;
+            let uniform_span = uniform_stride * tile_count as u64;
+            let output_span = output_stride * tile_count as u64;
+
+            let input = scratch_buffer(
+                &mut scratch.input,
+                device,
+                "tanova-transform-batch-input",
+                input_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let uniform = scratch_buffer(
+                &mut scratch.uniform,
+                device,
+                "tanova-transform-batch-uniform",
+                uniform_span,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let output = scratch_buffer(
+                &mut scratch.output,
+                device,
+                "tanova-transform-batch-output",
+                output_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+            .clone();
+
+            for (local_idx, (gathered, params)) in jobs[start..end].iter().enumerate() {
+                let (input_offset, _) = input_offsets[local_idx];
+                queue.write_buffer(&input, input_offset, bytemuck::cast_slice(gathered));
+                queue.write_buffer(
+                    &uniform,
+                    local_idx as u64 * uniform_stride,
+                    bytemuck::bytes_of(params),
+                );
+            }
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-transform-batch-encoder"),
+            });
+            for (local_idx, &(input_offset, input_size)) in input_offsets.iter().enumerate() {
+                let offset = local_idx as u64;
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tanova-transform-batch-bind-group"),
+                    layout: &passes.transform.layout,
+                    entries: &[
+                        binding_range(0, &input, input_offset, input_size),
+                        binding_range(1, &uniform, offset * uniform_stride, uniform_bytes),
+                        binding_range(2, &output, offset * output_stride, TILE_RGBA_BYTES),
+                    ],
+                });
+                Self::encode_dispatch(
+                    &mut encoder,
+                    &passes.transform.pipeline,
+                    &bind_group,
+                    DISPATCH_SIZE,
+                );
+            }
+
+            let staging_span = TILE_RGBA_BYTES * tile_count as u64;
+            let staging = scratch_buffer(
+                &mut scratch.staging,
+                device,
+                "tanova-batch-readback",
+                staging_span,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            )
+            .clone();
+            for index in 0..tile_count {
+                let offset = index as u64;
+                encoder.copy_buffer_to_buffer(
+                    &output,
+                    offset * output_stride,
+                    &staging,
+                    offset * TILE_RGBA_BYTES,
+                    TILE_RGBA_BYTES,
+                );
+            }
+            outputs.extend(self.submit_batch_readback(encoder, &staging, tile_count)?);
+            start = end;
+        }
+        Ok(outputs)
     }
 
     fn encode_dispatch(
@@ -901,48 +1118,6 @@ impl GpuComputeEngine {
         compute.set_pipeline(pipeline);
         compute.set_bind_group(0, bind_group, &[]);
         compute.dispatch_workgroups(DISPATCH_SIZE, dispatch_y, 1);
-    }
-
-    /// Submits compute and copy together while the caller holds the scratch lock.
-    fn readback(
-        &self,
-        mut encoder: wgpu::CommandEncoder,
-        output: &wgpu::Buffer,
-        staging: &mut Option<wgpu::Buffer>,
-    ) -> Result<Vec<f32>, NodeError> {
-        let device = &self.inner.device;
-        let readback = scratch_buffer(
-            staging,
-            device,
-            "tanova-readback",
-            TILE_RGBA_BYTES,
-            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        );
-        encoder.copy_buffer_to_buffer(output, 0, readback, 0, TILE_RGBA_BYTES);
-        self.inner.queue.submit(Some(encoder.finish()));
-
-        let (sender, receiver) = std::sync::mpsc::channel();
-        readback
-            .slice(..TILE_RGBA_BYTES)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
-            });
-        let pixels = (|| {
-            device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|error| NodeError::Other(format!("wgpu poll failed: {error}")))?;
-            receiver
-                .recv()
-                .map_err(|error| NodeError::Other(format!("wgpu map callback lost: {error}")))?
-                .map_err(|error| NodeError::Other(format!("wgpu buffer map failed: {error}")))?;
-            let view = readback
-                .slice(..TILE_RGBA_BYTES)
-                .get_mapped_range()
-                .map_err(|error| NodeError::Other(format!("wgpu mapped range failed: {error}")))?;
-            Ok(bytemuck::cast_slice::<u8, f32>(&view[..]).to_vec())
-        })();
-        readback.unmap();
-        pixels
     }
 
     /// Submits one batch encoder, maps the staging buffer once, and scatters
@@ -2566,5 +2741,92 @@ mod tests {
             )
             .expect("single-tile merge batch");
         assert_eq!(single_batch.len(), 1);
+    }
+
+    #[test]
+    fn gpu_blur_tiles_batch_matches_single_tile_across_chunk_boundary() {
+        let Some(engine) = shared_test_engine() else {
+            return;
+        };
+        assert!(
+            engine
+                .blur_tiles(&[], &BlurParams::new(2, 1.0, TILE_SIZE + 4, true))
+                .unwrap()
+                .is_empty()
+        );
+
+        let radius = 3u32;
+        let sigma = 1.5f32;
+        let padded_width = TILE_SIZE + 2 * radius;
+        let padded_pixels = (padded_width * padded_width) as usize;
+        let params = BlurParams::new(radius, sigma, padded_width, true);
+
+        // 10 tiles forces chunking across the MAX_BATCH_TILES (8) boundary.
+        let owned: Vec<Vec<[f32; 4]>> = (0..10)
+            .map(|tile_idx| {
+                (0..padded_pixels)
+                    .map(|p| {
+                        let v = ((p % 37) as f32 / 37.0) + tile_idx as f32 * 0.1;
+                        [v, v * 0.5, v * 0.25, 1.0]
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[[f32; 4]]> = owned.iter().map(Vec::as_slice).collect();
+        let batched = engine.blur_tiles(&refs, &params).expect("batched blur");
+        assert_eq!(batched.len(), owned.len());
+
+        for (tile_idx, (batch_out, input)) in batched.iter().zip(&owned).enumerate() {
+            let single_out = engine.blur_tile(input, &params).expect("single blur");
+            assert_eq!(batch_out.len(), single_out.len());
+            for (i, (a, b)) in batch_out.iter().zip(&single_out).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "blur batch mismatch at tile {tile_idx} float {i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_transform_tiles_batch_matches_single_tile_with_variable_inputs() {
+        let Some(engine) = shared_test_engine() else {
+            return;
+        };
+        assert!(engine.transform_tiles(&[]).unwrap().is_empty());
+
+        // Mix different gathered region sizes and matrices across >8 tiles.
+        let owned: Vec<(Vec<f32>, TransformParams)> = (0..10)
+            .map(|tile_idx| {
+                let w = 260 + (tile_idx as u32 % 4) * 8;
+                let h = 258 + (tile_idx as u32 % 3) * 6;
+                let mut gathered = Vec::with_capacity((w * h * 4) as usize);
+                for p in 0..(w * h) {
+                    let v = ((p % 29) as f32 / 29.0) + tile_idx as f32 * 0.05;
+                    gathered.extend_from_slice(&[v, v * 0.7, v * 0.3, 1.0]);
+                }
+                let matrix = Mat3x3::translate(1.5 + tile_idx as f32 * 0.25, 1.25);
+                (gathered, TransformParams::new(&matrix, w, h))
+            })
+            .collect();
+        let refs: Vec<(&[f32], TransformParams)> = owned
+            .iter()
+            .map(|(buf, params)| (buf.as_slice(), *params))
+            .collect();
+        let batched = engine.transform_tiles(&refs).expect("batched transform");
+        assert_eq!(batched.len(), owned.len());
+
+        for (tile_idx, (batch_out, (input, params))) in batched.iter().zip(&owned).enumerate() {
+            let single_out = engine
+                .transform_tile(input, params)
+                .expect("single transform");
+            assert_eq!(batch_out.len(), single_out.len());
+            for (i, (a, b)) in batch_out.iter().zip(&single_out).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "transform batch mismatch at tile {tile_idx} float {i}: {a} vs {b}"
+                );
+            }
+        }
     }
 }
