@@ -143,6 +143,13 @@ enum DragTransform {
 }
 
 impl DragTransform {
+    fn is_identity(self) -> bool {
+        match self {
+            DragTransform::Slide { delta } => delta.abs() < 1e-6,
+            DragTransform::Scale { scale, .. } => (scale - 1.0).abs() < 1e-6,
+        }
+    }
+
     fn apply_frame(self, frame: f64) -> f64 {
         match self {
             DragTransform::Slide { delta } => {
@@ -167,6 +174,9 @@ fn transform_selected_keys(
     selected: &BTreeSet<DopeKeyId>,
     transform: DragTransform,
 ) -> BTreeSet<DopeKeyId> {
+    if transform.is_identity() {
+        return selected.clone();
+    }
     selected
         .iter()
         .map(|key| {
@@ -1031,16 +1041,18 @@ impl DopeSheetPanel {
                 let Some(shape) = document.shapes.get_mut(shape_index) else {
                     continue;
                 };
-                let selected_frames: Vec<f64> = shape
+                let selected_indices: Vec<usize> = shape
                     .keyframes
                     .iter()
-                    .map(|key| key.frame)
-                    .filter(|frame| frame_matches_selected(*frame, &frames))
+                    .enumerate()
+                    .filter_map(|(idx, key)| {
+                        frame_matches_selected(key.frame, &frames).then_some(idx)
+                    })
                     .collect();
-                if selected_frames.is_empty() {
+                if selected_indices.is_empty() {
                     continue;
                 }
-                changed |= shape.remove_keys_by_frame(&selected_frames);
+                changed |= shape.remove_key_indices(&selected_indices);
             }
             if changed {
                 let new_text = document.encode();
@@ -4365,5 +4377,90 @@ mod tests {
         // Script reset must clear project-bound clipboard so paste cannot leak across projects.
         panel.reset_for_script();
         assert!(panel.paste_clipboard(&graph, 60.0).is_empty());
+    }
+
+    #[test]
+    fn dope_sheet_roto_delete_is_exact_and_zero_delta_slide_preserves_fractional_selection() {
+        let mut graph = sample_graph();
+        let roto_doc = RotoDocument {
+            shapes: vec![RotoShape {
+                op: RotoShapeOp::Add,
+                closed: true,
+                animated: true,
+                keyframes: vec![
+                    RotoKeyframe {
+                        frame: 1.49996,
+                        points: sample_points(),
+                    },
+                    RotoKeyframe {
+                        frame: 1.50004,
+                        points: sample_points(),
+                    },
+                    RotoKeyframe {
+                        frame: 8.0,
+                        points: sample_points(),
+                    },
+                ],
+            }],
+        };
+        let encoded = roto_doc.encode();
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(2),
+            knob: "roto_data".into(),
+            value: KnobValue::Text(encoded.clone()),
+            previous: KnobValue::Text(encoded),
+        });
+
+        // Zero-delta slide must preserve fractional Roto selection IDs (no rounding to 1.0/2.0).
+        let fractional_id = DopeKeyId::new(
+            DopeTrackTarget::RotoShape {
+                node: NodeId(2),
+                shape_index: 0,
+            },
+            1.2,
+        );
+        let selected = BTreeSet::from([fractional_id.clone()]);
+        assert_eq!(
+            transform_selected_keys(&selected, DragTransform::Slide { delta: 0.0 }),
+            selected
+        );
+        assert_eq!(
+            transform_selected_keys(
+                &selected,
+                DragTransform::Scale {
+                    pivot: 1.2,
+                    scale: 1.0,
+                }
+            ),
+            selected
+        );
+
+        // Selecting only 1.50004 and deleting must preserve unselected 1.49996 and 8.0.
+        let mut panel = DopeSheetPanel {
+            selected_keys: BTreeSet::from([DopeKeyId::new(
+                DopeTrackTarget::RotoShape {
+                    node: NodeId(2),
+                    shape_index: 0,
+                },
+                1.50004,
+            )]),
+            ..Default::default()
+        };
+        let msgs = panel.delete_selected_keys(&graph);
+        assert_eq!(msgs.len(), 1);
+        let KernelMessage::Execute(UndoableCommand::Batch(cmds)) = &msgs[0] else {
+            panic!("expected Batch delete command");
+        };
+        let UndoableCommand::SetKnob {
+            value: KnobValue::Text(after_text),
+            ..
+        } = &cmds[0]
+        else {
+            panic!("expected SetKnob roto_data");
+        };
+        let after = RotoDocument::decode(after_text);
+        let frames: Vec<f64> = after.shapes[0].keyframes.iter().map(|k| k.frame).collect();
+        assert_eq!(frames, vec![1.49996, 8.0]);
+        assert!(after.shapes[0].animated);
     }
 }

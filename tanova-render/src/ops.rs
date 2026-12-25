@@ -85,6 +85,38 @@ pub struct GradeOp {
     pub mix: f32,
 }
 
+/// Multiplies `value * factor` during Grade repremultiplication, saturating
+/// finite overflows cleanly at `±2^120` (matching `grade_channel`'s ceiling
+/// and the WGSL shader) instead of overflowing to infinity.
+#[inline]
+fn safe_repremult(value: f32, factor: f32) -> f32 {
+    const LOG2_GRADE_LIMIT: f32 = 120.0;
+    const GRADE_CEILING: f32 = f32::from_bits(0x7b80_0000); // 2^120
+    if value.is_finite() && factor.is_finite() {
+        let abs_v = value.abs();
+        let abs_f = factor.abs();
+        if abs_v > 1.0 && abs_f > 1.0 && abs_v.log2() + abs_f.log2() >= LOG2_GRADE_LIMIT {
+            let sign = if (value < 0.0) != (factor < 0.0) {
+                -1.0
+            } else {
+                1.0
+            };
+            return sign * GRADE_CEILING;
+        }
+        let product = value * factor;
+        if !product.is_finite() {
+            let sign = if (value < 0.0) != (factor < 0.0) {
+                -1.0
+            } else {
+                1.0
+            };
+            return sign * GRADE_CEILING;
+        }
+        return product;
+    }
+    value * factor
+}
+
 impl Default for GradeOp {
     fn default() -> Self {
         Self {
@@ -187,13 +219,17 @@ impl GradeOp {
 
             if unpremultiply {
                 rgb = match self.channels {
-                    GradeChannels::Rgba => [
-                        rgb[0] * graded_alpha,
-                        rgb[1] * graded_alpha,
-                        rgb[2] * graded_alpha,
+                    GradeChannels::Rgba if alpha.is_finite() => [
+                        safe_repremult(rgb[0], graded_alpha),
+                        safe_repremult(rgb[1], graded_alpha),
+                        safe_repremult(rgb[2], graded_alpha),
                     ],
                     _ if alpha_invalid => [0.0, 0.0, 0.0],
-                    _ => [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha],
+                    _ => [
+                        safe_repremult(rgb[0], alpha),
+                        safe_repremult(rgb[1], alpha),
+                        safe_repremult(rgb[2], alpha),
+                    ],
                 };
             }
             graded[..3].copy_from_slice(&rgb);
@@ -4736,5 +4772,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grade_rgba_unpremult_saturates_overflow_and_guards_non_finite_alpha() {
+        // Extreme gamma + multiply in Rgba mode must stay finite (saturate at 2^120).
+        let extreme = GradeOp {
+            channels: GradeChannels::Rgba,
+            unpremult: true,
+            multiply: [4.0; 4],
+            gamma: [0.01; 4],
+            mix: 1.0,
+            ..Default::default()
+        };
+        let out = extreme.apply_pixel([1.0; 4], 1.0);
+        for (ch, val) in out.iter().enumerate() {
+            assert!(
+                val.is_finite(),
+                "channel {ch} must stay finite under extreme Rgba unpremult grade, got {val}"
+            );
+        }
+
+        // Non-finite +Inf alpha in Rgba mode with unpremult must zero RGB instead of 0.0 * Inf = NaN.
+        let default_rgba = GradeOp {
+            channels: GradeChannels::Rgba,
+            unpremult: true,
+            mix: 1.0,
+            ..Default::default()
+        };
+        let inf_out = default_rgba.apply_pixel([0.0, 0.0, 0.0, f32::INFINITY], 1.0);
+        assert_eq!(&inf_out[..3], &[0.0, 0.0, 0.0]);
+        assert!(inf_out[3].is_infinite() && inf_out[3].is_sign_positive());
+
+        // Ordinary finite Rgba repremultiply remains exact.
+        let ordinary = GradeOp {
+            channels: GradeChannels::Rgba,
+            unpremult: true,
+            multiply: [1.0, 1.0, 1.0, 0.5],
+            mix: 1.0,
+            ..Default::default()
+        };
+        let ord_out = ordinary.apply_pixel([0.25, 0.25, 0.25, 0.5], 1.0);
+        assert!((ord_out[0] - 0.125).abs() < 1e-6);
+        assert!((ord_out[3] - 0.25).abs() < 1e-6);
     }
 }

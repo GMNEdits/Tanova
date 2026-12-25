@@ -1919,7 +1919,13 @@ impl Dag {
                 to_node,
                 to_port,
             } => {
-                self.disconnect_edge(&Edge::new(from_node, from_port, to_node, to_port));
+                let edge = Edge::new(from_node, from_port, to_node, to_port);
+                if !self.disconnect_edge(&edge) {
+                    return Err(NodeError::Other(format!(
+                        "cannot disconnect missing edge {}:{from_port:?} -> {}:{to_port:?}",
+                        from_node.0, to_node.0
+                    )));
+                }
                 Ok(command)
             }
             UndoableCommand::SetKnob { .. } => {
@@ -4982,6 +4988,59 @@ mod tests {
         assert!(
             !tcl.contains("# tanova_features"),
             "removing features must drop the manifest: {tcl}"
+        );
+    }
+
+    #[test]
+    fn stale_splice_batch_with_missing_disconnect_rolls_back_atomically() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").unwrap();
+        dag.add_node(NodeId(2), "Viewer").unwrap();
+        dag.add_node(NodeId(3), "Blur").unwrap();
+        // Live DAG has #3 -> #2 (NOT #1 -> #2).
+        dag.connect_edge(Edge::new(NodeId(3), PortId(0), NodeId(2), PortId(0)))
+            .unwrap();
+
+        let stale_splice = UndoableCommand::Batch(vec![
+            UndoableCommand::AddNode {
+                id: NodeId(4),
+                kind: "Grade".into(),
+                x: 0.0,
+                y: 80.0,
+            },
+            UndoableCommand::ConnectEdge {
+                from_node: NodeId(1),
+                from_port: PortId(0),
+                to_node: NodeId(4),
+                to_port: PortId(0),
+            },
+            UndoableCommand::DisconnectEdge {
+                from_node: NodeId(1),
+                from_port: PortId(0),
+                to_node: NodeId(2),
+                to_port: PortId(0),
+            },
+            UndoableCommand::ConnectEdge {
+                from_node: NodeId(4),
+                from_port: PortId(0),
+                to_node: NodeId(2),
+                to_port: PortId(0),
+            },
+        ]);
+
+        assert!(
+            dag.apply_command(stale_splice).is_err(),
+            "stale splice referencing absent wire must be rejected"
+        );
+        assert!(
+            dag.node(NodeId(4)).is_none(),
+            "failed splice batch must roll back newly added node"
+        );
+        let edges: Vec<Edge> = dag.edges().copied().collect();
+        assert_eq!(
+            edges,
+            vec![Edge::new(NodeId(3), PortId(0), NodeId(2), PortId(0))],
+            "live wire into destination must stay untouched with no duplicate edge"
         );
     }
 }

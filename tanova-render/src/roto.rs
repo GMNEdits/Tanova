@@ -337,33 +337,49 @@ impl RotoShape {
     /// key stays visible in the timeline and Dope Sheet. When every remaining
     /// keyframe was selected, one keyframe is preserved for geometry and
     /// `animated` is cleared back to a static shape.
-    pub fn remove_keys_by_frame(&mut self, selected_frames: &[f64]) -> bool {
-        if selected_frames.is_empty() || self.keyframes.is_empty() {
+    /// Removes keyframes strictly by source index (no frame-tolerance
+    /// coalescing), keeping at least one keyframe so shape geometry is never
+    /// deleted.
+    pub fn remove_key_indices(&mut self, selected_indices: &[usize]) -> bool {
+        if selected_indices.is_empty() || self.keyframes.is_empty() {
             return false;
         }
-        if !self
-            .keyframes
+        let valid_selected: std::collections::BTreeSet<usize> = selected_indices
             .iter()
-            .any(|key| frame_is_selected(key.frame, selected_frames))
-        {
+            .copied()
+            .filter(|&index| index < self.keyframes.len())
+            .collect();
+        if valid_selected.is_empty() {
             return false;
         }
-        let remaining = self
-            .keyframes
-            .iter()
-            .filter(|key| !frame_is_selected(key.frame, selected_frames))
-            .count();
-        if remaining == 0 {
+        if valid_selected.len() >= self.keyframes.len() {
             if self.keyframes.len() > 1 {
                 self.keyframes.truncate(1);
             }
             self.animated = false;
         } else {
-            self.keyframes
-                .retain(|key| !frame_is_selected(key.frame, selected_frames));
+            let mut idx = 0usize;
+            self.keyframes.retain(|_| {
+                let keep = !valid_selected.contains(&idx);
+                idx += 1;
+                keep
+            });
             self.animated = true;
         }
         true
+    }
+
+    pub fn remove_keys_by_frame(&mut self, selected_frames: &[f64]) -> bool {
+        if selected_frames.is_empty() || self.keyframes.is_empty() {
+            return false;
+        }
+        let indices: Vec<usize> = self
+            .keyframes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, key)| frame_is_selected(key.frame, selected_frames).then_some(idx))
+            .collect();
+        self.remove_key_indices(&indices)
     }
 }
 
@@ -2152,5 +2168,17 @@ mod tests {
                 .map(|s| s.keyframes.is_empty())
                 .unwrap_or(true)
         );
+
+        // Exact-index deletion never deletes an unselected neighbor within 1e-4 frames.
+        let mut nearby = RotoShape {
+            op: RotoShapeOp::Add,
+            closed: true,
+            animated: true,
+            keyframes: vec![key_at(1.49996), key_at(1.50004), key_at(8.0)],
+        };
+        assert!(nearby.remove_key_indices(&[1]));
+        let surviving: Vec<f64> = nearby.keyframes.iter().map(|k| k.frame).collect();
+        assert_eq!(surviving, vec![1.49996, 8.0]);
+        assert!(nearby.animated);
     }
 }

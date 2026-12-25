@@ -998,6 +998,25 @@ fn grade_channel(channel: u32, input_value: f32) -> f32 {
     return value;
 }
 
+fn safe_repremult(value: f32, factor: f32) -> f32 {
+    let grade_ceiling = bitcast<f32>(0x7b800000u); // 2^120, matching the CPU.
+    if (is_finite(value) && is_finite(factor)) {
+        let abs_v = abs(value);
+        let abs_f = abs(factor);
+        if (abs_v > 1.0 && abs_f > 1.0 && log2(abs_v) + log2(abs_f) >= 120.0) {
+            let sign = select(1.0, -1.0, (value < 0.0) != (factor < 0.0));
+            return sign * grade_ceiling;
+        }
+        let product = value * factor;
+        if (!is_finite(product)) {
+            let sign = select(1.0, -1.0, (value < 0.0) != (factor < 0.0));
+            return sign * grade_ceiling;
+        }
+        return product;
+    }
+    return value * factor;
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= 256u || id.y >= 256u) {
@@ -1048,14 +1067,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         );
 
         if (unpremultiply) {
-            if (channel_mode == 1u) {
+            if (channel_mode == 1u && is_finite(alpha)) {
                 // Rgba repremultiplies by the graded alpha so RGB and alpha match.
-                graded_rgb = graded_rgb * graded_alpha;
+                graded_rgb = vec3<f32>(
+                    safe_repremult(graded_rgb.x, graded_alpha),
+                    safe_repremult(graded_rgb.y, graded_alpha),
+                    safe_repremult(graded_rgb.z, graded_alpha),
+                );
             } else if (zero_processed) {
-                // Rgb keeps the legacy transparent/non-finite RGB guard.
+                // Rgb, and Rgba with non-finite alpha, keep the transparent/non-finite RGB guard.
                 graded_rgb = vec3<f32>(0.0);
             } else {
-                graded_rgb = graded_rgb * alpha;
+                graded_rgb = vec3<f32>(
+                    safe_repremult(graded_rgb.x, alpha),
+                    safe_repremult(graded_rgb.y, alpha),
+                    safe_repremult(graded_rgb.z, alpha),
+                );
             }
         }
     }

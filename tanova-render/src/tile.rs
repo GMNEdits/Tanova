@@ -418,7 +418,7 @@ pub fn rec709_luma([r, g, b]: [f32; 3]) -> f32 {
 }
 
 fn viewer_inverse_gamma(gamma: f32) -> Option<f32> {
-    (gamma > 1e-6 && gamma != 1.0).then(|| 1.0 / gamma)
+    (gamma > 1e-6 && gamma != 1.0).then_some(1.0 / gamma)
 }
 
 fn viewer_display_channel(

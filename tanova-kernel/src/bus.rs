@@ -72,6 +72,56 @@ pub struct ExrHeaderValidator(pub Arc<dyn Fn(&Path) -> bool + Send + Sync>);
 /// Monotonic counter keeping temp-file names unique within one process.
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Upgrades a schema-1 autosave filename (`autosave.tnv` or `autosave_v1_*.tnv`)
+/// to an isolated schema-2 slot whenever the serialized DAG requires schema 2+,
+/// avoiding clobbering any pre-existing unowned `autosave_v2.tnv`.
+fn authoritative_autosave_path(
+    requested: std::path::PathBuf,
+    serialized_tcl: &str,
+) -> std::path::PathBuf {
+    let schema_is_v1 = serialized_tcl
+        .lines()
+        .take(4)
+        .any(|line| line.trim() == "# tanova_schema 1");
+    if schema_is_v1 {
+        return requested;
+    }
+    let Some(file_name) = requested.file_name().and_then(|name| name.to_str()) else {
+        return requested;
+    };
+    let is_v1_slot = file_name == "autosave.tnv"
+        || (file_name.starts_with("autosave_v1_") && file_name.ends_with(".tnv"));
+    if !is_v1_slot {
+        return requested;
+    }
+    let parent = requested
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    if file_name == "autosave.tnv" {
+        let canonical_v2 = parent.join("autosave_v2.tnv");
+        if !canonical_v2.exists() {
+            return canonical_v2;
+        }
+    } else {
+        let mapped = parent.join(file_name.replacen("autosave_v1_", "autosave_v2_", 1));
+        if !mapped.exists() {
+            return mapped;
+        }
+    }
+    let pid = std::process::id();
+    let candidate = parent.join(format!("autosave_v2_{pid}.tnv"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for suffix in 1u32..=10_000 {
+        let next = parent.join(format!("autosave_v2_{pid}_{suffix}.tnv"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
 /// Writes `contents` to `path` atomically, using only the standard library.
 ///
 /// The bytes go to a unique hidden temp file **in the same directory** as the
@@ -3316,8 +3366,11 @@ fn apply_kernel_message(
             generation,
         } => {
             // A background snapshot is not a user save: never touch the undo
-            // stack, the dirty flag, or the viewer.
+            // stack, the dirty flag, or the viewer. Derive the final filename
+            // from the exact serialized DAG so a queued schema-2 edit can never
+            // land inside a schema-1 `autosave.tnv` slot.
             let tcl = dag.export_to_tcl();
+            let path = authoritative_autosave_path(path, &tcl);
             let snapshot = match &source_path {
                 Some(source) => tcl_with_recovery_source(&tcl, source),
                 None => tcl,
@@ -6439,5 +6492,41 @@ mod tests {
         }
         assert_eq!(evaluations.try_iter().collect::<Vec<_>>(), [1]);
         kernel.shutdown();
+    }
+
+    #[test]
+    fn authoritative_autosave_path_upgrades_v1_request_for_schema_2_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!("tanova_auth_autosave_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let v1_req = dir.join("autosave.tnv");
+        let v1_tcl = "version 15.0 v5
+# tanova_schema 1
+";
+        let v2_tcl = "version 15.0 v5
+# tanova_schema 2
+# tanova_features grade_channels
+";
+
+        // Schema-1 payload keeps autosave.tnv.
+        assert_eq!(authoritative_autosave_path(v1_req.clone(), v1_tcl), v1_req);
+
+        // Schema-2 payload upgrades autosave.tnv -> autosave_v2.tnv when unoccupied.
+        let expected_v2 = dir.join("autosave_v2.tnv");
+        assert_eq!(
+            authoritative_autosave_path(v1_req.clone(), v2_tcl),
+            expected_v2
+        );
+
+        // When an unowned autosave_v2.tnv already exists, isolate into a PID-scoped v2 slot.
+        std::fs::write(&expected_v2, v2_tcl).unwrap();
+        let isolated = authoritative_autosave_path(v1_req.clone(), v2_tcl);
+        assert_ne!(isolated, v1_req);
+        assert_ne!(isolated, expected_v2);
+        let isolated_name = isolated.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(isolated_name.starts_with("autosave_v2_") && isolated_name.ends_with(".tnv"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

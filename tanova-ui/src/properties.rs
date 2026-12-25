@@ -131,7 +131,8 @@ fn grade_color_is_uniform(color: [f32; 4], channels: GradeChannels) -> bool {
     let rgb_equal = (color[1] - red).abs() <= 1e-5 && (color[2] - red).abs() <= 1e-5;
     match channels {
         GradeChannels::Rgba => rgb_equal && (color[3] - red).abs() <= 1e-5,
-        _ => rgb_equal,
+        GradeChannels::Alpha => true,
+        GradeChannels::Rgb => rgb_equal,
     }
 }
 
@@ -5342,5 +5343,25 @@ mod tests {
             Some(PropertiesQuickStyle::Focus),
             "pending_style_switch is settable and takable"
         );
+    }
+
+    #[test]
+    fn grade_alpha_uniformity_ignores_inactive_rgb_channels() {
+        let mixed_rgb = [0.2, 0.3, 0.4, 0.25];
+        assert!(grade_color_is_uniform(mixed_rgb, GradeChannels::Alpha));
+        assert!(!grade_color_is_uniform(mixed_rgb, GradeChannels::Rgb));
+        assert!(!grade_color_is_uniform(mixed_rgb, GradeChannels::Rgba));
+        assert!(grade_color_is_uniform(
+            [0.5, 0.5, 0.5, 0.25],
+            GradeChannels::Rgb
+        ));
+        assert!(!grade_color_is_uniform(
+            [0.5, 0.5, 0.5, 0.25],
+            GradeChannels::Rgba
+        ));
+        assert!(grade_color_is_uniform(
+            [0.5, 0.5, 0.5, 0.5],
+            GradeChannels::Rgba
+        ));
     }
 }
