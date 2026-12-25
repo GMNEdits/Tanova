@@ -18913,4 +18913,104 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn multi_session_and_incompatible_recovery_snapshots_are_preserved() {
+        tanova_nodes::ensure_linked();
+
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+
+        let recovery_dir =
+            std::env::temp_dir().join(format!("tanova_multi_recovery_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&recovery_dir);
+        std::fs::create_dir_all(&recovery_dir).expect("create recovery dir");
+        app.recovery_dir = Some(recovery_dir.clone());
+
+        let v1_path = recovery_dir.join("autosave.tnv");
+        let v2_path = recovery_dir.join("autosave_v2.tnv");
+        std::fs::write(
+            &v1_path,
+            "# tanova_schema 1
+# tanova_recovery_source /tmp/project_b.tnv
+Constant {
+ inputs 0
+}
+",
+        )
+        .expect("write v1 autosave");
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(
+            &v2_path,
+            "# tanova_schema 99
+# tanova_features future_feature
+Constant {
+ inputs 0
+}
+",
+        )
+        .expect("write incompatible v2 autosave");
+
+        app.check_for_recovery_snapshot();
+        assert_eq!(app.pending_recovery.as_deref(), Some(v2_path.as_path()));
+        assert_eq!(app.pending_recovery_queue, vec![v1_path.clone()]);
+
+        // Restoring an incompatible future-schema snapshot refuses cleanly, preserves it
+        // on disk, and advances to the independent schema-1 snapshot.
+        app.restore_recovery_snapshot();
+        assert!(
+            app.last_script_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("newer Tanova version")),
+            "expected newer-version error, got {:?}",
+            app.last_script_error
+        );
+        assert!(
+            v2_path.exists(),
+            "incompatible snapshot must be preserved on disk"
+        );
+        assert_eq!(app.pending_recovery.as_deref(), Some(v1_path.as_path()));
+
+        // Restoring the v1 snapshot binds ownership ONLY to v1_path.
+        app.restore_recovery_snapshot();
+        assert_eq!(
+            app.recovery_snapshot_path.as_deref(),
+            Some(v1_path.as_path())
+        );
+
+        // Clearing active-session recovery (e.g. after Save or clean exit) retires
+        // v1_path while leaving the unowned incompatible v2_path intact.
+        app.clear_recovery_snapshot();
+        assert!(!v1_path.exists(), "owned v1 snapshot must be retired");
+        assert!(
+            v2_path.exists(),
+            "unowned incompatible v2 snapshot must survive clear_recovery_snapshot"
+        );
+
+        // An unowned canonical snapshot on disk must never be clobbered by a new autosave.
+        std::fs::write(
+            &v1_path,
+            "# tanova_schema 1
+Constant {
+ inputs 0
+}
+",
+        )
+        .expect("write unowned v1 autosave");
+        let next_path = app.next_autosave_path(&recovery_dir);
+        assert_ne!(
+            next_path, v1_path,
+            "next_autosave_path must isolate from unowned canonical snapshot"
+        );
+        assert!(
+            next_path
+                .file_name()
+                .is_some_and(TanovaApp::is_autosave_filename),
+            "session-scoped autosave filename must be recognized by recovery discovery"
+        );
+
+        let _ = std::fs::remove_dir_all(&recovery_dir);
+        app.kernel.shutdown();
+    }
 }

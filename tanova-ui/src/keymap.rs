@@ -607,4 +607,56 @@ mod tests {
             EditorAction::PasteKeys
         ));
     }
+
+    #[test]
+    fn insert_key_rejects_ctrl_shift_plus_while_accepting_plus_and_shift_plus() {
+        let make_plus = |modifiers: Modifiers| {
+            let mut input = egui::InputState::default();
+            input.events = vec![egui::Event::Key {
+                key: Key::Plus,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }];
+            input
+        };
+
+        // Unmodified Plus is accepted.
+        let mut plain = make_plus(Modifiers::NONE);
+        assert!(KeymapRegistry::consume_action(
+            &mut plain,
+            KeymapContext::CurveEditor,
+            AnimationKeymap::Standard,
+            EditorAction::InsertKey
+        ));
+        assert!(plain.events.is_empty());
+
+        // Shift+Plus (no Ctrl/Cmd/Alt) is accepted.
+        let mut shift_only = make_plus(Modifiers {
+            shift: true,
+            ..Default::default()
+        });
+        assert!(KeymapRegistry::consume_action(
+            &mut shift_only,
+            KeymapContext::CurveEditor,
+            AnimationKeymap::Standard,
+            EditorAction::InsertKey
+        ));
+        assert!(shift_only.events.is_empty());
+
+        // Ctrl+Shift+Plus (macOS separate ctrl/command) must be rejected and left unconsumed.
+        let mut ctrl_shift = make_plus(Modifiers {
+            shift: true,
+            ctrl: true,
+            ..Default::default()
+        });
+        assert!(!KeymapRegistry::consume_action(
+            &mut ctrl_shift,
+            KeymapContext::CurveEditor,
+            AnimationKeymap::Standard,
+            EditorAction::InsertKey
+        ));
+        assert_eq!(ctrl_shift.events.len(), 1);
+    }
 }

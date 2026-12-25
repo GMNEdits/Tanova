@@ -3839,4 +3839,61 @@ mod tests {
             "releasing back at scale 1.0 must emit zero Undo"
         );
     }
+
+    #[test]
+    fn finalize_ease_drag_commits_or_restores_and_clears_state() {
+        let mut start = AnimationCurve::new();
+        start.set_key(1.0, 0.0, InterpMode::Smooth);
+        start.set_key(10.0, 1.0, InterpMode::Smooth);
+
+        let mut edited = start.clone();
+        assert!(edited.set_key_weights(0, Some(0.75), Some(0.50)));
+
+        // Pending modified ease drag commits one atomic undo batch and clears ease_drag.
+        let mut panel = CurveEditorPanel {
+            show_ease_panel: true,
+            ease_drag: Some(super::EaseDrag {
+                target: (NodeId(1), "mix".into(), 0),
+                start_curves: vec![start.clone()],
+                latest: vec![edited.clone()],
+                selected_keys: vec![0],
+            }),
+            ..Default::default()
+        };
+        let mut messages = Vec::new();
+        panel.finalize_ease_drag(&mut messages);
+        assert!(panel.ease_drag.is_none());
+        assert_eq!(messages.len(), 1);
+        match &messages[0] {
+            KernelMessage::Execute(UndoableCommand::Batch(cmds)) => {
+                assert_eq!(cmds.len(), 1);
+                assert!(matches!(
+                    &cmds[0],
+                    UndoableCommand::SetKnobCurve { node, name, curves, previous }
+                        if *node == NodeId(1)
+                            && name == "mix"
+                            && *curves == vec![edited.clone()]
+                            && *previous == vec![start.clone()]
+                ));
+            }
+            other => panic!("expected atomic Batch commit, got {other:?}"),
+        }
+
+        // Unchanged ease drag emits only PreviewKnobCurve (zero Undo) and clears ease_drag.
+        panel.ease_drag = Some(super::EaseDrag {
+            target: (NodeId(1), "mix".into(), 0),
+            start_curves: vec![start.clone()],
+            latest: vec![start.clone()],
+            selected_keys: vec![0],
+        });
+        messages.clear();
+        panel.finalize_ease_drag(&mut messages);
+        assert!(panel.ease_drag.is_none());
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            &messages[0],
+            KernelMessage::PreviewKnobCurve { node, name, curves }
+                if *node == NodeId(1) && name == "mix" && *curves == vec![start]
+        ));
+    }
 }

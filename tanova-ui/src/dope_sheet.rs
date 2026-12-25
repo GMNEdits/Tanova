@@ -4273,4 +4273,97 @@ mod tests {
             .iter()
             .any(|k| matches!(k.target, DopeTrackTarget::RotoShape { node, .. } if node == NodeId(2) && (k.frame() - 50.0).abs() < 1e-6)));
     }
+
+    #[test]
+    fn dope_sheet_paste_onto_reset_color_knob_preserves_channels_and_static_undo() {
+        let mut graph = sample_graph();
+        let initial_color = KnobValue::Color([1.0, 2.0, 3.0, 1.0]);
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(1),
+            knob: "gain".into(),
+            value: initial_color.clone(),
+            previous: KnobValue::Color([1.0, 1.0, 1.0, 1.0]),
+        });
+
+        // Animate only channel 0 (Red) at frame 10.0 with value 0.5, then copy it.
+        let mut red_curve = AnimationCurve::new();
+        red_curve.set_key(10.0, 0.5, InterpMode::Linear);
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "gain".into(),
+            curves: vec![red_curve.clone()],
+            previous: Vec::new(),
+        });
+
+        let mut panel = DopeSheetPanel {
+            selected_keys: BTreeSet::from([DopeKeyId::new(
+                DopeTrackTarget::NumericCurve {
+                    node: NodeId(1),
+                    knob: "gain".into(),
+                    channel: 0,
+                },
+                10.0,
+            )]),
+            ..Default::default()
+        };
+        let tracks = collect_tracks(&graph, &HashSet::new(), DopeFilterMode::AllAnimated);
+        panel.clipboard = panel
+            .build_clipboard(&graph, &tracks)
+            .expect("copy must produce clipboard");
+
+        // Reset animation on gain back to static Color([1.0, 2.0, 3.0, 1.0]).
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NodeId(1),
+            name: "gain".into(),
+            curves: Vec::new(),
+            previous: vec![red_curve],
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(1),
+            knob: "gain".into(),
+            value: initial_color.clone(),
+            previous: initial_color.clone(),
+        });
+
+        // Paste at frame 50.0 onto the reset static Color knob.
+        let messages = panel.paste_clipboard(&graph, 50.0);
+        assert_eq!(messages.len(), 1);
+        let KernelMessage::Execute(UndoableCommand::Batch(commands)) = &messages[0] else {
+            panic!("paste must emit one atomic Batch");
+        };
+        assert_eq!(
+            commands.len(),
+            2,
+            "batch must snapshot static knob before SetKnobCurve"
+        );
+        assert!(matches!(
+            &commands[0],
+            UndoableCommand::SetKnob { node, knob, value, previous }
+                if *node == NodeId(1)
+                    && knob == "gain"
+                    && *value == initial_color
+                    && *previous == initial_color
+        ));
+        let UndoableCommand::SetKnobCurve {
+            node,
+            name,
+            curves,
+            previous,
+        } = &commands[1]
+        else {
+            panic!("second command must be SetKnobCurve");
+        };
+        assert_eq!(*node, NodeId(1));
+        assert_eq!(name, "gain");
+        assert!(previous.is_empty());
+        assert_eq!(curves.len(), 4, "all 4 Color channels must be populated");
+        assert!((curves[0].evaluate(50.0) - 0.5).abs() < 1e-6);
+        assert!((curves[1].evaluate(50.0) - 2.0).abs() < 1e-6);
+        assert!((curves[2].evaluate(50.0) - 3.0).abs() < 1e-6);
+        assert!((curves[3].evaluate(50.0) - 1.0).abs() < 1e-6);
+
+        // Script reset must clear project-bound clipboard so paste cannot leak across projects.
+        panel.reset_for_script();
+        assert!(panel.paste_clipboard(&graph, 60.0).is_empty());
+    }
 }
