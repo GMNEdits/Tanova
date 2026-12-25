@@ -25,8 +25,8 @@ pub use path::{
     resolve_project_path, resolve_sequence_path, try_make_project_relative,
 };
 pub use preferences::{
-    PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout, PropertiesStylePreset,
-    ResolvedPropertiesLayout, RotoWorkflowPreset, WorkspacePreferences,
+    AnimationKeymapPreset, PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout,
+    PropertiesStylePreset, ResolvedPropertiesLayout, RotoWorkflowPreset, WorkspacePreferences,
     default_workspace_preferences_path,
 };
 pub use recent::{MAX_RECENT_PROJECTS, RecentProjects, default_recent_projects_path};

@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use egui::{Color32, ComboBox, DragValue, RichText, Stroke, TextEdit, Ui};
+use egui::{Color32, ComboBox, DragValue, RichText, Stroke, StrokeKind, TextEdit, Ui};
 use tanova_kernel::{
     AnimationCurve, InterpMode, KernelMessage, KnobTable, KnobValue, NodeId, PortId,
     UndoableCommand,
@@ -14,7 +14,7 @@ use tanova_kernel::{
 
 use crate::canvas::{CanvasNode, GraphMirror, corner_pin_format_knobs, infer_upstream_format};
 use crate::theme::{StudioTheme, node_category, palette};
-use tanova_render::RotoDocument;
+use tanova_render::{GradeChannels, RotoDocument};
 
 pub fn knob_matches_default(current: &KnobValue, default: &KnobValue) -> bool {
     match (current, default) {
@@ -104,6 +104,104 @@ fn is_xy_knob(kind: &str, name: &str) -> bool {
                 | ("Ramp", "p0" | "p1")
                 | ("CornerPin2D", "to1" | "to2" | "to3" | "to4")
         )
+}
+
+fn is_grade_color_knob(kind: &str, name: &str) -> bool {
+    kind == "Grade"
+        && matches!(
+            name,
+            "blackpoint" | "whitepoint" | "lift" | "gain" | "multiply" | "offset" | "gamma"
+        )
+}
+
+fn grade_channels(node: &CanvasNode) -> GradeChannels {
+    let raw = node
+        .knobs
+        .get("channels")
+        .and_then(|value| match value {
+            KnobValue::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or("rgb");
+    GradeChannels::from_name(raw).unwrap_or(GradeChannels::Rgb)
+}
+
+fn grade_color_is_uniform(color: [f32; 4], channels: GradeChannels) -> bool {
+    let red = color[0];
+    let rgb_equal = (color[1] - red).abs() <= 1e-5 && (color[2] - red).abs() <= 1e-5;
+    match channels {
+        GradeChannels::Rgba => rgb_equal && (color[3] - red).abs() <= 1e-5,
+        GradeChannels::Alpha => true,
+        GradeChannels::Rgb => rgb_equal,
+    }
+}
+
+fn grade_master_range(name: &str) -> std::ops::RangeInclusive<f32> {
+    match name {
+        "blackpoint" | "lift" | "offset" => -1.0..=1.0,
+        "whitepoint" | "gain" | "multiply" => 0.0..=4.0,
+        "gamma" => 0.2..=5.0,
+        _ => 0.0..=1.0,
+    }
+}
+
+/// Paints a pure-vector R/G/B/A channel-split icon inside `rect`.
+///
+/// Zero Unicode glyphs — drawn entirely with [`egui::Painter`] rects.
+/// Four vertical micro-bars (red, green, blue, alpha) centered in an
+/// 18x18 framed button.
+fn paint_icon_channels_split(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    unfolded: bool,
+    disabled: bool,
+) {
+    // Button frame.
+    let frame_fill = if unfolded {
+        Color32::from_rgb(40, 45, 52)
+    } else if disabled {
+        Color32::from_rgb(30, 33, 38)
+    } else {
+        Color32::from_rgb(35, 39, 45)
+    };
+    let frame_stroke = if unfolded {
+        Stroke::new(1.0, Color32::from_rgb(94, 158, 236))
+    } else if disabled {
+        Stroke::new(1.0, Color32::from_rgb(80, 85, 95))
+    } else {
+        Stroke::new(1.0, Color32::from_rgb(100, 105, 115))
+    };
+    painter.rect_filled(rect, 3.0, frame_fill);
+    painter.rect_stroke(rect, 3.0, frame_stroke, StrokeKind::Inside);
+
+    // Four vertical micro-bars.
+    let bar_w = 2.0;
+    let bar_h = 8.0;
+    let gap = 1.5;
+    let total_w = 4.0 * bar_w + 3.0 * gap;
+    let start_x = rect.center().x - total_w / 2.0;
+    let bar_y = rect.center().y - bar_h / 2.0;
+
+    let dim = if disabled { 0.5 } else { 1.0 };
+    let bar_colors = [
+        Color32::from_rgb((228.0 * dim) as u8, (92.0 * dim) as u8, (92.0 * dim) as u8),
+        Color32::from_rgb((96.0 * dim) as u8, (204.0 * dim) as u8, (118.0 * dim) as u8),
+        Color32::from_rgb((94.0 * dim) as u8, (158.0 * dim) as u8, (236.0 * dim) as u8),
+        Color32::from_rgb(
+            (190.0 * dim) as u8,
+            (194.0 * dim) as u8,
+            (204.0 * dim) as u8,
+        ),
+    ];
+
+    for (index, &color) in bar_colors.iter().enumerate() {
+        let bar_x = start_x + index as f32 * (bar_w + gap);
+        painter.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(bar_x, bar_y), egui::vec2(bar_w, bar_h)),
+            1.0,
+            color,
+        );
+    }
 }
 
 /// Returns `true` when `knob_name` belongs on the `Settings` tab rather than
@@ -426,6 +524,11 @@ pub struct PropertiesPanel {
     /// pruned when nodes leave the graph.
     active_knob_tabs: HashMap<NodeId, KnobTab>,
 
+    /// Grade color knobs explicitly unfolded to per-channel fields. Uniform
+    /// Grade color knobs stay collapsed to a single master slider; unequal
+    /// channels unfold automatically.
+    expanded_color_knobs: HashSet<(NodeId, String)>,
+
     /// Set when the user clicks the `Stack` / `Focus` quick-style pill in the
     /// toolbar; consumed by `TanovaApp` via `take_pending_style_switch()`.
     pending_style_switch: Option<PropertiesQuickStyle>,
@@ -471,6 +574,7 @@ impl PropertiesPanel {
             active_chromakey_pick: None,
             ux: PropertiesUxConfig::default(),
             active_knob_tabs: HashMap::new(),
+            expanded_color_knobs: HashSet::new(),
             pending_style_switch: None,
             pending_open_preferences: false,
             open_nodes: Vec::new(),
@@ -563,6 +667,7 @@ impl PropertiesPanel {
         self.collapsed_nodes.clear();
         self.expression_editor = None;
         self.active_knob_tabs.clear();
+        self.expanded_color_knobs.clear();
         self.last_synced_selection = None;
     }
 
@@ -579,11 +684,15 @@ impl PropertiesPanel {
         // Prune stale tab state for nodes that left the graph.
         self.active_knob_tabs
             .retain(|id, _| graph.node(*id).is_some());
+        self.expanded_color_knobs
+            .retain(|(id, _)| graph.node(*id).is_some());
 
         // Enforce UX invariants immediately, even when selection is unchanged,
         // so live switches (Focus/Stack pill, Preferences toggle, max_cards
         // stepper) take visible effect on the same frame.
         self.enforce_ux_invariants(graph);
+        self.expanded_color_knobs
+            .retain(|(id, _)| self.open_nodes.contains(id));
 
         if selected == self.last_synced_selection {
             return;
@@ -628,6 +737,8 @@ impl PropertiesPanel {
                 }
             }
         }
+        self.expanded_color_knobs
+            .retain(|(id, _)| self.open_nodes.contains(id));
     }
 
     /// Immediately enforce `SingleActivePinned`, `hide_empty_viewer_cards`, and
@@ -892,6 +1003,7 @@ impl PropertiesPanel {
                                 self.open_nodes.retain(|&id| id != node_id);
                                 self.pinned_nodes.remove(&node_id);
                                 self.collapsed_nodes.remove(&node_id);
+                                self.expanded_color_knobs.retain(|(id, _)| *id != node_id);
                             }
                             if icon_button(
                                 ui,
@@ -1242,6 +1354,23 @@ impl PropertiesPanel {
                     let xy_knob = is_xy_knob(&node.kind, name);
                     let rgba_knob = matches!(effective, KnobValue::Color(_)) && !xy_knob;
                     let compact_color = rgba_knob && card_width < 400.0;
+                    let grade_color = is_grade_color_knob(&node.kind, name);
+                    let grade_channels = if grade_color {
+                        grade_channels(node)
+                    } else {
+                        GradeChannels::Rgb
+                    };
+                    let grade_uniform = match effective {
+                        KnobValue::Color(color) if grade_color => {
+                            grade_color_is_uniform(color, grade_channels)
+                        }
+                        _ => true,
+                    };
+                    let grade_expanded = grade_color
+                        && (!grade_uniform
+                            || self
+                                .expanded_color_knobs
+                                .contains(&(node_id, name.to_string())));
                     let blend_slider = name == "mix" || (node.kind == "Roto" && name == "opacity");
                     let row_fill = if striped {
                         ui.visuals().faint_bg_color
@@ -1250,7 +1379,7 @@ impl PropertiesPanel {
                     };
                     striped = !striped;
                     let draw_row = |ui: &mut Ui| {
-                        if rgba_knob {
+                        if rgba_knob && !(grade_color && !grade_expanded) {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.spacing_mut().button_padding.x = 3.0;
                         }
@@ -1554,65 +1683,252 @@ impl PropertiesPanel {
                             }
                             KnobValue::Color(channels) => {
                                 let mut color = *channels;
-                                // The RGB picker converts linear RGB to sRGB for display.
-                                let mut rgb = [color[0], color[1], color[2]]
-                                    .map(|value| value.clamp(0.0, 1.0));
-                                let swatch = ui.color_edit_button_rgb(&mut rgb);
-                                #[cfg(test)]
-                                COLOR_SWATCHES.with(|swatches| {
-                                    swatches.borrow_mut().insert(
-                                        (node_id, name.to_string()),
-                                        (swatch.id, swatch.rect),
+                                if grade_color && !grade_expanded {
+                                    let rgb = [color[0], color[1], color[2]]
+                                        .map(|value| value.clamp(0.0, 1.0));
+                                    let tint = Color32::from_rgb(
+                                        (egui::ecolor::gamma_from_linear(rgb[0]) * 255.0).round()
+                                            as u8,
+                                        (egui::ecolor::gamma_from_linear(rgb[1]) * 255.0).round()
+                                            as u8,
+                                        (egui::ecolor::gamma_from_linear(rgb[2]) * 255.0).round()
+                                            as u8,
                                     );
-                                });
-                                note(&swatch);
-                                if swatch.changed() {
-                                    color[..3].copy_from_slice(&rgb);
-                                    changed = true;
-                                }
-
-                                let columns = if card_width < 234.0 { 2 } else { 4 };
-                                let field_width = if compact_color {
-                                    ui.end_row();
-                                    (card_width
-                                        - ui.spacing().item_spacing.x * (columns - 1) as f32)
-                                        / columns as f32
-                                } else {
-                                    34.0
-                                };
-                                for (index, (prefix, channel)) in ["R ", "G ", "B ", "A "]
-                                    .into_iter()
-                                    .zip(color.iter_mut())
-                                    .enumerate()
-                                {
-                                    if compact_color && index == columns {
-                                        ui.end_row();
+                                    let swatch = ui
+                                        .add(
+                                            egui::Button::new("")
+                                                .min_size(egui::vec2(
+                                                    18.0,
+                                                    ui.spacing().interact_size.y,
+                                                ))
+                                                .fill(tint),
+                                        )
+                                        .on_hover_text("Expand R, G, B, A channels");
+                                    #[cfg(test)]
+                                    KNOB_WIDGET_RECTS.with(|rects| {
+                                        rects.borrow_mut().insert(
+                                            (node_id, format!("{name}.swatch")),
+                                            swatch.rect,
+                                        );
+                                    });
+                                    note(&swatch);
+                                    if swatch.clicked() {
+                                        self.expanded_color_knobs
+                                            .insert((node_id, name.to_string()));
                                     }
-                                    let response = ui.add(
-                                        DragValue::new(channel)
-                                            .prefix(prefix)
-                                            .min_size(egui::vec2(
-                                                field_width,
-                                                ui.spacing().interact_size.y,
-                                            ))
-                                            .speed(0.01),
+                                    // Channel-split icon button right after the swatch.
+                                    let can_toggle_collapsed = true;
+                                    let tip_collapsed = "Split into separate R, G, B, A channels";
+                                    let (icon_rect, icon_response) = ui
+                                        .add_enabled_ui(can_toggle_collapsed, |ui| {
+                                            ui.allocate_exact_size(
+                                                egui::vec2(18.0, 18.0),
+                                                egui::Sense::click(),
+                                            )
+                                        })
+                                        .inner;
+                                    if icon_response.hovered() {
+                                        ui.painter().rect_filled(
+                                            icon_rect,
+                                            3.0,
+                                            Color32::from_rgb(45, 50, 58),
+                                        );
+                                    }
+                                    paint_icon_channels_split(
+                                        ui.painter(),
+                                        icon_rect,
+                                        false,
+                                        false,
                                     );
                                     #[cfg(test)]
-                                    if index == 0 {
-                                        KNOB_WIDGET_RECTS.with(|rects| {
-                                            rects.borrow_mut().insert(
-                                                (node_id, format!("{name}.R")),
-                                                response.rect,
-                                            );
-                                        });
+                                    KNOB_WIDGET_RECTS.with(|rects| {
+                                        rects.borrow_mut().insert(
+                                            (node_id, format!("{name}.channels")),
+                                            icon_rect,
+                                        );
+                                    });
+                                    note(&icon_response);
+                                    if icon_response.on_hover_text(tip_collapsed).clicked() {
+                                        self.expanded_color_knobs
+                                            .insert((node_id, name.to_string()));
                                     }
+                                    let mut master = match grade_channels {
+                                        GradeChannels::Alpha => color[3],
+                                        _ => color[0],
+                                    };
+                                    let slider_width = (card_width - 170.0 - SLIDER_READOUT_SPACE)
+                                        .clamp(20.0, 160.0);
+                                    let response = ui
+                                        .allocate_ui(
+                                            egui::vec2(slider_width, ui.spacing().interact_size.y),
+                                            |inner_ui| {
+                                                inner_ui
+                                                    .push_id((node.id, name, "master"), |ui| {
+                                                        ui.spacing_mut().slider_width =
+                                                            slider_width;
+                                                        ui.add(
+                                                            egui::Slider::new(
+                                                                &mut master,
+                                                                grade_master_range(name),
+                                                            )
+                                                            .clamping(egui::SliderClamping::Never),
+                                                        )
+                                                    })
+                                                    .inner
+                                            },
+                                        )
+                                        .inner;
+                                    #[cfg(test)]
+                                    KNOB_WIDGET_RECTS.with(|rects| {
+                                        rects.borrow_mut().insert(
+                                            (node_id, format!("{name}.rail")),
+                                            egui::Rect::from_min_size(
+                                                response.rect.min,
+                                                egui::vec2(slider_width, response.rect.height()),
+                                            ),
+                                        );
+                                    });
                                     note(&response);
                                     if response.changed() {
+                                        match grade_channels {
+                                            GradeChannels::Alpha => color[3] = master,
+                                            GradeChannels::Rgba => color = [master; 4],
+                                            GradeChannels::Rgb => {
+                                                color[0] = master;
+                                                color[1] = master;
+                                                color[2] = master;
+                                            }
+                                        }
                                         changed = true;
                                     }
-                                }
-                                if changed {
-                                    next = KnobValue::Color(color);
+                                    if changed {
+                                        next = KnobValue::Color(color);
+                                    }
+                                } else {
+                                    // The RGB picker converts linear RGB to sRGB for display.
+                                    let mut rgb = [color[0], color[1], color[2]]
+                                        .map(|value| value.clamp(0.0, 1.0));
+                                    let swatch = ui.color_edit_button_rgb(&mut rgb);
+                                    #[cfg(test)]
+                                    COLOR_SWATCHES.with(|swatches| {
+                                        swatches.borrow_mut().insert(
+                                            (node_id, name.to_string()),
+                                            (swatch.id, swatch.rect),
+                                        );
+                                    });
+                                    #[cfg(test)]
+                                    KNOB_WIDGET_RECTS.with(|rects| {
+                                        rects.borrow_mut().insert(
+                                            (node_id, format!("{name}.swatch")),
+                                            swatch.rect,
+                                        );
+                                    });
+                                    note(&swatch);
+                                    if swatch.changed() {
+                                        color[..3].copy_from_slice(&rgb);
+                                        changed = true;
+                                    }
+
+                                    // Channel-split icon button right after the swatch.
+                                    if grade_color {
+                                        let can_toggle_expanded =
+                                            !grade_expanded || grade_uniform;
+                                        let tip_expanded = if grade_expanded {
+                                            if grade_uniform {
+                                                "Collapse to single master slider"
+                                            } else {
+                                                "RGB channels differ - equalize or Reset to collapse"
+                                            }
+                                        } else {
+                                            "Split into separate R, G, B, A channels"
+                                        };
+                                        let (icon_rect, icon_response) = ui
+                                            .add_enabled_ui(can_toggle_expanded, |ui| {
+                                                ui.allocate_exact_size(
+                                                    egui::vec2(18.0, 18.0),
+                                                    egui::Sense::click(),
+                                                )
+                                            })
+                                            .inner;
+                                        if icon_response.hovered() {
+                                            ui.painter().rect_filled(
+                                                icon_rect,
+                                                3.0,
+                                                Color32::from_rgb(45, 50, 58),
+                                            );
+                                        }
+                                        paint_icon_channels_split(
+                                            ui.painter(),
+                                            icon_rect,
+                                            grade_expanded,
+                                            !can_toggle_expanded,
+                                        );
+                                        #[cfg(test)]
+                                        KNOB_WIDGET_RECTS.with(|rects| {
+                                            rects.borrow_mut().insert(
+                                                (node_id, format!("{name}.channels")),
+                                                icon_rect,
+                                            );
+                                        });
+                                        note(&icon_response);
+                                        if icon_response
+                                            .on_hover_text(tip_expanded)
+                                            .on_disabled_hover_text(tip_expanded)
+                                            .clicked()
+                                        {
+                                            if grade_expanded {
+                                                self.expanded_color_knobs
+                                                    .remove(&(node_id, name.to_string()));
+                                            } else {
+                                                self.expanded_color_knobs
+                                                    .insert((node_id, name.to_string()));
+                                            }
+                                        }
+                                    }
+
+                                    let columns = if card_width < 234.0 { 2 } else { 4 };
+                                    let field_width = if compact_color {
+                                        ui.end_row();
+                                        (card_width
+                                            - ui.spacing().item_spacing.x * (columns - 1) as f32)
+                                            / columns as f32
+                                    } else {
+                                        34.0
+                                    };
+                                    for (index, (prefix, channel)) in ["R ", "G ", "B ", "A "]
+                                        .into_iter()
+                                        .zip(color.iter_mut())
+                                        .enumerate()
+                                    {
+                                        if compact_color && index == columns {
+                                            ui.end_row();
+                                        }
+                                        let response = ui.add(
+                                            DragValue::new(channel)
+                                                .prefix(prefix)
+                                                .min_size(egui::vec2(
+                                                    field_width,
+                                                    ui.spacing().interact_size.y,
+                                                ))
+                                                .speed(0.01),
+                                        );
+                                        #[cfg(test)]
+                                        if index == 0 {
+                                            KNOB_WIDGET_RECTS.with(|rects| {
+                                                rects.borrow_mut().insert(
+                                                    (node_id, format!("{name}.R")),
+                                                    response.rect,
+                                                );
+                                            });
+                                        }
+                                        note(&response);
+                                        if response.changed() {
+                                            changed = true;
+                                        }
+                                    }
+                                    if changed {
+                                        next = KnobValue::Color(color);
+                                    }
                                 }
                             }
                         }
@@ -1660,6 +1976,21 @@ impl PropertiesPanel {
                     }
 
                     self.knob_drag_active |= drag_started_here;
+
+                    // Clamp the captured widget rect to the card width for
+                    // collapsed Grade color knobs whose master slider value
+                    // readout can slightly overflow a narrow card.
+                    let is_grade_collapsed_color = grade_color && !grade_expanded;
+                    if is_grade_collapsed_color {
+                        if let Some(rect) = widget_rect {
+                            if rect.right() > card_width {
+                                widget_rect = Some(egui::Rect::from_min_max(
+                                    rect.min,
+                                    egui::pos2(card_width, rect.max.y),
+                                ));
+                            }
+                        }
+                    }
 
                     #[cfg(test)]
                     KNOB_WIDGET_RECTS.with(|rects| {
@@ -1714,8 +2045,21 @@ impl PropertiesPanel {
                         // lets the kernel coalesce a whole drag into one entry.
                         if is_animated {
                             let previous = node.curves.get(name).cloned().unwrap_or_default();
-                            let curves =
-                                set_curve_values(previous.clone(), &next, self.current_frame);
+                            let active_channels: Option<&[usize]> = if is_grade_collapsed_color {
+                                match grade_channels {
+                                    GradeChannels::Alpha => Some(&[3]),
+                                    GradeChannels::Rgb => Some(&[0, 1, 2]),
+                                    GradeChannels::Rgba => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let curves = set_curve_values_masked(
+                                previous.clone(),
+                                &next,
+                                self.current_frame,
+                                active_channels,
+                            );
                             messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
                                 knob_command,
                                 UndoableCommand::SetKnobCurve {
@@ -2083,6 +2427,8 @@ impl PropertiesPanel {
                 self.open_nodes.retain(|id| self.pinned_nodes.contains(id));
                 self.collapsed_nodes
                     .retain(|id| self.pinned_nodes.contains(id));
+                self.expanded_color_knobs
+                    .retain(|(id, _)| self.pinned_nodes.contains(id));
             }
             if self.ux.card_mode == PropertiesCardMode::MultiCardStack {
                 if ui.button("+").clicked() {
@@ -2397,16 +2743,36 @@ fn remove_keyframe(mut curves: Vec<AnimationCurve>, frame: f64) -> Vec<Animation
 
 /// Writes concrete channel values at `frame`, used for auto-key after an edit.
 pub(crate) fn set_curve_values(
-    mut curves: Vec<AnimationCurve>,
+    curves: Vec<AnimationCurve>,
     value: &KnobValue,
     frame: f64,
 ) -> Vec<AnimationCurve> {
+    set_curve_values_masked(curves, value, frame, None)
+}
+
+pub(crate) fn set_curve_values_masked(
+    mut curves: Vec<AnimationCurve>,
+    value: &KnobValue,
+    frame: f64,
+    active_channels: Option<&[usize]>,
+) -> Vec<AnimationCurve> {
     let values = knob_channel_values(value);
+    let fallback = curves.first().filter(|curve| !curve.is_empty()).cloned();
+    let old_len = curves.len();
     if curves.len() < values.len() {
         curves.resize(values.len(), AnimationCurve::new());
+        if let Some(animated) = fallback {
+            for (ch, curve) in curves.iter_mut().enumerate().skip(old_len) {
+                if active_channels.is_some_and(|mask| !mask.contains(&ch)) {
+                    *curve = animated.clone();
+                }
+            }
+        }
     }
-    for (curve, value) in curves.iter_mut().zip(values) {
-        curve.set_key(frame, value, InterpMode::Smooth);
+    for (ch, (curve, val)) in curves.iter_mut().zip(values).enumerate() {
+        if active_channels.is_none_or(|mask| mask.contains(&ch)) {
+            curve.set_key(frame, val, InterpMode::Smooth);
+        }
     }
     curves
 }
@@ -2494,6 +2860,7 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "bbox" if kind == "Copy" => Some(&["B", "union", "intersection", "A"]),
         "mode" if kind == "Erode" => Some(&["filter", "box", "gaussian"]),
         "channels" if kind == "Erode" => Some(&["alpha", "rgba"]),
+        "channels" if kind == "Grade" => Some(&["rgb", "rgba", "alpha"]),
         "operation" if kind == "Keyer" => Some(&[
             "luminance",
             "saturation",
@@ -3087,15 +3454,6 @@ mod tests {
     #[test]
     fn color_knob_at_220px_stays_compact_without_five_row_stack() {
         tanova_nodes::ensure_linked();
-        let mut dag = Dag::new();
-        dag.add_node(NODE, "Grade").expect("Grade");
-        let defaults = tanova_kernel::find_cartridge("Grade")
-            .expect("Grade cartridge")
-            .default_knobs;
-        for (name, value) in defaults().iter() {
-            dag.set_knob(NODE, name, value.clone()).expect("Grade knob");
-        }
-        let graph = GraphMirror::from_dag(&dag, None, None);
         let colors = [
             "blackpoint",
             "whitepoint",
@@ -3106,92 +3464,121 @@ mod tests {
             "gamma",
         ];
 
-        for (width, max_pitch, channel_lines) in [
-            (220.0, 78.0, 2),
-            (260.0, 60.0, 1),
-            (320.0, 60.0, 1),
-            (400.0, 35.0, 1),
-            (460.0, 35.0, 1),
-            (580.0, 35.0, 1),
-        ] {
-            let ctx = egui::Context::default();
-            let mut panel = PropertiesPanel {
-                ux: PropertiesUxConfig {
-                    card_mode: PropertiesCardMode::SingleActivePinned,
-                    knob_layout: PropertiesKnobLayout::ControlsSettingsTabs,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            properties_frame(&ctx, width, &mut panel, &graph, vec![]);
-            let output = draw_properties_frame(&ctx, width, &mut panel, &graph, vec![]);
-            let labels = painted_labels(&output);
-            let mut tops = Vec::new();
-            for name in colors {
-                let bounds = knob_rect(name);
-                assert!(
-                    bounds.height() < max_pitch && bounds.right() <= width + 0.5,
-                    "{name} at {width}: {bounds:?}, {:?}",
-                    labels
-                        .iter()
-                        .filter(|(_, rect, _)| bounds.y_range().contains(rect.center().y))
-                        .collect::<Vec<_>>()
-                );
-                tops.push(bounds.top());
-                let fields: Vec<_> = labels
-                    .iter()
-                    .filter(|(text, rect, _)| {
-                        ["R ", "G ", "B ", "A "]
-                            .iter()
-                            .any(|prefix| text.starts_with(prefix))
-                            && bounds.contains(rect.center())
-                    })
-                    .collect();
-                assert_eq!(fields.len(), 4, "{name} at {width}: {fields:?}");
-                let mut rows: Vec<_> = fields
-                    .iter()
-                    .map(|(_, rect, _)| rect.center().y.round() as i32)
-                    .collect();
-                rows.sort_unstable();
-                rows.dedup();
-                assert_eq!(rows.len(), channel_lines, "{name} at {width}: {fields:?}");
-                for (text, rect, clip) in fields {
-                    assert!(
-                        rect.right() <= width && rect.right() <= clip.right(),
-                        "{text} clips at {width}: {rect:?}"
-                    );
+        for expanded in [false, true] {
+            let mut dag = Dag::new();
+            dag.add_node(NODE, "Grade").expect("Grade");
+            let defaults = tanova_kernel::find_cartridge("Grade")
+                .expect("Grade cartridge")
+                .default_knobs;
+            for (name, value) in defaults().iter() {
+                dag.set_knob(NODE, name, value.clone()).expect("Grade knob");
+            }
+            if expanded {
+                for name in colors {
+                    dag.set_knob(NODE, name, KnobValue::Color([0.1, 0.2, 0.3, 0.0]))
+                        .expect("unequal Grade color");
                 }
             }
-            tops.sort_by(f32::total_cmp);
-            for pair in tops.windows(2) {
-                assert!(
-                    pair[1] - pair[0] < max_pitch,
-                    "color row pitch at {width}: {tops:?}"
-                );
-            }
+            let graph = GraphMirror::from_dag(&dag, None, None);
 
-            let faint = ctx.style_of(ctx.theme()).visuals.faint_bg_color;
-            let stripes: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Rect(rect) if rect.fill == faint => {
-                        Some(rect.rect.intersect(shape.clip_rect))
+            for (width, max_pitch, channel_lines) in [
+                (220.0, 78.0, 2),
+                (260.0, 60.0, 1),
+                (320.0, 60.0, 1),
+                (400.0, 35.0, 1),
+                (460.0, 35.0, 1),
+                (580.0, 35.0, 1),
+            ] {
+                let ctx = egui::Context::default();
+                let mut panel = PropertiesPanel {
+                    ux: PropertiesUxConfig {
+                        card_mode: PropertiesCardMode::SingleActivePinned,
+                        knob_layout: PropertiesKnobLayout::ControlsSettingsTabs,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+                let output = draw_properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+                let labels = painted_labels(&output);
+                let mut tops = Vec::new();
+                for name in colors {
+                    let bounds = knob_rect(name);
+                    assert!(
+                        bounds.height() < max_pitch && bounds.right() <= width + 0.5,
+                        "{name} at {width} (expanded={expanded}): {bounds:?}, {:?}",
+                        labels
+                            .iter()
+                            .filter(|(_, rect, _)| bounds.y_range().contains(rect.center().y))
+                            .collect::<Vec<_>>()
+                    );
+                    tops.push(bounds.top());
+                    let fields: Vec<_> = labels
+                        .iter()
+                        .filter(|(text, rect, _)| {
+                            ["R ", "G ", "B ", "A "]
+                                .iter()
+                                .any(|prefix| text.starts_with(prefix))
+                                && bounds.contains(rect.center())
+                        })
+                        .collect();
+                    if expanded {
+                        assert_eq!(fields.len(), 4, "{name} at {width} (expanded): {fields:?}");
+                        let mut rows: Vec<_> = fields
+                            .iter()
+                            .map(|(_, rect, _)| rect.center().y.round() as i32)
+                            .collect();
+                        rows.sort_unstable();
+                        rows.dedup();
+                        assert_eq!(
+                            rows.len(),
+                            channel_lines,
+                            "{name} at {width} (expanded): {fields:?}"
+                        );
+                        for (text, rect, clip) in fields {
+                            assert!(
+                                rect.right() <= width && rect.right() <= clip.right(),
+                                "{text} clips at {width}: {rect:?}"
+                            );
+                        }
+                    } else {
+                        assert!(
+                            fields.is_empty(),
+                            "{name} at {width} (collapsed) must not paint per-channel fields: {fields:?}"
+                        );
                     }
-                    _ => None,
-                })
-                .collect();
-            assert!(
-                stripes.len() >= 3,
-                "missing stripes at {width}: {stripes:?}"
-            );
-            for stripe in stripes {
+                }
+                tops.sort_by(f32::total_cmp);
+                for pair in tops.windows(2) {
+                    assert!(
+                        pair[1] - pair[0] < max_pitch,
+                        "color row pitch at {width} (expanded={expanded}): {tops:?}"
+                    );
+                }
+
+                let faint = ctx.style_of(ctx.theme()).visuals.faint_bg_color;
+                let stripes: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == faint => {
+                            Some(rect.rect.intersect(shape.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 assert!(
-                    stripe.right() >= width - 2.0 && stripe.left() <= 2.0,
-                    "stripe at {width} stops at {stripe:?}"
+                    stripes.len() >= 3,
+                    "missing stripes at {width}: {stripes:?}"
                 );
+                for stripe in stripes {
+                    assert!(
+                        stripe.right() >= width - 2.0 && stripe.left() <= 2.0,
+                        "stripe at {width} stops at {stripe:?}"
+                    );
+                }
+                output.drop_without_applying_deltas();
             }
-            output.drop_without_applying_deltas();
         }
     }
 
@@ -3265,6 +3652,38 @@ mod tests {
         ] {
             let ctx = egui::Context::default();
             panel.ux.knob_layout = layout;
+            panel.expanded_color_knobs.clear();
+            properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+            let labels = properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+            // Uniform RGB defaults render a single master row with no
+            // per-channel R/G/B/A fields.
+            assert!(
+                KNOB_WIDGET_RECTS.with(|rects| {
+                    rects
+                        .borrow()
+                        .contains_key(&(NODE, "blackpoint".to_string()))
+                }),
+                "collapsed blackpoint row missing at {width}"
+            );
+            for channel in ["R ", "G ", "B ", "A "] {
+                assert!(
+                    labels.iter().all(|(text, _, _)| !text.starts_with(channel)),
+                    "collapsed row painted {channel} at {width}"
+                );
+            }
+
+            // Unfolded layout shows all four per-channel fields unclipped.
+            for name in [
+                "blackpoint",
+                "whitepoint",
+                "lift",
+                "gain",
+                "multiply",
+                "offset",
+                "gamma",
+            ] {
+                panel.expanded_color_knobs.insert((NODE, name.to_string()));
+            }
             properties_frame(&ctx, width, &mut panel, &graph, vec![]);
             let labels = properties_frame(&ctx, width, &mut panel, &graph, vec![]);
             for channel in ["R ", "G ", "B ", "A "] {
@@ -3400,6 +3819,361 @@ mod tests {
         };
         assert_ne!(edited[0], r);
         assert_eq!(edited[3], 0.0);
+    }
+
+    #[test]
+    fn grade_master_slider_channels_unfold_and_collapse() {
+        tanova_nodes::ensure_linked();
+        let defaults = tanova_kernel::find_cartridge("Grade")
+            .expect("Grade cartridge")
+            .default_knobs;
+        let make_knobs = || {
+            let mut knobs = KnobTable::new();
+            for (name, value) in defaults().iter() {
+                knobs.insert(name, value.clone());
+            }
+            knobs.insert("gain", KnobValue::Color([0.5, 0.5, 0.5, 0.25]));
+            knobs
+        };
+        let knobs = make_knobs();
+        let mut dag = Dag::new();
+        dag.restore_node(NODE, "Grade", 0.0, 0.0, false, &knobs, &[])
+            .expect("Grade");
+        let mut mirror = GraphMirror::from_dag(&dag, None, None);
+        let mut undo = UndoStack::new();
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            ux: PropertiesUxConfig {
+                card_mode: PropertiesCardMode::SingleActivePinned,
+                knob_layout: PropertiesKnobLayout::FlatList,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let width = 480.0;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1000.0));
+        let labels = |panel: &mut PropertiesPanel, mirror: &GraphMirror, events: Vec<Event>| {
+            properties_frame(&ctx, width, panel, mirror, events)
+        };
+        let show = |panel: &mut PropertiesPanel,
+                    mirror: &GraphMirror,
+                    events: Vec<Event>|
+         -> Vec<KernelMessage> {
+            let mut messages = Vec::new();
+            ctx.run_pass(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ui, |ui| {
+                                messages = panel.show_bin(ui, mirror, Some(NODE), |_| None);
+                            });
+                    });
+                },
+            )
+            .drop_without_applying_deltas();
+            messages
+        };
+
+        // Uniform RGB gain starts collapsed even though alpha differs.
+        let collapsed = labels(&mut panel, &mirror, vec![]);
+        assert!(
+            collapsed.iter().all(|(text, _, _)| !text.starts_with("R ")
+                && !text.starts_with("G ")
+                && !text.starts_with("B ")
+                && !text.starts_with("A ")),
+            "uniform Grade colors must start collapsed"
+        );
+        let rail = knob_rect("gain.rail");
+        let y = rail.center().y;
+        let press = Pos2::new(rail.left() + rail.width() * 0.5, y);
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let messages = show(
+            &mut panel,
+            &mirror,
+            vec![Event::PointerMoved(press), pointer(press, true)],
+        );
+        feed(messages, &mut mirror, &mut dag, &mut undo);
+        let messages = show(&mut panel, &mirror, vec![pointer(press, false)]);
+        feed(messages, &mut mirror, &mut dag, &mut undo);
+        let Some(KnobValue::Color(graded)) = mirror.node(NODE).and_then(|n| n.knobs.get("gain"))
+        else {
+            panic!("gain color");
+        };
+        let master = graded[0];
+        assert!(master > 1.0, "master slider should raise gain: {graded:?}");
+        assert!((graded[1] - master).abs() < 1e-5 && (graded[2] - master).abs() < 1e-5);
+        assert_eq!(graded[3], 0.25, "RGB grading must preserve alpha");
+
+        // `[4]` unfolds to four per-channel fields.
+        let button = knob_rect("gain.channels");
+        let _ = show(
+            &mut panel,
+            &mirror,
+            vec![Event::PointerMoved(button.center())],
+        );
+        let _ = show(&mut panel, &mirror, vec![pointer(button.center(), true)]);
+        let _ = show(&mut panel, &mirror, vec![pointer(button.center(), false)]);
+        let unfolded = labels(&mut panel, &mirror, vec![]);
+        assert!(
+            unfolded.iter().any(|(text, _, _)| text.starts_with("R ")),
+            "clicking channels icon must unfold RGB fields: {unfolded:?}"
+        );
+        let _ = knob_rect("gain.R");
+
+        // Clicking channels icon again collapses uniform channels back to the master.
+        let button = knob_rect("gain.channels");
+        let _ = show(
+            &mut panel,
+            &mirror,
+            vec![Event::PointerMoved(button.center())],
+        );
+        let _ = show(&mut panel, &mirror, vec![pointer(button.center(), true)]);
+        let _ = show(&mut panel, &mirror, vec![pointer(button.center(), false)]);
+        let collapsed_again = labels(&mut panel, &mirror, vec![]);
+        assert!(
+            collapsed_again
+                .iter()
+                .all(|(text, _, _)| !text.starts_with("R ")),
+            "collapsing must hide per-channel fields"
+        );
+
+        // Unequal channels auto-unfold without a click.
+        let unequal = KnobValue::Color([0.2, 0.3, 0.4, 0.25]);
+        feed(
+            vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: NODE,
+                knob: "gain".into(),
+                value: unequal.clone(),
+                previous: mirror
+                    .node(NODE)
+                    .and_then(|n| n.knobs.get("gain"))
+                    .cloned()
+                    .unwrap_or(KnobValue::Color([0.0; 4])),
+            })],
+            &mut mirror,
+            &mut dag,
+            &mut undo,
+        );
+        let auto_unfolded = labels(&mut panel, &mirror, vec![]);
+        assert!(
+            auto_unfolded
+                .iter()
+                .any(|(text, _, _)| text.starts_with("R ")),
+            "unequal RGB must auto-unfold: {auto_unfolded:?}"
+        );
+
+        // `channels = alpha` collapses RGB-uniform colors and grades alpha via
+        // the master slider while preserving RGB.
+        let previous_channels = mirror
+            .node(NODE)
+            .and_then(|n| n.knobs.get("channels"))
+            .cloned()
+            .unwrap_or(KnobValue::Text("rgb".into()));
+        feed(
+            vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: NODE,
+                knob: "channels".into(),
+                value: KnobValue::Text("alpha".into()),
+                previous: previous_channels,
+            })],
+            &mut mirror,
+            &mut dag,
+            &mut undo,
+        );
+        let previous_gain = mirror
+            .node(NODE)
+            .and_then(|n| n.knobs.get("gain"))
+            .cloned()
+            .unwrap_or(KnobValue::Color([0.0; 4]));
+        feed(
+            vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: NODE,
+                knob: "gain".into(),
+                value: KnobValue::Color([0.5, 0.5, 0.5, 0.25]),
+                previous: previous_gain,
+            })],
+            &mut mirror,
+            &mut dag,
+            &mut undo,
+        );
+        let alpha_collapsed = labels(&mut panel, &mirror, vec![]);
+        assert!(
+            alpha_collapsed
+                .iter()
+                .all(|(text, _, _)| !text.starts_with("R ")),
+            "alpha mode must stay collapsed for uniform RGB"
+        );
+        let rail = knob_rect("gain.rail");
+        let pos = Pos2::new(rail.left() + rail.width() * 0.5, rail.center().y);
+        let messages = show(
+            &mut panel,
+            &mirror,
+            vec![Event::PointerMoved(pos), pointer(pos, true)],
+        );
+        feed(messages, &mut mirror, &mut dag, &mut undo);
+        let messages = show(&mut panel, &mirror, vec![pointer(pos, false)]);
+        feed(messages, &mut mirror, &mut dag, &mut undo);
+        let Some(KnobValue::Color(graded)) = mirror.node(NODE).and_then(|n| n.knobs.get("gain"))
+        else {
+            panic!("alpha gain color");
+        };
+        assert_eq!(&graded[..3], &[0.5, 0.5, 0.5], "alpha mode preserves RGB");
+        assert!(
+            graded[3] > 1.0,
+            "alpha master slider should raise alpha: {graded:?}"
+        );
+    }
+
+    #[test]
+    fn grade_uppercase_alpha_channels_knob_drives_alpha_component() {
+        tanova_nodes::ensure_linked();
+        let defaults = tanova_kernel::find_cartridge("Grade")
+            .expect("Grade cartridge")
+            .default_knobs;
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Grade").expect("Grade");
+        for (name, value) in defaults().iter() {
+            dag.set_knob(NODE, name, value.clone()).expect("Grade knob");
+        }
+        dag.set_knob(NODE, "channels", KnobValue::Text("ALPHA".into()))
+            .expect("channels");
+        dag.set_knob(NODE, "gain", KnobValue::Color([0.5, 0.5, 0.5, 0.25]))
+            .expect("gain");
+        let mut mirror = GraphMirror::from_dag(&dag, None, None);
+        let mut undo = UndoStack::new();
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            ux: PropertiesUxConfig {
+                card_mode: PropertiesCardMode::SingleActivePinned,
+                knob_layout: PropertiesKnobLayout::FlatList,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let width = 480.0;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1000.0));
+        let show = |panel: &mut PropertiesPanel,
+                    mirror: &GraphMirror,
+                    events: Vec<Event>|
+         -> Vec<KernelMessage> {
+            let mut messages = Vec::new();
+            ctx.run_pass(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ui, |ui| {
+                                messages = panel.show_bin(ui, mirror, Some(NODE), |_| None);
+                            });
+                    });
+                },
+            )
+            .drop_without_applying_deltas();
+            messages
+        };
+
+        let _ = show(&mut panel, &mirror, vec![]);
+        let rail = knob_rect("gain.rail");
+        let press = Pos2::new(rail.left() + rail.width() * 0.5, rail.center().y);
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let messages = show(
+            &mut panel,
+            &mirror,
+            vec![Event::PointerMoved(press), pointer(press, true)],
+        );
+        feed(messages, &mut mirror, &mut dag, &mut undo);
+        let messages = show(&mut panel, &mirror, vec![pointer(press, false)]);
+        feed(messages, &mut mirror, &mut dag, &mut undo);
+        let Some(KnobValue::Color(graded)) = mirror.node(NODE).and_then(|n| n.knobs.get("gain"))
+        else {
+            panic!("alpha gain color");
+        };
+        assert_eq!(
+            &graded[..3],
+            &[0.5, 0.5, 0.5],
+            "uppercase ALPHA must preserve RGB: {graded:?}"
+        );
+        assert!(
+            graded[3] > 0.25,
+            "uppercase ALPHA master slider should edit alpha: {graded:?}"
+        );
+    }
+
+    #[test]
+    fn non_grade_color_knobs_omit_channels_split_button() {
+        tanova_nodes::ensure_linked();
+        let constant_defaults = tanova_kernel::find_cartridge("Constant")
+            .expect("Constant cartridge")
+            .default_knobs;
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "Constant").expect("Constant");
+        for (name, value) in constant_defaults().iter() {
+            dag.set_knob(NODE, name, value.clone())
+                .expect("Constant knob");
+        }
+        let mirror = GraphMirror::from_dag(&dag, None, None);
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel::default();
+        let _ = properties_frame(&ctx, 480.0, &mut panel, &mirror, vec![]);
+        let has_swatch = KNOB_WIDGET_RECTS.with(|rects| {
+            rects
+                .borrow()
+                .contains_key(&(NODE, "color.swatch".to_string()))
+        });
+        let has_channels = KNOB_WIDGET_RECTS.with(|rects| {
+            rects
+                .borrow()
+                .contains_key(&(NODE, "color.channels".to_string()))
+        });
+        assert!(has_swatch, "Constant color picker should still render");
+        assert!(
+            !has_channels,
+            "non-Grade color knobs must not render the channel-split button"
+        );
+
+        let grade_defaults = tanova_kernel::find_cartridge("Grade")
+            .expect("Grade cartridge")
+            .default_knobs;
+        let mut grade_dag = Dag::new();
+        grade_dag.add_node(NODE, "Grade").expect("Grade");
+        for (name, value) in grade_defaults().iter() {
+            grade_dag
+                .set_knob(NODE, name, value.clone())
+                .expect("Grade knob");
+        }
+        let grade_mirror = GraphMirror::from_dag(&grade_dag, None, None);
+        let mut grade_panel = PropertiesPanel::default();
+        let _ = properties_frame(&ctx, 480.0, &mut grade_panel, &grade_mirror, vec![]);
+        let grade_has_channels = KNOB_WIDGET_RECTS.with(|rects| {
+            rects
+                .borrow()
+                .contains_key(&(NODE, "gain.channels".to_string()))
+        });
+        assert!(
+            grade_has_channels,
+            "Grade color knobs must keep the channel-split button"
+        );
     }
 
     fn shape_control_rect(name: &str) -> egui::Rect {
@@ -4602,5 +5376,61 @@ mod tests {
             Some(PropertiesQuickStyle::Focus),
             "pending_style_switch is settable and takable"
         );
+    }
+
+    #[test]
+    fn grade_alpha_uniformity_ignores_inactive_rgb_channels() {
+        let mixed_rgb = [0.2, 0.3, 0.4, 0.25];
+        assert!(grade_color_is_uniform(mixed_rgb, GradeChannels::Alpha));
+        assert!(!grade_color_is_uniform(mixed_rgb, GradeChannels::Rgb));
+        assert!(!grade_color_is_uniform(mixed_rgb, GradeChannels::Rgba));
+        assert!(grade_color_is_uniform(
+            [0.5, 0.5, 0.5, 0.25],
+            GradeChannels::Rgb
+        ));
+        assert!(!grade_color_is_uniform(
+            [0.5, 0.5, 0.5, 0.25],
+            GradeChannels::Rgba
+        ));
+        assert!(grade_color_is_uniform(
+            [0.5, 0.5, 0.5, 0.5],
+            GradeChannels::Rgba
+        ));
+    }
+
+    #[test]
+    fn grade_master_auto_key_preserves_inactive_channel_curves_and_interpolation() {
+        let mut red = AnimationCurve::new();
+        red.set_key(1.0, 0.0, InterpMode::Linear);
+        red.set_key(11.0, 1.0, InterpMode::Linear);
+        let mut alpha = AnimationCurve::new();
+        alpha.set_key(1.0, 1.0, InterpMode::Linear);
+        alpha.set_key(11.0, 0.5, InterpMode::Linear);
+        let initial = vec![
+            red.clone(),
+            AnimationCurve::new(),
+            AnimationCurve::new(),
+            alpha.clone(),
+        ];
+
+        // Alpha master edit must NOT touch Red's Linear keys.
+        let after_alpha = set_curve_values_masked(
+            initial.clone(),
+            &KnobValue::Color([0.0, 0.0, 0.0, 0.25]),
+            1.0,
+            Some(&[3]),
+        );
+        assert_eq!(after_alpha[0], red);
+        assert!((after_alpha[3].evaluate(1.0) - 0.25).abs() < 1e-6);
+
+        // RGB master edit must NOT touch Alpha's Linear keys.
+        let after_rgb = set_curve_values_masked(
+            initial,
+            &KnobValue::Color([0.8, 0.8, 0.8, 1.0]),
+            1.0,
+            Some(&[0, 1, 2]),
+        );
+        assert_eq!(after_rgb[3], alpha);
+        assert!((after_rgb[0].evaluate(1.0) - 0.8).abs() < 1e-6);
     }
 }

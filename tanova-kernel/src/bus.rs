@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 
 use crate::command::{EdgeSnapshot, GroupMetadata, GroupSource};
-use crate::dag::{Dag, OpHash, ProjectSettings, TANOVA_SCHEMA_VERSION};
+use crate::dag::{Dag, OpHash, ProjectSettings};
 use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
 use crate::registry::find_cartridge;
@@ -72,6 +72,56 @@ pub struct ExrHeaderValidator(pub Arc<dyn Fn(&Path) -> bool + Send + Sync>);
 /// Monotonic counter keeping temp-file names unique within one process.
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Upgrades a schema-1 autosave filename (`autosave.tnv` or `autosave_v1_*.tnv`)
+/// to an isolated schema-2 slot whenever the serialized DAG requires schema 2+,
+/// avoiding clobbering any pre-existing unowned `autosave_v2.tnv`.
+fn authoritative_autosave_path(
+    requested: std::path::PathBuf,
+    serialized_tcl: &str,
+) -> std::path::PathBuf {
+    let schema_is_v1 = serialized_tcl
+        .lines()
+        .take(4)
+        .any(|line| line.trim() == "# tanova_schema 1");
+    if schema_is_v1 {
+        return requested;
+    }
+    let Some(file_name) = requested.file_name().and_then(|name| name.to_str()) else {
+        return requested;
+    };
+    let is_v1_slot = file_name == "autosave.tnv"
+        || (file_name.starts_with("autosave_v1_") && file_name.ends_with(".tnv"));
+    if !is_v1_slot {
+        return requested;
+    }
+    let parent = requested
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    if file_name == "autosave.tnv" {
+        let canonical_v2 = parent.join("autosave_v2.tnv");
+        if !canonical_v2.exists() {
+            return canonical_v2;
+        }
+    } else {
+        let mapped = parent.join(file_name.replacen("autosave_v1_", "autosave_v2_", 1));
+        if !mapped.exists() {
+            return mapped;
+        }
+    }
+    let pid = std::process::id();
+    let candidate = parent.join(format!("autosave_v2_{pid}.tnv"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for suffix in 1u32..=10_000 {
+        let next = parent.join(format!("autosave_v2_{pid}_{suffix}.tnv"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
 /// Writes `contents` to `path` atomically, using only the standard library.
 ///
 /// The bytes go to a unique hidden temp file **in the same directory** as the
@@ -125,24 +175,32 @@ pub fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::R
 ///
 /// The path is flattened to a single line (`\r`/`\n` stripped) so a hostile or
 /// accidental newline can never inject extra TCL commands into the snapshot.
-fn tcl_with_recovery_source(tcl: &str, source: &std::path::Path) -> String {
-    let sanitized: String = source
-        .to_string_lossy()
-        .chars()
-        .filter(|character| *character != '\r' && *character != '\n')
-        .collect();
-    let marker = format!("# tanova_schema {TANOVA_SCHEMA_VERSION}\n");
-    match tcl.find(&marker) {
-        Some(position) => {
-            let insert_at = position + marker.len();
-            let mut out = String::with_capacity(tcl.len() + sanitized.len() + 32);
-            out.push_str(&tcl[..insert_at]);
-            out.push_str(&format!("# tanova_recovery_source {sanitized}\n"));
-            out.push_str(&tcl[insert_at..]);
-            out
-        }
-        None => format!("# tanova_recovery_source {sanitized}\n{tcl}"),
+fn tcl_with_recovery_metadata(tcl: &str, source: Option<&std::path::Path>) -> String {
+    let mut header = String::from("# tanova_recovery_snapshot 1\n");
+    if let Some(source) = source {
+        let sanitized: String = source
+            .to_string_lossy()
+            .chars()
+            .filter(|character| *character != '\r' && *character != '\n')
+            .collect();
+        header.push_str(&format!("# tanova_recovery_source {sanitized}\n"));
     }
+    let recovery_line = header;
+    // Insert the recovery source line immediately after whichever schema
+    // header is present (`# tanova_schema 1` or `# tanova_schema 2`), so it
+    // is never stripped, duplicated, or placed before the schema marker.
+    if let Some(pos) = tcl.find("# tanova_schema ") {
+        let end_of_line = tcl[pos..]
+            .find('\n')
+            .map(|n| pos + n + 1)
+            .unwrap_or(tcl.len());
+        let mut out = String::with_capacity(tcl.len() + recovery_line.len());
+        out.push_str(&tcl[..end_of_line]);
+        out.push_str(&recovery_line);
+        out.push_str(&tcl[end_of_line..]);
+        return out;
+    }
+    format!("{recovery_line}{tcl}")
 }
 
 /// A state change the UI asks the kernel to perform.
@@ -543,6 +601,13 @@ pub enum KernelMessage {
         node: NodeId,
         name: String,
         curves: Vec<AnimationCurve>,
+    },
+    /// Update a live knob value without recording undo or changing the saved
+    /// state.
+    PreviewKnob {
+        node: NodeId,
+        knob: String,
+        value: KnobValue,
     },
     /// Undo the most recent command.
     Undo,
@@ -1147,6 +1212,15 @@ fn batches_share_knob_session(last: &[UndoableCommand], incoming: &[UndoableComm
     if last.is_empty() || last.len() != incoming.len() {
         return false;
     }
+    // Completed Curve Editor / Dope Sheet gestures commit `Batch([SetKnobCurve])`
+    // without a `SetKnob` specifically to establish an isolated undo boundary.
+    // Only coalesce continuous Properties auto-key sessions that carry a `SetKnob`.
+    if !last
+        .iter()
+        .any(|cmd| matches!(cmd, UndoableCommand::SetKnob { .. }))
+    {
+        return false;
+    }
     let mut matched = false;
     for (a, b) in last.iter().zip(incoming.iter()) {
         let same = match (a, b) {
@@ -1655,6 +1729,17 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
                 }),
             ) if node == prior_node && name == prior_name => {
                 prior_curves.clone_from(curves);
+                true
+            }
+            (
+                KernelMessage::PreviewKnob { node, knob, value },
+                Some(KernelMessage::PreviewKnob {
+                    node: prior_node,
+                    knob: prior_knob,
+                    value: prior_value,
+                }),
+            ) if node == prior_node && knob == prior_knob => {
+                *prior_value = value.clone();
                 true
             }
             // Rapid scrubbing queues many frames while one render is in
@@ -2226,6 +2311,7 @@ fn invalidates_playback(message: &KernelMessage) -> bool {
     match message {
         KernelMessage::Execute(command) => !command.is_layout_only(),
         KernelMessage::PreviewKnobCurve { .. }
+        | KernelMessage::PreviewKnob { .. }
         | KernelMessage::Undo
         | KernelMessage::Redo
         | KernelMessage::RouteNukeViewer { .. }
@@ -2999,6 +3085,7 @@ fn apply_kernel_message(
             | KernelMessage::Shutdown
             | KernelMessage::Execute(_)
             | KernelMessage::PreviewKnobCurve { .. }
+            | KernelMessage::PreviewKnob { .. }
             | KernelMessage::Undo
             | KernelMessage::Redo
             | KernelMessage::NewScript
@@ -3074,6 +3161,13 @@ fn apply_kernel_message(
                 })
                 .is_ok()
             {
+                let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
+                *render_dirty = true;
+            }
+        }
+        KernelMessage::PreviewKnob { node, knob, value } => {
+            if dag.set_knob(node, knob, value).is_ok() {
+                dag.invalidate_downstream(node);
                 let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
                 *render_dirty = true;
             }
@@ -3285,12 +3379,12 @@ fn apply_kernel_message(
             generation,
         } => {
             // A background snapshot is not a user save: never touch the undo
-            // stack, the dirty flag, or the viewer.
+            // stack, the dirty flag, or the viewer. Derive the final filename
+            // from the exact serialized DAG so a queued schema-2 edit can never
+            // land inside a schema-1 `autosave.tnv` slot.
             let tcl = dag.export_to_tcl();
-            let snapshot = match &source_path {
-                Some(source) => tcl_with_recovery_source(&tcl, source),
-                None => tcl,
-            };
+            let path = authoritative_autosave_path(path, &tcl);
+            let snapshot = tcl_with_recovery_metadata(&tcl, source_path.as_deref());
             let error = atomic_write_string(&path, &snapshot)
                 .err()
                 .map(|error| sanitize_error_message(&error.to_string()));
@@ -3478,6 +3572,21 @@ fn apply_and_record(
     events: &Sender<KernelEvent>,
     command: UndoableCommand,
 ) -> Option<bool> {
+    if let UndoableCommand::ConnectEdge {
+        from_node,
+        from_port,
+        to_node,
+        to_port,
+    } = &command
+        && dag.edges().any(|edge| {
+            edge.from_node == *from_node
+                && edge.from_port == *from_port
+                && edge.to_node == *to_node
+                && edge.to_port == *to_port
+        })
+    {
+        return Some(false);
+    }
     let command = dag.enrich(command);
     let command_for_error = command.clone();
     // The DAG's legacy SetKnobCurve implementation also invalidates internally.
@@ -5967,13 +6076,13 @@ mod tests {
             previous: vec![],
         })
         .expect("initial curve");
+        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
         kernel
             .send(KernelMessage::ReplaceDag {
                 dag: Box::new(dag),
                 viewer_target: Some(node),
             })
             .expect("graph");
-        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
         let frame = || {
             *kernel
                 .frames()
@@ -6001,6 +6110,61 @@ mod tests {
                 name: "value".into(),
                 curves: curve(9.0),
                 previous: original,
+            }))
+            .expect("commit");
+        assert_eq!(frame(), 9);
+        kernel.send(KernelMessage::Undo).expect("undo gesture");
+        assert_eq!(frame(), 2);
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn preview_knob_updates_dag_without_creating_undo_entry() {
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let node = NodeId(1);
+        let mut dag = Dag::new();
+        dag.add_node(node, "KnobEcho").expect("probe");
+        dag.apply_command(UndoableCommand::SetKnob {
+            node,
+            knob: "value".into(),
+            value: KnobValue::Float(2.0),
+            previous: KnobValue::Float(0.0),
+        })
+        .expect("initial knob");
+        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(node),
+            })
+            .expect("graph");
+        let frame = || {
+            *kernel
+                .frames()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame")
+                .packet
+                .get::<u32>()
+                .expect("value")
+        };
+        assert_eq!(frame(), 2);
+        kernel
+            .send(KernelMessage::PreviewKnob {
+                node,
+                knob: "value".into(),
+                value: KnobValue::Float(9.0),
+            })
+            .expect("preview");
+        assert_eq!(frame(), 9);
+        kernel.send(KernelMessage::Undo).expect("empty undo");
+        kernel.send(KernelMessage::RequestRender).expect("barrier");
+        assert_eq!(frame(), 9);
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node,
+                knob: "value".into(),
+                value: KnobValue::Float(9.0),
+                previous: KnobValue::Float(2.0),
             }))
             .expect("commit");
         assert_eq!(frame(), 9);
@@ -6353,5 +6517,90 @@ mod tests {
         }
         assert_eq!(evaluations.try_iter().collect::<Vec<_>>(), [1]);
         kernel.shutdown();
+    }
+
+    #[test]
+    fn authoritative_autosave_path_upgrades_v1_request_for_schema_2_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!("tanova_auth_autosave_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let v1_req = dir.join("autosave.tnv");
+        let v1_tcl = "version 15.0 v5
+# tanova_schema 1
+";
+        let v2_tcl = "version 15.0 v5
+# tanova_schema 2
+# tanova_features grade_channels
+";
+
+        // Schema-1 payload keeps autosave.tnv.
+        assert_eq!(authoritative_autosave_path(v1_req.clone(), v1_tcl), v1_req);
+
+        // Schema-2 payload upgrades autosave.tnv -> autosave_v2.tnv when unoccupied.
+        let expected_v2 = dir.join("autosave_v2.tnv");
+        assert_eq!(
+            authoritative_autosave_path(v1_req.clone(), v2_tcl),
+            expected_v2
+        );
+
+        // When an unowned autosave_v2.tnv already exists, isolate into a PID-scoped v2 slot.
+        std::fs::write(&expected_v2, v2_tcl).unwrap();
+        let isolated = authoritative_autosave_path(v1_req.clone(), v2_tcl);
+        assert_ne!(isolated, v1_req);
+        assert_ne!(isolated, expected_v2);
+        let isolated_name = isolated.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(isolated_name.starts_with("autosave_v2_") && isolated_name.ends_with(".tnv"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_connect_edge_noop_is_excluded_from_undo_and_curve_batch_keeps_boundary() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").unwrap();
+        dag.add_node(NodeId(2), "Grade").unwrap();
+        let mut undo = UndoStack::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+
+        let connect = UndoableCommand::ConnectEdge {
+            from_node: NodeId(1),
+            from_port: PortId(0),
+            to_node: NodeId(2),
+            to_port: PortId(0),
+        };
+        assert_eq!(
+            apply_and_record(&mut dag, &mut undo, &tx, connect.clone()),
+            Some(true)
+        );
+        // Re-connecting the exact same edge is a no-op and must not add a second undo entry.
+        assert_eq!(
+            apply_and_record(&mut dag, &mut undo, &tx, connect),
+            Some(false)
+        );
+        assert!(undo.undo().is_some());
+        assert!(
+            undo.undo().is_none(),
+            "duplicate connect must not create extra undo entry"
+        );
+
+        // Isolated Batch([SetKnobCurve]) commits must not coalesce across gestures.
+        let mut c1 = AnimationCurve::new();
+        c1.set_key(1.0, 0.0, crate::InterpMode::Smooth);
+        let mut c2 = c1.clone();
+        c2.set_key(1.0, 0.5, crate::InterpMode::Smooth);
+        let b1 = vec![UndoableCommand::SetKnobCurve {
+            node: NodeId(2),
+            name: "mix".into(),
+            curves: vec![c1.clone()],
+            previous: Vec::new(),
+        }];
+        let b2 = vec![UndoableCommand::SetKnobCurve {
+            node: NodeId(2),
+            name: "mix".into(),
+            curves: vec![c2],
+            previous: vec![c1],
+        }];
+        assert!(!batches_share_knob_session(&b1, &b2));
     }
 }

@@ -221,8 +221,8 @@ fn malformed_scripts_are_rejected_and_fresh_dags_stay_uncorrupted() {
         "Unsupported Tanova schema version 0",
     );
     assert_clean_rejection(
-        "version 15.0 v5\n# tanova_schema 2\n",
-        "Unsupported Tanova schema version 2",
+        "version 15.0 v5\n# tanova_schema 3\n",
+        "Unsupported Tanova schema version 3",
     );
 }
 

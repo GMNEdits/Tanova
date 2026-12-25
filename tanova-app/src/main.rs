@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tanova_io::{
-    DiskCache, PropertiesCardMode, PropertiesDockPosition, PropertiesKnobLayout,
-    PropertiesStylePreset, ResolvedPropertiesLayout, RotoWorkflowPreset, WorkspacePreferences,
-    resolve_project_path, resolve_sequence_path,
+    AnimationKeymapPreset, DiskCache, PropertiesCardMode, PropertiesDockPosition,
+    PropertiesKnobLayout, PropertiesStylePreset, ResolvedPropertiesLayout, RotoWorkflowPreset,
+    WorkspacePreferences, resolve_project_path, resolve_sequence_path,
 };
 use tanova_kernel::command::GroupMetadata;
 use tanova_kernel::dag::ProjectSettings;
@@ -30,12 +30,21 @@ use tanova_ui::properties::{
     PropertiesCardMode as UiCardMode, PropertiesKnobLayout as UiKnobLayout, PropertiesQuickStyle,
 };
 use tanova_ui::{
-    ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, GraphMirror, NodeCanvas,
-    NodeCanvasState, PropertiesPanel, RenderDialogAction, RenderDialogConfig, RenderDialogState,
-    RotoWorkflowMode, ScopesPanel, StudioTheme, ViewerPanel, ViewerWorkflow, WriteNodeOption,
-    apply_theme_visuals, compute_smart_paste_offset, is_backdrop_node, node_world_size,
-    show_render_dialog, spawn_node_message_with_workflow,
+    AnimationKeymap, ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, DopeSheetPanel,
+    GraphMirror, NodeCanvas, NodeCanvasState, PropertiesPanel, RenderDialogAction,
+    RenderDialogConfig, RenderDialogState, RotoWorkflowMode, ScopesPanel, StudioTheme, ViewerPanel,
+    ViewerWorkflow, WriteNodeOption, apply_theme_visuals, compute_smart_paste_offset,
+    is_backdrop_node, node_world_size, show_render_dialog, spawn_node_message_with_workflow,
 };
+
+/// Selected tab in the bottom-left pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BottomDockTab {
+    #[default]
+    NodeGraph,
+    CurveEditor,
+    DopeSheet,
+}
 
 /// Errors crossing the app boundary (eframe requires `Send + Sync`).
 type AppError = Box<dyn Error + Send + Sync>;
@@ -718,9 +727,14 @@ struct TanovaApp {
     in_flight_knob_edits: u64,
     /// The interactive curve editor panel (bottom-left tab).
     pub curve_editor: CurveEditorPanel,
-    /// Whether the CentralPanel is showing the Curve Editor (`true`) or the
-    /// Node Graph (`false`).
-    pub curve_editor_view: bool,
+    /// Last Node Graph selection node synced into the Curve Editor, so
+    /// sidebar curve picks are not overwritten while the graph selection
+    /// stays unchanged.
+    last_curve_sync_node: Option<NodeId>,
+    /// The interactive Dope Sheet panel (bottom-left tab).
+    pub dope_sheet: DopeSheetPanel,
+    /// Active bottom-left tab: Node Graph, Curve Editor, or Dope Sheet.
+    pub bottom_dock_tab: BottomDockTab,
     /// Follow-up action to run once `ScriptSaved` confirms a save
     /// (e.g. save-then-quit). Only applied after the kernel confirms.
     pub pending_post_save: Option<PendingUnsavedAction>,
@@ -750,6 +764,11 @@ struct TanovaApp {
     pub recovery_snapshot_path: Option<PathBuf>,
     /// Snapshot awaiting a crash-restore decision, if any.
     pub pending_recovery: Option<PathBuf>,
+    /// Additional independent recovery snapshots queued behind `pending_recovery`.
+    pending_recovery_queue: Vec<PathBuf>,
+    /// Exclusive OS lock on the sidecar `.lock` file for `recovery_snapshot_path`,
+    /// preventing another live Tanova instance from staging or deleting it.
+    recovery_snapshot_lock: Option<std::fs::File>,
 }
 
 impl TanovaApp {
@@ -816,7 +835,9 @@ impl TanovaApp {
             last_sent_time: None,
             in_flight_knob_edits: 0,
             curve_editor: CurveEditorPanel::default(),
-            curve_editor_view: false,
+            last_curve_sync_node: None,
+            dope_sheet: DopeSheetPanel::default(),
+            bottom_dock_tab: BottomDockTab::default(),
             pending_post_save: None,
             save_in_flight: false,
             recovery_dir: None,
@@ -831,6 +852,8 @@ impl TanovaApp {
             max_bytes: 0,
             recovery_snapshot_path: None,
             pending_recovery: None,
+            pending_recovery_queue: Vec::new(),
+            recovery_snapshot_lock: None,
         };
         app.seed_graph();
         app
@@ -994,7 +1017,7 @@ impl TanovaApp {
         // the rest of the session.
         if frame_received
             && !self.properties_knob_drag_active()
-            && !self.curve_editor.is_dragging_key()
+            && !self.is_dragging_animation_editor()
         {
             self.in_flight_knob_edits = 0;
         }
@@ -1037,7 +1060,17 @@ impl TanovaApp {
                     }
                 } else if *ok {
                     self.last_auto_save = Some(Instant::now());
-                    self.recovery_snapshot_path = Some(path.clone());
+                    if self.recovery_snapshot_path.as_deref() != Some(path.as_path()) {
+                        let new_lock = Self::acquire_recovery_lock(path);
+                        let previous = self.recovery_snapshot_path.replace(path.clone());
+                        self.recovery_snapshot_lock = new_lock;
+                        if let Some(previous) = previous {
+                            let _ = std::fs::remove_file(&previous);
+                            let _ = std::fs::remove_file(Self::recovery_lock_path(&previous));
+                        }
+                    } else if self.recovery_snapshot_lock.is_none() {
+                        self.recovery_snapshot_lock = Self::acquire_recovery_lock(path);
+                    }
                     self.autosave_retry_after = None;
                     if *generation == self.autosave_generation {
                         self.autosave_dirty = false;
@@ -1200,7 +1233,7 @@ impl TanovaApp {
             self.in_flight_knob_edits = self.in_flight_knob_edits.saturating_sub(1);
             if self.in_flight_knob_edits > 0
                 || self.properties_knob_drag_active()
-                || self.curve_editor.is_dragging_key()
+                || self.is_dragging_animation_editor()
                 || self.viewer.is_dragging_overlay()
             {
                 return;
@@ -1272,7 +1305,7 @@ impl TanovaApp {
     /// Ctrl/Command modifiers are handled, so copy/paste works on every
     /// backend.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.curve_editor.is_dragging_key()
+        if self.is_dragging_animation_editor()
             || ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
             || self.edit_modal_open()
@@ -1285,12 +1318,17 @@ impl TanovaApp {
             return;
         }
 
+        let animation_hovered = self.pointer_over_animation_editor(ctx);
+        let dope_sheet_hovered = self.bottom_dock_tab == BottomDockTab::DopeSheet
+            && ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| self.dope_sheet.pointer_over(p));
         let plain_key = |key| {
             ctx.input_mut(|input| {
                 tanova_ui::canvas::consume_exact_key(input, egui::Modifiers::NONE, key)
             })
         };
-        if plain_key(egui::Key::S) {
+        if !animation_hovered && plain_key(egui::Key::S) {
             self.open_project_settings();
             return;
         }
@@ -1396,49 +1434,59 @@ impl TanovaApp {
             }
         });
 
-        // --- Copy: Ctrl+C / Cmd+C, either as a key event or as egui's
-        // --- native `Event::Copy` (Linux eframe translates Ctrl+C into this).
-        let copy_triggered = ctx.input_mut(|i| {
-            let key_copy = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
-                || i.consume_key(egui::Modifiers::CTRL, egui::Key::C);
-            let mut event_copy = false;
-            i.events.retain(|e| {
-                if matches!(e, egui::Event::Copy) {
-                    event_copy = true;
-                    false
-                } else {
-                    true
-                }
-            });
-            key_copy || event_copy
-        });
+        // --- Copy: Ctrl+C / Cmd+C (skipped when hovering Dope Sheet so the
+        // --- panel can handle keyframe copy/paste internally).
+        let copy_triggered = if !dope_sheet_hovered {
+            ctx.input_mut(|i| {
+                let key_copy = i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::C);
+                let mut event_copy = false;
+                i.events.retain(|e| {
+                    if matches!(e, egui::Event::Copy) {
+                        event_copy = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                key_copy || event_copy
+            })
+        } else {
+            false
+        };
 
         if copy_triggered {
             do_copy = true;
         }
 
-        // --- Paste: Ctrl+V / Cmd+V, either as a key event or as egui's
-        // --- native `Event::Paste(String)` (Linux eframe translates Ctrl+V
-        // --- into this). Drain any `Event::Paste` from the queue so it is
-        // --- not processed twice.
-        let pasted_event_text = ctx.input_mut(|i| {
-            let mut pasted = None;
-            i.events.retain(|e| {
-                if let egui::Event::Paste(s) = e {
-                    if pasted.is_none() {
-                        pasted = Some(s.clone());
+        // --- Paste: Ctrl+V / Cmd+V (skipped when hovering Dope Sheet so the
+        // --- panel can handle keyframe copy/paste internally).
+        let pasted_event_text = if !dope_sheet_hovered {
+            ctx.input_mut(|i| {
+                let mut pasted = None;
+                i.events.retain(|e| {
+                    if let egui::Event::Paste(s) = e {
+                        if pasted.is_none() {
+                            pasted = Some(s.clone());
+                        }
+                        false
+                    } else {
+                        true
                     }
-                    false
-                } else {
-                    true
-                }
-            });
-            pasted
-        });
-        let key_v_pressed = ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)
-                || i.consume_key(egui::Modifiers::CTRL, egui::Key::V)
-        });
+                });
+                pasted
+            })
+        } else {
+            None
+        };
+        let key_v_pressed = if !dope_sheet_hovered {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::V)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::V)
+            })
+        } else {
+            false
+        };
 
         if pasted_event_text.is_some() || key_v_pressed {
             do_paste = true;
@@ -1535,6 +1583,15 @@ impl TanovaApp {
                     name: name.clone(),
                     curves: curves.clone(),
                     previous: Vec::new(),
+                });
+                self.kernel.render_epoch().bump();
+            }
+            if let KernelMessage::PreviewKnob { node, knob, value } = &message {
+                self.apply_optimistic_mirror_update(&UndoableCommand::SetKnob {
+                    node: *node,
+                    knob: knob.clone(),
+                    value: value.clone(),
+                    previous: value.clone(),
                 });
                 self.kernel.render_epoch().bump();
             }
@@ -1708,6 +1765,17 @@ impl TanovaApp {
         self.playback_accumulator_secs = 0.0;
     }
 
+    fn apply_dope_sheet_messages(&mut self, messages: Vec<KernelMessage>) {
+        for message in &messages {
+            if let KernelMessage::SetTime(frame) = message {
+                self.timeline.current = *frame;
+                self.timeline.playing = false;
+                self.reset_playback_clock();
+            }
+        }
+        self.dispatch(messages);
+    }
+
     /// Advances playback from elapsed wall time, independently of UI redraws.
     fn advance_timeline(&mut self, ctx: &egui::Context, now: Instant) {
         if !self.timeline.playing {
@@ -1754,9 +1822,10 @@ impl TanovaApp {
 
     fn reset_script_view(&mut self, viewer_target: Option<NodeId>) {
         self.canvas.reset_for_script(&self.graph);
-        // Scripts never share stacked/pinned Properties Bin cards: a card from
-        // the previous project must not linger over the new graph.
+        // Scripts never share stacked/pinned Properties Bin cards or
+        // project-bound Dope Sheet clipboard/selection state.
         self.properties.reset_bin();
+        self.dope_sheet.reset_for_script();
         self.viewer2_node = None;
         self.active_viewer_pane = 1;
         self.dragging_viewer_splitter = false;
@@ -1890,8 +1959,29 @@ impl TanovaApp {
         }
     }
 
-    pub fn record_recent_project(&mut self, path: &Path) {
+    fn is_autosave_filename(name: &std::ffi::OsStr) -> bool {
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name == "autosave.tnv" || (name.starts_with("autosave_") && name.ends_with(".tnv"))
+    }
+
+    fn is_recovery_snapshot_path(&self, path: &Path) -> bool {
+        if self.recovery_snapshot_path.as_deref() == Some(path)
+            || self.pending_recovery.as_deref() == Some(path)
+        {
+            return true;
+        }
         if path.file_name().is_some_and(|name| name == "autosave.tnv") {
+            return true;
+        }
+        self.recovery_dir.as_deref().is_some_and(|dir| {
+            path.parent() == Some(dir) && path.file_name().is_some_and(Self::is_autosave_filename)
+        })
+    }
+
+    pub fn record_recent_project(&mut self, path: &Path) {
+        if self.is_recovery_snapshot_path(path) {
             return;
         }
         if let Ok(path) = std::path::absolute(path) {
@@ -2841,15 +2931,16 @@ impl TanovaApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                // Bottom-left pane tabs: `[Node Graph]` | `[Curve Editor]`.
-                // Inline on the existing header row — no extra row, so the
-                // canvas Y-origin is unchanged and coordinate-click tests
-                // keep passing.
+                // Bottom-left pane tabs: `[Node Graph]` | `[Curve Editor]` |
+                // `[Dope Sheet]`. Inline on the existing header row - no extra
+                // row, so the canvas Y-origin is unchanged and coordinate-click
+                // tests keep passing.
                 ui.horizontal(|ui| {
-                    let mut show_curve = self.curve_editor_view;
-                    ui.selectable_value(&mut show_curve, false, "Node Graph");
-                    ui.selectable_value(&mut show_curve, true, "Curve Editor");
-                    self.curve_editor_view = show_curve;
+                    let mut tab = self.bottom_dock_tab;
+                    ui.selectable_value(&mut tab, BottomDockTab::NodeGraph, "Node Graph");
+                    ui.selectable_value(&mut tab, BottomDockTab::CurveEditor, "Curve Editor");
+                    ui.selectable_value(&mut tab, BottomDockTab::DopeSheet, "Dope Sheet");
+                    self.bottom_dock_tab = tab;
                     if let Some(status) = &self.last_render_status {
                         ui.separator();
                         ui.label(
@@ -2881,52 +2972,116 @@ impl TanovaApp {
                 });
                 ui.separator();
 
-                if (!self.curve_editor_view || modal_open || self.pending_recovery.is_some())
+                let blocked = modal_open || self.pending_recovery.is_some();
+                let mut cancel_messages = Vec::new();
+                if (self.bottom_dock_tab != BottomDockTab::CurveEditor || blocked)
                     && let Some(message) = self.curve_editor.cancel_gesture()
                 {
-                    self.dispatch(vec![message]);
+                    cancel_messages.push(message);
                 }
-                if self.curve_editor_view {
+                if self.bottom_dock_tab != BottomDockTab::DopeSheet || blocked {
+                    cancel_messages.extend(self.dope_sheet.cancel_gesture());
+                }
+                if !cancel_messages.is_empty() {
+                    self.dispatch(cancel_messages);
+                }
+                if self.bottom_dock_tab == BottomDockTab::CurveEditor {
                     self.curve_editor.current_frame = self.timeline.current;
                     // Sync the curve editor's selected curve from the same
                     // selected-node source that PropertiesPanel uses
-                    // (canvas.primary_selected). This keeps the Curve Editor
-                    // in sync with the inspected node even when the artist
-                    // switches tabs.
-                    if let Some(node) = self
+                    // (canvas.primary_selected), but only when the Node Graph
+                    // selection materially changed or the active curve is
+                    // stale. Sidebar and plot clicks own the selection until
+                    // the Node Graph selection changes again.
+                    let primary_node = self
                         .canvas
                         .primary_selected
                         .and_then(|id| {
                             self.graph
                                 .node(self.graph.resolve_clone_root(id).unwrap_or(id))
                         })
-                        .filter(|node| !node.curves.is_empty())
-                    {
-                        if self
+                        .filter(|node| !node.curves.is_empty());
+                    let primary_node_id = primary_node.map(|node| node.id);
+                    let primary_curve = primary_node.and_then(|node| {
+                        node.curves.iter().find_map(|(knob, curves)| {
+                            curves
+                                .iter()
+                                .enumerate()
+                                .find(|(_, curve)| !curve.keys.is_empty())
+                                .map(|(channel, _)| (node.id, knob.clone(), channel))
+                        })
+                    });
+                    let node_changed = self.last_curve_sync_node != primary_node_id;
+                    let selected_valid = self.curve_editor.selected_curve.as_ref().is_some_and(
+                        |(node_id, knob, channel)| {
+                            self.graph
+                                .node(*node_id)
+                                .and_then(|node| node.curves.get(knob))
+                                .and_then(|curves| curves.get(*channel))
+                                .is_some_and(|curve| !curve.keys.is_empty())
+                        },
+                    );
+                    let all_mode = self.curve_editor.show_all_curves;
+                    if let Some(primary_id) = primary_node_id {
+                        let belongs_to_primary = self
                             .curve_editor
                             .selected_curve
                             .as_ref()
-                            .is_none_or(|curve| curve.0 != node.id)
-                            && let Some((knob, curves)) = node.curves.iter().next()
-                            && curves.first().is_some_and(|curve| !curve.is_empty())
-                        {
-                            self.curve_editor.selected_curve = Some((node.id, knob.clone(), 0));
+                            .is_some_and(|(node_id, _, _)| *node_id == primary_id);
+                        let should_seed =
+                            !selected_valid || node_changed || (!all_mode && !belongs_to_primary);
+                        if should_seed {
+                            self.curve_editor.selected_curve = primary_curve.clone();
+                        }
+                    } else if all_mode {
+                        if !selected_valid {
+                            self.curve_editor.selected_curve = None;
                         }
                     } else {
                         self.curve_editor.selected_curve = None;
                     }
-                    let blocked = modal_open || self.pending_recovery.is_some();
+                    self.curve_editor.active_node = primary_node_id;
+                    self.last_curve_sync_node = primary_node_id;
                     let shortcuts_enabled = !blocked
                         && !viewer_hovered
                         && ui.rect_contains_pointer(ui.max_rect())
                         && !ui.ctx().egui_wants_keyboard_input();
+                    let keymap = self.resolved_animation_keymap();
                     let messages = ui
                         .add_enabled_ui(!blocked, |ui| {
-                            self.curve_editor.show(ui, &self.graph, shortcuts_enabled)
+                            self.curve_editor.show_with_keymap(
+                                ui,
+                                &self.graph,
+                                shortcuts_enabled,
+                                keymap,
+                            )
                         })
                         .inner;
                     if !blocked {
                         self.dispatch(messages);
+                    }
+                } else if self.bottom_dock_tab == BottomDockTab::DopeSheet {
+                    let shortcuts_enabled = !blocked
+                        && !viewer_hovered
+                        && ui.rect_contains_pointer(ui.max_rect())
+                        && !ui.ctx().egui_wants_keyboard_input();
+                    let keymap = self.resolved_animation_keymap();
+                    let messages = ui
+                        .add_enabled_ui(!blocked, |ui| {
+                            self.dope_sheet.show_with_keymap(
+                                ui,
+                                &self.graph,
+                                &self.canvas.selected_nodes,
+                                self.timeline.start,
+                                self.timeline.end,
+                                self.timeline.current,
+                                shortcuts_enabled,
+                                keymap,
+                            )
+                        })
+                        .inner;
+                    if !blocked {
+                        self.apply_dope_sheet_messages(messages);
                     }
                 } else {
                     if !modal_open && self.pending_recovery.is_none() {
@@ -3009,7 +3164,7 @@ impl TanovaApp {
         // uploads are displayed the instant the worker finishes — even if the
         // mouse isn't moving and no new kernel messages are in flight.
         let is_dragging = self.properties_knob_drag_active()
-            || self.curve_editor.is_dragging_key()
+            || self.is_dragging_animation_editor()
             || self.viewer.is_dragging_overlay();
         if is_dragging || (self.awaiting_kernel && !self.timeline.playing) {
             ui.ctx().request_repaint();
@@ -3021,6 +3176,21 @@ impl TanovaApp {
 
     fn properties_knob_drag_active(&self) -> bool {
         self.properties_panel_visible && self.properties.is_dragging_knob()
+    }
+
+    fn is_dragging_animation_editor(&self) -> bool {
+        self.curve_editor.is_dragging_key() || self.dope_sheet.is_dragging()
+    }
+
+    fn pointer_over_animation_editor(&self, ctx: &egui::Context) -> bool {
+        let Some(pointer) = ctx.input(|input| input.pointer.hover_pos()) else {
+            return false;
+        };
+        match self.bottom_dock_tab {
+            BottomDockTab::CurveEditor => self.curve_editor.pointer_over(pointer),
+            BottomDockTab::DopeSheet => self.dope_sheet.pointer_over(pointer),
+            BottomDockTab::NodeGraph => false,
+        }
     }
 
     fn draw_properties_rail_and_splitter(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3229,6 +3399,18 @@ impl TanovaApp {
             .resolve_roto_workflow(self.canvas.theme == StudioTheme::Midnight)
     }
 
+    pub fn resolved_animation_keymap(&self) -> AnimationKeymap {
+        match self
+            .workspace_prefs
+            .resolve_animation_keymap(self.canvas.theme == StudioTheme::Midnight)
+        {
+            AnimationKeymapPreset::Spline => AnimationKeymap::Spline,
+            AnimationKeymapPreset::FollowTheme | AnimationKeymapPreset::Standard => {
+                AnimationKeymap::Standard
+            }
+        }
+    }
+
     fn canvas_roto_workflow(&self) -> RotoWorkflowMode {
         match self.resolved_roto_workflow() {
             RotoWorkflowPreset::DirectMaskPin => RotoWorkflowMode::DirectMaskPin,
@@ -3317,6 +3499,25 @@ impl TanovaApp {
                         ui.colored_label(
                             style.text_secondary,
                             "Follow Theme: Classic / Slate use Merge Branch. Midnight uses Direct Mask Pin.",
+                        );
+                        ui.add_space(4.0);
+                        ui.label("Animation Keys");
+                        let mut animation_keymap = prefs.animation_keymap;
+                        ui.horizontal_wrapped(|ui| {
+                            for (choice, label) in [
+                                (AnimationKeymapPreset::FollowTheme, "Follow Theme"),
+                                (AnimationKeymapPreset::Standard, "Standard"),
+                                (AnimationKeymapPreset::Spline, "Spline"),
+                            ] {
+                                ui.selectable_value(&mut animation_keymap, choice, label);
+                            }
+                        });
+                        if animation_keymap != prefs.animation_keymap {
+                            prefs.animation_keymap = animation_keymap;
+                        }
+                        ui.colored_label(
+                            style.text_secondary,
+                            "Follow Theme: Classic / Slate use Standard. Midnight uses Spline.",
                         );
                         ui.separator();
                         let before = prefs.resolve(is_midnight);
@@ -4358,7 +4559,7 @@ impl TanovaApp {
     }
 
     fn handle_file_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.curve_editor.is_dragging_key()
+        if self.is_dragging_animation_editor()
             || ctx.egui_wants_keyboard_input()
             || self.canvas.is_search_open()
             || self.edit_modal_open()
@@ -5678,7 +5879,7 @@ impl TanovaApp {
             return None;
         }
         let is_dragging = self.properties_knob_drag_active()
-            || self.curve_editor.is_dragging_key()
+            || self.is_dragging_animation_editor()
             || self.viewer.is_dragging_overlay();
         if is_dragging {
             return None;
@@ -5714,7 +5915,7 @@ impl TanovaApp {
                 let Some(recovery_dir) = &self.recovery_dir else {
                     return;
                 };
-                let path = recovery_dir.join("autosave.tnv");
+                let path = self.next_autosave_path(recovery_dir);
                 let source_path = self.script_path.clone();
                 self.autosave_in_flight = true;
                 if self
@@ -5743,20 +5944,170 @@ impl TanovaApp {
     fn clear_recovery_snapshot(&mut self) {
         self.autosave_retry_after = None;
         self.discard_autosave_completion |= self.autosave_in_flight;
+        // Retire ONLY the recovery snapshot owned by this active session so
+        // independent crashed sessions or incompatible newer-schema snapshots
+        // are never deleted by saving another project or exiting cleanly.
+        self.recovery_snapshot_lock = None;
         if let Some(path) = self.recovery_snapshot_path.take() {
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(Self::recovery_lock_path(&path));
         }
     }
 
-    /// Stages a crash-recovery modal if an autosave snapshot exists at startup.
+    fn recovery_lock_path(snapshot: &Path) -> PathBuf {
+        let mut os = snapshot.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    #[allow(clippy::incompatible_msrv)]
+    fn acquire_recovery_lock(snapshot: &Path) -> Option<std::fs::File> {
+        let lock_path = Self::recovery_lock_path(snapshot);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    }
+
+    #[allow(clippy::incompatible_msrv)]
+    fn is_snapshot_locked_by_other(snapshot: &Path) -> bool {
+        let lock_path = Self::recovery_lock_path(snapshot);
+        if !lock_path.exists() {
+            return false;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    }
+
+    fn is_verified_recovery_snapshot(path: &Path) -> bool {
+        if path.file_name().is_some_and(|name| name == "autosave.tnv") {
+            return true;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        content.lines().take(8).any(|line| {
+            let trimmed = line.trim();
+            trimmed == "# tanova_recovery_snapshot 1"
+                || trimmed.starts_with("# tanova_recovery_source ")
+        })
+    }
+
+    /// Returns true when the live graph uses schema-2 features (`Grade.channels`
+    /// override/expression or weighted Bezier curve weights). Schema-2 autosaves
+    /// write to `autosave_v2.tnv` so rolling back to an older schema-1 binary
+    /// never mistakes a valid newer autosave for corrupt data and deletes it.
+    fn graph_requires_schema_v2(&self) -> bool {
+        self.graph.nodes().iter().any(|node| {
+            let grade_channels = node.kind == "Grade"
+                && (matches!(
+                    node.knobs.get("channels"),
+                    Some(KnobValue::Text(channels))
+                        if !channels.trim().is_empty()
+                            && !channels.trim().eq_ignore_ascii_case("rgb")
+                ) || node
+                    .expressions
+                    .get("channels")
+                    .is_some_and(|expr| !expr.trim().is_empty()));
+            let weighted_bezier = node.curves.values().any(|curves| {
+                curves.iter().any(|curve| {
+                    curve
+                        .keys
+                        .iter()
+                        .any(|key| key.in_weight.is_some() || key.out_weight.is_some())
+                })
+            });
+            grade_channels || weighted_bezier
+        })
+    }
+
+    fn next_autosave_path(&self, recovery_dir: &Path) -> PathBuf {
+        let v2 = self.graph_requires_schema_v2();
+        let canonical = recovery_dir.join(if v2 {
+            "autosave_v2.tnv"
+        } else {
+            "autosave.tnv"
+        });
+        if !canonical.exists()
+            || self.recovery_snapshot_path.as_deref() == Some(canonical.as_path())
+        {
+            return canonical;
+        }
+        // An unowned snapshot already occupies the canonical slot (for example,
+        // an independent session or incompatible newer-schema snapshot). Use a
+        // session-scoped filename so we never clobber it.
+        let prefix = if v2 { "autosave_v2" } else { "autosave_v1" };
+        let pid = std::process::id();
+        let candidate = recovery_dir.join(format!("{prefix}_{pid}.tnv"));
+        if !candidate.exists()
+            || self.recovery_snapshot_path.as_deref() == Some(candidate.as_path())
+        {
+            return candidate;
+        }
+        for suffix in 1u32..=10_000 {
+            let next = recovery_dir.join(format!("{prefix}_{pid}_{suffix}.tnv"));
+            if !next.exists() || self.recovery_snapshot_path.as_deref() == Some(next.as_path()) {
+                return next;
+            }
+        }
+        candidate
+    }
+
+    fn advance_pending_recovery(&mut self) {
+        if self.pending_recovery.is_some() {
+            return;
+        }
+        while !self.pending_recovery_queue.is_empty() {
+            let next = self.pending_recovery_queue.remove(0);
+            if next.exists() {
+                self.pending_recovery = Some(next);
+                break;
+            }
+        }
+    }
+
+    /// Stages crash-recovery modals for all independent autosave snapshots found
+    /// at startup (newest first), keeping each snapshot isolated.
     fn check_for_recovery_snapshot(&mut self) {
         let Some(recovery_dir) = &self.recovery_dir else {
             return;
         };
-        let snapshot = recovery_dir.join("autosave.tnv");
-        if snapshot.exists() {
-            self.pending_recovery = Some(snapshot);
-        }
+        let Ok(entries) = std::fs::read_dir(recovery_dir) else {
+            return;
+        };
+        let mut snapshots: Vec<(Option<std::time::SystemTime>, PathBuf)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path.file_name().is_some_and(Self::is_autosave_filename)
+                    && !Self::is_snapshot_locked_by_other(path)
+                    && Self::is_verified_recovery_snapshot(path)
+            })
+            .map(|path| {
+                let modified = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok();
+                (modified, path)
+            })
+            .collect();
+        snapshots.sort_by(|(a_time, a_path), (b_time, b_path)| {
+            b_time.cmp(a_time).then_with(|| b_path.cmp(a_path))
+        });
+        let mut ordered = snapshots.into_iter().map(|(_, path)| path);
+        self.pending_recovery = ordered.next();
+        self.pending_recovery_queue = ordered.collect();
     }
 
     /// Restores the staged recovery snapshot to its `recovery_source` path, dirty.
@@ -5770,51 +6121,69 @@ impl TanovaApp {
         };
         let Ok(content) = std::fs::read_to_string(&snapshot) else {
             let _ = std::fs::remove_file(&snapshot);
+            self.advance_pending_recovery();
             return;
         };
         let mut dag = Dag::new();
         dag.set_project_format(self.graph.project_format());
-        if let Ok(parsed) = load_nk_into_dag(&content, &mut dag) {
-            let recovery_source = parsed.recovery_source;
-            let source_dir = recovery_source.as_deref().and_then(project_directory);
-            let viewer_target = match self.workflow {
-                ViewerWorkflow::Nuke => dag
-                    .nodes()
-                    .find(|node| node.kind == "Viewer")
-                    .map(|node| node.id),
-                ViewerWorkflow::Fusion => None,
-            };
-            self.group_sources = collect_group_sources(&dag);
-            self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
-            self.reset_script_view(viewer_target);
-            let clamped_frame = parsed
-                .project_settings
-                .and_then(|settings| self.update_project_settings(settings));
-            self.script_path = recovery_source;
-            self.is_dirty = true;
-            self.last_script_error = None;
-            self.last_auto_save = None;
-            self.mark_autosave_dirty();
-            // Track the existing snapshot so it can be removed on save/new/
-            // open/exit; do NOT delete it here (second-crash safety).
-            self.recovery_snapshot_path = Some(snapshot.clone());
-            let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
-            let _ = self.kernel.send(KernelMessage::ReplaceDag {
-                dag: Box::new(dag),
-                viewer_target,
-            });
-            // Replacing a graph resets its undo state. Record recovered edits in
-            // the kernel too so its clean-state echo cannot clear recovery.
-            let mut messages = vec![KernelMessage::SetProjectSettings {
-                settings: parsed.project_settings,
-                mark_dirty: true,
-            }];
-            if let Some(frame) = clamped_frame {
-                messages.push(KernelMessage::SetTime(frame));
+        match load_nk_into_dag(&content, &mut dag) {
+            Ok(parsed) => {
+                let recovery_source = parsed.recovery_source;
+                let source_dir = recovery_source.as_deref().and_then(project_directory);
+                let viewer_target = match self.workflow {
+                    ViewerWorkflow::Nuke => dag
+                        .nodes()
+                        .find(|node| node.kind == "Viewer")
+                        .map(|node| node.id),
+                    ViewerWorkflow::Fusion => None,
+                };
+                self.group_sources = collect_group_sources(&dag);
+                self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
+                self.reset_script_view(viewer_target);
+                let clamped_frame = parsed
+                    .project_settings
+                    .and_then(|settings| self.update_project_settings(settings));
+                self.script_path = recovery_source;
+                self.is_dirty = true;
+                self.last_script_error = None;
+                self.last_auto_save = None;
+                self.mark_autosave_dirty();
+                // Track only this restored snapshot as owned by the active
+                // session and lock its sidecar so another running instance
+                // cannot stage or delete it while this session is live.
+                self.recovery_snapshot_lock = Self::acquire_recovery_lock(&snapshot);
+                self.recovery_snapshot_path = Some(snapshot.clone());
+                self.pending_recovery_queue.clear();
+                let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
+                let _ = self.kernel.send(KernelMessage::ReplaceDag {
+                    dag: Box::new(dag),
+                    viewer_target,
+                });
+                // Replacing a graph resets its undo state. Record recovered edits in
+                // the kernel too so its clean-state echo cannot clear recovery.
+                let mut messages = vec![KernelMessage::SetProjectSettings {
+                    settings: parsed.project_settings,
+                    mark_dirty: true,
+                }];
+                if let Some(frame) = clamped_frame {
+                    messages.push(KernelMessage::SetTime(frame));
+                }
+                self.dispatch(messages);
             }
-            self.dispatch(messages);
-        } else {
-            let _ = std::fs::remove_file(&snapshot);
+            Err(error) => {
+                let message = error.to_string();
+                let incompatible_schema = message.contains("schema")
+                    || message.contains("feature")
+                    || message.contains("newer");
+                if incompatible_schema {
+                    self.last_script_error = Some(format!(
+                        "Recovery snapshot requires a newer Tanova version: {message}"
+                    ));
+                } else {
+                    let _ = std::fs::remove_file(&snapshot);
+                }
+                self.advance_pending_recovery();
+            }
         }
     }
 
@@ -5845,8 +6214,16 @@ impl TanovaApp {
                                 .allocate_exact_size(egui::vec2(20.0, 22.0), egui::Sense::hover());
                             paint_icon_file(ui.painter(), icon, style.text_secondary);
                             ui.vertical(|ui| {
+                                let heading = if self.pending_recovery_queue.is_empty() {
+                                    "Recovery snapshot available".to_string()
+                                } else {
+                                    format!(
+                                        "Recovery snapshot available ({} more waiting)",
+                                        self.pending_recovery_queue.len()
+                                    )
+                                };
                                 ui.label(tanova_ui::semibold_text(
-                                    "Recovery snapshot available",
+                                    heading,
                                     14.0,
                                     style.text_primary,
                                 ));
@@ -5886,15 +6263,20 @@ impl TanovaApp {
             });
         if dismiss {
             self.pending_recovery = None;
+            self.advance_pending_recovery();
         }
         if restore {
             self.restore_recovery_snapshot();
-            self.pending_recovery = None;
         }
         if discard {
+            if self.recovery_snapshot_path.as_deref() == Some(snapshot.as_path()) {
+                self.recovery_snapshot_lock = None;
+                self.recovery_snapshot_path = None;
+            }
             let _ = std::fs::remove_file(&snapshot);
+            let _ = std::fs::remove_file(Self::recovery_lock_path(&snapshot));
             self.pending_recovery = None;
-            self.recovery_snapshot_path = None;
+            self.advance_pending_recovery();
         }
     }
 
@@ -6699,7 +7081,8 @@ mod tests {
 
     use super::*;
     use egui::{Modifiers, PointerButton, Pos2, Rect, Vec2};
-    use tanova_render::{Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape};
+    use tanova_kernel::types::{AnimationCurve, InterpMode};
+    use tanova_render::{Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, RotoShapeOp};
     use tanova_ui::{DOT_SIZE, NODE_SIZE, spawn_node_message};
 
     /// Serializes GPU-backed tests.
@@ -11282,7 +11665,7 @@ mod tests {
             ],
         );
         assert_eq!(app.active_viewer_pane, 2);
-        assert_eq!(app.viewer.channel, tanova_render::ViewerChannel::Rgba);
+        assert_eq!(app.viewer.channel, tanova_render::ViewerChannel::Rgb);
         assert_eq!(app.viewer2.channel, tanova_render::ViewerChannel::Alpha);
 
         app.canvas.primary_selected = Some(CONSTANT);
@@ -12511,17 +12894,21 @@ mod tests {
         assert_eq!(blur.kind, "Blur");
         assert_eq!(transform.kind, "Transform");
 
-        // Vertical B-pipe spacing: y + 90, + 180, + 270. The third card would
-        // land on the seeded Viewer, so the overlap nudge moves it right.
+        // Grade now splices into Constant -> Grade #2, then Blur splices into
+        // Grade #4 -> Grade #2, then Transform splices into Blur #5 -> Grade #2.
+        // Each splice places the new card below its upstream at 38px spacing and
+        // pushes downstream cards down, so there are zero overlaps and no sideways
+        // nudge. Expected chain: Constant #1 -> Grade #4 -> Blur #5 -> Transform #6
+        // -> Grade #2 -> Viewer #3.
         assert_eq!(grade.x, start_x);
-        assert_eq!(grade.y, start_y + 90.0);
+        assert_eq!(grade.y, start_y + 110.0);
         assert_eq!(blur.x, start_x);
-        assert_eq!(blur.y, start_y + 180.0);
-        assert_eq!(transform.y, start_y + 270.0);
+        assert_eq!(blur.y, start_y + 220.0);
+        assert_eq!(transform.x, start_x);
         assert_eq!(
-            transform.x,
-            start_x + 140.0,
-            "the Transform must nudge aside instead of stacking on the Viewer"
+            transform.y,
+            start_y + 330.0,
+            "Transform splices below Blur without sideways nudge"
         );
 
         assert_eq!(
@@ -12576,6 +12963,141 @@ mod tests {
                 .map(|edge| edge.from_node),
             Some(NodeId(4)),
             "the earlier Grade -> Blur wire must survive the undo"
+        );
+
+        app.kernel.shutdown();
+    }
+
+    /// Spawning `Grade` below a wired `Merge2` splices it into the pipe:
+    /// `Merge2 -> Viewer` becomes `Merge2 -> Grade -> Viewer` in one atomic batch.
+    /// Undo restores `Merge2 -> Viewer`.
+    #[test]
+    fn spawning_grade_on_wired_merge2_splices_into_pipe_and_undoes() {
+        tanova_nodes::ensure_linked();
+
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+
+        let seed_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < seed_deadline && app.graph.node_count() != 3 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.graph.node_count(), 3, "starter comp must land");
+
+        let merge2 = NodeId(4);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Insert Merge2 #4 between Grade #2 and Viewer #3.
+        app.dispatch(vec![
+            KernelMessage::Execute(UndoableCommand::AddNode {
+                id: merge2,
+                kind: "Merge2".to_string(),
+                x: 40.0,
+                y: 164.0,
+            }),
+            KernelMessage::Execute(UndoableCommand::DisconnectEdge {
+                from_node: GRADE,
+                from_port: PortId(0),
+                to_node: VIEWER,
+                to_port: PortId(0),
+            }),
+            KernelMessage::Execute(UndoableCommand::ConnectEdge {
+                from_node: GRADE,
+                from_port: PortId(0),
+                to_node: merge2,
+                to_port: PortId(0),
+            }),
+            KernelMessage::Execute(UndoableCommand::ConnectEdge {
+                from_node: merge2,
+                from_port: PortId(0),
+                to_node: VIEWER,
+                to_port: PortId(0),
+            }),
+        ]);
+
+        let settle_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < settle_deadline {
+            app.pump();
+            if app.graph.node_count() == 4
+                && app
+                    .graph
+                    .incoming_edge(VIEWER, PortId(0))
+                    .map(|e| e.from_node)
+                    == Some(merge2)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.graph.node_count(), 4);
+        assert_eq!(
+            app.graph
+                .incoming_edge(VIEWER, PortId(0))
+                .map(|e| e.from_node),
+            Some(merge2),
+            "Grade #2 -> Merge2 #4 -> Viewer #3"
+        );
+
+        app.canvas.selected_nodes = HashSet::from([merge2]);
+        app.canvas.primary_selected = Some(merge2);
+
+        press_canvas_key(&mut app, &ctx, screen, egui::Key::G, Modifiers::NONE);
+
+        let grade_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < grade_deadline && app.graph.node_count() != 5 {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.graph.node_count(), 5, "Grade #5 must spawn");
+
+        let grade = app.graph.node(NodeId(5)).expect("spawned Grade #5");
+        assert_eq!(grade.kind, "Grade");
+
+        // Splice: Merge2 #4 -> Grade #5 -> Viewer #3.
+        assert_eq!(
+            app.graph
+                .incoming_edge(NodeId(5), PortId(0))
+                .map(|e| e.from_node),
+            Some(merge2),
+            "Merge2 #4 -> Grade #5"
+        );
+        assert_eq!(
+            app.graph
+                .incoming_edge(VIEWER, PortId(0))
+                .map(|e| e.from_node),
+            Some(NodeId(5)),
+            "Grade #5 -> Viewer #3"
+        );
+        assert_eq!(
+            app.graph
+                .incoming_edge(merge2, PortId(0))
+                .map(|e| e.from_node),
+            Some(GRADE),
+            "Grade #2 -> Merge2 #4"
+        );
+
+        // One undo restores Merge2 #4 -> Viewer #3.
+        app.dispatch(vec![KernelMessage::Undo]);
+        let undo_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < undo_deadline {
+            app.pump();
+            if app.graph.node_count() == 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(app.graph.node_count(), 4, "Grade #5 must be removed");
+        assert!(app.graph.node(NodeId(5)).is_none(), "Grade #5 must be gone");
+        assert_eq!(
+            app.graph
+                .incoming_edge(VIEWER, PortId(0))
+                .map(|e| e.from_node),
+            Some(merge2),
+            "undo restores Merge2 #4 -> Viewer #3"
         );
 
         app.kernel.shutdown();
@@ -14218,7 +14740,7 @@ mod tests {
         });
 
         // Switch to the Curve Editor tab and run one draw frame.
-        app.curve_editor_view = true;
+        app.bottom_dock_tab = BottomDockTab::CurveEditor;
         run_app_frame(&ctx, &mut app, screen, vec![]);
 
         // The Curve Editor must have auto-selected Grade #2's mix curve.
@@ -14228,6 +14750,449 @@ mod tests {
             "curve editor must populate selected_curve from the inspected node's animated curves"
         );
 
+        app.kernel.shutdown();
+    }
+
+    #[test]
+    fn curve_editor_sidebar_switch_persists_while_node_graph_selection_is_unchanged() {
+        use tanova_kernel::{AnimationCurve, InterpMode, Keyframe};
+
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        let blur_id = NodeId(4);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: blur_id,
+            kind: "Blur".into(),
+            x: 420.0,
+            y: 10.0,
+        })]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(blur_id).is_some() && !app.awaiting_kernel
+        });
+
+        let keyed = AnimationCurve {
+            keys: vec![
+                Keyframe::new(1.0, 0.0, InterpMode::Smooth),
+                Keyframe::new(10.0, 1.0, InterpMode::Smooth),
+            ],
+        };
+        app.apply_optimistic_mirror_update(&UndoableCommand::SetKnobCurve {
+            node: GRADE,
+            name: "gain".into(),
+            curves: vec![keyed.clone(), keyed.clone(), keyed.clone(), keyed.clone()],
+            previous: Vec::new(),
+        });
+        app.apply_optimistic_mirror_update(&UndoableCommand::SetKnobCurve {
+            node: blur_id,
+            name: "size".into(),
+            curves: vec![keyed],
+            previous: Vec::new(),
+        });
+
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        app.canvas.primary_selected = Some(GRADE);
+        app.bottom_dock_tab = BottomDockTab::CurveEditor;
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((GRADE, "gain".into(), 0))
+        );
+
+        let pass = |app: &mut TanovaApp, events: Vec<egui::Event>| {
+            fn collect_labels(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            collect_labels(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ctx.root_ui(|ui| app.draw(ui)),
+            );
+            let mut labels = Vec::new();
+            for shape in &output.shapes {
+                collect_labels(&shape.shape, &mut labels);
+            }
+            output.drop_without_applying_deltas();
+            labels
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let click = |app: &mut TanovaApp, label: &str| {
+            let labels = pass(app, vec![]);
+            let pos = labels
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("missing sidebar label '{label}'"));
+            let _ = pass(app, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+            let _ = pass(app, vec![button(pos, false)]);
+            let _ = pass(app, vec![]);
+        };
+
+        click(&mut app, "All");
+        assert!(app.curve_editor.show_all_curves);
+        click(&mut app, "size #4 ch0");
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((blur_id, "size".into(), 0)),
+            "clicking Blur size in All mode must switch the active curve"
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((blur_id, "size".into(), 0)),
+            "sidebar Blur selection must not snap back while Node Graph selection is unchanged"
+        );
+
+        click(&mut app, "gain #2 ch2");
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((GRADE, "gain".into(), 2)),
+            "clicking Grade gain ch2 must switch channels"
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![]);
+        assert_eq!(
+            app.curve_editor.selected_curve,
+            Some((GRADE, "gain".into(), 2)),
+            "sidebar Grade channel selection must not snap back to ch0"
+        );
+
+        app.kernel.shutdown();
+    }
+
+    #[test]
+    fn dope_sheet_tab_displays_numeric_and_roto_keys_and_undoes_retime_atomically() {
+        use std::collections::BTreeSet;
+        use tanova_kernel::{AnimationCurve, InterpMode};
+        use tanova_render::RotoShapeOp;
+        use tanova_ui::{DopeFilterMode, DopeKeyId, DopeTrackTarget, collect_tracks};
+
+        fn has_text(shape: &egui::Shape, wanted: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == wanted,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, wanted)),
+                _ => false,
+            }
+        }
+
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        let roto_id = NodeId(150);
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: roto_id,
+            kind: "Roto".into(),
+            x: 420.0,
+            y: 10.0,
+        })]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(roto_id).is_some() && !app.awaiting_kernel
+        });
+
+        let points = vec![
+            RotoPoint {
+                x: 20.0,
+                y: 20.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 80.0,
+                y: 20.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 80.0,
+                y: 80.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+            RotoPoint {
+                x: 20.0,
+                y: 80.0,
+                in_dx: 0.0,
+                in_dy: 0.0,
+                out_dx: 0.0,
+                out_dy: 0.0,
+            },
+        ];
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                op: RotoShapeOp::Add,
+                closed: true,
+                animated: true,
+                keyframes: vec![
+                    RotoKeyframe {
+                        frame: 1.0,
+                        points: points.clone(),
+                    },
+                    RotoKeyframe {
+                        frame: 20.0,
+                        points: points.clone(),
+                    },
+                ],
+            }],
+        };
+        let mut mix_curve = AnimationCurve::new();
+        mix_curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        mix_curve.set_key(20.0, 1.0, InterpMode::Smooth);
+        app.dispatch(vec![
+            KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: roto_id,
+                knob: "roto_data".into(),
+                value: KnobValue::Text(doc.encode()),
+                previous: KnobValue::Text(String::new()),
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnobCurve {
+                node: GRADE,
+                name: "mix".into(),
+                curves: vec![mix_curve],
+                previous: Vec::new(),
+            }),
+        ]);
+
+        let numeric_frames = |app: &TanovaApp| -> Vec<f64> {
+            app.graph
+                .node(GRADE)
+                .and_then(|node| node.curves.get("mix"))
+                .map(|curves| curves[0].keys.iter().map(|key| key.frame).collect())
+                .unwrap_or_default()
+        };
+        let roto_frames = |app: &TanovaApp| -> Vec<f64> {
+            match app
+                .graph
+                .node(roto_id)
+                .and_then(|node| node.knobs.get("roto_data"))
+            {
+                Some(KnobValue::Text(text)) => RotoDocument::decode(text)
+                    .shapes
+                    .first()
+                    .map(|shape| shape.keyframes.iter().map(|key| key.frame).collect())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        };
+        wait_for_project_event(&mut app, |app| {
+            numeric_frames(app) == vec![1.0, 20.0]
+                && roto_frames(app) == vec![1.0, 20.0]
+                && !app.awaiting_kernel
+        });
+
+        app.bottom_dock_tab = BottomDockTab::DopeSheet;
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| ctx.root_ui(|ui| app.draw(ui)),
+        );
+        for label in ["Dope Sheet", "All Keys", "Grade.mix", "Roto Shape 1 [Add]"] {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| has_text(&shape.shape, label)),
+                "Dope Sheet tab must paint `{label}`"
+            );
+        }
+        output.drop_without_applying_deltas();
+        let tracks = collect_tracks(&app.graph, &HashSet::new(), DopeFilterMode::AllAnimated);
+        assert_eq!(
+            tracks.len(),
+            2,
+            "Dope Sheet must list numeric and Roto tracks"
+        );
+        assert!(tracks.iter().any(|track| !track.is_roto));
+        assert!(tracks.iter().any(|track| track.is_roto));
+
+        app.dope_sheet.selected_keys = BTreeSet::from([
+            DopeKeyId::new(
+                DopeTrackTarget::NumericCurve {
+                    node: GRADE,
+                    knob: "mix".into(),
+                    channel: 0,
+                },
+                20.0,
+            ),
+            DopeKeyId::new(
+                DopeTrackTarget::RotoShape {
+                    node: roto_id,
+                    shape_index: 0,
+                },
+                20.0,
+            ),
+        ]);
+        let messages = app.dope_sheet.slide_selected_keys(&app.graph, 5.0);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [KernelMessage::Execute(UndoableCommand::Batch(commands))] if commands.len() == 2
+            ),
+            "slide must produce one atomic batch covering numeric and Roto keys"
+        );
+        app.dispatch(messages);
+        wait_for_project_event(&mut app, |app| {
+            numeric_frames(app) == vec![1.0, 25.0]
+                && roto_frames(app) == vec![1.0, 25.0]
+                && !app.awaiting_kernel
+        });
+
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| {
+            numeric_frames(app) == vec![1.0, 20.0]
+                && roto_frames(app) == vec![1.0, 20.0]
+                && !app.awaiting_kernel
+        });
+        let restored_text = match app
+            .graph
+            .node(roto_id)
+            .and_then(|node| node.knobs.get("roto_data"))
+        {
+            Some(KnobValue::Text(text)) => text.clone(),
+            other => panic!("roto_data must stay text, got {other:?}"),
+        };
+        let restored = RotoDocument::decode(&restored_text);
+        assert_eq!(restored.shapes[0].keyframes[0].points, points);
+        assert_eq!(restored.shapes[0].keyframes[1].points, points);
+
+        app.kernel.shutdown();
+    }
+
+    #[test]
+    fn dope_sheet_ruler_scrub_pauses_active_playback() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node(GRADE).is_some());
+        app.timeline = TimelineState {
+            start: 1,
+            end: 100,
+            current: 10.0,
+            playing: true,
+            fps: 24.0,
+        };
+        app.playback_last_tick = Some(Instant::now());
+        app.playback_accumulator_secs = 0.05;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let mut baseline_messages = Vec::new();
+        let baseline = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    baseline_messages = app.dope_sheet.show(
+                        ui,
+                        &app.graph,
+                        &app.canvas.selected_nodes,
+                        app.timeline.start,
+                        app.timeline.end,
+                        app.timeline.current,
+                        false,
+                    );
+                });
+            },
+        );
+        fn find_text_pos(shape: &egui::Shape, wanted: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == wanted => Some(text.pos),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| find_text_pos(shape, wanted))
+                }
+                _ => None,
+            }
+        }
+        let frame_label_pos = baseline
+            .shapes
+            .iter()
+            .find_map(|shape| find_text_pos(&shape.shape, "Frame"))
+            .expect("Dope Sheet ruler must paint its Frame label");
+        baseline.drop_without_applying_deltas();
+        assert!(baseline_messages.is_empty());
+
+        let pointer = Pos2::new(frame_label_pos.x + 250.0, frame_label_pos.y);
+        let mut messages = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::PointerButton {
+                        pos: pointer,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    messages = app.dope_sheet.show(
+                        ui,
+                        &app.graph,
+                        &app.canvas.selected_nodes,
+                        app.timeline.start,
+                        app.timeline.end,
+                        app.timeline.current,
+                        false,
+                    );
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, KernelMessage::SetTime(_))),
+            "ruler press must emit SetTime: {messages:?}"
+        );
+        app.apply_dope_sheet_messages(messages);
+        assert!(!app.timeline.playing);
+        assert_eq!(app.playback_last_tick, None);
+        assert_eq!(app.playback_accumulator_secs, 0.0);
+        assert!((1.0..=100.0).contains(&app.timeline.current));
         app.kernel.shutdown();
     }
 
@@ -16879,6 +17844,34 @@ mod tests {
             saved.contains("roto_workflow=direct_mask_pin\n"),
             "roto workflow must persist immediately: {saved}"
         );
+        assert!(find_in_modal(&mut app, "Animation Keys").x > 0.0);
+        let spline_pos = find_in_modal(&mut app, "Spline");
+        for pressed in [true, false] {
+            run_app_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(spline_pos),
+                    egui::Event::PointerButton {
+                        pos: spline_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(
+            app.workspace_prefs.animation_keymap,
+            AnimationKeymapPreset::Spline
+        );
+        assert_eq!(app.resolved_animation_keymap(), AnimationKeymap::Spline);
+        let saved = std::fs::read_to_string(&preferences_path).expect("preferences persisted");
+        assert!(
+            saved.contains("animation_keymap=spline\n"),
+            "animation keymap must persist immediately: {saved}"
+        );
 
         let reset_pos = find_in_modal(&mut app, "Reset to Follow Theme");
         for pressed in [true, false] {
@@ -16906,13 +17899,16 @@ mod tests {
             app.resolved_roto_workflow(),
             RotoWorkflowPreset::DirectMaskPin
         );
+        assert_eq!(app.resolved_animation_keymap(), AnimationKeymap::Spline);
         app.canvas.theme = StudioTheme::Classic;
         assert_eq!(
             app.resolved_roto_workflow(),
             RotoWorkflowPreset::MergeBranch
         );
+        assert_eq!(app.resolved_animation_keymap(), AnimationKeymap::Standard);
         let saved = std::fs::read_to_string(&preferences_path).expect("reset persisted");
         assert!(saved.contains("roto_workflow=follow_theme\n"), "{saved}");
+        assert!(saved.contains("animation_keymap=follow_theme\n"), "{saved}");
         let _ = std::fs::remove_file(&preferences_path);
         app.shutdown();
     }
@@ -17322,5 +18318,810 @@ mod tests {
         assert!(app.scopes.texture_size.is_none());
         assert!(!app.scopes.has_cached_resources());
         app.shutdown();
+    }
+
+    #[test]
+    fn ctrl_s_still_saves_while_hovering_animation_editors_and_dope_sheet_copy_does_not_copy_nodes()
+    {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let preferences_path =
+            std::env::temp_dir().join(format!("tanova-ctrl-s-test-{}.tnv", std::process::id()));
+        let temp_script_path =
+            std::env::temp_dir().join(format!("tanova-ctrl-s-script-{}.tnv", std::process::id()));
+        let _ = std::fs::remove_file(&preferences_path);
+        let _ = std::fs::remove_file(&temp_script_path);
+        app.preferences_path = Some(preferences_path.clone());
+        app.script_path = Some(temp_script_path.clone());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // Wait for starter comp.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && app.graph.node_count() < 3 {
+            run_app_frame(&ctx, &mut app, screen, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.graph.node_count(), 3);
+
+        // Make the project dirty via kernel dispatch.
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: GRADE,
+            knob: "mix".into(),
+            value: KnobValue::Float(0.5),
+            previous: KnobValue::Float(1.0),
+        })]);
+        let dirty_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dirty_deadline && !app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.is_dirty, "app must be dirty after edit");
+
+        // --- Ctrl+S saves while hovering Curve Editor ---
+        app.bottom_dock_tab = BottomDockTab::CurveEditor;
+        // Position pointer over curve editor panel BEFORE sending the key event,
+        // so pointer_over is strictly populated prior to the key event.
+        let pointer = Pos2::new(100.0, 600.0);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::S, ctrl())]);
+        // Wait for save to complete (is_dirty cleared).
+        let save_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < save_deadline && app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !app.is_dirty,
+            "project must be clean after Ctrl+S over Curve Editor"
+        );
+        assert!(temp_script_path.exists(), "saved .tnv must exist");
+
+        // --- Ctrl+S saves while hovering Dope Sheet ---
+        // Make dirty again.
+        app.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: GRADE,
+            knob: "mix".into(),
+            value: KnobValue::Float(0.7),
+            previous: KnobValue::Float(0.5),
+        })]);
+        let dirty_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dirty_deadline && !app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.is_dirty, "app must be dirty after edit");
+        app.bottom_dock_tab = BottomDockTab::DopeSheet;
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![edit_key(egui::Key::S, ctrl())]);
+        // Wait for save to complete (is_dirty cleared).
+        let save_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < save_deadline && app.is_dirty {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !app.is_dirty,
+            "project must be clean after Ctrl+S over Dope Sheet"
+        );
+
+        // --- Plain S does NOT open Project Settings while hovering animation editor ---
+        app.bottom_dock_tab = BottomDockTab::CurveEditor;
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: Some(egui::Key::S),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            app.project_settings_modal.is_none(),
+            "plain S must not open Project Settings over Curve Editor"
+        );
+
+        // --- Ctrl+C while hovering Dope Sheet does NOT copy nodes ---
+        app.bottom_dock_tab = BottomDockTab::DopeSheet;
+        app.canvas.selected_nodes = HashSet::from([GRADE]);
+        app.canvas.primary_selected = Some(GRADE);
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        run_app_frame(&ctx, &mut app, screen, vec![egui::Event::Copy]);
+        app.pump();
+        assert!(
+            app.test_clipboard.is_none(),
+            "Ctrl+C over Dope Sheet must not populate node clipboard"
+        );
+        assert!(
+            app.internal_clipboard.is_none(),
+            "Ctrl+C over Dope Sheet must not populate internal clipboard"
+        );
+
+        app.kernel.shutdown();
+        let _ = std::fs::remove_file(&preferences_path);
+        let _ = std::fs::remove_file(&temp_script_path);
+    }
+
+    #[test]
+    fn cross_workflow_tnv_round_trip_is_bit_identical_and_isolates_preferences() {
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let temp_dir =
+            std::env::temp_dir().join(format!("tanova-cross-workflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let temp_a = temp_dir.join("workstation_a.tnv");
+        let temp_b = temp_dir.join("workstation_b.tnv");
+
+        let gpu_b = gpu.clone();
+        let mut app_a = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && app_a.graph.node_count() < 3 {
+            run_app_frame(&ctx, &mut app_a, screen, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_a.graph.node_count(), 3);
+
+        app_a.canvas.theme = StudioTheme::Midnight;
+        app_a.workspace_prefs.style_preset = PropertiesStylePreset::Focus;
+        app_a.workspace_prefs.roto_workflow = RotoWorkflowPreset::DirectMaskPin;
+        app_a.workspace_prefs.animation_keymap = AnimationKeymapPreset::Spline;
+
+        let grade_node_id = app_a
+            .graph
+            .nodes()
+            .iter()
+            .find(|n| n.kind == "Grade")
+            .map(|n| n.id)
+            .expect("Grade node");
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: grade_node_id,
+            knob: "channels".into(),
+            value: KnobValue::Text("rgba".into()),
+            previous: KnobValue::Text("rgb".into()),
+        })]);
+        let gd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < gd {
+            app_a.pump();
+            let k = app_a
+                .graph
+                .node(grade_node_id)
+                .and_then(|n| n.knobs.get("channels"));
+            if k == Some(&KnobValue::Text("rgba".into())) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: grade_node_id,
+            knob: "unpremult".into(),
+            value: KnobValue::Bool(true),
+            previous: KnobValue::Bool(false),
+        })]);
+        let ud = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < ud {
+            app_a.pump();
+            let k = app_a
+                .graph
+                .node(grade_node_id)
+                .and_then(|n| n.knobs.get("unpremult"));
+            if k == Some(&KnobValue::Bool(true)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: grade_node_id,
+            knob: "gain".into(),
+            value: KnobValue::Color([2.2, 1.4, 0.6, 1.0]),
+            previous: KnobValue::Color([1.0, 1.0, 1.0, 1.0]),
+        })]);
+        let gd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < gd {
+            app_a.pump();
+            if app_a
+                .graph
+                .node(grade_node_id)
+                .and_then(|n| n.knobs.get("gain"))
+                == Some(&KnobValue::Color([2.2, 1.4, 0.6, 1.0]))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut curve = AnimationCurve::new();
+        curve.set_key(10.0, 0.0, InterpMode::Smooth);
+        curve.set_key(20.0, 1.0, InterpMode::Smooth);
+        assert!(curve.set_key_weights(0, Some(0.80), Some(0.65)));
+        app_a.dispatch(vec![KernelMessage::Execute(
+            UndoableCommand::SetKnobCurve {
+                node: grade_node_id,
+                name: "mix".into(),
+                curves: vec![curve.clone()],
+                previous: Vec::new(),
+            },
+        )]);
+
+        let roto_id = NodeId(150);
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::AddNode {
+            id: roto_id,
+            kind: "Roto".into(),
+            x: 420.0,
+            y: 10.0,
+        })]);
+        let rd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd && app_a.graph.node(roto_id).is_none() {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app_a.graph.node(roto_id).is_some());
+        let make_square = |x0, y0, x1, y1| {
+            vec![
+                RotoPoint {
+                    x: x0,
+                    y: y0,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                },
+                RotoPoint {
+                    x: x1,
+                    y: y0,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                },
+                RotoPoint {
+                    x: x1,
+                    y: y1,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                },
+                RotoPoint {
+                    x: x0,
+                    y: y1,
+                    in_dx: 0.0,
+                    in_dy: 0.0,
+                    out_dx: 0.0,
+                    out_dy: 0.0,
+                },
+            ]
+        };
+        let doc = RotoDocument {
+            shapes: vec![RotoShape {
+                op: RotoShapeOp::Add,
+                closed: true,
+                animated: true,
+                keyframes: vec![
+                    RotoKeyframe {
+                        frame: 10.0,
+                        points: make_square(20.0, 20.0, 120.0, 120.0),
+                    },
+                    RotoKeyframe {
+                        frame: 20.0,
+                        points: make_square(100.0, 100.0, 220.0, 220.0),
+                    },
+                ],
+            }],
+        };
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::ConnectEdge {
+            from_node: roto_id,
+            from_port: PortId(0),
+            to_node: grade_node_id,
+            to_port: PortId(1),
+        })]);
+        let cd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < cd {
+            app_a.pump();
+            if app_a
+                .graph
+                .edges()
+                .iter()
+                .any(|e| e.from_node == roto_id && e.to_node == grade_node_id)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app_a
+                .graph
+                .edges()
+                .iter()
+                .any(|e| e.from_node == roto_id && e.to_node == grade_node_id)
+        );
+        app_a.dispatch(vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+            node: roto_id,
+            knob: "roto_data".into(),
+            value: KnobValue::Text(doc.encode()),
+            previous: KnobValue::Text(String::new()),
+        })]);
+
+        let rd2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd2 && app_a.awaiting_kernel {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_a.last_frame = None;
+        app_a.dispatch(vec![KernelMessage::SetTime(10.0)]);
+        let rd_t10 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd_t10 && (app_a.last_frame.is_none() || app_a.awaiting_kernel) {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels_a_t10 = app_a
+            .last_frame
+            .as_ref()
+            .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
+            .expect("Workstation A must produce a frame at t=10.0");
+
+        app_a.last_frame = None;
+        app_a.dispatch(vec![KernelMessage::SetTime(15.0)]);
+        let rd3 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd3 && (app_a.last_frame.is_none() || app_a.awaiting_kernel) {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels_a = app_a
+            .last_frame
+            .as_ref()
+            .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
+            .expect("Workstation A must produce a frame at t=15.0");
+
+        let mut control_diff = false;
+        for y in 0..pixels_a.bbox.height() {
+            for x in 0..pixels_a.bbox.width() {
+                if pixels_a.sample_rgba(x, y) != pixels_a_t10.sample_rgba(x, y) {
+                    control_diff = true;
+                    break;
+                }
+            }
+            if control_diff {
+                break;
+            }
+        }
+        assert!(
+            control_diff,
+            "animated Grade mix and Roto mask must produce observable pixel change between t=10.0 and t=15.0"
+        );
+
+        app_a.execute_save_to_path(temp_a.clone(), None);
+        let sd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < sd && !temp_a.exists() {
+            app_a.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(temp_a.exists(), "temp_a.tnv must exist");
+        let saved_a = std::fs::read_to_string(&temp_a).expect("read saved .tnv");
+        assert!(
+            saved_a.contains("# tanova_schema 2"),
+            "saved .tnv must contain schema 2"
+        );
+        assert!(
+            saved_a.contains("# tanova_features grade_channels weighted_bezier"),
+            "saved .tnv must contain features"
+        );
+        for pk in [
+            "style_preset",
+            "roto_workflow",
+            "animation_keymap",
+            "dock_position",
+            "card_mode",
+            "knob_layout",
+            "fusion_flat_chrome",
+            "hide_empty_viewer_cards",
+        ] {
+            assert!(!saved_a.contains(pk), "saved .tnv must not contain '{pk}'");
+        }
+
+        let mut app_b = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu_b.clone());
+        app_b.canvas.theme = StudioTheme::Classic;
+        app_b.workspace_prefs.style_preset = PropertiesStylePreset::Stack;
+        app_b.workspace_prefs.roto_workflow = RotoWorkflowPreset::MergeBranch;
+        app_b.workspace_prefs.animation_keymap = AnimationKeymapPreset::Standard;
+        let app_b_boot_ctx = egui::Context::default();
+        let app_b_boot_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let app_b_boot_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < app_b_boot_deadline
+            && (app_b.graph.node_count() < 3 || app_b.awaiting_kernel)
+        {
+            run_app_frame(&app_b_boot_ctx, &mut app_b, app_b_boot_screen, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_b.execute_new_script();
+        let nd = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < nd && app_b.graph.node_count() != 0 {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_b.graph.node_count(), 0);
+        app_b
+            .execute_open_path(temp_a.clone())
+            .expect("open workstation A .tnv");
+        let od = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < od && !app_b.graph.nodes().iter().any(|n| n.kind == "Roto") {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app_b.graph.nodes().iter().any(|n| n.kind == "Roto"),
+            "Roto node must load"
+        );
+        let sd2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < sd2 && app_b.awaiting_kernel {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_b.canvas.theme, StudioTheme::Classic);
+        assert_eq!(
+            app_b.workspace_prefs.style_preset,
+            PropertiesStylePreset::Stack
+        );
+        assert_eq!(
+            app_b.workspace_prefs.roto_workflow,
+            RotoWorkflowPreset::MergeBranch
+        );
+        assert_eq!(
+            app_b.workspace_prefs.animation_keymap,
+            AnimationKeymapPreset::Standard
+        );
+
+        app_b.dispatch(vec![KernelMessage::SetTime(15.0)]);
+        let rd4 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd4 && app_b.awaiting_kernel {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels_b = app_b
+            .last_frame
+            .as_ref()
+            .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
+            .expect("Workstation B must produce a frame at t=15.0");
+
+        let raster_a = pixels_a;
+        let raster_b = pixels_b;
+        assert_eq!(
+            raster_a.bbox.width(),
+            raster_b.bbox.width(),
+            "raster width must match"
+        );
+        assert_eq!(
+            raster_a.bbox.height(),
+            raster_b.bbox.height(),
+            "raster height must match"
+        );
+        let w_a = raster_a.bbox.width();
+        let h_a = raster_a.bbox.height();
+        let mut samples_a = Vec::with_capacity((w_a * h_a) as usize);
+        for y in 0..h_a {
+            for x in 0..w_a {
+                samples_a.push(raster_a.sample_rgba(x, y));
+            }
+        }
+        let w_b = raster_b.bbox.width();
+        let h_b = raster_b.bbox.height();
+        let mut samples_b = Vec::with_capacity((w_b * h_b) as usize);
+        for y in 0..h_b {
+            for x in 0..w_b {
+                samples_b.push(raster_b.sample_rgba(x, y));
+            }
+        }
+        assert_eq!(samples_a, samples_b, "pixels must be bit-for-bit identical");
+
+        app_b.execute_save_to_path(temp_b.clone(), None);
+        let sd3 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < sd3 && !temp_b.exists() {
+            app_b.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(temp_b.exists(), "temp_b.tnv must exist");
+        let saved_b = std::fs::read_to_string(&temp_b).expect("read saved .tnv");
+        assert!(
+            saved_b.contains("# tanova_schema 2"),
+            "saved .tnv must contain schema 2"
+        );
+        assert!(
+            saved_b.contains("# tanova_features grade_channels weighted_bezier"),
+            "saved .tnv must contain features"
+        );
+        for pk in [
+            "style_preset",
+            "roto_workflow",
+            "animation_keymap",
+            "dock_position",
+            "card_mode",
+            "knob_layout",
+            "fusion_flat_chrome",
+            "hide_empty_viewer_cards",
+        ] {
+            assert!(
+                !saved_b.contains(pk),
+                "re-saved .tnv must not contain '{pk}'"
+            );
+        }
+
+        let mut app_a2 = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu_b.clone());
+        app_a2.canvas.theme = StudioTheme::Midnight;
+        app_a2.workspace_prefs.style_preset = PropertiesStylePreset::Focus;
+        app_a2.workspace_prefs.roto_workflow = RotoWorkflowPreset::DirectMaskPin;
+        app_a2.workspace_prefs.animation_keymap = AnimationKeymapPreset::Spline;
+        let app_a2_boot_ctx = egui::Context::default();
+        let app_a2_boot_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let app_a2_boot_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < app_a2_boot_deadline
+            && (app_a2.graph.node_count() < 3 || app_a2.awaiting_kernel)
+        {
+            run_app_frame(&app_a2_boot_ctx, &mut app_a2, app_a2_boot_screen, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app_a2.execute_new_script();
+        let nd2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < nd2 && app_a2.graph.node_count() != 0 {
+            app_a2.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_a2.graph.node_count(), 0);
+        app_a2
+            .execute_open_path(temp_b.clone())
+            .expect("open workstation B .tnv");
+        let od2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < od2 && !app_a2.graph.nodes().iter().any(|n| n.kind == "Roto") {
+            app_a2.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app_a2.graph.nodes().iter().any(|n| n.kind == "Roto"),
+            "Roto node must load on reopen"
+        );
+        let sd5 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < sd5 && app_a2.awaiting_kernel {
+            app_a2.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app_a2.canvas.theme, StudioTheme::Midnight);
+        assert_eq!(
+            app_a2.workspace_prefs.style_preset,
+            PropertiesStylePreset::Focus
+        );
+        assert_eq!(
+            app_a2.workspace_prefs.roto_workflow,
+            RotoWorkflowPreset::DirectMaskPin
+        );
+        assert_eq!(
+            app_a2.workspace_prefs.animation_keymap,
+            AnimationKeymapPreset::Spline
+        );
+
+        let grade_node_id_a2 = app_a2
+            .graph
+            .nodes()
+            .iter()
+            .find(|n| n.kind == "Grade")
+            .map(|n| n.id)
+            .expect("Grade node");
+        let grade = app_a2.graph.node(grade_node_id_a2).expect("Grade node");
+        let channels = grade.knobs.get("channels").and_then(|v| match v {
+            KnobValue::Text(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(channels, Some("rgba".into()), "Grade.channels must be rgba");
+        let unpremult = grade.knobs.get("unpremult").and_then(|v| match v {
+            KnobValue::Bool(b) => Some(*b),
+            _ => None,
+        });
+        assert_eq!(unpremult, Some(true), "Grade.unpremult must be true");
+        let mix_curves = grade.curves.get("mix").expect("mix curves must exist");
+        let key0 = mix_curves[0].keys.first().expect("key 0 must exist");
+        assert!(
+            (key0.in_weight.unwrap_or(0.0) - 0.80).abs() < 1e-4,
+            "in_weight must be preserved"
+        );
+        assert!(
+            (key0.out_weight.unwrap_or(0.0) - 0.65).abs() < 1e-4,
+            "out_weight must be preserved"
+        );
+
+        app_a2.dispatch(vec![KernelMessage::SetTime(15.0)]);
+        let rd5 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < rd5 && app_a2.awaiting_kernel {
+            app_a2.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels_c = app_a2
+            .last_frame
+            .as_ref()
+            .and_then(|f| f.packet.get::<tanova_render::Raster2D>().cloned())
+            .expect("Workstation A2 must produce a frame at t=15.0");
+
+        let raster_c = pixels_c;
+        let mut samples_c =
+            Vec::with_capacity((raster_c.bbox.width() * raster_c.bbox.height()) as usize);
+        for y in 0..raster_c.bbox.height() {
+            for x in 0..raster_c.bbox.width() {
+                samples_c.push(raster_c.sample_rgba(x, y));
+            }
+        }
+        assert_eq!(
+            samples_a, samples_c,
+            "pixels must be bit-for-bit identical across round trip"
+        );
+
+        let roto_node_a2 = app_a2
+            .graph
+            .nodes()
+            .iter()
+            .find(|n| n.kind == "Roto")
+            .expect("Roto node must exist");
+        if let Some(roto_text) = roto_node_a2.knobs.get("roto_data").and_then(|v| match v {
+            KnobValue::Text(t) => Some(t.clone()),
+            _ => None,
+        }) {
+            let doc = RotoDocument::decode(&roto_text);
+            let roto_frames: Vec<f64> = doc.shapes[0].keyframes.iter().map(|k| k.frame).collect();
+            assert!(roto_frames.contains(&10.0), "Roto key at 10.0 must survive");
+            assert!(roto_frames.contains(&20.0), "Roto key at 20.0 must survive");
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn multi_session_and_incompatible_recovery_snapshots_are_preserved() {
+        tanova_nodes::ensure_linked();
+
+        let (_gpu_lock, gpu) = test_gpu();
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let mut app = TanovaApp::new(kernel, gpu);
+
+        let recovery_dir =
+            std::env::temp_dir().join(format!("tanova_multi_recovery_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&recovery_dir);
+        std::fs::create_dir_all(&recovery_dir).expect("create recovery dir");
+        app.recovery_dir = Some(recovery_dir.clone());
+
+        let v1_path = recovery_dir.join("autosave.tnv");
+        let v2_path = recovery_dir.join("autosave_v2.tnv");
+        std::fs::write(
+            &v1_path,
+            "# tanova_schema 1
+# tanova_recovery_source /tmp/project_b.tnv
+Constant {
+ inputs 0
+}
+",
+        )
+        .expect("write v1 autosave");
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(
+            &v2_path,
+            "# tanova_schema 99
+# tanova_recovery_snapshot 1\n# tanova_features future_feature
+Constant {
+ inputs 0
+}
+",
+        )
+        .expect("write incompatible v2 autosave");
+
+        // Unverified manual backup in recovery_dir must NOT be staged.
+        let manual_backup = recovery_dir.join("autosave_manual_backup.tnv");
+        std::fs::write(
+            &manual_backup,
+            "# tanova_schema 1\nConstant {\n inputs 0\n}\n",
+        )
+        .expect("write manual backup");
+
+        // Live-session locked snapshot must NOT be staged by another instance.
+        let live_path = recovery_dir.join("autosave_v1_999999.tnv");
+        std::fs::write(
+            &live_path,
+            "# tanova_schema 1\n# tanova_recovery_snapshot 1\nConstant {\n inputs 0\n}\n",
+        )
+        .expect("write live snapshot");
+        let _live_lock =
+            TanovaApp::acquire_recovery_lock(&live_path).expect("acquire live session lock");
+
+        // Ordinary project named autosave_comp.tnv outside recovery_dir MUST record in recents.
+        let ordinary_project = std::env::temp_dir().join("autosave_comp.tnv");
+        app.record_recent_project(&ordinary_project);
+        assert!(
+            app.recent_projects
+                .entries()
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "autosave_comp.tnv")),
+            "ordinary project named autosave_comp.tnv must be recorded in recent projects"
+        );
+
+        app.check_for_recovery_snapshot();
+        assert_eq!(app.pending_recovery.as_deref(), Some(v2_path.as_path()));
+        assert_eq!(app.pending_recovery_queue, vec![v1_path.clone()]);
+
+        // Restoring an incompatible future-schema snapshot refuses cleanly, preserves it
+        // on disk, and advances to the independent schema-1 snapshot.
+        app.restore_recovery_snapshot();
+        assert!(
+            app.last_script_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("newer Tanova version")),
+            "expected newer-version error, got {:?}",
+            app.last_script_error
+        );
+        assert!(
+            v2_path.exists(),
+            "incompatible snapshot must be preserved on disk"
+        );
+        assert_eq!(app.pending_recovery.as_deref(), Some(v1_path.as_path()));
+
+        // Restoring the v1 snapshot binds ownership ONLY to v1_path.
+        app.restore_recovery_snapshot();
+        assert_eq!(
+            app.recovery_snapshot_path.as_deref(),
+            Some(v1_path.as_path())
+        );
+
+        // Clearing active-session recovery (e.g. after Save or clean exit) retires
+        // v1_path while leaving the unowned incompatible v2_path intact.
+        app.clear_recovery_snapshot();
+        assert!(!v1_path.exists(), "owned v1 snapshot must be retired");
+        assert!(
+            v2_path.exists(),
+            "unowned incompatible v2 snapshot must survive clear_recovery_snapshot"
+        );
+
+        // An unowned canonical snapshot on disk must never be clobbered by a new autosave.
+        std::fs::write(
+            &v1_path,
+            "# tanova_schema 1
+Constant {
+ inputs 0
+}
+",
+        )
+        .expect("write unowned v1 autosave");
+        let next_path = app.next_autosave_path(&recovery_dir);
+        assert_ne!(
+            next_path, v1_path,
+            "next_autosave_path must isolate from unowned canonical snapshot"
+        );
+        assert!(
+            next_path
+                .file_name()
+                .is_some_and(TanovaApp::is_autosave_filename),
+            "session-scoped autosave filename must be recognized by recovery discovery"
+        );
+
+        let _ = std::fs::remove_dir_all(&recovery_dir);
+        app.kernel.shutdown();
     }
 }

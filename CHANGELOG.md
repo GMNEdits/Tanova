@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 54C - Forward-Safe Schema v2, Central Animation Keymap, Stretch Box & Dope Sheet Copy/Paste
+
+Forward-safe conditional `tanova_schema 2` feature manifests, isolated schema-2 crash-recovery snapshots, centralized animation shortcut routing, Curve Editor stretch-box retiming, Dope Sheet keyframe copy/paste, and cross-workflow round-trip verification.
+
+### Added
+
+- **Conditional `tanova_schema 2` & `tanova_features` Manifest (`tanova-kernel/src/dag.rs`, `tanova-parse/src/nk_stack.rs`, `tanova-app/src/main.rs`):** Standard projects remain `# tanova_schema 1` for backward compatibility, while projects using non-default `Grade.channels` (including live channel expressions) or weighted Bezier curve handles emit `# tanova_schema 2` with conditional `# tanova_features` tokens (`grade_channels` for non-default `Grade.channels`, `weighted_bezier` for weighted handles, or `# tanova_features grade_channels weighted_bezier` when both are used) and reject unknown future schema features cleanly. Schema-2 crash-recovery autosaves write to an isolated `autosave_v2.tnv` snapshot so rolling back to an older binary cannot delete newer unsaved work; concurrent schema-1 sessions whose canonical `autosave.tnv` slot is occupied isolate into `autosave_v1_<pid>.tnv` (recoverable in current Tanova or by opening directly and saving as).
+- **Centralized `KeymapRegistry` & Shortcut Isolation (`tanova-ui/src/{keymap.rs,lib.rs,curve_editor.rs,dope_sheet.rs}`, `tanova-app/src/main.rs`):** Unified `Standard` and `Spline` animation keymaps with zero intra-context collisions, kept `Ctrl+S` saving while hovering Curve Editor and Dope Sheet, blocked plain `S` from opening Project Settings over animation panels, wired `Reverse (R)` shortcut consumption, and isolated Dope Sheet `Ctrl+C` / `Ctrl+V` from the Node Graph clipboard.
+- **Curve Editor Stretch Box & Gesture Safety (`tanova-ui/src/curve_editor.rs`):** Added a top translucent stretch bracket with left/right resize grips (with horizontal resize cursor and key/handle hit priority) for proportional range stretching with inverse slope scaling (`slope / scale`), weight preservation, zero-undo return-to-origin restore, full gesture cancellation cleanup, and safe Reverse selection/interpolation handling.
+- **Dope Sheet Keyframe Copy/Paste & Roto Collision Priority (`tanova-ui/src/dope_sheet.rs`, `tanova-render/src/roto.rs`, `tanova-app/src/main.rs`):** Added playhead-relative Copy/Paste for numeric curves (initializing missing channels when pasting onto reset knobs) and animated Roto shapes in one atomic Undo batch, cleared project-bound Dope Sheet clipboard state on script replacement, and partitioned Roto index retiming so moved keys win collisions in both directions without disturbing unrelated stationary keys.
+
+### Milestone 54B - Collapsible Dope Sheet Node Span Bars, Curve Editor Ease/Reverse/All & Animation Keys Preset
+
+Collapsible Dope Sheet node headers with direct span-bar slipping, Curve Editor `Ease` weight controls, `Reverse` timing flip, `All` multi-node curve view, and workstation-local `Animation Keys` (`Standard` / `Spline`) preset.
+
+### Added
+
+- **Collapsible Dope Sheet Node Span Bars (`tanova-ui/src/dope_sheet.rs`, `tanova-render/src/roto.rs`):** Added collapsible node rows displaying full-node span bars that slide all child numeric and Roto keyframes in a single Undo batch, plus subframe-preserving numeric retiming and index-based Roto key retiming.
+- **Curve Editor `Ease`, `Reverse` & `All` Mode (`tanova-ui/src/curve_editor.rs`):** Added numeric `In`/`Out` Bezier handle weight strip with blur/Enter atomic Undo commits, multi-key `Reverse` mirroring timing, slopes, weights, and segment interpolation, and `All` mode to inspect curves across the entire graph.
+- **Workstation `Animation Keys` Preference (`tanova-io/src/preferences.rs`, `tanova-app/src/main.rs`):** Added local `Standard` and `Spline` animation keymap presets in Preferences (`Ctrl+,`), decoupled from `.tnv` project files and verified by the cross-workflow bit-identical round-trip contract test.
+
+### Milestone 54 - Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles
+
+Weighted cubic Bezier curve evaluation with `u`/`v` TCL round-trip, an interactive Dope Sheet tab spanning numeric and Roto shape keys, safe Roto key deletion, and live preview commits.
+
+### Added
+
+- **Weighted Cubic Bezier Curve Math & TCL Round-Trip (`tanova-kernel/src/types.rs`, `tanova-parse/src/curve.rs`, `tanova-ui/src/curve_editor.rs`):** Added optional `in_weight` / `out_weight` (`0.01..=0.98`, default unweighted Hermite `1/3`) to `Keyframe`, safeguarded Newton-Raphson + bisection weighted cubic Bezier evaluation (keeping unweighted curves bit-identical), lossless `u<in_weight>` / `v<out_weight>` TCL round-trip tokens, draggable weighted tangent handles with `WIn`/`WOut` telemetry in `CurveEditorPanel`, and `Auto (Z)` weight reset.
+- **Interactive `Dope Sheet` Tab & Roto Key Visibility (`tanova-ui/src/{dope_sheet.rs,lib.rs}`, `tanova-render/src/roto.rs`, `tanova-kernel/src/bus.rs`, `tanova-app/src/main.rs`):** Upgraded the bottom dock to 3 tabs (`Node Graph` | `Curve Editor` | `Dope Sheet`) surfacing both numeric `[K]` curves and animated `Roto` shape keys (`[Add]` / `[Hole]`) in one reload-stable timeline grid with `All` / `Selected` filtering, top `All Keys` summary row, ruler scrubbing, wheel zoom + pan + `Fit (F)`, high-contrast selected diamond highlights + row tinting, track-label click selection, marquee + `Shift` multi-select, direct summary & track key sliding, range-bracket proportional stretch/scale, and safe Roto key deletion (preserving remaining keys and shape geometry). Added coalesced non-undoable `KernelMessage::PreviewKnob` for 60 FPS live `Roto` retime previews paired with single-step atomic `UndoableCommand::Batch` commits on release.
+
+### Tests
+
+- Added focused Dope Sheet tests for numeric + Roto track collection/filtering, summary and track drag retiming with live previews and one atomic undo batch, reload-stable track ordering, safe Roto key deletion animation state, scale retiming, and app-level tab/undo integration; added Curve Editor weighted-handle drag and TCL round-trip coverage.
+- All 8 verification gates green (`cargo fmt --check`, both clippy passes, targeted crate tests, workspace tests, CLI and app headless checks, release build).
+
+### Milestone 53 - Compositor UX Parity & Viewer Accuracy
+
+Inline auto-splicing on node spawn, Grade master slider plus R/G/B/A vector channel split toggle and channels mode, and opaque RGB default Viewer vs RGBA checkerboard.
+
+### Added
+
+- **Inline Auto-Splicing on Node Spawn (`tanova-ui/src/canvas.rs`, `tanova-app/src/main.rs`):** Extended automatic inline pipe-splicing from Dot/Blur to all main-trunk processing nodes (`input_port_count >= 1 && has_output_port`), connecting both `in` and `out` into the selected node's outgoing wire and shifting overlapping downstream nodes cleanly in one atomic Undo batch (while preserving CornerPin2D format stamping, BackdropNode wrapping, Roto workflows, and unconnected source spawning).
+- **Grade Single Master Slider, Vector R/G/B/A Split Toggle & channels Mode (`tanova-ui/src/properties.rs`, `tanova-nodes/src/grade.rs`, `tanova-render/src/ops.rs`, `tanova-render/src/shader.rs`, `tanova-render/src/lib.rs`):** Added `GradeChannels` (`rgb` default, `rgba`, `alpha`) across CPU and `GRADE_WGSL` (packed in `GradeParams.flags[3]` with zero buffer-size change) and exposed `Grade.channels` on the Settings tab with backward-compatible `.tnv`/`.nk` serialization. Collapsed Grade's 7 uniform grading knobs (`blackpoint`, `whitepoint`, `lift`, `gain`, `multiply`, `offset`, `gamma`) by default into a single linked master slider for neutral exposure adjustments without color shift, paired with a framed 18x18 pure-vector R/G/B/A 4-bar icon button right after the swatch to unfold/collapse per-channel R G B A controls (auto-unfolding when RGB channels differ).
+- **Opaque RGB Default Viewer vs RGBA Checkerboard Mode (`tanova-render/src/tile.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):** Added `ViewerChannel::Rgb` as the new default Viewer mode (opaque alpha 255 over solid dark background) so un-premultiplied Keyer alpha channels no longer bleed checkerboard through dark image regions before Premult is applied. Kept RGBA checkerboard transparency inspection right beside RGB RGBA R G B A in both 1V and 2V toolbars, with R/G/B/A solo hotkeys toggling back to RGB.
+
+### Tests
+
+- All 8 verification gates green (`cargo fmt --check`, both clippy passes, targeted crate tests, workspace tests, CLI and app headless checks, release build).
+
 ## [0.8.7] - 2026-12-19
 
 **Live Expressions, Daily FX Nodes, Vector Text, Merge2 AOVs, and Viewer Scopes**

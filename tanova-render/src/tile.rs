@@ -384,8 +384,10 @@ pub enum DisplayTransform {
 /// Viewer channel soloing applied after the display transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewerChannel {
-    /// Full `[r, g, b, a]` with raw alpha.
+    /// Full `[r, g, b]` with opaque alpha.
     #[default]
+    Rgb,
+    /// Full `[r, g, b, a]` with raw alpha.
     Rgba,
     /// Display-transformed red channel as luminance, opaque alpha.
     Red,
@@ -416,7 +418,7 @@ pub fn rec709_luma([r, g, b]: [f32; 3]) -> f32 {
 }
 
 fn viewer_inverse_gamma(gamma: f32) -> Option<f32> {
-    (gamma > 1e-6 && gamma != 1.0).then(|| 1.0 / gamma)
+    (gamma > 1e-6 && gamma != 1.0).then_some(1.0 / gamma)
 }
 
 fn viewer_display_channel(
@@ -713,6 +715,7 @@ impl Raster2D {
         };
         let solo_pixel = |value| [value, value, value, 255];
         let encode = |[r, g, b, a]: [f32; 4]| match channel {
+            ViewerChannel::Rgb => [rgb8(r), rgb8(g), rgb8(b), 255],
             ViewerChannel::Rgba => [rgb8(r), rgb8(g), rgb8(b), to_unorm8(a)],
             ViewerChannel::Red => solo_pixel(rgb8(r)),
             ViewerChannel::Green => solo_pixel(rgb8(g)),
@@ -1137,6 +1140,7 @@ mod tests {
                     });
                     let alpha = to_unorm8(alpha);
                     bytes.extend_from_slice(&match solo {
+                        ViewerChannel::Rgb => [rgb[0], rgb[1], rgb[2], 255],
                         ViewerChannel::Rgba => [rgb[0], rgb[1], rgb[2], alpha],
                         ViewerChannel::Red => [rgb[0], rgb[0], rgb[0], 255],
                         ViewerChannel::Green => [rgb[1], rgb[1], rgb[1], 255],
@@ -1195,6 +1199,7 @@ mod tests {
                 (DisplayTransform::AcesTonemap, 1.8, 2.2),
             ] {
                 for channel in [
+                    ViewerChannel::Rgb,
                     ViewerChannel::Rgba,
                     ViewerChannel::Red,
                     ViewerChannel::Green,

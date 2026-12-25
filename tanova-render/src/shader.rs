@@ -8,6 +8,7 @@
 //! [`EvalContextGpu::gpu`] and fall back to
 //! the identical Rust math in [`crate::ops`] when no GPU is available.
 
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
@@ -25,6 +26,9 @@ pub const DISPATCH_SIZE: u32 = TILE_SIZE / WORKGROUP_SIZE;
 
 /// RGBA floats in one dense tile.
 pub const TILE_RGBA_VALUES: usize = TILE_PIXELS * 4;
+
+/// Upper bound on dense tiles packed into one batched GPU submission.
+const MAX_BATCH_TILES: usize = 8;
 
 /// Bytes in one dense RGBA tile.
 pub const TILE_RGBA_BYTES: u64 = TILE_RGBA_VALUES as u64 * std::mem::size_of::<f32>() as u64;
@@ -54,7 +58,7 @@ pub struct GradeParams {
     pub offset: [f32; 4],
     /// Inverse gamma, per RGB channel.
     pub gamma: [f32; 4],
-    /// Flags: `[unpremult, black_clamp, white_clamp, 0]`.
+    /// Flags: `[unpremult, black_clamp, white_clamp, channel_mode]`.
     pub flags: [u32; 4],
     /// Blend: `[mix, 0, 0, 0]`.
     pub mix: [f32; 4],
@@ -75,7 +79,7 @@ impl GradeParams {
                 u32::from(op.unpremult),
                 u32::from(op.black_clamp),
                 u32::from(op.white_clamp),
-                0,
+                op.channels.as_u32(),
             ],
             mix: [op.mix, 0.0, 0.0, 0.0],
         }
@@ -350,90 +354,172 @@ impl GpuComputeEngine {
         &self.inner.device
     }
 
+    /// Maximum number of dense tiles dispatched in one batched GPU submission.
+    pub fn batch_tile_capacity(&self) -> usize {
+        BatchGeometry::for_device(&self.inner.device).max_tiles
+    }
+
     /// Runs `Grade` over one dense RGBA tile plus its mask tile.
+    ///
+    /// Thin compatibility wrapper over [`Self::grade_tiles`].
     pub fn grade_tile(
         &self,
         input_rgba: &[f32],
         mask: &[f32],
         params: &GradeParams,
     ) -> Result<Vec<f32>, NodeError> {
-        if input_rgba.len() != TILE_RGBA_VALUES {
-            return Err(NodeError::Other(format!(
-                "grade input needs {TILE_RGBA_VALUES} floats, got {}",
-                input_rgba.len()
-            )));
+        self.grade_tiles(&[(input_rgba, mask)], params)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NodeError::Other("grade produced no output for one tile".into()))
+    }
+
+    /// Runs `Grade` over a batch of dense RGBA tiles and their mask tiles.
+    ///
+    /// Every tile in the call shares `params`. Tiles are packed into reusable
+    /// storage buffers and all dispatches plus output copies are encoded into
+    /// one command encoder, submitted once, and read back with a single map and
+    /// device poll. Batches larger than the device or engine limits are chunked
+    /// automatically.
+    pub fn grade_tiles(
+        &self,
+        tiles: &[(&[f32], &[f32])],
+        params: &GradeParams,
+    ) -> Result<Vec<Vec<f32>>, NodeError> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
         }
-        if mask.len() != TILE_PIXELS {
-            return Err(NodeError::Other(format!(
-                "grade mask needs {TILE_PIXELS} floats, got {}",
-                mask.len()
-            )));
+        for (index, &(input_rgba, mask)) in tiles.iter().enumerate() {
+            if input_rgba.len() != TILE_RGBA_VALUES {
+                return Err(NodeError::Other(format!(
+                    "grade tile {index} input needs {TILE_RGBA_VALUES} floats, got {}",
+                    input_rgba.len()
+                )));
+            }
+            if mask.len() != TILE_PIXELS {
+                return Err(NodeError::Other(format!(
+                    "grade tile {index} mask needs {TILE_PIXELS} floats, got {}",
+                    mask.len()
+                )));
+            }
         }
 
         let passes = self.passes()?;
+        let geometry = BatchGeometry::for_device(&self.inner.device);
         let mut scratch = self
             .inner
             .dispatch_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
-        let input = upload_buffer(
-            &mut scratch.input,
-            device,
-            &self.inner.queue,
-            input_rgba,
-            wgpu::BufferUsages::STORAGE,
-        )
-        .clone();
-        let mask_buffer = upload_buffer(
-            &mut scratch.mask,
-            device,
-            &self.inner.queue,
-            mask,
-            wgpu::BufferUsages::STORAGE,
-        )
-        .clone();
+        let queue = &self.inner.queue;
         let uniform = upload_buffer(
             &mut scratch.uniform,
             device,
-            &self.inner.queue,
+            queue,
             std::slice::from_ref(params),
             wgpu::BufferUsages::UNIFORM,
         )
         .clone();
-        let output = scratch_buffer(
-            &mut scratch.output,
-            device,
-            "tanova-compute-output",
-            TILE_RGBA_BYTES,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        )
-        .clone();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("tanova-compute-encoder"),
-        });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tanova-grade-bind-group"),
-            layout: &passes.grade.layout,
-            entries: &[
-                binding(0, &input),
-                binding(1, &mask_buffer),
-                binding(2, &uniform),
-                binding(3, &output),
-            ],
-        });
+        let mut outputs = Vec::with_capacity(tiles.len());
+        for chunk in tiles.chunks(geometry.max_tiles) {
+            let tile_count = chunk.len();
+            let tile_span = geometry.tile_stride * tile_count as u64;
+            let mask_span = geometry.mask_stride * tile_count as u64;
+            let input = scratch_buffer(
+                &mut scratch.input,
+                device,
+                "tanova-grade-batch-input",
+                tile_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let mask_buffer = scratch_buffer(
+                &mut scratch.mask,
+                device,
+                "tanova-grade-batch-mask",
+                mask_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let output = scratch_buffer(
+                &mut scratch.output,
+                device,
+                "tanova-grade-batch-output",
+                tile_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+            .clone();
+            for (index, &(input_rgba, mask)) in chunk.iter().enumerate() {
+                let offset = index as u64;
+                queue.write_buffer(
+                    &input,
+                    offset * geometry.tile_stride,
+                    bytemuck::cast_slice(input_rgba),
+                );
+                queue.write_buffer(
+                    &mask_buffer,
+                    offset * geometry.mask_stride,
+                    bytemuck::cast_slice(mask),
+                );
+            }
 
-        Self::encode_dispatch(
-            &mut encoder,
-            &passes.grade.pipeline,
-            &bind_group,
-            DISPATCH_SIZE,
-        );
-        self.readback(encoder, &output, &mut scratch.staging)
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-grade-batch-encoder"),
+            });
+            for index in 0..tile_count {
+                let offset = index as u64;
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tanova-grade-batch-bind-group"),
+                    layout: &passes.grade.layout,
+                    entries: &[
+                        binding_range(0, &input, offset * geometry.tile_stride, TILE_RGBA_BYTES),
+                        binding_range(
+                            1,
+                            &mask_buffer,
+                            offset * geometry.mask_stride,
+                            TILE_MASK_BYTES,
+                        ),
+                        binding(2, &uniform),
+                        binding_range(3, &output, offset * geometry.tile_stride, TILE_RGBA_BYTES),
+                    ],
+                });
+                Self::encode_dispatch(
+                    &mut encoder,
+                    &passes.grade.pipeline,
+                    &bind_group,
+                    DISPATCH_SIZE,
+                );
+            }
+
+            let staging_span = TILE_RGBA_BYTES * tile_count as u64;
+            let staging = scratch_buffer(
+                &mut scratch.staging,
+                device,
+                "tanova-batch-readback",
+                staging_span,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            )
+            .clone();
+            for index in 0..tile_count {
+                let offset = index as u64;
+                encoder.copy_buffer_to_buffer(
+                    &output,
+                    offset * geometry.tile_stride,
+                    &staging,
+                    offset * TILE_RGBA_BYTES,
+                    TILE_RGBA_BYTES,
+                );
+            }
+            outputs.extend(self.submit_batch_readback(encoder, &staging, tile_count)?);
+        }
+        Ok(outputs)
     }
 
     /// Runs `Merge2` over one dense background tile, foreground tile, and mask.
+    ///
+    /// Thin compatibility wrapper over [`Self::merge_tiles`].
     pub fn merge_tile(
         &self,
         background: &[f32],
@@ -441,97 +527,184 @@ impl GpuComputeEngine {
         mask: &[f32],
         params: &MergeParams,
     ) -> Result<Vec<f32>, NodeError> {
-        for (name, values) in [("background", background), ("foreground", foreground)] {
-            if values.len() != TILE_RGBA_VALUES {
+        self.merge_tiles(&[(background, foreground, mask)], params)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NodeError::Other("merge produced no output for one tile".into()))
+    }
+
+    /// Runs `Merge2` over a batch of dense background, foreground, and mask tiles.
+    ///
+    /// Every tile in the call shares `params`. Tiles are packed into reusable
+    /// storage buffers, dispatched through a single encoder/submit/readback
+    /// path, and chunked automatically when the batch exceeds device or engine
+    /// limits.
+    pub fn merge_tiles(
+        &self,
+        tiles: &[(&[f32], &[f32], &[f32])],
+        params: &MergeParams,
+    ) -> Result<Vec<Vec<f32>>, NodeError> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (index, &(background, foreground, mask)) in tiles.iter().enumerate() {
+            for (name, values) in [("background", background), ("foreground", foreground)] {
+                if values.len() != TILE_RGBA_VALUES {
+                    return Err(NodeError::Other(format!(
+                        "merge tile {index} {name} needs {TILE_RGBA_VALUES} floats, got {}",
+                        values.len()
+                    )));
+                }
+            }
+            if mask.len() != TILE_PIXELS {
                 return Err(NodeError::Other(format!(
-                    "merge {name} needs {TILE_RGBA_VALUES} floats, got {}",
-                    values.len()
+                    "merge tile {index} mask needs {TILE_PIXELS} floats, got {}",
+                    mask.len()
                 )));
             }
         }
-        if mask.len() != TILE_PIXELS {
-            return Err(NodeError::Other(format!(
-                "merge mask needs {TILE_PIXELS} floats, got {}",
-                mask.len()
-            )));
-        }
 
         let passes = self.passes()?;
+        let geometry = BatchGeometry::for_device(&self.inner.device);
         let mut scratch = self
             .inner
             .dispatch_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let device = &self.inner.device;
-        let background_buffer = upload_buffer(
-            &mut scratch.input,
-            device,
-            &self.inner.queue,
-            background,
-            wgpu::BufferUsages::STORAGE,
-        )
-        .clone();
-        let foreground_buffer = upload_buffer(
-            &mut scratch.foreground,
-            device,
-            &self.inner.queue,
-            foreground,
-            wgpu::BufferUsages::STORAGE,
-        )
-        .clone();
-        let mask_buffer = upload_buffer(
-            &mut scratch.mask,
-            device,
-            &self.inner.queue,
-            mask,
-            wgpu::BufferUsages::STORAGE,
-        )
-        .clone();
+        let queue = &self.inner.queue;
         let uniform = upload_buffer(
             &mut scratch.uniform,
             device,
-            &self.inner.queue,
+            queue,
             std::slice::from_ref(params),
             wgpu::BufferUsages::UNIFORM,
         )
         .clone();
-        let output = scratch_buffer(
-            &mut scratch.output,
-            device,
-            "tanova-compute-output",
-            TILE_RGBA_BYTES,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        )
-        .clone();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("tanova-compute-encoder"),
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tanova-merge-bind-group"),
-            layout: &passes.merge.layout,
-            entries: &[
-                binding(0, &background_buffer),
-                binding(1, &foreground_buffer),
-                binding(2, &mask_buffer),
-                binding(3, &uniform),
-                binding(4, &output),
-            ],
-        });
-
         let shard = match params.operation[0] {
             7..=13 => 1,
             14..=20 => 2,
             21..=27 => 3,
             _ => 0,
         };
-        Self::encode_dispatch(
-            &mut encoder,
-            &passes.merge.pipelines[shard],
-            &bind_group,
-            DISPATCH_SIZE,
-        );
-        self.readback(encoder, &output, &mut scratch.staging)
+
+        let mut outputs = Vec::with_capacity(tiles.len());
+        for chunk in tiles.chunks(geometry.max_tiles) {
+            let tile_count = chunk.len();
+            let tile_span = geometry.tile_stride * tile_count as u64;
+            let mask_span = geometry.mask_stride * tile_count as u64;
+            let background_buffer = scratch_buffer(
+                &mut scratch.input,
+                device,
+                "tanova-merge-batch-background",
+                tile_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let foreground_buffer = scratch_buffer(
+                &mut scratch.foreground,
+                device,
+                "tanova-merge-batch-foreground",
+                tile_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let mask_buffer = scratch_buffer(
+                &mut scratch.mask,
+                device,
+                "tanova-merge-batch-mask",
+                mask_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let output = scratch_buffer(
+                &mut scratch.output,
+                device,
+                "tanova-merge-batch-output",
+                tile_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+            .clone();
+            for (index, &(background, foreground, mask)) in chunk.iter().enumerate() {
+                let offset = index as u64;
+                queue.write_buffer(
+                    &background_buffer,
+                    offset * geometry.tile_stride,
+                    bytemuck::cast_slice(background),
+                );
+                queue.write_buffer(
+                    &foreground_buffer,
+                    offset * geometry.tile_stride,
+                    bytemuck::cast_slice(foreground),
+                );
+                queue.write_buffer(
+                    &mask_buffer,
+                    offset * geometry.mask_stride,
+                    bytemuck::cast_slice(mask),
+                );
+            }
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-merge-batch-encoder"),
+            });
+            for index in 0..tile_count {
+                let offset = index as u64;
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tanova-merge-batch-bind-group"),
+                    layout: &passes.merge.layout,
+                    entries: &[
+                        binding_range(
+                            0,
+                            &background_buffer,
+                            offset * geometry.tile_stride,
+                            TILE_RGBA_BYTES,
+                        ),
+                        binding_range(
+                            1,
+                            &foreground_buffer,
+                            offset * geometry.tile_stride,
+                            TILE_RGBA_BYTES,
+                        ),
+                        binding_range(
+                            2,
+                            &mask_buffer,
+                            offset * geometry.mask_stride,
+                            TILE_MASK_BYTES,
+                        ),
+                        binding(3, &uniform),
+                        binding_range(4, &output, offset * geometry.tile_stride, TILE_RGBA_BYTES),
+                    ],
+                });
+                Self::encode_dispatch(
+                    &mut encoder,
+                    &passes.merge.pipelines[shard],
+                    &bind_group,
+                    DISPATCH_SIZE,
+                );
+            }
+
+            let staging_span = TILE_RGBA_BYTES * tile_count as u64;
+            let staging = scratch_buffer(
+                &mut scratch.staging,
+                device,
+                "tanova-batch-readback",
+                staging_span,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            )
+            .clone();
+            for index in 0..tile_count {
+                let offset = index as u64;
+                encoder.copy_buffer_to_buffer(
+                    &output,
+                    offset * geometry.tile_stride,
+                    &staging,
+                    offset * TILE_RGBA_BYTES,
+                    TILE_RGBA_BYTES,
+                );
+            }
+            outputs.extend(self.submit_batch_readback(encoder, &staging, tile_count)?);
+        }
+        Ok(outputs)
     }
 
     /// Runs the separable Gaussian `Blur` over one padded RGBA tile.
@@ -750,7 +923,7 @@ impl GpuComputeEngine {
 
         let (sender, receiver) = std::sync::mpsc::channel();
         readback
-            .slice(..)
+            .slice(..TILE_RGBA_BYTES)
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
@@ -770,6 +943,57 @@ impl GpuComputeEngine {
         })();
         readback.unmap();
         pixels
+    }
+
+    /// Submits one batch encoder, maps the staging buffer once, and scatters
+    /// the mapped pixels back into ordered per-tile outputs.
+    fn submit_batch_readback(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        tile_count: usize,
+    ) -> Result<Vec<Vec<f32>>, NodeError> {
+        if tile_count == 0 {
+            return Ok(Vec::new());
+        }
+        let device = &self.inner.device;
+        let total_bytes = TILE_RGBA_BYTES * tile_count as u64;
+        self.inner.queue.submit(Some(encoder.finish()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        staging
+            .slice(..total_bytes)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        let pixels = (|| {
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|error| NodeError::Other(format!("wgpu poll failed: {error}")))?;
+            receiver
+                .recv()
+                .map_err(|error| NodeError::Other(format!("wgpu map callback lost: {error}")))?
+                .map_err(|error| NodeError::Other(format!("wgpu buffer map failed: {error}")))?;
+            let view = staging
+                .slice(..total_bytes)
+                .get_mapped_range()
+                .map_err(|error| NodeError::Other(format!("wgpu mapped range failed: {error}")))?;
+            Ok(bytemuck::cast_slice::<u8, f32>(&view[..]).to_vec())
+        })();
+        staging.unmap();
+        let pixels = pixels?;
+
+        let outputs: Vec<Vec<f32>> = pixels
+            .chunks_exact(TILE_RGBA_VALUES)
+            .map(<[f32]>::to_vec)
+            .collect();
+        if outputs.len() != tile_count {
+            return Err(NodeError::Other(format!(
+                "batched readback returned {} tiles, expected {tile_count}",
+                outputs.len()
+            )));
+        }
+        Ok(outputs)
     }
 }
 
@@ -884,6 +1108,42 @@ fn build_pipeline(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BatchGeometry {
+    tile_stride: u64,
+    mask_stride: u64,
+    max_tiles: usize,
+}
+
+impl BatchGeometry {
+    fn for_device(device: &wgpu::Device) -> Self {
+        let limits = device.limits();
+        let alignment = u64::from(limits.min_storage_buffer_offset_alignment).max(1);
+        let tile_stride = align_up(TILE_RGBA_BYTES, alignment);
+        let mask_stride = align_up(TILE_MASK_BYTES, alignment);
+        let device_cap = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size)
+            .max(1);
+        let bytes_per_tile = tile_stride.max(mask_stride).max(1);
+        let max_tiles = (device_cap / bytes_per_tile).clamp(1, MAX_BATCH_TILES as u64) as usize;
+        Self {
+            tile_stride,
+            mask_stride,
+            max_tiles,
+        }
+    }
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    let remainder = value % alignment;
+    if remainder == 0 {
+        value
+    } else {
+        value + alignment - remainder
+    }
+}
+
 #[derive(Default)]
 struct GpuScratchBuffers {
     input: Option<wgpu::Buffer>,
@@ -943,6 +1203,22 @@ fn binding<'a>(index: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a>
     }
 }
 
+fn binding_range<'a>(
+    index: u32,
+    buffer: &'a wgpu::Buffer,
+    offset: u64,
+    size: u64,
+) -> wgpu::BindGroupEntry<'a> {
+    wgpu::BindGroupEntry {
+        binding: index,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer,
+            offset,
+            size: NonZeroU64::new(size),
+        }),
+    }
+}
+
 const GRADE_WGSL: &str = r#"
 struct GradeParams {
     blackpoint: vec4<f32>,
@@ -968,6 +1244,49 @@ fn is_finite(value: f32) -> bool {
     return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
 }
 
+fn grade_channel(channel: u32, input_value: f32) -> f32 {
+    let black = params.blackpoint[channel];
+    let white = params.whitepoint[channel];
+    var denom = white - black;
+    if (abs(denom) < 1e-6) {
+        denom = 1e-6;
+    }
+    let slope = params.multiply[channel] * (params.gain[channel] - params.lift[channel]) / denom;
+    let intercept = params.offset[channel] + params.lift[channel] - black * slope;
+    var value = slope * input_value + intercept;
+
+    if (params.flags.y != 0u) {
+        value = max(value, 0.0);
+    }
+    if (params.flags.z != 0u) {
+        value = min(value, 1.0);
+    }
+
+    let gamma = params.gamma[channel];
+    if (value > 0.0 && gamma > 1e-6 && abs(gamma - 1.0) > 1e-6) {
+        let exponent = 1.0 / gamma;
+        if (value > 1.0 && log2(value) * exponent >= 120.0) {
+            value = bitcast<f32>(0x7b800000u); // 2^120, matching the CPU.
+        } else {
+            value = pow(value, exponent);
+        }
+    }
+    return value;
+}
+
+fn safe_repremult(value: f32, factor: f32) -> f32 {
+    let grade_ceiling = bitcast<f32>(0x7b800000u); // 2^120, matching the CPU.
+    if (is_finite(value) && is_finite(factor)) {
+        let product = value * factor;
+        if (is_finite(product)) {
+            return product;
+        }
+        let sign = select(1.0, -1.0, (value < 0.0) != (factor < 0.0));
+        return sign * grade_ceiling;
+    }
+    return value * factor;
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= 256u || id.y >= 256u) {
@@ -982,69 +1301,83 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
+    let channel_mode = params.flags.w;
+    let grade_rgb = channel_mode != 2u;
+    let grade_alpha = channel_mode != 0u;
     let unpremultiply = params.flags.x != 0u;
     let alpha_invalid = alpha == 0.0 || !is_finite(alpha);
-    var work_rgb = rgba.rgb;
-    var zero_processed = false;
-    if (unpremultiply) {
-        if (alpha_invalid) {
-            zero_processed = true;
-            work_rgb = vec3<f32>(0.0);
-        } else {
-            let divided = rgba.rgb / alpha;
-            work_rgb = vec3<f32>(
-                select(rgba.x, divided.x, is_finite(divided.x)),
-                select(rgba.y, divided.y, is_finite(divided.y)),
-                select(rgba.z, divided.z, is_finite(divided.z)),
-            );
-        }
+
+    var graded_alpha = alpha;
+    if (grade_alpha) {
+        graded_alpha = grade_channel(3u, alpha);
     }
 
-    var graded = vec3<f32>(0.0);
-    for (var channel = 0u; channel < 3u; channel = channel + 1u) {
-        let black = params.blackpoint[channel];
-        let white = params.whitepoint[channel];
-        var denom = white - black;
-        if (abs(denom) < 1e-6) {
-            denom = 1e-6;
-        }
-        let slope = params.multiply[channel] * (params.gain[channel] - params.lift[channel]) / denom;
-        let intercept = params.offset[channel] + params.lift[channel] - black * slope;
-        var value = slope * work_rgb[channel] + intercept;
-
-        if (params.flags.y != 0u) {
-            value = max(value, 0.0);
-        }
-        if (params.flags.z != 0u) {
-            value = min(value, 1.0);
-        }
-
-        let gamma = params.gamma[channel];
-        if (value > 0.0 && gamma > 1e-6 && abs(gamma - 1.0) > 1e-6) {
-            let exponent = 1.0 / gamma;
-            if (value > 1.0 && log2(value) * exponent >= 120.0) {
-                value = bitcast<f32>(0x7b800000u); // 2^120, matching the CPU.
+    var graded_rgb = rgba.rgb;
+    if (grade_rgb) {
+        var work_rgb = rgba.rgb;
+        var zero_processed = false;
+        if (unpremultiply) {
+            if (alpha_invalid) {
+                zero_processed = true;
+                work_rgb = vec3<f32>(0.0);
             } else {
-                value = pow(value, exponent);
+                let divided = rgba.rgb / alpha;
+                work_rgb = vec3<f32>(
+                    select(rgba.x, divided.x, is_finite(divided.x)),
+                    select(rgba.y, divided.y, is_finite(divided.y)),
+                    select(rgba.z, divided.z, is_finite(divided.z)),
+                );
             }
         }
-        graded[channel] = value;
-    }
 
-    if (unpremultiply) {
-        if (zero_processed) {
-            graded = vec3<f32>(0.0);
-        } else {
-            graded = graded * alpha;
+        graded_rgb = vec3<f32>(
+            grade_channel(0u, work_rgb.x),
+            grade_channel(1u, work_rgb.y),
+            grade_channel(2u, work_rgb.z),
+        );
+
+        if (unpremultiply) {
+            if (channel_mode == 1u && is_finite(alpha)) {
+                // Rgba repremultiplies by the graded alpha so RGB and alpha match.
+                graded_rgb = vec3<f32>(
+                    safe_repremult(graded_rgb.x, graded_alpha),
+                    safe_repremult(graded_rgb.y, graded_alpha),
+                    safe_repremult(graded_rgb.z, graded_alpha),
+                );
+            } else if (zero_processed) {
+                // Rgb, and Rgba with non-finite alpha, keep the transparent/non-finite RGB guard.
+                graded_rgb = vec3<f32>(0.0);
+            } else {
+                graded_rgb = vec3<f32>(
+                    safe_repremult(graded_rgb.x, alpha),
+                    safe_repremult(graded_rgb.y, alpha),
+                    safe_repremult(graded_rgb.z, alpha),
+                );
+            }
         }
     }
 
     if (effective_mix >= 1.0) {
-        output_pixels[index] = vec4<f32>(graded, alpha);
+        output_pixels[index] = vec4<f32>(graded_rgb, graded_alpha);
         return;
     }
-    let out_rgb = rgba.rgb + (graded - rgba.rgb) * effective_mix;
-    output_pixels[index] = vec4<f32>(out_rgb, alpha);
+    if (channel_mode == 0u) {
+        output_pixels[index] = vec4<f32>(
+            rgba.rgb + (graded_rgb - rgba.rgb) * effective_mix,
+            alpha,
+        );
+        return;
+    }
+    if (channel_mode == 2u) {
+        output_pixels[index] = vec4<f32>(
+            rgba.rgb,
+            alpha + (graded_alpha - alpha) * effective_mix,
+        );
+        return;
+    }
+    let original = vec4<f32>(rgba.rgb, alpha);
+    let graded = vec4<f32>(graded_rgb, graded_alpha);
+    output_pixels[index] = original + (graded - original) * effective_mix;
 }
 "#;
 
@@ -1433,6 +1766,7 @@ fn create_test_engine() -> Option<GpuComputeEngine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GradeChannels;
     use crate::ops::merge_pixel;
 
     fn ramp_rgba() -> Vec<f32> {
@@ -1522,6 +1856,7 @@ mod tests {
             multiply: [1.0, 1.05, 0.95, 1.0],
             offset: [0.0, 0.01, -0.01, 0.0],
             gamma: [2.2, 1.8, 1.0, 1.0],
+            channels: GradeChannels::Rgb,
             unpremult: true,
             black_clamp: true,
             white_clamp: false,
@@ -1868,6 +2203,96 @@ mod tests {
     }
 
     #[test]
+    fn grade_rgba_unpremult_repremultiplies_by_graded_alpha_on_cpu_and_gpu() {
+        let op = GradeOp {
+            channels: GradeChannels::Rgba,
+            unpremult: true,
+            multiply: [1.0, 1.0, 1.0, 0.5],
+            mix: 1.0,
+            ..GradeOp::default()
+        };
+        let input = [0.25_f32, 0.25, 0.25, 0.5];
+        let expected = [0.125_f32, 0.125, 0.125, 0.25];
+        let cpu = op.apply_pixel(input, 1.0);
+        for (actual, expected) in cpu.iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "CPU RGBA unpremult: {cpu:?} vs {expected}"
+            );
+        }
+        if let Some(engine) = shared_test_engine() {
+            let gpu = engine
+                .grade_tile(
+                    &input.repeat(TILE_PIXELS),
+                    &vec![1.0_f32; TILE_PIXELS],
+                    &GradeParams::new(&op),
+                )
+                .expect("grade dispatch");
+            for (actual, expected) in gpu[..4].iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() <= 1e-5,
+                    "GPU RGBA unpremult: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grade_unselected_channels_preserve_infinity_without_nan_on_cpu_and_gpu() {
+        let rgb_op = GradeOp {
+            channels: GradeChannels::Rgb,
+            mix: 0.5,
+            ..GradeOp::default()
+        };
+        let rgb_input = [0.25_f32, 0.25, 0.25, f32::INFINITY];
+        let cpu_rgb = rgb_op.apply_pixel(rgb_input, 1.0);
+        assert!(
+            cpu_rgb[3].is_infinite() && cpu_rgb[3].is_sign_positive(),
+            "CPU RGB unselected alpha became non-positive-infinity: {cpu_rgb:?}"
+        );
+
+        let alpha_op = GradeOp {
+            channels: GradeChannels::Alpha,
+            mix: 0.5,
+            ..GradeOp::default()
+        };
+        let alpha_input = [f32::INFINITY, 0.25, 0.25, 0.5];
+        let cpu_alpha = alpha_op.apply_pixel(alpha_input, 1.0);
+        assert!(
+            cpu_alpha[0].is_infinite() && cpu_alpha[0].is_sign_positive(),
+            "CPU Alpha unselected red became non-positive-infinity: {cpu_alpha:?}"
+        );
+
+        if let Some(engine) = shared_test_engine() {
+            let gpu_rgb = engine
+                .grade_tile(
+                    &rgb_input.repeat(TILE_PIXELS),
+                    &vec![1.0_f32; TILE_PIXELS],
+                    &GradeParams::new(&rgb_op),
+                )
+                .expect("grade dispatch");
+            assert!(
+                gpu_rgb[3].is_infinite() && gpu_rgb[3].is_sign_positive(),
+                "GPU RGB unselected alpha became non-positive-infinity: {:?}",
+                &gpu_rgb[..4]
+            );
+
+            let gpu_alpha = engine
+                .grade_tile(
+                    &alpha_input.repeat(TILE_PIXELS),
+                    &vec![1.0_f32; TILE_PIXELS],
+                    &GradeParams::new(&alpha_op),
+                )
+                .expect("grade dispatch");
+            assert!(
+                gpu_alpha[0].is_infinite() && gpu_alpha[0].is_sign_positive(),
+                "GPU Alpha unselected red became non-positive-infinity: {:?}",
+                &gpu_alpha[..4]
+            );
+        }
+    }
+
+    #[test]
     fn gpu_merge_matches_cpu_fallback() {
         let Some(engine) = shared_test_engine() else {
             eprintln!("no GPU adapter available; skipping Merge2 parity test");
@@ -1927,5 +2352,219 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batched_grade_tiles_edge_cases_chunking_and_cpu_parity() {
+        let Some(engine) = shared_test_engine() else {
+            eprintln!("no GPU adapter available; skipping batched Grade test");
+            return;
+        };
+        let op = GradeOp {
+            channels: GradeChannels::Rgba,
+            unpremult: true,
+            multiply: [1.2, 0.8, 1.05, 0.75],
+            offset: [0.05, -0.02, 0.01, 0.0],
+            gamma: [1.8, 1.2, 1.0, 0.9],
+            mix: 0.85,
+            ..GradeOp::default()
+        };
+        let params = GradeParams::new(&op);
+        assert!(
+            engine
+                .grade_tiles(&[], &params)
+                .expect("empty grade batch")
+                .is_empty()
+        );
+
+        let capacity = engine.batch_tile_capacity();
+        let tile_count = capacity + 1;
+        let mut inputs = Vec::with_capacity(tile_count);
+        let mut masks = Vec::with_capacity(tile_count);
+        for index in 0..tile_count {
+            let base = index as f32;
+            inputs.push(
+                (0..TILE_PIXELS)
+                    .flat_map(|pixel| {
+                        let u = (pixel % 256) as f32 / 256.0;
+                        let v = (pixel / 256) as f32 / 256.0;
+                        [
+                            base + u,
+                            base * 2.0 + v,
+                            (base + 1.0) * (1.0 - u),
+                            0.25 + 0.5 * v,
+                        ]
+                    })
+                    .collect::<Vec<f32>>(),
+            );
+            masks.push(
+                (0..TILE_PIXELS)
+                    .map(|pixel| ((pixel + index * 17) as f32 / 53.0).fract())
+                    .collect::<Vec<f32>>(),
+            );
+        }
+        let batch: Vec<(&[f32], &[f32])> = inputs
+            .iter()
+            .zip(masks.iter())
+            .map(|(input, mask)| (input.as_slice(), mask.as_slice()))
+            .collect();
+        let batched = engine
+            .grade_tiles(&batch, &params)
+            .expect("chunked grade batch");
+        assert_eq!(batched.len(), tile_count);
+
+        for index in 0..tile_count {
+            for (pixel_index, ((actual, source), mask)) in batched[index]
+                .chunks_exact(4)
+                .zip(inputs[index].chunks_exact(4))
+                .zip(masks[index].iter())
+                .enumerate()
+            {
+                let expected = op.apply_pixel([source[0], source[1], source[2], source[3]], *mask);
+                for channel in 0..4 {
+                    let tolerance = 1e-5 * expected[channel].abs().max(1.0);
+                    assert!(
+                        (actual[channel] - expected[channel]).abs() <= tolerance,
+                        "tile {index} pixel {pixel_index} channel {channel}: gpu {} vs cpu {}",
+                        actual[channel],
+                        expected[channel]
+                    );
+                }
+            }
+        }
+
+        let single_batch = engine
+            .grade_tiles(&[(&inputs[0], &masks[0])], &params)
+            .expect("single-tile grade batch");
+        assert_eq!(single_batch.len(), 1);
+        assert_eq!(single_batch[0], batched[0]);
+        let single_tile = engine
+            .grade_tile(&inputs[tile_count - 1], &masks[tile_count - 1], &params)
+            .expect("single grade");
+        assert_eq!(single_tile, batched[tile_count - 1]);
+    }
+
+    #[test]
+    fn batched_merge_tiles_edge_cases_multi_tile_parity_and_cpu_parity() {
+        let Some(engine) = shared_test_engine() else {
+            eprintln!("no GPU adapter available; skipping batched Merge2 test");
+            return;
+        };
+        let params = MergeParams::new(MergeOp::Over, 0.9);
+        assert!(
+            engine
+                .merge_tiles(&[], &params)
+                .expect("empty merge batch")
+                .is_empty()
+        );
+
+        let tile_count = 3;
+        let mut backgrounds = Vec::with_capacity(tile_count);
+        let mut foregrounds = Vec::with_capacity(tile_count);
+        let mut masks = Vec::with_capacity(tile_count);
+        for index in 0..tile_count {
+            let base = index as f32;
+            backgrounds.push(
+                (0..TILE_PIXELS)
+                    .flat_map(|pixel| {
+                        let u = (pixel % 256) as f32 / 256.0;
+                        let v = (pixel / 256) as f32 / 256.0;
+                        [0.25 + base + u, 1.5 * u, 1.0 - v, 0.5 + 0.5 * v]
+                    })
+                    .collect::<Vec<f32>>(),
+            );
+            foregrounds.push(
+                (0..TILE_PIXELS)
+                    .flat_map(|pixel| {
+                        let u = (pixel % 256) as f32 / 256.0;
+                        let v = (pixel / 256) as f32 / 256.0;
+                        [
+                            -0.75 + 2.0 * u + base,
+                            0.5 + 4.0 * v,
+                            u * v,
+                            0.25 + 0.75 * u,
+                        ]
+                    })
+                    .collect::<Vec<f32>>(),
+            );
+            masks.push(
+                (0..TILE_PIXELS)
+                    .map(|pixel| ((pixel + index * 13) as f32 / 61.0).fract())
+                    .collect::<Vec<f32>>(),
+            );
+        }
+
+        for operation in [
+            MergeOp::Over,
+            MergeOp::Screen,
+            MergeOp::Atop,
+            MergeOp::Average,
+        ] {
+            let params = MergeParams::new(operation, 0.9);
+            let batch: Vec<(&[f32], &[f32], &[f32])> = backgrounds
+                .iter()
+                .zip(foregrounds.iter())
+                .zip(masks.iter())
+                .map(|((background, foreground), mask)| {
+                    (
+                        background.as_slice(),
+                        foreground.as_slice(),
+                        mask.as_slice(),
+                    )
+                })
+                .collect();
+            let batched = engine.merge_tiles(&batch, &params).expect("batched merge");
+            assert_eq!(batched.len(), tile_count);
+
+            for index in 0..tile_count {
+                if operation == MergeOp::Over {
+                    let single = engine
+                        .merge_tile(
+                            &backgrounds[index],
+                            &foregrounds[index],
+                            &masks[index],
+                            &params,
+                        )
+                        .expect("single merge");
+                    assert_eq!(batched[index], single, "{operation:?} tile {index}");
+                }
+
+                for (pixel_index, ((actual, b), fg)) in batched[index]
+                    .chunks_exact(4)
+                    .zip(backgrounds[index].chunks_exact(4))
+                    .zip(foregrounds[index].chunks_exact(4))
+                    .enumerate()
+                {
+                    let expected = merge_pixel(
+                        operation,
+                        [b[0], b[1], b[2], b[3]],
+                        [fg[0], fg[1], fg[2], fg[3]],
+                        masks[index][pixel_index],
+                        0.9,
+                    );
+                    for channel in 0..4 {
+                        let tolerance = 1e-4 * expected[channel].abs().max(1.0);
+                        assert!(
+                            (actual[channel] - expected[channel]).abs() <= tolerance,
+                            "{operation:?} tile {index} pixel {pixel_index} channel {channel}: gpu {} vs cpu {}",
+                            actual[channel],
+                            expected[channel]
+                        );
+                    }
+                }
+            }
+        }
+
+        let single_batch = engine
+            .merge_tiles(
+                &[(
+                    backgrounds[0].as_slice(),
+                    foregrounds[0].as_slice(),
+                    masks[0].as_slice(),
+                )],
+                &params,
+            )
+            .expect("single-tile merge batch");
+        assert_eq!(single_batch.len(), 1);
     }
 }

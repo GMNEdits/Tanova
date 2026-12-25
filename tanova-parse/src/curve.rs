@@ -5,6 +5,7 @@
 //! interpolates between its two keyframes as smooth (Hermite smoothstep,
 //! Nuke's default), linear, or constant (hold).
 
+use tanova_kernel::types::{MAX_BEZIER_WEIGHT, MIN_BEZIER_WEIGHT};
 pub use tanova_kernel::{AnimationCurve, InterpMode, Keyframe};
 
 /// Parses Nuke's `{curve ...}` knob syntax into an [`AnimationCurve`].
@@ -66,6 +67,23 @@ pub fn parse_nuke_curve(raw: &str) -> Option<AnimationCurve> {
                                         last.out_slope = Some(slope);
                                         last.broken = true;
                                     }
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // Custom cubic Bezier horizontal handle weights:
+                // `u<val>` sets the incoming weight, `v<val>` the outgoing.
+                if token.len() > 1 && matches!(bytes[0], b'u' | b'U' | b'v' | b'V') {
+                    if let Ok(weight) = token[1..].parse::<f64>() {
+                        if weight.is_finite() {
+                            if let Some(last) = curve.keys.last_mut() {
+                                let clamped = weight.clamp(MIN_BEZIER_WEIGHT, MAX_BEZIER_WEIGHT);
+                                match bytes[0] {
+                                    b'u' | b'U' => last.in_weight = Some(clamped),
+                                    b'v' | b'V' => last.out_weight = Some(clamped),
                                     _ => {}
                                 }
                             }
@@ -193,6 +211,73 @@ mod tests {
                 "evaluate mismatch at {f}: {} vs {}",
                 curve.evaluate(f),
                 round_tripped.evaluate(f)
+            );
+        }
+    }
+
+    #[test]
+    fn round_trip_weighted_bezier_tangents_through_nuke_tcl() {
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(11.0, 100.0, InterpMode::Smooth);
+        curve.set_key(21.0, 20.0, InterpMode::Smooth);
+        assert!(curve.set_key_slopes(1, Some(5.0), Some(-4.0), true));
+        assert!(curve.set_key_weights(0, None, Some(0.75)));
+        assert!(curve.set_key_weights(1, Some(0.8), Some(0.2)));
+        assert!(curve.set_key_weights(2, Some(0.35), None));
+
+        let tcl = curve.to_nuke_tcl();
+        let round_tripped = parse_nuke_curve(&tcl).expect("weighted round trip parses");
+        assert_eq!(round_tripped.len(), curve.len());
+        for (i, (a, b)) in curve.keys.iter().zip(round_tripped.keys.iter()).enumerate() {
+            assert_eq!(a.frame, b.frame, "key {i} frame mismatch");
+            assert_eq!(a.value, b.value, "key {i} value mismatch");
+            assert_eq!(a.interp, b.interp, "key {i} interp mismatch");
+            assert_eq!(a.in_slope, b.in_slope, "key {i} in_slope mismatch");
+            assert_eq!(a.out_slope, b.out_slope, "key {i} out_slope mismatch");
+            assert_eq!(a.in_weight, b.in_weight, "key {i} in_weight mismatch");
+            assert_eq!(a.out_weight, b.out_weight, "key {i} out_weight mismatch");
+            assert_eq!(a.broken, b.broken, "key {i} broken mismatch");
+        }
+
+        for f in [1.0, 3.0, 6.0, 11.0, 14.0, 19.0, 21.0] {
+            assert!(
+                (curve.evaluate(f) - round_tripped.evaluate(f)).abs() < 1e-6,
+                "evaluate mismatch at {f}: {} vs {}",
+                curve.evaluate(f),
+                round_tripped.evaluate(f)
+            );
+        }
+    }
+
+    #[test]
+    fn non_smooth_key_preserves_incoming_weight_through_tcl_round_trip() {
+        let explicit = parse_nuke_curve("{curve x1 0 l x11 100 u0.75}")
+            .expect("explicit linear incoming weight parses");
+        assert_eq!(explicit.keys[1].interp, InterpMode::Linear);
+        assert_eq!(explicit.keys[1].in_weight, Some(0.75));
+
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(11.0, 100.0, InterpMode::Linear);
+        assert!(curve.set_key_slopes(1, Some(4.0), Some(4.0), false));
+        assert!(curve.set_key_weights(1, Some(0.75), None));
+
+        let tcl = curve.to_nuke_tcl();
+        assert!(tcl.contains(" u0.75"), "expected u0.75 token, got: {tcl}");
+        assert!(tcl.contains(" s4"), "expected s4 token, got: {tcl}");
+        let round_tripped = parse_nuke_curve(&tcl).expect("non-smooth weighted curve parses");
+        assert_eq!(round_tripped.keys[0].interp, InterpMode::Smooth);
+        assert_eq!(round_tripped.keys[1].interp, InterpMode::Linear);
+        assert_eq!(round_tripped.keys[1].in_weight, Some(0.75));
+        assert_eq!(round_tripped.keys[1].in_slope, Some(4.0));
+
+        for frame in [1.0, 2.5, 5.0, 8.0, 10.5, 11.0] {
+            assert!(
+                (curve.evaluate(frame) - round_tripped.evaluate(frame)).abs() < 1e-6,
+                "evaluate mismatch at {frame}: {} vs {}",
+                curve.evaluate(frame),
+                round_tripped.evaluate(frame)
             );
         }
     }

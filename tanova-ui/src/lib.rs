@@ -6,7 +6,9 @@
 
 pub mod canvas;
 pub mod curve_editor;
+pub mod dope_sheet;
 pub mod fonts;
+pub mod keymap;
 pub mod modal_style;
 pub mod overlay;
 pub mod properties;
@@ -24,9 +26,13 @@ pub use canvas::{
     spawn_node_message_with_workflow, viewer_message,
 };
 pub use curve_editor::CurveEditorPanel;
+pub use dope_sheet::{
+    DopeFilterMode, DopeKeyId, DopeSheetPanel, DopeTrack, DopeTrackTarget, collect_tracks,
+};
 pub use fonts::{
     SEMIBOLD_FAMILY, install_studio_fonts, mono_text, semibold_text, studio_font_definitions,
 };
+pub use keymap::{AnimationKeymap, EditorAction, KeyBinding, KeymapContext, KeymapRegistry};
 pub use modal_style::{
     ButtonTier, ModalStyle, ModalTone, RowMark, draw_keycap_hint, draw_list_row, draw_modal_footer,
     draw_modal_header, draw_modal_scrim, draw_segmented_control, draw_tag_pill,
