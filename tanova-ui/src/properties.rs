@@ -2045,8 +2045,21 @@ impl PropertiesPanel {
                         // lets the kernel coalesce a whole drag into one entry.
                         if is_animated {
                             let previous = node.curves.get(name).cloned().unwrap_or_default();
-                            let curves =
-                                set_curve_values(previous.clone(), &next, self.current_frame);
+                            let active_channels: Option<&[usize]> = if is_grade_collapsed_color {
+                                match grade_channels {
+                                    GradeChannels::Alpha => Some(&[3]),
+                                    GradeChannels::Rgb => Some(&[0, 1, 2]),
+                                    GradeChannels::Rgba => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let curves = set_curve_values_masked(
+                                previous.clone(),
+                                &next,
+                                self.current_frame,
+                                active_channels,
+                            );
                             messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
                                 knob_command,
                                 UndoableCommand::SetKnobCurve {
@@ -2730,16 +2743,36 @@ fn remove_keyframe(mut curves: Vec<AnimationCurve>, frame: f64) -> Vec<Animation
 
 /// Writes concrete channel values at `frame`, used for auto-key after an edit.
 pub(crate) fn set_curve_values(
-    mut curves: Vec<AnimationCurve>,
+    curves: Vec<AnimationCurve>,
     value: &KnobValue,
     frame: f64,
 ) -> Vec<AnimationCurve> {
+    set_curve_values_masked(curves, value, frame, None)
+}
+
+pub(crate) fn set_curve_values_masked(
+    mut curves: Vec<AnimationCurve>,
+    value: &KnobValue,
+    frame: f64,
+    active_channels: Option<&[usize]>,
+) -> Vec<AnimationCurve> {
     let values = knob_channel_values(value);
+    let fallback = curves.first().filter(|curve| !curve.is_empty()).cloned();
+    let old_len = curves.len();
     if curves.len() < values.len() {
         curves.resize(values.len(), AnimationCurve::new());
+        if let Some(animated) = fallback {
+            for (ch, curve) in curves.iter_mut().enumerate().skip(old_len) {
+                if active_channels.is_some_and(|mask| !mask.contains(&ch)) {
+                    *curve = animated.clone();
+                }
+            }
+        }
     }
-    for (curve, value) in curves.iter_mut().zip(values) {
-        curve.set_key(frame, value, InterpMode::Smooth);
+    for (ch, (curve, val)) in curves.iter_mut().zip(values).enumerate() {
+        if active_channels.is_none_or(|mask| mask.contains(&ch)) {
+            curve.set_key(frame, val, InterpMode::Smooth);
+        }
     }
     curves
 }
@@ -5363,5 +5396,41 @@ mod tests {
             [0.5, 0.5, 0.5, 0.5],
             GradeChannels::Rgba
         ));
+    }
+
+    #[test]
+    fn grade_master_auto_key_preserves_inactive_channel_curves_and_interpolation() {
+        let mut red = AnimationCurve::new();
+        red.set_key(1.0, 0.0, InterpMode::Linear);
+        red.set_key(11.0, 1.0, InterpMode::Linear);
+        let mut alpha = AnimationCurve::new();
+        alpha.set_key(1.0, 1.0, InterpMode::Linear);
+        alpha.set_key(11.0, 0.5, InterpMode::Linear);
+        let initial = vec![
+            red.clone(),
+            AnimationCurve::new(),
+            AnimationCurve::new(),
+            alpha.clone(),
+        ];
+
+        // Alpha master edit must NOT touch Red's Linear keys.
+        let after_alpha = set_curve_values_masked(
+            initial.clone(),
+            &KnobValue::Color([0.0, 0.0, 0.0, 0.25]),
+            1.0,
+            Some(&[3]),
+        );
+        assert_eq!(after_alpha[0], red);
+        assert!((after_alpha[3].evaluate(1.0) - 0.25).abs() < 1e-6);
+
+        // RGB master edit must NOT touch Alpha's Linear keys.
+        let after_rgb = set_curve_values_masked(
+            initial,
+            &KnobValue::Color([0.8, 0.8, 0.8, 1.0]),
+            1.0,
+            Some(&[0, 1, 2]),
+        );
+        assert_eq!(after_rgb[3], alpha);
+        assert!((after_rgb[0].evaluate(1.0) - 0.8).abs() < 1e-6);
     }
 }

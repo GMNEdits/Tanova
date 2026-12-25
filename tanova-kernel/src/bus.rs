@@ -175,13 +175,17 @@ pub fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::R
 ///
 /// The path is flattened to a single line (`\r`/`\n` stripped) so a hostile or
 /// accidental newline can never inject extra TCL commands into the snapshot.
-fn tcl_with_recovery_source(tcl: &str, source: &std::path::Path) -> String {
-    let sanitized: String = source
-        .to_string_lossy()
-        .chars()
-        .filter(|character| *character != '\r' && *character != '\n')
-        .collect();
-    let recovery_line = format!("# tanova_recovery_source {sanitized}\n");
+fn tcl_with_recovery_metadata(tcl: &str, source: Option<&std::path::Path>) -> String {
+    let mut header = String::from("# tanova_recovery_snapshot 1\n");
+    if let Some(source) = source {
+        let sanitized: String = source
+            .to_string_lossy()
+            .chars()
+            .filter(|character| *character != '\r' && *character != '\n')
+            .collect();
+        header.push_str(&format!("# tanova_recovery_source {sanitized}\n"));
+    }
+    let recovery_line = header;
     // Insert the recovery source line immediately after whichever schema
     // header is present (`# tanova_schema 1` or `# tanova_schema 2`), so it
     // is never stripped, duplicated, or placed before the schema marker.
@@ -1206,6 +1210,15 @@ fn batches_share_gesture(
 /// auto-keys an already-animated knob.
 fn batches_share_knob_session(last: &[UndoableCommand], incoming: &[UndoableCommand]) -> bool {
     if last.is_empty() || last.len() != incoming.len() {
+        return false;
+    }
+    // Completed Curve Editor / Dope Sheet gestures commit `Batch([SetKnobCurve])`
+    // without a `SetKnob` specifically to establish an isolated undo boundary.
+    // Only coalesce continuous Properties auto-key sessions that carry a `SetKnob`.
+    if !last
+        .iter()
+        .any(|cmd| matches!(cmd, UndoableCommand::SetKnob { .. }))
+    {
         return false;
     }
     let mut matched = false;
@@ -3371,10 +3384,7 @@ fn apply_kernel_message(
             // land inside a schema-1 `autosave.tnv` slot.
             let tcl = dag.export_to_tcl();
             let path = authoritative_autosave_path(path, &tcl);
-            let snapshot = match &source_path {
-                Some(source) => tcl_with_recovery_source(&tcl, source),
-                None => tcl,
-            };
+            let snapshot = tcl_with_recovery_metadata(&tcl, source_path.as_deref());
             let error = atomic_write_string(&path, &snapshot)
                 .err()
                 .map(|error| sanitize_error_message(&error.to_string()));
@@ -3562,6 +3572,21 @@ fn apply_and_record(
     events: &Sender<KernelEvent>,
     command: UndoableCommand,
 ) -> Option<bool> {
+    if let UndoableCommand::ConnectEdge {
+        from_node,
+        from_port,
+        to_node,
+        to_port,
+    } = &command
+        && dag.edges().any(|edge| {
+            edge.from_node == *from_node
+                && edge.from_port == *from_port
+                && edge.to_node == *to_node
+                && edge.to_port == *to_port
+        })
+    {
+        return Some(false);
+    }
     let command = dag.enrich(command);
     let command_for_error = command.clone();
     // The DAG's legacy SetKnobCurve implementation also invalidates internally.
@@ -6051,13 +6076,13 @@ mod tests {
             previous: vec![],
         })
         .expect("initial curve");
+        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
         kernel
             .send(KernelMessage::ReplaceDag {
                 dag: Box::new(dag),
                 viewer_target: Some(node),
             })
             .expect("graph");
-        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
         let frame = || {
             *kernel
                 .frames()
@@ -6106,13 +6131,13 @@ mod tests {
             previous: KnobValue::Float(0.0),
         })
         .expect("initial knob");
+        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
         kernel
             .send(KernelMessage::ReplaceDag {
                 dag: Box::new(dag),
                 viewer_target: Some(node),
             })
             .expect("graph");
-        kernel.send(KernelMessage::SetTime(1.0)).expect("time");
         let frame = || {
             *kernel
                 .frames()
@@ -6528,5 +6553,54 @@ mod tests {
         assert!(isolated_name.starts_with("autosave_v2_") && isolated_name.ends_with(".tnv"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_connect_edge_noop_is_excluded_from_undo_and_curve_batch_keeps_boundary() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").unwrap();
+        dag.add_node(NodeId(2), "Grade").unwrap();
+        let mut undo = UndoStack::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+
+        let connect = UndoableCommand::ConnectEdge {
+            from_node: NodeId(1),
+            from_port: PortId(0),
+            to_node: NodeId(2),
+            to_port: PortId(0),
+        };
+        assert_eq!(
+            apply_and_record(&mut dag, &mut undo, &tx, connect.clone()),
+            Some(true)
+        );
+        // Re-connecting the exact same edge is a no-op and must not add a second undo entry.
+        assert_eq!(
+            apply_and_record(&mut dag, &mut undo, &tx, connect),
+            Some(false)
+        );
+        assert!(undo.undo().is_some());
+        assert!(
+            undo.undo().is_none(),
+            "duplicate connect must not create extra undo entry"
+        );
+
+        // Isolated Batch([SetKnobCurve]) commits must not coalesce across gestures.
+        let mut c1 = AnimationCurve::new();
+        c1.set_key(1.0, 0.0, crate::InterpMode::Smooth);
+        let mut c2 = c1.clone();
+        c2.set_key(1.0, 0.5, crate::InterpMode::Smooth);
+        let b1 = vec![UndoableCommand::SetKnobCurve {
+            node: NodeId(2),
+            name: "mix".into(),
+            curves: vec![c1.clone()],
+            previous: Vec::new(),
+        }];
+        let b2 = vec![UndoableCommand::SetKnobCurve {
+            node: NodeId(2),
+            name: "mix".into(),
+            curves: vec![c2],
+            previous: vec![c1],
+        }];
+        assert!(!batches_share_knob_session(&b1, &b2));
     }
 }

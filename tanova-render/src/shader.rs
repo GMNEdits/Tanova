@@ -1001,18 +1001,12 @@ fn grade_channel(channel: u32, input_value: f32) -> f32 {
 fn safe_repremult(value: f32, factor: f32) -> f32 {
     let grade_ceiling = bitcast<f32>(0x7b800000u); // 2^120, matching the CPU.
     if (is_finite(value) && is_finite(factor)) {
-        let abs_v = abs(value);
-        let abs_f = abs(factor);
-        if (abs_v > 1.0 && abs_f > 1.0 && log2(abs_v) + log2(abs_f) >= 120.0) {
-            let sign = select(1.0, -1.0, (value < 0.0) != (factor < 0.0));
-            return sign * grade_ceiling;
-        }
         let product = value * factor;
-        if (!is_finite(product)) {
-            let sign = select(1.0, -1.0, (value < 0.0) != (factor < 0.0));
-            return sign * grade_ceiling;
+        if (is_finite(product)) {
+            return product;
         }
-        return product;
+        let sign = select(1.0, -1.0, (value < 0.0) != (factor < 0.0));
+        return sign * grade_ceiling;
     }
     return value * factor;
 }

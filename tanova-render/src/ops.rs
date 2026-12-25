@@ -90,29 +90,18 @@ pub struct GradeOp {
 /// and the WGSL shader) instead of overflowing to infinity.
 #[inline]
 fn safe_repremult(value: f32, factor: f32) -> f32 {
-    const LOG2_GRADE_LIMIT: f32 = 120.0;
     const GRADE_CEILING: f32 = f32::from_bits(0x7b80_0000); // 2^120
     if value.is_finite() && factor.is_finite() {
-        let abs_v = value.abs();
-        let abs_f = factor.abs();
-        if abs_v > 1.0 && abs_f > 1.0 && abs_v.log2() + abs_f.log2() >= LOG2_GRADE_LIMIT {
-            let sign = if (value < 0.0) != (factor < 0.0) {
-                -1.0
-            } else {
-                1.0
-            };
-            return sign * GRADE_CEILING;
-        }
         let product = value * factor;
-        if !product.is_finite() {
-            let sign = if (value < 0.0) != (factor < 0.0) {
-                -1.0
-            } else {
-                1.0
-            };
-            return sign * GRADE_CEILING;
+        if product.is_finite() {
+            return product;
         }
-        return product;
+        let sign = if (value < 0.0) != (factor < 0.0) {
+            -1.0
+        } else {
+            1.0
+        };
+        return sign * GRADE_CEILING;
     }
     value * factor
 }
@@ -4815,5 +4804,18 @@ mod tests {
         let ord_out = ordinary.apply_pixel([0.25, 0.25, 0.25, 0.5], 1.0);
         assert!((ord_out[0] - 0.125).abs() < 1e-6);
         assert!((ord_out[3] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn grade_rgb_unpremult_preserves_large_representable_finite_exr_products() {
+        let large_rgb = GradeOp {
+            channels: GradeChannels::Rgb,
+            unpremult: true,
+            mix: 1.0,
+            ..Default::default()
+        };
+        let two_121 = f32::from_bits(0x7c00_0000); // 2^121
+        let large_out = large_rgb.apply_pixel([two_121, 0.0, 0.0, 2.0], 1.0);
+        assert_eq!(large_out[0], two_121);
     }
 }

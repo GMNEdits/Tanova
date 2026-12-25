@@ -174,16 +174,19 @@ fn transform_selected_keys(
     selected: &BTreeSet<DopeKeyId>,
     transform: DragTransform,
 ) -> BTreeSet<DopeKeyId> {
-    if transform.is_identity() {
-        return selected.clone();
-    }
+    let roto_identity = transform.is_identity();
     selected
         .iter()
         .map(|key| {
-            let moved = transform.apply_frame(key.frame());
             let frame = match key.target {
-                DopeTrackTarget::NumericCurve { .. } => moved,
-                DopeTrackTarget::RotoShape { .. } => moved.round(),
+                DopeTrackTarget::NumericCurve { .. } => transform.apply_frame(key.frame()),
+                DopeTrackTarget::RotoShape { .. } => {
+                    if roto_identity {
+                        key.frame()
+                    } else {
+                        transform.apply_frame(key.frame()).round()
+                    }
+                }
             };
             DopeKeyId::new(key.target.clone(), frame)
         })
@@ -1272,16 +1275,20 @@ impl DopeSheetPanel {
             // untouched empty channels to their existing static component value
             // so `evaluated_knobs_at` does not fall back to channel 0.
             if expands_channels && let Some(tanova_kernel::KnobValue::Color(base)) = static_knob {
+                let fallback = previous.first().filter(|curve| !curve.is_empty()).cloned();
                 for (ch, &base_value) in base.iter().enumerate() {
                     if !pasted_channels.contains(&ch)
                         && let Some(curve) = curves.get_mut(ch)
                         && curve.is_empty()
                     {
-                        curve.set_key(
-                            current_frame,
-                            f64::from(base_value),
-                            tanova_kernel::InterpMode::Linear,
-                        );
+                        match &fallback {
+                            Some(animated) => *curve = animated.clone(),
+                            None => curve.set_key(
+                                current_frame,
+                                f64::from(base_value),
+                                tanova_kernel::InterpMode::Linear,
+                            ),
+                        }
                     }
                 }
             }

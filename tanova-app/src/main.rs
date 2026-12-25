@@ -766,6 +766,9 @@ struct TanovaApp {
     pub pending_recovery: Option<PathBuf>,
     /// Additional independent recovery snapshots queued behind `pending_recovery`.
     pending_recovery_queue: Vec<PathBuf>,
+    /// Exclusive OS lock on the sidecar `.lock` file for `recovery_snapshot_path`,
+    /// preventing another live Tanova instance from staging or deleting it.
+    recovery_snapshot_lock: Option<std::fs::File>,
 }
 
 impl TanovaApp {
@@ -850,6 +853,7 @@ impl TanovaApp {
             recovery_snapshot_path: None,
             pending_recovery: None,
             pending_recovery_queue: Vec::new(),
+            recovery_snapshot_lock: None,
         };
         app.seed_graph();
         app
@@ -1056,10 +1060,16 @@ impl TanovaApp {
                     }
                 } else if *ok {
                     self.last_auto_save = Some(Instant::now());
-                    if let Some(previous) = self.recovery_snapshot_path.replace(path.clone())
-                        && previous != *path
-                    {
-                        let _ = std::fs::remove_file(previous);
+                    if self.recovery_snapshot_path.as_deref() != Some(path.as_path()) {
+                        let new_lock = Self::acquire_recovery_lock(path);
+                        let previous = self.recovery_snapshot_path.replace(path.clone());
+                        self.recovery_snapshot_lock = new_lock;
+                        if let Some(previous) = previous {
+                            let _ = std::fs::remove_file(&previous);
+                            let _ = std::fs::remove_file(Self::recovery_lock_path(&previous));
+                        }
+                    } else if self.recovery_snapshot_lock.is_none() {
+                        self.recovery_snapshot_lock = Self::acquire_recovery_lock(path);
                     }
                     self.autosave_retry_after = None;
                     if *generation == self.autosave_generation {
@@ -1956,8 +1966,22 @@ impl TanovaApp {
         name == "autosave.tnv" || (name.starts_with("autosave_") && name.ends_with(".tnv"))
     }
 
+    fn is_recovery_snapshot_path(&self, path: &Path) -> bool {
+        if self.recovery_snapshot_path.as_deref() == Some(path)
+            || self.pending_recovery.as_deref() == Some(path)
+        {
+            return true;
+        }
+        if path.file_name().is_some_and(|name| name == "autosave.tnv") {
+            return true;
+        }
+        self.recovery_dir.as_deref().is_some_and(|dir| {
+            path.parent() == Some(dir) && path.file_name().is_some_and(Self::is_autosave_filename)
+        })
+    }
+
     pub fn record_recent_project(&mut self, path: &Path) {
-        if path.file_name().is_some_and(Self::is_autosave_filename) {
+        if self.is_recovery_snapshot_path(path) {
             return;
         }
         if let Ok(path) = std::path::absolute(path) {
@@ -5923,9 +5947,61 @@ impl TanovaApp {
         // Retire ONLY the recovery snapshot owned by this active session so
         // independent crashed sessions or incompatible newer-schema snapshots
         // are never deleted by saving another project or exiting cleanly.
+        self.recovery_snapshot_lock = None;
         if let Some(path) = self.recovery_snapshot_path.take() {
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(Self::recovery_lock_path(&path));
         }
+    }
+
+    fn recovery_lock_path(snapshot: &Path) -> PathBuf {
+        let mut os = snapshot.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    #[allow(clippy::incompatible_msrv)]
+    fn acquire_recovery_lock(snapshot: &Path) -> Option<std::fs::File> {
+        let lock_path = Self::recovery_lock_path(snapshot);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    }
+
+    #[allow(clippy::incompatible_msrv)]
+    fn is_snapshot_locked_by_other(snapshot: &Path) -> bool {
+        let lock_path = Self::recovery_lock_path(snapshot);
+        if !lock_path.exists() {
+            return false;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    }
+
+    fn is_verified_recovery_snapshot(path: &Path) -> bool {
+        if path.file_name().is_some_and(|name| name == "autosave.tnv") {
+            return true;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        content.lines().take(8).any(|line| {
+            let trimmed = line.trim();
+            trimmed == "# tanova_recovery_snapshot 1"
+                || trimmed.starts_with("# tanova_recovery_source ")
+        })
     }
 
     /// Returns true when the live graph uses schema-2 features (`Grade.channels`
@@ -6014,7 +6090,10 @@ impl TanovaApp {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| {
-                path.is_file() && path.file_name().is_some_and(Self::is_autosave_filename)
+                path.is_file()
+                    && path.file_name().is_some_and(Self::is_autosave_filename)
+                    && !Self::is_snapshot_locked_by_other(path)
+                    && Self::is_verified_recovery_snapshot(path)
             })
             .map(|path| {
                 let modified = std::fs::metadata(&path)
@@ -6070,8 +6149,9 @@ impl TanovaApp {
                 self.last_auto_save = None;
                 self.mark_autosave_dirty();
                 // Track only this restored snapshot as owned by the active
-                // session; any other queued snapshots remain untouched on disk
-                // for a future session.
+                // session and lock its sidecar so another running instance
+                // cannot stage or delete it while this session is live.
+                self.recovery_snapshot_lock = Self::acquire_recovery_lock(&snapshot);
                 self.recovery_snapshot_path = Some(snapshot.clone());
                 self.pending_recovery_queue.clear();
                 let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
@@ -6189,10 +6269,12 @@ impl TanovaApp {
             self.restore_recovery_snapshot();
         }
         if discard {
-            let _ = std::fs::remove_file(&snapshot);
             if self.recovery_snapshot_path.as_deref() == Some(snapshot.as_path()) {
+                self.recovery_snapshot_lock = None;
                 self.recovery_snapshot_path = None;
             }
+            let _ = std::fs::remove_file(&snapshot);
+            let _ = std::fs::remove_file(Self::recovery_lock_path(&snapshot));
             self.pending_recovery = None;
             self.advance_pending_recovery();
         }
@@ -18944,13 +19026,42 @@ Constant {
         std::fs::write(
             &v2_path,
             "# tanova_schema 99
-# tanova_features future_feature
+# tanova_recovery_snapshot 1\n# tanova_features future_feature
 Constant {
  inputs 0
 }
 ",
         )
         .expect("write incompatible v2 autosave");
+
+        // Unverified manual backup in recovery_dir must NOT be staged.
+        let manual_backup = recovery_dir.join("autosave_manual_backup.tnv");
+        std::fs::write(
+            &manual_backup,
+            "# tanova_schema 1\nConstant {\n inputs 0\n}\n",
+        )
+        .expect("write manual backup");
+
+        // Live-session locked snapshot must NOT be staged by another instance.
+        let live_path = recovery_dir.join("autosave_v1_999999.tnv");
+        std::fs::write(
+            &live_path,
+            "# tanova_schema 1\n# tanova_recovery_snapshot 1\nConstant {\n inputs 0\n}\n",
+        )
+        .expect("write live snapshot");
+        let _live_lock =
+            TanovaApp::acquire_recovery_lock(&live_path).expect("acquire live session lock");
+
+        // Ordinary project named autosave_comp.tnv outside recovery_dir MUST record in recents.
+        let ordinary_project = std::env::temp_dir().join("autosave_comp.tnv");
+        app.record_recent_project(&ordinary_project);
+        assert!(
+            app.recent_projects
+                .entries()
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "autosave_comp.tnv")),
+            "ordinary project named autosave_comp.tnv must be recorded in recent projects"
+        );
 
         app.check_for_recovery_snapshot();
         assert_eq!(app.pending_recovery.as_deref(), Some(v2_path.as_path()));
