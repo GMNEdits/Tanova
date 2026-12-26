@@ -4259,6 +4259,10 @@ pub fn node_world_size(node: &CanvasNode) -> Vec2 {
 /// punctuation-broken strings, and larger fonts expand smoothly up to 640.0
 /// px with generous clearance above the `#id` footer.
 fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
+    let width = match node.knobs.get("bdwidth") {
+        Some(KnobValue::Float(w)) if w.is_finite() => (*w as f32).clamp(NODE_W, 960.0),
+        _ => NODE_W,
+    };
     let font_size = match node.knobs.get("note_font_size") {
         Some(KnobValue::Float(size)) if size.is_finite() => size.clamp(9.0, 36.0) as f32,
         _ => 13.0_f32,
@@ -4270,7 +4274,7 @@ fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
     // Split on raw newlines BEFORE printable_node_label escapes them into
     // literal "\n" text, so multi-line labels keep their true line count.
     let raw_lines: Vec<&str> = label.split('\n').collect();
-    let usable_w = (NODE_W - 22.0_f32).max(60.0_f32);
+    let usable_w = (width - 22.0_f32).max(60.0_f32);
     // Conservative proportional-wrap factor (0.72 vs egui's ~0.68) so
     // unbroken strings, punctuation-broken strings, and wide glyphs never
     // undercount lines.
@@ -4285,7 +4289,7 @@ fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
         // boundaries so every chunk gets its own line.
         let mut line_len = 0;
         for word in line.split_whitespace() {
-            let wlen = word.len();
+            let wlen = word.chars().count();
             if wlen > max_chars {
                 if line_len > 0 {
                     total_lines += 1;
@@ -4308,9 +4312,14 @@ fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
     let total_lines = total_lines.max(1);
     // Line advance ~1.48 * font_size; 42.0 px reserves room for the `#id`
     // footer and top/bottom padding.
-    let height = (total_lines as f32) * (font_size * 1.48_f32) + 42.0;
-    let height = height.clamp(NODE_H, 640.0);
-    Vec2::new(NODE_W, height)
+    let auto_height = ((total_lines as f32) * (font_size * 1.48_f32) + 42.0).clamp(NODE_H, 640.0);
+    let height = match node.knobs.get("bdheight") {
+        Some(KnobValue::Float(h)) if h.is_finite() => {
+            (*h as f32).clamp(NODE_H, 960.0).max(auto_height)
+        }
+        _ => auto_height,
+    };
+    Vec2::new(width, height)
 }
 
 const BACKDROP_PADDING_START: Vec2 = Vec2::new(36.0, 44.0);
@@ -5022,7 +5031,7 @@ fn draw_sticky_note(
     let label = lines.join("\n");
     let text = painter.layout(
         label,
-        FontId::proportional((size * zoom).max(5.0)),
+        FontId::proportional((size * zoom).round().max(5.0)),
         Color32::WHITE,
         body.width(),
     );
@@ -5061,9 +5070,28 @@ fn draw_sticky_note(
         paint_rect.left_bottom() + Vec2::new(pad, -3.0 * zoom),
         Align2::LEFT_BOTTOM,
         format!("#{}", node.id.0),
-        FontId::proportional((10.0 * zoom).max(5.0)),
+        FontId::proportional((10.0 * zoom).round().max(5.0)),
         Color32::from_gray(210),
     );
+    if zoom >= 0.4 {
+        let grip = (8.0 * zoom).clamp(4.0, 12.0);
+        let br = paint_rect.right_bottom() - Vec2::splat(3.0 * zoom);
+        let grip_stroke = Stroke::new(
+            1.0,
+            Color32::from_white_alpha(if selected { 160 } else { 80 }),
+        );
+        painter.line_segment(
+            [br - Vec2::new(grip, 0.0), br - Vec2::new(0.0, grip)],
+            grip_stroke,
+        );
+        painter.line_segment(
+            [
+                br - Vec2::new(grip * 0.5, 0.0),
+                br - Vec2::new(0.0, grip * 0.5),
+            ],
+            grip_stroke,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

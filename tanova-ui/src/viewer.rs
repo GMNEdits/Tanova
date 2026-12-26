@@ -1242,10 +1242,10 @@ impl ViewerPanel {
         if self.compact_toolbar {
             ui.scope(|ui| {
                 ui.style_mut().override_font_id = Some(FontId::proportional(12.0));
-                ui.spacing_mut().button_padding.x = 3.0;
-                ui.spacing_mut().combo_width = 56.0;
+                ui.spacing_mut().button_padding.x = 1.0;
+                ui.spacing_mut().combo_width = 46.0;
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 1.0;
                     self.toolbar_title(ui);
                     self.toolbar_channels(ui);
                     if self.panel_id == 2
