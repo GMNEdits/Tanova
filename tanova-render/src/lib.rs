@@ -48,12 +48,12 @@ pub use scopes::{
     vectorscope_targets,
 };
 pub use shader::{
-    BlurParams, DISPATCH_SIZE, EvalContextGpu, GpuComputeEngine, GradeParams, MergeParams,
-    TransformParams, WORKGROUP_SIZE,
+    BlurParams, DISPATCH_SIZE, EvalContextGpu, GpuComputeEngine, GpuTileInput, GradeParams,
+    MergeParams, TransformParams, WORKGROUP_SIZE,
 };
 pub use tile::{
-    Channel, ChannelPlane, DisplayTransform, Raster2D, TILE_BYTES, TileBuffer, ViewerChannel,
-    apply_viewer_display_rgb, extract_padded_tile, rec709_luma,
+    Channel, ChannelPlane, DisplayTransform, GpuResidentRgba, Raster2D, TILE_BYTES, TileBuffer,
+    ViewerChannel, apply_viewer_display_rgb, extract_padded_tile, rec709_luma,
 };
 
 pub use pool::parallel_map_ordered;

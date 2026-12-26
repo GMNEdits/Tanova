@@ -6,7 +6,7 @@
 //! moment the last `Arc<TileBuffer>` is dropped.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use indexmap::IndexMap;
 use tanova_kernel::{MemoryGovernor, MemoryPermit, NodeError};
@@ -36,6 +36,131 @@ pub enum Channel {
     Custom(String),
 }
 
+/// Interleaved 256x256 RGBA tile resident in a `wgpu::Buffer`.
+///
+/// All four RGBA channel planes of a tile share one `Arc<GpuResidentRgba>`.
+/// GPU-to-GPU consumers bind [`Self::buffer`] directly without reading back
+/// to CPU; CPU consumers lazily read back and de-interleave all four planes
+/// at most once via [`OnceLock`].
+trait GpuResidentBackend: Send + Sync {
+    fn buffer(&self) -> &Arc<wgpu::Buffer>;
+    fn readback_planes(&self) -> Option<[Vec<f32>; 4]>;
+}
+
+struct WgpuResidentBackend {
+    buffer: Arc<wgpu::Buffer>,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+}
+
+impl GpuResidentBackend for WgpuResidentBackend {
+    fn buffer(&self) -> &Arc<wgpu::Buffer> {
+        &self.buffer
+    }
+
+    fn readback_planes(&self) -> Option<[Vec<f32>; 4]> {
+        let total_bytes = (TILE_BYTES * 4) as u64;
+        if self.buffer.size() < total_bytes {
+            return None;
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tanova-gpu-resident-readback"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-gpu-resident-readback-encoder"),
+            });
+        encoder.copy_buffer_to_buffer(&self.buffer, 0, &staging, 0, total_bytes);
+        self.queue.submit(Some(encoder.finish()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        staging
+            .slice(..total_bytes)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        let result = (|| {
+            self.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+            receiver.recv().ok()?.ok()?;
+            let view = staging.slice(..total_bytes).get_mapped_range().ok()?;
+            let rgba = bytemuck::cast_slice::<u8, f32>(&view[..]);
+            if rgba.len() != TILE_PIXELS * 4 {
+                return None;
+            }
+            let mut planes = [
+                Vec::with_capacity(TILE_PIXELS),
+                Vec::with_capacity(TILE_PIXELS),
+                Vec::with_capacity(TILE_PIXELS),
+                Vec::with_capacity(TILE_PIXELS),
+            ];
+            for pixel in rgba.chunks_exact(4) {
+                planes[0].push(pixel[0]);
+                planes[1].push(pixel[1]);
+                planes[2].push(pixel[2]);
+                planes[3].push(pixel[3]);
+            }
+            Some(planes)
+        })();
+        staging.unmap();
+        result
+    }
+}
+
+pub struct GpuResidentRgba {
+    backend: Arc<dyn GpuResidentBackend>,
+    cpu_planes: OnceLock<Option<[Vec<f32>; 4]>>,
+}
+
+impl std::fmt::Debug for GpuResidentRgba {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GpuResidentRgba")
+            .field("bytes", &self.backend.buffer().size())
+            .field("readback_cached", &self.cpu_planes.get().is_some())
+            .finish()
+    }
+}
+
+impl GpuResidentRgba {
+    /// Wraps a GPU buffer containing `TILE_PIXELS * 4` interleaved RGBA `f32`s.
+    pub fn new(
+        buffer: Arc<wgpu::Buffer>,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+    ) -> Self {
+        Self {
+            backend: Arc::new(WgpuResidentBackend {
+                buffer,
+                device,
+                queue,
+            }),
+            cpu_planes: OnceLock::new(),
+        }
+    }
+
+    /// Underlying `wgpu::Buffer` (`STORAGE | COPY_SRC`).
+    pub fn buffer(&self) -> &Arc<wgpu::Buffer> {
+        self.backend.buffer()
+    }
+
+    /// Lazily reads back and de-interleaves the RGBA GPU tile into four planar
+    /// `TILE_PIXELS` vectors, caching the result for subsequent CPU reads.
+    pub fn channel_slice(&self, channel: u8) -> Option<&[f32]> {
+        let index = usize::from(channel);
+        if index >= 4 {
+            return None;
+        }
+        let planes = self
+            .cpu_planes
+            .get_or_init(|| self.backend.readback_planes());
+        planes.as_ref().map(|p| p[index].as_slice())
+    }
+}
+
 /// The backing storage of one tile.
 #[derive(Debug)]
 enum TileStorage {
@@ -44,6 +169,12 @@ enum TileStorage {
     /// A dense tile plus the reservation keeping it inside the governor's cap.
     Dense {
         data: Vec<f32>,
+        permit: Option<MemoryPermit>,
+    },
+    /// One channel of a GPU-resident interleaved RGBA tile plus its governor permit.
+    GpuResident {
+        rgba: Arc<GpuResidentRgba>,
+        channel: u8,
         permit: Option<MemoryPermit>,
     },
 }
@@ -107,17 +238,54 @@ impl TileBuffer {
         Self::from_vec(data, governor)
     }
 
+    /// Wraps one channel (`0..4`) of a GPU-resident RGBA tile, reserving [`TILE_BYTES`].
+    pub fn from_gpu_resident(
+        rgba: Arc<GpuResidentRgba>,
+        channel: u8,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Self, NodeError> {
+        if channel >= 4 {
+            return Err(NodeError::Other(format!(
+                "gpu-resident tile channel {channel} out of range (expected 0..4)"
+            )));
+        }
+        let permit = request_tile_permit(governor)?;
+        Ok(Self {
+            storage: TileStorage::GpuResident {
+                rgba,
+                channel,
+                permit,
+            },
+        })
+    }
+
     /// Returns the constant value if the tile is collapsed.
     pub fn is_uniform(&self) -> Option<f32> {
         match &self.storage {
             TileStorage::Uniform(value) => Some(*value),
-            TileStorage::Dense { .. } => None,
+            TileStorage::Dense { .. } | TileStorage::GpuResident { .. } => None,
         }
     }
 
-    /// Returns `true` if the tile owns a dense allocation.
+    /// Returns `true` if the tile owns a dense allocation (CPU or GPU-resident).
     pub fn is_dense(&self) -> bool {
-        matches!(self.storage, TileStorage::Dense { .. })
+        matches!(
+            self.storage,
+            TileStorage::Dense { .. } | TileStorage::GpuResident { .. }
+        )
+    }
+
+    /// Returns `true` if this tile's backing storage is GPU-resident.
+    pub fn is_gpu_resident(&self) -> bool {
+        matches!(self.storage, TileStorage::GpuResident { .. })
+    }
+
+    /// Returns the shared GPU-resident RGBA handle and channel index if resident on GPU.
+    pub fn gpu_resident_rgba(&self) -> Option<(&Arc<GpuResidentRgba>, u8)> {
+        match &self.storage {
+            TileStorage::GpuResident { rgba, channel, .. } => Some((rgba, *channel)),
+            TileStorage::Uniform(_) | TileStorage::Dense { .. } => None,
+        }
     }
 
     /// Bytes this tile currently reserves from the governor.
@@ -126,11 +294,13 @@ impl TileBuffer {
     pub fn governed_bytes(&self) -> usize {
         match &self.storage {
             TileStorage::Uniform(_) => 0,
-            TileStorage::Dense { permit, .. } => permit.as_ref().map_or(0, MemoryPermit::bytes),
+            TileStorage::Dense { permit, .. } | TileStorage::GpuResident { permit, .. } => {
+                permit.as_ref().map_or(0, MemoryPermit::bytes)
+            }
         }
     }
 
-    /// Bytes held by this tile's dense `Vec<f32>`, or `0` for a uniform tile.
+    /// Bytes held by this tile's dense storage, or `0` for a uniform tile.
     ///
     /// Unlike [`Self::governed_bytes`], this stays accurate when the tile was
     /// built without a governor (e.g. a unit test or an ungoverned caller).
@@ -138,6 +308,7 @@ impl TileBuffer {
         match &self.storage {
             TileStorage::Uniform(_) => 0,
             TileStorage::Dense { data, .. } => data.len() * std::mem::size_of::<f32>(),
+            TileStorage::GpuResident { .. } => TILE_BYTES,
         }
     }
 
@@ -150,6 +321,10 @@ impl TileBuffer {
             TileStorage::Dense { data, .. } => {
                 data.get(local_index(lx, ly)).copied().unwrap_or(0.0)
             }
+            TileStorage::GpuResident { rgba, channel, .. } => rgba
+                .channel_slice(*channel)
+                .and_then(|slice| slice.get(local_index(lx, ly)).copied())
+                .unwrap_or(0.0),
         }
     }
 
@@ -167,9 +342,23 @@ impl TileBuffer {
             )));
         }
 
+        if let TileStorage::GpuResident { rgba, channel, .. } = &self.storage {
+            let mut data = rgba
+                .channel_slice(*channel)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| vec![0.0; TILE_PIXELS]);
+            data[local_index(lx, ly)] = value;
+            let permit = match std::mem::replace(&mut self.storage, TileStorage::Uniform(0.0)) {
+                TileStorage::GpuResident { permit, .. } => permit,
+                _ => None,
+            };
+            self.storage = TileStorage::Dense { data, permit };
+            return Ok(());
+        }
+
         let uniform = match &self.storage {
             TileStorage::Uniform(current) => Some(*current),
-            TileStorage::Dense { .. } => None,
+            TileStorage::Dense { .. } | TileStorage::GpuResident { .. } => None,
         };
 
         if let Some(current) = uniform {
@@ -193,6 +382,7 @@ impl TileBuffer {
     fn dense_slice(&self) -> Option<&[f32]> {
         match &self.storage {
             TileStorage::Dense { data, .. } => Some(data),
+            TileStorage::GpuResident { rgba, channel, .. } => rgba.channel_slice(*channel),
             TileStorage::Uniform(_) => None,
         }
     }
@@ -208,9 +398,20 @@ impl TileBuffer {
     }
 
     pub(crate) fn as_dense_slice_mut(&mut self) -> Option<&mut [f32]> {
+        if let TileStorage::GpuResident { rgba, channel, .. } = &self.storage {
+            let data = rgba
+                .channel_slice(*channel)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| vec![0.0; TILE_PIXELS]);
+            let permit = match std::mem::replace(&mut self.storage, TileStorage::Uniform(0.0)) {
+                TileStorage::GpuResident { permit, .. } => permit,
+                _ => None,
+            };
+            self.storage = TileStorage::Dense { data, permit };
+        }
         match &mut self.storage {
             TileStorage::Dense { data, .. } => Some(data),
-            TileStorage::Uniform(_) => None,
+            TileStorage::Uniform(_) | TileStorage::GpuResident { .. } => None,
         }
     }
 
@@ -220,7 +421,7 @@ impl TileBuffer {
     /// tile is already uniform or not uniformly valued.
     pub fn collapse_if_uniform(&mut self) -> bool {
         let value = match &self.storage {
-            TileStorage::Uniform(_) => return false,
+            TileStorage::Uniform(_) | TileStorage::GpuResident { .. } => return false,
             TileStorage::Dense { data, .. } => {
                 let first = data[0];
                 if !data.iter().all(|&v| v.to_bits() == first.to_bits()) {
@@ -953,6 +1154,12 @@ pub fn extract_padded_tile(
                     TileStorage::Dense { data: src, .. } => {
                         let src_off = ly as usize * TILE_STRIDE + lx as usize;
                         dst.copy_from_slice(&src[src_off..src_off + run]);
+                    }
+                    TileStorage::GpuResident { rgba, channel, .. } => {
+                        if let Some(src) = rgba.channel_slice(*channel) {
+                            let src_off = ly as usize * TILE_STRIDE + lx as usize;
+                            dst.copy_from_slice(&src[src_off..src_off + run]);
+                        }
                     }
                 }
             }

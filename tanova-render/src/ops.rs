@@ -14,8 +14,12 @@ use crate::coords::{
 };
 use crate::matrix::Mat3x3;
 use crate::pool::{parallel_map_ordered, worker_thread_count};
-use crate::shader::{BlurParams, GpuComputeEngine, GradeParams, MergeParams, TransformParams};
-use crate::tile::{Channel, ChannelPlane, Raster2D, TileBuffer, extract_padded_tile};
+use crate::shader::{
+    BlurParams, GpuComputeEngine, GpuTileInput, GradeParams, MergeParams, TransformParams,
+};
+use crate::tile::{
+    Channel, ChannelPlane, GpuResidentRgba, Raster2D, TileBuffer, extract_padded_tile,
+};
 
 /// Which channels a `Grade` operation processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1421,6 +1425,12 @@ pub fn grade_raster(
     enum TileResult {
         Uniform([f32; 4]),
         Dense(Vec<f32>),
+        GpuResident(Arc<GpuResidentRgba>),
+    }
+
+    enum PreparedGradeInput {
+        Cpu(Vec<f32>),
+        Gpu(Arc<wgpu::Buffer>),
     }
 
     let tile_results: Vec<(TileCoord, TileResult)> = match gpu {
@@ -1443,21 +1453,33 @@ pub fn grade_raster(
 
             let params = GradeParams::new(op);
             let capacity = engine.batch_tile_capacity();
+            let device = engine.device_arc();
+            let queue = engine.queue_arc();
             for chunk in dense_tiles.chunks(capacity) {
-                let gathered: Vec<(usize, Vec<f32>, Vec<f32>)> = chunk
+                let gathered: Vec<(usize, PreparedGradeInput, Vec<f32>)> = chunk
                     .iter()
                     .map(|&(index, tile)| {
-                        let (input_pixels, mask_values) = gather_grade_inputs(input, mask, tile);
-                        (index, input_pixels, mask_values)
+                        if let Some(gpu_buf) = raster_gpu_resident_buffer(input, tile) {
+                            let mask_values = gather_mask_values(mask, tile);
+                            (index, PreparedGradeInput::Gpu(gpu_buf), mask_values)
+                        } else {
+                            let (input_pixels, mask_values) =
+                                gather_grade_inputs(input, mask, tile);
+                            (index, PreparedGradeInput::Cpu(input_pixels), mask_values)
+                        }
                     })
                     .collect();
-                let batch: Vec<(&[f32], &[f32])> = gathered
+                let batch: Vec<(GpuTileInput<'_>, &[f32])> = gathered
                     .iter()
-                    .map(|(_, input_pixels, mask_values)| {
-                        (input_pixels.as_slice(), mask_values.as_slice())
+                    .map(|(_, input_src, mask_values)| {
+                        let src = match input_src {
+                            PreparedGradeInput::Cpu(pixels) => GpuTileInput::Cpu(pixels.as_slice()),
+                            PreparedGradeInput::Gpu(buf) => GpuTileInput::Gpu(buf),
+                        };
+                        (src, mask_values.as_slice())
                     })
                     .collect();
-                let outputs = engine.grade_tiles(&batch, &params)?;
+                let outputs = engine.grade_tiles_gpu_resident(&batch, &params)?;
                 if outputs.len() != gathered.len() {
                     return Err(NodeError::Other(format!(
                         "grade batch returned {} tile results for {} tiles",
@@ -1465,8 +1487,13 @@ pub fn grade_raster(
                         gathered.len()
                     )));
                 }
-                for ((index, _, _), output_pixels) in gathered.into_iter().zip(outputs) {
-                    slots[index] = Some(TileResult::Dense(output_pixels));
+                for ((index, _, _), output_buf) in gathered.into_iter().zip(outputs) {
+                    let resident = Arc::new(GpuResidentRgba::new(
+                        output_buf,
+                        Arc::clone(&device),
+                        Arc::clone(&queue),
+                    ));
+                    slots[index] = Some(TileResult::GpuResident(resident));
                 }
             }
 
@@ -1528,6 +1555,14 @@ pub fn grade_raster(
                     [&mut red, &mut green, &mut blue, &mut alpha],
                     tile,
                     &output_pixels,
+                    governor,
+                )?;
+            }
+            TileResult::GpuResident(resident) => {
+                insert_gpu_resident(
+                    [&mut red, &mut green, &mut blue, &mut alpha],
+                    tile,
+                    resident,
                     governor,
                 )?;
             }
@@ -1938,12 +1973,18 @@ pub fn merge_raster_with_also_merge(
     enum MergeTileResult {
         Uniform([f32; 4]),
         Dense(Vec<f32>),
+        GpuResident(Arc<GpuResidentRgba>),
+    }
+
+    enum PreparedMergeInput {
+        Cpu(Vec<f32>),
+        Gpu(Arc<wgpu::Buffer>),
     }
 
     struct GatheredMergeTile {
         index: usize,
-        background_pixels: Vec<f32>,
-        foreground_pixels: Vec<f32>,
+        background: PreparedMergeInput,
+        foreground: PreparedMergeInput,
         mask_values: Vec<f32>,
     }
 
@@ -1977,12 +2018,34 @@ pub fn merge_raster_with_also_merge(
 
             let params = MergeParams::new(operation, mix);
             let capacity = engine.batch_tile_capacity();
+            let device = engine.device_arc();
+            let queue = engine.queue_arc();
             for chunk in dense_tiles.chunks(capacity) {
                 let gathered: Vec<GatheredMergeTile> = chunk
                     .iter()
                     .map(|&(index, tile)| {
-                        let (background_pixels, foreground_pixels, gathered_mask_values) =
-                            gather_merge_inputs(background, foreground, mask, tile);
+                        let bg_gpu = raster_gpu_resident_buffer(background, tile);
+                        let fg_gpu = raster_gpu_resident_buffer(foreground, tile);
+                        let (bg_in, fg_in, gathered_mask_values) = match (bg_gpu, fg_gpu) {
+                            (Some(bg), Some(fg)) => (
+                                PreparedMergeInput::Gpu(bg),
+                                PreparedMergeInput::Gpu(fg),
+                                gather_mask_values(mask, tile),
+                            ),
+                            (bg_opt, fg_opt) => {
+                                let (bg_pixels, fg_pixels, mask_vals) =
+                                    gather_merge_inputs(background, foreground, mask, tile);
+                                (
+                                    bg_opt
+                                        .map(PreparedMergeInput::Gpu)
+                                        .unwrap_or(PreparedMergeInput::Cpu(bg_pixels)),
+                                    fg_opt
+                                        .map(PreparedMergeInput::Gpu)
+                                        .unwrap_or(PreparedMergeInput::Cpu(fg_pixels)),
+                                    mask_vals,
+                                )
+                            }
+                        };
                         let mask_values = if invert_connected_mask {
                             gathered_mask_values
                                 .iter()
@@ -1993,23 +2056,27 @@ pub fn merge_raster_with_also_merge(
                         };
                         GatheredMergeTile {
                             index,
-                            background_pixels,
-                            foreground_pixels,
+                            background: bg_in,
+                            foreground: fg_in,
                             mask_values,
                         }
                     })
                     .collect();
-                let batch: Vec<(&[f32], &[f32], &[f32])> = gathered
+                let batch: Vec<(GpuTileInput<'_>, GpuTileInput<'_>, &[f32])> = gathered
                     .iter()
                     .map(|tile| {
-                        (
-                            tile.background_pixels.as_slice(),
-                            tile.foreground_pixels.as_slice(),
-                            tile.mask_values.as_slice(),
-                        )
+                        let bg = match &tile.background {
+                            PreparedMergeInput::Cpu(pixels) => GpuTileInput::Cpu(pixels.as_slice()),
+                            PreparedMergeInput::Gpu(buf) => GpuTileInput::Gpu(buf),
+                        };
+                        let fg = match &tile.foreground {
+                            PreparedMergeInput::Cpu(pixels) => GpuTileInput::Cpu(pixels.as_slice()),
+                            PreparedMergeInput::Gpu(buf) => GpuTileInput::Gpu(buf),
+                        };
+                        (bg, fg, tile.mask_values.as_slice())
                     })
                     .collect();
-                let outputs = engine.merge_tiles(&batch, &params)?;
+                let outputs = engine.merge_tiles_gpu_resident(&batch, &params)?;
                 if outputs.len() != gathered.len() {
                     return Err(NodeError::Other(format!(
                         "merge batch returned {} tile results for {} tiles",
@@ -2017,8 +2084,13 @@ pub fn merge_raster_with_also_merge(
                         gathered.len()
                     )));
                 }
-                for (tile, output_pixels) in gathered.into_iter().zip(outputs) {
-                    slots[tile.index] = Some(MergeTileResult::Dense(output_pixels));
+                for (tile, output_buf) in gathered.into_iter().zip(outputs) {
+                    let resident = Arc::new(GpuResidentRgba::new(
+                        output_buf,
+                        Arc::clone(&device),
+                        Arc::clone(&queue),
+                    ));
+                    slots[tile.index] = Some(MergeTileResult::GpuResident(resident));
                 }
             }
 
@@ -2112,6 +2184,14 @@ pub fn merge_raster_with_also_merge(
                     governor,
                 )?;
             }
+            MergeTileResult::GpuResident(resident) => {
+                insert_gpu_resident(
+                    [&mut red, &mut green, &mut blue, &mut alpha],
+                    tile,
+                    resident,
+                    governor,
+                )?;
+            }
         }
     }
 
@@ -2120,6 +2200,77 @@ pub fn merge_raster_with_also_merge(
     output.insert_channel(Channel::RgbaBlue, blue);
     output.insert_channel(Channel::RgbaAlpha, alpha);
     Ok(output)
+}
+
+/// Returns the shared GPU-resident RGBA buffer if all four RGBA channels at
+/// `tile` are backed by the same [`GpuResidentRgba`] handle and the tile lies
+/// completely inside `raster.bbox` (so no edge-mode clamping is needed).
+fn raster_gpu_resident_buffer(raster: &Raster2D, tile: TileCoord) -> Option<Arc<wgpu::Buffer>> {
+    let tile_bbox = tile.to_bbox();
+    if tile_bbox.intersection(&raster.bbox) != tile_bbox {
+        return None;
+    }
+    let channels = [
+        Channel::RgbaRed,
+        Channel::RgbaGreen,
+        Channel::RgbaBlue,
+        Channel::RgbaAlpha,
+    ];
+    let mut shared: Option<&Arc<GpuResidentRgba>> = None;
+    for (expected_idx, channel) in channels.iter().enumerate() {
+        let buf = raster.channel(channel)?.get(&tile)?;
+        let (rgba, ch_idx) = buf.gpu_resident_rgba()?;
+        if usize::from(ch_idx) != expected_idx {
+            return None;
+        }
+        if let Some(first) = shared {
+            if !Arc::ptr_eq(first, rgba) {
+                return None;
+            }
+        } else {
+            shared = Some(rgba);
+        }
+    }
+    shared.map(|rgba| Arc::clone(rgba.buffer()))
+}
+
+fn gather_mask_values(mask: Option<&Raster2D>, tile: TileCoord) -> Vec<f32> {
+    let mut values = vec![1.0; TILE_PIXELS];
+    let Some(mask_raster) = mask else {
+        return values;
+    };
+    let mask_plane = mask_raster
+        .channel(&Channel::RgbaAlpha)
+        .or_else(|| mask_raster.channel(&Channel::RgbaRed));
+    let Some(plane) = mask_plane else {
+        values.fill(0.0);
+        return values;
+    };
+    let (origin_x, origin_y) = tile.origin_world();
+    let stride = TILE_SIZE as usize;
+    for ly in 0..TILE_SIZE {
+        let wy = origin_y + ly as i32;
+        for lx in 0..TILE_SIZE {
+            let wx = origin_x + lx as i32;
+            values[ly as usize * stride + lx as usize] =
+                plane.sample(wx, wy, mask_raster.bbox, mask_raster.edge_mode);
+        }
+    }
+    values
+}
+
+fn insert_gpu_resident(
+    planes: [&mut ChannelPlane; 4],
+    tile: TileCoord,
+    resident: Arc<GpuResidentRgba>,
+    governor: Option<&MemoryGovernor>,
+) -> Result<(), NodeError> {
+    for (channel_idx, plane) in planes.into_iter().enumerate() {
+        let buffer =
+            TileBuffer::from_gpu_resident(Arc::clone(&resident), channel_idx as u8, governor)?;
+        plane.insert(tile, Arc::new(buffer));
+    }
+    Ok(())
 }
 
 fn merge_aov_planes(
@@ -5285,6 +5436,138 @@ mod tests {
                             out_plane.get(&tile).expect("out AOV tile"),
                         ));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_resident_chained_grade_merge_grade_matches_cpu_and_tracks_governor() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            ..Default::default()
+        }));
+        let Ok(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let Some(engine) = GpuComputeEngine::try_new(Arc::new(device), Arc::new(queue)) else {
+            return;
+        };
+
+        // 512x256 (2 full tiles) so both tiles are strictly inside bbox.
+        let format = crate::Format::new("test", 512, 256, 1.0);
+        let bbox = BBox::new(0, 0, 512, 256);
+        let make_gradient = |offset: f32| {
+            let mut r = Raster2D::new(format.clone(), bbox, EdgeMode::BlackOutside);
+            let mut red = ChannelPlane::new();
+            let mut green = ChannelPlane::new();
+            let mut blue = ChannelPlane::new();
+            let mut alpha = ChannelPlane::new();
+            for tile in bbox.tile_coords() {
+                let mut rv = Vec::with_capacity(TILE_PIXELS);
+                let mut gv = Vec::with_capacity(TILE_PIXELS);
+                let mut bv = Vec::with_capacity(TILE_PIXELS);
+                let mut av = Vec::with_capacity(TILE_PIXELS);
+                for i in 0..TILE_PIXELS {
+                    let t = (i % 256) as f32 / 255.0;
+                    rv.push(t * 0.6 + offset);
+                    gv.push(t * 0.4 + offset * 0.5);
+                    bv.push(t * 0.2 + 0.1);
+                    av.push(0.8);
+                }
+                red.insert(tile, Arc::new(TileBuffer::from_vec(rv, None).unwrap()));
+                green.insert(tile, Arc::new(TileBuffer::from_vec(gv, None).unwrap()));
+                blue.insert(tile, Arc::new(TileBuffer::from_vec(bv, None).unwrap()));
+                alpha.insert(tile, Arc::new(TileBuffer::from_vec(av, None).unwrap()));
+            }
+            r.insert_channel(Channel::RgbaRed, red);
+            r.insert_channel(Channel::RgbaGreen, green);
+            r.insert_channel(Channel::RgbaBlue, blue);
+            r.insert_channel(Channel::RgbaAlpha, alpha);
+            r
+        };
+
+        let bg = make_gradient(0.1);
+        let fg = make_gradient(0.2);
+        let grade1 = GradeOp {
+            gain: [1.5, 1.2, 0.9, 1.0],
+            ..Default::default()
+        };
+        let grade2 = GradeOp {
+            offset: [0.05, 0.02, 0.01, 0.0],
+            ..Default::default()
+        };
+
+        let governor = MemoryGovernor::new(64 * 1024 * 1024);
+
+        // GPU chain: Grade -> Merge2 -> Grade (intermediate tiles stay GPU-resident).
+        let gpu_g1 = grade_raster(&bg, None, &grade1, Some(&governor), Some(&engine)).unwrap();
+        let t0 = TileCoord::new(0, 0);
+        let g1_red = gpu_g1.channel(&Channel::RgbaRed).unwrap().get(&t0).unwrap();
+        assert!(g1_red.is_gpu_resident());
+        assert_eq!(g1_red.governed_bytes(), crate::TILE_BYTES);
+
+        let gpu_merge = merge_raster_with_also_merge(
+            MergeRequest {
+                background: &gpu_g1,
+                foreground: &fg,
+                mask: None,
+                operation: MergeOp::Over,
+                output_bbox: bbox,
+                mix: 0.75,
+                invert_mask: false,
+            },
+            Some(&governor),
+            Some(&engine),
+            &AlsoMerge::None,
+        )
+        .unwrap();
+        assert!(
+            gpu_merge
+                .channel(&Channel::RgbaRed)
+                .unwrap()
+                .get(&t0)
+                .unwrap()
+                .is_gpu_resident()
+        );
+
+        let gpu_final =
+            grade_raster(&gpu_merge, None, &grade2, Some(&governor), Some(&engine)).unwrap();
+
+        // CPU reference chain.
+        let cpu_g1 = grade_raster(&bg, None, &grade1, None, None).unwrap();
+        let cpu_merge = merge_raster_with_also_merge(
+            MergeRequest {
+                background: &cpu_g1,
+                foreground: &fg,
+                mask: None,
+                operation: MergeOp::Over,
+                output_bbox: bbox,
+                mix: 0.75,
+                invert_mask: false,
+            },
+            None,
+            None,
+            &AlsoMerge::None,
+        )
+        .unwrap();
+        let cpu_final = grade_raster(&cpu_merge, None, &grade2, None, None).unwrap();
+
+        for y in [0, 64, 127, 255] {
+            for x in [0, 128, 255, 256, 400, 511] {
+                let g = gpu_final.sample_rgba(x, y);
+                let c = cpu_final.sample_rgba(x, y);
+                for ch in 0..4 {
+                    assert!(
+                        (g[ch] - c[ch]).abs() < 1e-4,
+                        "GPU-resident chain mismatch at ({x}, {y}) ch {ch}: {g:?} vs {c:?}"
+                    );
                 }
             }
         }

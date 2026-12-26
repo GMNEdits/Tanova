@@ -200,6 +200,15 @@ struct MergePasses {
     pipelines: [wgpu::ComputePipeline; 4],
 }
 
+/// Input source for a GPU-resident tile dispatch.
+#[derive(Clone, Copy)]
+pub enum GpuTileInput<'a> {
+    /// Interleaved 256x256 RGBA floats in CPU memory (uploaded into scratch).
+    Cpu(&'a [f32]),
+    /// Interleaved 256x256 RGBA floats already resident in a `wgpu::Buffer`.
+    Gpu(&'a Arc<wgpu::Buffer>),
+}
+
 /// A cached `wgpu` compute engine for `Grade` and `Merge2`.
 #[derive(Clone)]
 pub struct GpuComputeEngine {
@@ -352,6 +361,16 @@ impl GpuComputeEngine {
     /// The device this engine dispatches on.
     pub fn device(&self) -> &wgpu::Device {
         &self.inner.device
+    }
+
+    /// Clones the underlying `Arc<wgpu::Device>` for GPU-resident tile handles.
+    pub fn device_arc(&self) -> Arc<wgpu::Device> {
+        Arc::clone(&self.inner.device)
+    }
+
+    /// Clones the underlying `Arc<wgpu::Queue>` for GPU-resident tile handles.
+    pub fn queue_arc(&self) -> Arc<wgpu::Queue> {
+        Arc::clone(&self.inner.queue)
     }
 
     /// Maximum number of dense tiles dispatched in one batched GPU submission.
@@ -513,6 +532,347 @@ impl GpuComputeEngine {
                 );
             }
             outputs.extend(self.submit_batch_readback(encoder, &staging, tile_count)?);
+        }
+        Ok(outputs)
+    }
+
+    /// Runs `Grade` over a batch of dense tiles, keeping every output tile
+    /// resident on the GPU (`STORAGE | COPY_SRC`) with zero CPU readback.
+    ///
+    /// Inputs already resident on the GPU are bound directly with zero upload.
+    pub fn grade_tiles_gpu_resident(
+        &self,
+        tiles: &[(GpuTileInput<'_>, &[f32])],
+        params: &GradeParams,
+    ) -> Result<Vec<Arc<wgpu::Buffer>>, NodeError> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (index, &(input, mask)) in tiles.iter().enumerate() {
+            if let GpuTileInput::Cpu(input_rgba) = input
+                && input_rgba.len() != TILE_RGBA_VALUES
+            {
+                return Err(NodeError::Other(format!(
+                    "grade tile {index} input needs {TILE_RGBA_VALUES} floats, got {}",
+                    input_rgba.len()
+                )));
+            }
+            if mask.len() != TILE_PIXELS {
+                return Err(NodeError::Other(format!(
+                    "grade tile {index} mask needs {TILE_PIXELS} floats, got {}",
+                    mask.len()
+                )));
+            }
+        }
+
+        let passes = self.passes()?;
+        let geometry = BatchGeometry::for_device(&self.inner.device);
+        let mut scratch = self
+            .inner
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let device = &self.inner.device;
+        let queue = &self.inner.queue;
+        let uniform = upload_buffer(
+            &mut scratch.uniform,
+            device,
+            queue,
+            std::slice::from_ref(params),
+            wgpu::BufferUsages::UNIFORM,
+        )
+        .clone();
+
+        let mut outputs = Vec::with_capacity(tiles.len());
+        for chunk in tiles.chunks(geometry.max_tiles) {
+            let tile_count = chunk.len();
+            let mask_span = geometry.mask_stride * tile_count as u64;
+            let mask_buffer = scratch_buffer(
+                &mut scratch.mask,
+                device,
+                "tanova-grade-resident-mask",
+                mask_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+
+            let cpu_count = chunk
+                .iter()
+                .filter(|(input, _)| matches!(input, GpuTileInput::Cpu(_)))
+                .count();
+            let cpu_input_buffer = if cpu_count > 0 {
+                let tile_span = geometry.tile_stride * cpu_count as u64;
+                Some(
+                    scratch_buffer(
+                        &mut scratch.input,
+                        device,
+                        "tanova-grade-resident-input",
+                        tile_span,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    )
+                    .clone(),
+                )
+            } else {
+                None
+            };
+
+            let mut cpu_slot = 0u64;
+            let mut input_slots: Vec<Option<u64>> = Vec::with_capacity(tile_count);
+            for (index, &(input, mask)) in chunk.iter().enumerate() {
+                queue.write_buffer(
+                    &mask_buffer,
+                    index as u64 * geometry.mask_stride,
+                    bytemuck::cast_slice(mask),
+                );
+                if let (GpuTileInput::Cpu(input_rgba), Some(buf)) = (input, &cpu_input_buffer) {
+                    let offset = cpu_slot * geometry.tile_stride;
+                    queue.write_buffer(buf, offset, bytemuck::cast_slice(input_rgba));
+                    input_slots.push(Some(offset));
+                    cpu_slot += 1;
+                } else {
+                    input_slots.push(None);
+                }
+            }
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-grade-resident-encoder"),
+            });
+            for (index, &(input, _)) in chunk.iter().enumerate() {
+                let out_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("tanova-grade-resident-tile"),
+                    size: TILE_RGBA_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }));
+                let input_entry = match (input, input_slots[index], &cpu_input_buffer) {
+                    (GpuTileInput::Gpu(buf), _, _) => binding_range(0, buf, 0, TILE_RGBA_BYTES),
+                    (GpuTileInput::Cpu(_), Some(offset), Some(buf)) => {
+                        binding_range(0, buf, offset, TILE_RGBA_BYTES)
+                    }
+                    _ => {
+                        return Err(NodeError::Other(
+                            "internal error: missing grade input buffer".to_string(),
+                        ));
+                    }
+                };
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tanova-grade-resident-bind-group"),
+                    layout: &passes.grade.layout,
+                    entries: &[
+                        input_entry,
+                        binding_range(
+                            1,
+                            &mask_buffer,
+                            index as u64 * geometry.mask_stride,
+                            TILE_MASK_BYTES,
+                        ),
+                        binding(2, &uniform),
+                        binding_range(3, &out_buf, 0, TILE_RGBA_BYTES),
+                    ],
+                });
+                Self::encode_dispatch(
+                    &mut encoder,
+                    &passes.grade.pipeline,
+                    &bind_group,
+                    DISPATCH_SIZE,
+                );
+                outputs.push(out_buf);
+            }
+            queue.submit(Some(encoder.finish()));
+        }
+        Ok(outputs)
+    }
+
+    /// Runs `Merge2` over a batch of dense tiles, keeping every output tile
+    /// resident on the GPU (`STORAGE | COPY_SRC`) with zero CPU readback.
+    pub fn merge_tiles_gpu_resident(
+        &self,
+        tiles: &[(GpuTileInput<'_>, GpuTileInput<'_>, &[f32])],
+        params: &MergeParams,
+    ) -> Result<Vec<Arc<wgpu::Buffer>>, NodeError> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (index, &(bg, fg, mask)) in tiles.iter().enumerate() {
+            if let GpuTileInput::Cpu(slice) = bg
+                && slice.len() != TILE_RGBA_VALUES
+            {
+                return Err(NodeError::Other(format!(
+                    "merge tile {index} background needs {TILE_RGBA_VALUES} floats, got {}",
+                    slice.len()
+                )));
+            }
+            if let GpuTileInput::Cpu(slice) = fg
+                && slice.len() != TILE_RGBA_VALUES
+            {
+                return Err(NodeError::Other(format!(
+                    "merge tile {index} foreground needs {TILE_RGBA_VALUES} floats, got {}",
+                    slice.len()
+                )));
+            }
+            if mask.len() != TILE_PIXELS {
+                return Err(NodeError::Other(format!(
+                    "merge tile {index} mask needs {TILE_PIXELS} floats, got {}",
+                    mask.len()
+                )));
+            }
+        }
+
+        let passes = self.passes()?;
+        let shard = match params.operation[0] {
+            7..=13 => 1,
+            14..=20 => 2,
+            21..=27 => 3,
+            _ => 0,
+        };
+        let pipeline = &passes.merge.pipelines[shard];
+        let geometry = BatchGeometry::for_device(&self.inner.device);
+        let mut scratch = self
+            .inner
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let device = &self.inner.device;
+        let queue = &self.inner.queue;
+        let uniform = upload_buffer(
+            &mut scratch.uniform,
+            device,
+            queue,
+            std::slice::from_ref(params),
+            wgpu::BufferUsages::UNIFORM,
+        )
+        .clone();
+
+        let mut outputs = Vec::with_capacity(tiles.len());
+        for chunk in tiles.chunks(geometry.max_tiles) {
+            let tile_count = chunk.len();
+            let mask_span = geometry.mask_stride * tile_count as u64;
+            let mask_buffer = scratch_buffer(
+                &mut scratch.mask,
+                device,
+                "tanova-merge-resident-mask",
+                mask_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+
+            let bg_cpu_count = chunk
+                .iter()
+                .filter(|(bg, _, _)| matches!(bg, GpuTileInput::Cpu(_)))
+                .count();
+            let fg_cpu_count = chunk
+                .iter()
+                .filter(|(_, fg, _)| matches!(fg, GpuTileInput::Cpu(_)))
+                .count();
+            let bg_cpu_buf = if bg_cpu_count > 0 {
+                Some(
+                    scratch_buffer(
+                        &mut scratch.input,
+                        device,
+                        "tanova-merge-resident-bg",
+                        geometry.tile_stride * bg_cpu_count as u64,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    )
+                    .clone(),
+                )
+            } else {
+                None
+            };
+            let fg_cpu_buf = if fg_cpu_count > 0 {
+                Some(
+                    scratch_buffer(
+                        &mut scratch.foreground,
+                        device,
+                        "tanova-merge-resident-fg",
+                        geometry.tile_stride * fg_cpu_count as u64,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    )
+                    .clone(),
+                )
+            } else {
+                None
+            };
+
+            let mut bg_slot = 0u64;
+            let mut fg_slot = 0u64;
+            let mut bg_offsets = Vec::with_capacity(tile_count);
+            let mut fg_offsets = Vec::with_capacity(tile_count);
+            for (index, &(bg, fg, mask)) in chunk.iter().enumerate() {
+                queue.write_buffer(
+                    &mask_buffer,
+                    index as u64 * geometry.mask_stride,
+                    bytemuck::cast_slice(mask),
+                );
+                if let (GpuTileInput::Cpu(slice), Some(buf)) = (bg, &bg_cpu_buf) {
+                    let offset = bg_slot * geometry.tile_stride;
+                    queue.write_buffer(buf, offset, bytemuck::cast_slice(slice));
+                    bg_offsets.push(Some(offset));
+                    bg_slot += 1;
+                } else {
+                    bg_offsets.push(None);
+                }
+                if let (GpuTileInput::Cpu(slice), Some(buf)) = (fg, &fg_cpu_buf) {
+                    let offset = fg_slot * geometry.tile_stride;
+                    queue.write_buffer(buf, offset, bytemuck::cast_slice(slice));
+                    fg_offsets.push(Some(offset));
+                    fg_slot += 1;
+                } else {
+                    fg_offsets.push(None);
+                }
+            }
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-merge-resident-encoder"),
+            });
+            for (index, &(bg, fg, _)) in chunk.iter().enumerate() {
+                let out_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("tanova-merge-resident-tile"),
+                    size: TILE_RGBA_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }));
+                let bg_entry = match (bg, bg_offsets[index], &bg_cpu_buf) {
+                    (GpuTileInput::Gpu(buf), _, _) => binding_range(0, buf, 0, TILE_RGBA_BYTES),
+                    (GpuTileInput::Cpu(_), Some(offset), Some(buf)) => {
+                        binding_range(0, buf, offset, TILE_RGBA_BYTES)
+                    }
+                    _ => {
+                        return Err(NodeError::Other(
+                            "internal error: missing merge background buffer".to_string(),
+                        ));
+                    }
+                };
+                let fg_entry = match (fg, fg_offsets[index], &fg_cpu_buf) {
+                    (GpuTileInput::Gpu(buf), _, _) => binding_range(1, buf, 0, TILE_RGBA_BYTES),
+                    (GpuTileInput::Cpu(_), Some(offset), Some(buf)) => {
+                        binding_range(1, buf, offset, TILE_RGBA_BYTES)
+                    }
+                    _ => {
+                        return Err(NodeError::Other(
+                            "internal error: missing merge foreground buffer".to_string(),
+                        ));
+                    }
+                };
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tanova-merge-resident-bind-group"),
+                    layout: &passes.merge.layout,
+                    entries: &[
+                        bg_entry,
+                        fg_entry,
+                        binding_range(
+                            2,
+                            &mask_buffer,
+                            index as u64 * geometry.mask_stride,
+                            TILE_MASK_BYTES,
+                        ),
+                        binding(3, &uniform),
+                        binding_range(4, &out_buf, 0, TILE_RGBA_BYTES),
+                    ],
+                });
+                Self::encode_dispatch(&mut encoder, pipeline, &bind_group, DISPATCH_SIZE);
+                outputs.push(out_buf);
+            }
+            queue.submit(Some(encoder.finish()));
         }
         Ok(outputs)
     }
