@@ -798,16 +798,17 @@ pub struct BackdropResize {
     start_pointer: Pos2,
     initial: Vec2,
     current: Vec2,
+    min_size: Vec2,
 }
 
 impl BackdropResize {
     fn update(&mut self, pointer: Pos2, zoom: f32) {
         let delta = (pointer - self.start_pointer) / zoom;
         if self.mode != BackdropResizeMode::BottomEdge {
-            self.current.x = (self.initial.x + delta.x).max(140.0);
+            self.current.x = (self.initial.x + delta.x).max(self.min_size.x);
         }
         if self.mode != BackdropResizeMode::RightEdge {
-            self.current.y = (self.initial.y + delta.y).max(90.0);
+            self.current.y = (self.initial.y + delta.y).max(self.min_size.y);
         }
     }
 
@@ -1733,6 +1734,26 @@ impl NodeCanvas {
                     state.box_selection = None;
                     state.box_dragging = false;
                     state.dragging_nodes = false;
+                } else if let Some((node, mode)) =
+                    hit_sticky_note_resize_handle(state, graph, pointer, rect)
+                {
+                    if !state.selected_nodes.contains(&node.id) {
+                        state.selected_nodes.clear();
+                        state.selected_nodes.insert(node.id);
+                    }
+                    state.primary_selected = Some(node.id);
+                    let initial = node_world_size(node);
+                    state.resizing_backdrop = Some(BackdropResize {
+                        node: node.id,
+                        mode,
+                        start_pointer: pointer,
+                        initial,
+                        current: initial,
+                        min_size: NODE_SIZE,
+                    });
+                    state.dragging_nodes = false;
+                    state.box_selection = None;
+                    state.box_dragging = false;
                 } else if let Some(node) = hit_node(state, graph, pointer, rect) {
                     apply_node_click(state, node, shift);
                     state.dragging_nodes = true;
@@ -1765,6 +1786,7 @@ impl NodeCanvas {
                         start_pointer: pointer,
                         initial,
                         current: initial,
+                        min_size: Vec2::new(140.0, 90.0),
                     });
                     state.dragging_nodes = false;
                     state.box_selection = None;
@@ -2443,8 +2465,15 @@ impl NodeCanvas {
                     if hit_dot_body(state, graph, point, rect).is_some()
                         || hit_input_port(state, graph, point, rect).is_some()
                         || hit_output_port(state, graph, point, rect).is_some()
-                        || hit_node(state, graph, point, rect).is_some()
                     {
+                        return None;
+                    }
+                    if let Some((node, mode)) =
+                        hit_sticky_note_resize_handle(state, graph, point, rect)
+                    {
+                        return Some((node.id, mode));
+                    }
+                    if hit_node(state, graph, point, rect).is_some() {
                         return None;
                     }
                     hit_backdrop_resize_handle(state, graph, point, rect)
@@ -2563,6 +2592,11 @@ impl NodeCanvas {
             } else {
                 "VIEWER 2"
             });
+            let node_rect = if let Some(resize) = resize_preview.filter(|r| r.node == node.id) {
+                Rect::from_min_size(node_rect.min, resize.current * state.zoom)
+            } else {
+                node_rect
+            };
             draw_node(
                 &painter,
                 node_rect,
@@ -4667,6 +4701,45 @@ fn hit_backdrop_resize_handle<'a>(
         })
 }
 
+fn hit_sticky_note_resize_handle<'a>(
+    state: &NodeCanvasState,
+    graph: &'a GraphMirror,
+    pointer: Pos2,
+    rect: Rect,
+) -> Option<(&'a CanvasNode, BackdropResizeMode)> {
+    graph
+        .nodes()
+        .iter()
+        .rev()
+        .filter(|node| node.kind == "StickyNote")
+        .find_map(|node| {
+            let bounds = node_screen_rect(state, node.id, rect, graph);
+            let corner_size = (14.0 * state.zoom).clamp(10.0, 22.0);
+            let corner = Rect::from_min_max(
+                bounds.right_bottom() - Vec2::splat(corner_size),
+                bounds.right_bottom() + Vec2::splat(4.0),
+            );
+            let band = (8.0 * state.zoom).clamp(6.0, 12.0);
+            let right = Rect::from_min_max(
+                Pos2::new(bounds.right() - band * 0.5, bounds.top()),
+                Pos2::new(bounds.right() + band * 0.5, bounds.bottom()),
+            );
+            let bottom = Rect::from_min_max(
+                Pos2::new(bounds.left(), bounds.bottom() - band * 0.5),
+                Pos2::new(bounds.right(), bounds.bottom() + band * 0.5),
+            );
+            if corner.contains(pointer) {
+                Some((node, BackdropResizeMode::Corner))
+            } else if right.contains(pointer) {
+                Some((node, BackdropResizeMode::RightEdge))
+            } else if bottom.contains(pointer) {
+                Some((node, BackdropResizeMode::BottomEdge))
+            } else {
+                None
+            }
+        })
+}
+
 /// Non-backdrop nodes whose world-space center lies inside `backdrop`'s rect.
 ///
 /// Used to move a backdrop's contents with it when its header is dragged.
@@ -5031,7 +5104,7 @@ fn draw_sticky_note(
     let label = lines.join("\n");
     let text = painter.layout(
         label,
-        FontId::proportional((size * zoom).round().max(5.0)),
+        FontId::proportional((size * zoom).max(5.0)),
         Color32::WHITE,
         body.width(),
     );
@@ -5063,14 +5136,15 @@ fn draw_sticky_note(
     if zoom < 0.28 {
         return;
     }
+    let text_pos = Pos2::new(body.min.x.round(), body.min.y.round());
     painter
         .with_clip_rect(body)
-        .galley(body.min, text, Color32::WHITE);
+        .galley(text_pos, text, Color32::WHITE);
     painter.with_clip_rect(paint_rect).text(
         paint_rect.left_bottom() + Vec2::new(pad, -3.0 * zoom),
         Align2::LEFT_BOTTOM,
         format!("#{}", node.id.0),
-        FontId::proportional((10.0 * zoom).round().max(5.0)),
+        FontId::proportional((10.0 * zoom).max(5.0)),
         Color32::from_gray(210),
     );
     if zoom >= 0.4 {
