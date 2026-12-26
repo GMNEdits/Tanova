@@ -52,7 +52,7 @@ type AppError = Box<dyn Error + Send + Sync>;
 /// Maps an undo/redo shortcut to its kernel message.
 ///
 /// Redo is matched first so `Ctrl+Shift+Z` can never fall through to the plain
-/// `Ctrl+Z` undo branch. Both `command` (macOS ⌘ / Linux Ctrl) and raw `ctrl`
+/// `Ctrl+Z` undo branch. Both `command` (macOS Cmd / Linux Ctrl) and raw `ctrl`
 /// are accepted so the shortcut also works in headless tests.
 pub fn shortcut_message(modifiers: egui::Modifiers, key: egui::Key) -> Option<KernelMessage> {
     if !(modifiers.command || modifiers.ctrl) {
@@ -744,7 +744,7 @@ struct TanovaApp {
     /// headless/tests so tests never touch the user's real `$HOME`).
     pub recovery_dir: Option<PathBuf>,
     /// Last user interaction time, used for idle auto-save gating.
-    /// Only set on graph-mutating edits — never on passive mouse movement.
+    /// Only set on graph-mutating edits - never on passive mouse movement.
     pub last_user_action: Option<Instant>,
     /// Last auto-save write time, enforcing the 30s minimum interval.
     /// `None` until the first auto-save has completed.
@@ -998,11 +998,12 @@ impl TanovaApp {
                 && frame.node == self.viewer2_node
                 && frame.proxy_scale == self.viewer2.proxy_scale
             {
-                self.viewer2.set_secondary_frame(
+                self.viewer2.set_secondary_frame_with_roi(
                     frame.node,
                     frame.epoch,
                     frame.proxy_scale,
                     frame.packet,
+                    frame.viewport_roi,
                 );
                 frame_received = true;
             }
@@ -3161,7 +3162,7 @@ impl TanovaApp {
 
         // The kernel runs on its own thread; poll it at display cadence.
         // Keep repainting while any drag is live so `FrameReady` texture
-        // uploads are displayed the instant the worker finishes — even if the
+        // uploads are displayed the instant the worker finishes - even if the
         // mouse isn't moving and no new kernel messages are in flight.
         let is_dragging = self.properties_knob_drag_active()
             || self.is_dragging_animation_editor()
@@ -5859,7 +5860,7 @@ impl TanovaApp {
     }
 
     /// Returns how long to wait before the next idle auto-save, or `None` if
-    /// auto-save is gated off. Pure helper — no side effects, no repaints.
+    /// auto-save is gated off. Pure helper - no side effects, no repaints.
     pub fn next_autosave_delay(&self, now: Instant) -> Option<Duration> {
         const IDLE_DELAY: Duration = Duration::from_secs(3);
         const MIN_INTERVAL: Duration = Duration::from_secs(30);
@@ -5903,7 +5904,7 @@ impl TanovaApp {
     /// Wakes `eframe` once via `ctx.request_repaint_after` when the timer has
     /// not yet expired, so `draw()` is called again right after the delay.
     /// When the delay is zero, writes the snapshot immediately and schedules
-    /// nothing — preserving ~0% idle CPU and zero repeated SSD writes.
+    /// nothing - preserving ~0% idle CPU and zero repeated SSD writes.
     fn maybe_trigger_autosave(&mut self, ctx: &egui::Context, now: Instant) {
         if self.autosave_in_flight {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -8988,7 +8989,7 @@ mod tests {
     }
 
     /// All badge and file-browser labels are pure ASCII (no missing-glyph
-    /// `▯` boxes from non-ASCII symbols).
+    /// box glyphs from non-ASCII symbols).
     #[test]
     fn project_badge_and_file_modal_labels_are_pure_ascii() {
         tanova_nodes::ensure_linked();
@@ -9448,7 +9449,7 @@ mod tests {
     }
 
     /// Copy a sub-graph (Constant #1 + disabled Grade #2) to TCL, paste it at
-    /// an offset, then undo in a single step — the whole paste vanishes while
+    /// an offset, then undo in a single step - the whole paste vanishes while
     /// the originals stay untouched.
     #[test]
     fn sub_graph_copy_paste_and_single_step_undo() {
@@ -12285,7 +12286,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // roto_data must still be empty — hovering never spawns points.
+        // roto_data must still be empty - hovering never spawns points.
         let roto = app.graph.node(roto_id).expect("Roto node must exist");
         let doc_after = match roto.knobs.get("roto_data") {
             Some(KnobValue::Text(t)) => RotoDocument::decode(t),
@@ -14722,7 +14723,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         app.pump();
 
-        // Select Grade #2 — the same source PropertiesPanel uses.
+        // Select Grade #2 - the same source PropertiesPanel uses.
         app.canvas.selected_nodes = HashSet::from([GRADE]);
         app.canvas.primary_selected = Some(GRADE);
 
@@ -15475,7 +15476,7 @@ mod tests {
         let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
         let mut app = TanovaApp::new(kernel, gpu);
 
-        // Isolated temp recovery dir — never $HOME.
+        // Isolated temp recovery dir - never $HOME.
         let recovery_dir =
             std::env::temp_dir().join(format!("tanova_wakeup_{}", std::process::id()));
         std::fs::create_dir_all(&recovery_dir).unwrap();
@@ -15537,7 +15538,7 @@ mod tests {
             "delay must be >0 and <=3s after edit, got {d:?}"
         );
 
-        // Immediately afterward (t0 + 3.1s), call maybe_trigger_autosave —
+        // Immediately afterward (t0 + 3.1s), call maybe_trigger_autosave -
         // the snapshot must be written and the app must remain dirty.
         let t1 = t0 + Duration::from_secs(3) + Duration::from_millis(100);
         let snapshot = recovery_dir.join("autosave.tnv");

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, ColorImage, FontId, Key, Layout, Modifiers, Pos2, Rect, Sense, Shape,
@@ -55,8 +56,34 @@ const PLAYHEAD_COLOR: Color32 = Color32::from_rgb(245, 135, 35);
 /// Height reserved at the bottom of the viewer for the timeline strip.
 pub const TIMELINE_HEIGHT: f32 = 32.0;
 
+/// Delay after the last zoom gesture before requesting a new ViewportRoi.
+const ROI_ZOOM_DEBOUNCE: Duration = Duration::from_millis(90);
+/// Minimum interval between ViewportRoi updates while panning.
+const ROI_PAN_THROTTLE: Duration = Duration::from_millis(90);
+/// Longest time to protect an in-flight ROI render from a pan preemption.
+const ROI_IN_FLIGHT_MAX_WAIT: Duration = Duration::from_millis(450);
+
+fn viewer_texture_options() -> TextureOptions {
+    TextureOptions {
+        magnification: egui::TextureFilter::Nearest,
+        ..TextureOptions::LINEAR
+    }
+}
+
 // The final field identifies the effective layer. Zero always denotes RGBA.
 type ViewSettings = (u32, u32, DisplayTransform, ViewerChannel, u64);
+
+#[derive(Clone, Copy, PartialEq)]
+struct CanvasKey {
+    node: Option<NodeId>,
+    width: u32,
+    height: u32,
+    logical_size: (u32, u32),
+    proxy_bits: u32,
+    frame_bits: u64,
+    view: ViewSettings,
+    aov: bool,
+}
 
 static RGBA_CHANNELS: [Channel; 4] = [
     Channel::RgbaRed,
@@ -217,6 +244,12 @@ pub struct ViewerPanel {
     dirty: bool,
     upload_rgba8: Vec<u8>,
     uploaded_view: Option<ViewSettings>,
+    frame_viewport_roi: Option<ViewportRoi>,
+    uploaded_canvas_key: Option<CanvasKey>,
+    roi_upload_scratch: Vec<u8>,
+    roi_debounce_until: Option<Instant>,
+    last_pan_roi_sent: Option<Instant>,
+    roi_in_flight_since: Option<Instant>,
     /// Last whole frame handed to the kernel as `SetTime`.
     ///
     /// Deduplicates scrub/playback messages so a 60 Hz UI does not queue
@@ -294,6 +327,12 @@ impl Default for ViewerPanel {
             dirty: true,
             upload_rgba8: Vec::new(),
             uploaded_view: None,
+            frame_viewport_roi: None,
+            uploaded_canvas_key: None,
+            roi_upload_scratch: Vec::new(),
+            roi_debounce_until: None,
+            last_pan_roi_sent: None,
+            roi_in_flight_since: None,
             last_sent_frame: None,
             last_viewport_rect: None,
             cached_frames: Vec::new(),
@@ -399,6 +438,17 @@ impl ViewerPanel {
         proxy_scale: f32,
         packet: Arc<Packet>,
     ) {
+        self.set_secondary_frame_with_roi(node, epoch, proxy_scale, packet, None);
+    }
+
+    pub fn set_secondary_frame_with_roi(
+        &mut self,
+        node: Option<NodeId>,
+        epoch: u64,
+        proxy_scale: f32,
+        packet: Arc<Packet>,
+        viewport_roi: Option<ViewportRoi>,
+    ) {
         if node.is_none() {
             self.clear_frame();
         } else {
@@ -407,6 +457,7 @@ impl ViewerPanel {
                 epoch,
                 proxy_scale,
                 packet,
+                viewport_roi,
             });
         }
     }
@@ -511,6 +562,7 @@ impl ViewerPanel {
     /// reads like `Error on Read #4: File not found: plate.0001.exr`.
     pub fn set_active_error(&mut self, message: Option<String>) {
         self.active_error = message;
+        self.roi_in_flight_since = None;
     }
 
     /// Binds the viewer to a node (or clears it).
@@ -542,6 +594,7 @@ impl ViewerPanel {
         }
         // A displayable frame proves the current chain rendered cleanly.
         self.active_error = None;
+        self.roi_in_flight_since = None;
         let scale = ProxyScale::sanitized(frame.proxy_scale);
         let same_packet = self
             .last_packet
@@ -563,6 +616,7 @@ impl ViewerPanel {
         self.frame_epoch = Some(frame.epoch);
         self.last_packet = Some(Arc::clone(&frame.packet));
         self.frame_proxy_scale = scale;
+        self.frame_viewport_roi = frame.viewport_roi;
         self.dirty |= !same_image;
     }
 
@@ -578,6 +632,13 @@ impl ViewerPanel {
         self.frame_proxy_scale = 1.0;
         self.texture = None;
         self.uploaded_view = None;
+        self.frame_viewport_roi = None;
+        self.uploaded_canvas_key = None;
+        self.roi_upload_scratch.clear();
+        self.roi_debounce_until = None;
+        self.last_pan_roi_sent = None;
+        self.roi_in_flight_since = None;
+        self.upload_rgba8.clear();
         self.last_viewport_rect = None;
         self.cached_frames.clear();
         self.reset_roi_pending |= self.last_sent_roi.take().is_some();
@@ -653,12 +714,74 @@ impl ViewerPanel {
         if self.reset_roi_pending || desired != self.last_sent_roi {
             self.reset_roi_pending = false;
             self.last_sent_roi = desired;
+            self.roi_in_flight_since = desired.map(|_| Instant::now());
             messages.push(if self.panel_id == 2 {
                 KernelMessage::SetSecondaryViewerRoi(desired)
             } else {
                 KernelMessage::SetViewportRoi(desired)
             });
         }
+    }
+
+    fn dispatch_viewport_roi(
+        &mut self,
+        desired: Option<ViewportRoi>,
+        panning_active: bool,
+        zoomed_this_frame: bool,
+        ctx: &egui::Context,
+        messages: &mut Vec<KernelMessage>,
+    ) {
+        if desired.is_none() || self.reset_roi_pending {
+            self.roi_debounce_until = None;
+            self.last_pan_roi_sent = None;
+            self.update_viewport_roi(desired, messages);
+            return;
+        }
+        if panning_active {
+            self.roi_debounce_until = None;
+            if desired != self.last_sent_roi {
+                let now = Instant::now();
+                if self.roi_in_flight_since.is_some_and(|sent| {
+                    now.saturating_duration_since(sent) < ROI_IN_FLIGHT_MAX_WAIT
+                }) {
+                    ctx.request_repaint_after(ROI_PAN_THROTTLE);
+                    return;
+                }
+                let should_send = match self.last_pan_roi_sent {
+                    Some(previous) => {
+                        let elapsed = now.saturating_duration_since(previous);
+                        if elapsed >= ROI_PAN_THROTTLE {
+                            true
+                        } else {
+                            ctx.request_repaint_after(ROI_PAN_THROTTLE.saturating_sub(elapsed));
+                            false
+                        }
+                    }
+                    None => true,
+                };
+                if should_send {
+                    self.last_pan_roi_sent = Some(now);
+                    self.update_viewport_roi(desired, messages);
+                }
+            }
+            return;
+        }
+        self.last_pan_roi_sent = None;
+        if zoomed_this_frame {
+            let deadline = Instant::now() + ROI_ZOOM_DEBOUNCE;
+            self.roi_debounce_until = Some(deadline);
+            ctx.request_repaint_after(ROI_ZOOM_DEBOUNCE);
+            return;
+        }
+        if let Some(deadline) = self.roi_debounce_until {
+            let now = Instant::now();
+            if now < deadline {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+                return;
+            }
+            self.roi_debounce_until = None;
+        }
+        self.update_viewport_roi(desired, messages);
     }
 
     fn visible_roi(&self, viewport: Rect, image: Rect, raster: &Raster2D) -> Option<ViewportRoi> {
@@ -808,6 +931,7 @@ impl ViewerPanel {
                 {
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
+                    ui.ctx().request_repaint();
                 }
                 if self.allow_wipe
                     && ui.is_enabled()
@@ -839,7 +963,7 @@ impl ViewerPanel {
                 self.overlay
                     .show_chromakey_picker(ui, &painter, &response, graph, None);
             } else {
-                self.handle_navigation(ui, &response);
+                let _ = self.handle_navigation(ui, &response);
             }
             if self.active_error.is_some() {
                 // The render failed, so "Waiting for a frame" is misleading:
@@ -876,6 +1000,20 @@ impl ViewerPanel {
         {
             self.upload(ui.ctx(), raster);
         }
+
+        let chromakey_active = self.allow_overlays && self.overlay.chromakey_pick.is_some();
+        let primary_active =
+            ui.input(|input| input.pointer.primary_down() || input.pointer.primary_pressed());
+        let early_nav_allowed = !self.keyboard_shortcuts_blocked
+            && !chromakey_active
+            && !self.overlay.is_dragging()
+            && !self.wipe_dragging
+            && !primary_active;
+        let (mut panning_active, mut zoomed_this_frame) = if early_nav_allowed {
+            self.handle_navigation(ui, &response)
+        } else {
+            (false, false)
+        };
 
         let format = self.logical_format(raster);
         let image_rect = self.image_rect(rect, raster);
@@ -982,7 +1120,7 @@ impl ViewerPanel {
         );
         if self.keyboard_shortcuts_blocked {
             self.wipe_dragging = false;
-            self.update_viewport_roi(desired_roi, &mut messages);
+            self.dispatch_viewport_roi(desired_roi, false, false, ui.ctx(), &mut messages);
             self.draw_error_banner(ui, &painter, rect);
             return messages;
         }
@@ -1022,13 +1160,30 @@ impl ViewerPanel {
             if consumed_pointer || !show_split {
                 self.wipe_dragging = false;
             }
-            if !consumed_pointer && !(show_split && self.handle_wipe_drag(ui, rect, image_rect)) {
-                self.handle_navigation(ui, &response);
+            if !early_nav_allowed
+                && !consumed_pointer
+                && !(show_split && self.handle_wipe_drag(ui, rect, image_rect))
+            {
+                (panning_active, zoomed_this_frame) = self.handle_navigation(ui, &response);
+            }
+            if panning_active || zoomed_this_frame {
+                ui.ctx().request_repaint();
             }
             messages.extend(commands.into_iter().map(KernelMessage::Execute));
+            let desired_roi = self.visible_roi(rect, self.image_rect(rect, raster), raster);
+            self.dispatch_viewport_roi(
+                desired_roi,
+                panning_active,
+                zoomed_this_frame,
+                ui.ctx(),
+                &mut messages,
+            );
+            self.draw_error_banner(ui, &painter, rect);
+            return messages;
         }
 
-        self.update_viewport_roi(desired_roi, &mut messages);
+        let desired_roi = self.visible_roi(rect, self.image_rect(rect, raster), raster);
+        self.dispatch_viewport_roi(desired_roi, false, false, ui.ctx(), &mut messages);
         self.draw_error_banner(ui, &painter, rect);
         messages
     }
@@ -1358,6 +1513,7 @@ impl ViewerPanel {
             if ui.button("Fit").clicked() {
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
+                ui.ctx().request_repaint();
             }
         });
     }
@@ -1591,13 +1747,14 @@ impl ViewerPanel {
         was_dragging || self.wipe_dragging
     }
 
-    fn handle_navigation(&mut self, ui: &Ui, response: &egui::Response) {
-        if response.dragged_by(egui::PointerButton::Middle)
-            || response.dragged_by(egui::PointerButton::Secondary)
-        {
+    fn handle_navigation(&mut self, ui: &Ui, response: &egui::Response) -> (bool, bool) {
+        let panning = response.dragged_by(egui::PointerButton::Middle)
+            || response.dragged_by(egui::PointerButton::Secondary);
+        if panning {
             self.pan += response.drag_delta();
         }
 
+        let mut zoomed = false;
         if response.hovered() {
             let (scroll, zoom_delta) = ui.input(|input| {
                 (
@@ -1606,12 +1763,17 @@ impl ViewerPanel {
                 )
             });
             if scroll != 0.0 {
-                self.zoom = (self.zoom * (1.0 + scroll * 0.002)).clamp(MIN_ZOOM, MAX_ZOOM);
+                let next = (self.zoom * (1.0 + scroll * 0.002)).clamp(MIN_ZOOM, MAX_ZOOM);
+                zoomed |= next != self.zoom;
+                self.zoom = next;
             }
             if (zoom_delta - 1.0).abs() > f32::EPSILON {
-                self.zoom = (self.zoom * zoom_delta).clamp(MIN_ZOOM, MAX_ZOOM);
+                let next = (self.zoom * zoom_delta).clamp(MIN_ZOOM, MAX_ZOOM);
+                zoomed |= next != self.zoom;
+                self.zoom = next;
             }
         }
+        (panning, zoomed)
     }
 
     fn logical_format(&self, raster: &Raster2D) -> BBox {
@@ -1770,32 +1932,139 @@ impl ViewerPanel {
         }
         let image = Self::image_for_view(raster, settings, aov, &mut self.wipe_scratch_rgba8);
         match &mut self.wipe_texture {
-            Some(texture) => texture.set(image, TextureOptions::NEAREST),
+            Some(texture) => texture.set(image, viewer_texture_options()),
             None => {
                 self.wipe_texture = Some(ctx.load_texture(
                     format!("tanova_viewer_wipe_{}", self.panel_id),
                     image,
-                    TextureOptions::NEAREST,
+                    viewer_texture_options(),
                 ));
             }
         }
         self.wipe_uploaded_view = Some(settings);
     }
 
-    fn upload(&mut self, ctx: &egui::Context, raster: &Raster2D) {
-        let image = self.display_image(raster);
+    fn try_partial_upload(&mut self, raster: &Raster2D, settings: ViewSettings) -> bool {
+        let Some(roi) = self.frame_viewport_roi else {
+            return false;
+        };
+        if self.texture.is_none() {
+            return false;
+        }
+        let width = raster.format.width.min(i32::MAX as u32) as i32;
+        let height = raster.format.height.min(i32::MAX as u32) as i32;
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let min_x = roi.min_x.clamp(0, width);
+        let max_x = roi.max_x.clamp(0, width);
+        let min_y = roi.min_y.clamp(0, height);
+        let max_y = roi.max_y.clamp(0, height);
+        if min_x >= max_x || min_y >= max_y {
+            return false;
+        }
+        if min_x == 0 && min_y == 0 && max_x == width && max_y == height {
+            return false;
+        }
+        let wid = width as usize;
+        let hei = height as usize;
+        let roi_w = (max_x - min_x) as usize;
+        let roi_h = (max_y - min_y) as usize;
+        let Some(full_len) = wid
+            .checked_mul(hei)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return false;
+        };
+        if self.upload_rgba8.len() != full_len {
+            return false;
+        }
+        let Some(roi_len) = roi_w
+            .checked_mul(roi_h)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return false;
+        };
+        self.roi_upload_scratch.resize(roi_len, 0);
+        let display_bbox = BBox::new(min_x, height - max_y, max_x, height - min_y);
+        let (gain, gamma, transform, channel, _) = settings;
+        raster.write_top_left_rgba8_with_view_into(
+            display_bbox,
+            f32::from_bits(gain),
+            f32::from_bits(gamma),
+            transform,
+            channel,
+            &mut self.roi_upload_scratch[..roi_len],
+        );
+        // Keep the full-canvas mirror coherent while leaving exterior pixels untouched.
+        let row_bytes = roi_w * 4;
+        let full_row_bytes = wid * 4;
+        let dst_x = min_x as usize * 4;
+        let dst_y = min_y as usize;
+        for row in 0..roi_h {
+            let src_start = row * row_bytes;
+            let dst_start = (dst_y + row) * full_row_bytes + dst_x;
+            self.upload_rgba8[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&self.roi_upload_scratch[src_start..src_start + row_bytes]);
+        }
+        let image = ColorImage::from_rgba_premultiplied(
+            [roi_w, roi_h],
+            &self.roi_upload_scratch[..roi_len],
+        );
+        if let Some(texture) = self.texture.as_mut() {
+            texture.set_partial(
+                [min_x as usize, min_y as usize],
+                image,
+                viewer_texture_options(),
+            );
+        }
+        true
+    }
 
+    fn upload(&mut self, ctx: &egui::Context, raster: &Raster2D) {
+        let layer = if self.last_packet.is_some() {
+            self.effective_layer()
+        } else {
+            self.active_layer()
+        };
+        let aov = resolve_aov(raster, layer);
+        let aov_active = aov.is_some();
+        let settings = self.view_settings_for(aov_active);
+        let canvas_key = CanvasKey {
+            node: self.viewer_node,
+            width: raster.format.width,
+            height: raster.format.height,
+            logical_size: raster.format.logical_size(self.frame_proxy_scale),
+            proxy_bits: self.frame_proxy_scale.to_bits(),
+            frame_bits: if self.current_frame == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                self.current_frame.to_bits()
+            },
+            view: settings,
+            aov: aov_active,
+        };
+        if !aov_active
+            && self.uploaded_canvas_key == Some(canvas_key)
+            && self.try_partial_upload(raster, settings)
+        {
+            self.uploaded_view = Some(self.view_settings());
+            self.dirty = false;
+            return;
+        }
+        let image = self.display_image(raster);
         match &mut self.texture {
-            Some(texture) => texture.set(image, TextureOptions::NEAREST),
+            Some(texture) => texture.set(image, viewer_texture_options()),
             None => {
                 self.texture = Some(ctx.load_texture(
                     format!("tanova_viewer_{}", self.panel_id),
                     image,
-                    TextureOptions::NEAREST,
+                    viewer_texture_options(),
                 ));
             }
         }
         self.uploaded_view = Some(self.view_settings());
+        self.uploaded_canvas_key = Some(canvas_key);
         self.dirty = false;
     }
 
@@ -2689,6 +2958,304 @@ mod tests {
             run_corner_viewer(&context, &mut viewer, &graph, vec![])
                 .iter()
                 .any(|message| matches!(message, KernelMessage::SetViewportRoi(None)))
+        );
+    }
+
+    #[test]
+    fn partial_roi_upload_preserves_exterior_pixels_without_black_flash() {
+        let context = egui::Context::default();
+        let (mut viewer, graph) = corner_pin_test_scene();
+        let format = Format::new("partial ROI", 512, 512, 1.0);
+        let rgba_color = |value: [f32; 4]| {
+            let mut raster = Raster2D::for_format(format.clone());
+            for (channel, plane_value) in [
+                (Channel::RgbaRed, value[0]),
+                (Channel::RgbaGreen, value[1]),
+                (Channel::RgbaBlue, value[2]),
+                (Channel::RgbaAlpha, value[3]),
+            ] {
+                let mut plane = ChannelPlane::new();
+                for tile in format.to_bbox().tile_coords() {
+                    plane.insert(
+                        tile,
+                        Arc::new(tanova_render::TileBuffer::new_uniform(plane_value)),
+                    );
+                }
+                raster.insert_channel(channel, plane);
+            }
+            let mut packet = Packet::new();
+            packet.insert(raster);
+            Arc::new(packet)
+        };
+
+        let full = rgba_color([0.8, 0.1, 0.1, 1.0]);
+        viewer.set_frame(&FrameNotification::frame(NodeId(1), 1, full));
+        let _ = run_corner_viewer(&context, &mut viewer, &graph, vec![]);
+        let texture_id = viewer.texture.as_ref().expect("viewer texture").id();
+        assert_eq!(viewer.upload_rgba8.len(), 512 * 512 * 4);
+        let red = [204, 26, 26, 255];
+        assert_eq!(&viewer.upload_rgba8[0..4], &red);
+
+        // The new frame only contains the top-left ROI tile; every other tile
+        // is absent and would sample as black if uploaded as a full frame.
+        let roi = ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+        };
+        let mut partial = Raster2D::for_format(format);
+        for (channel, value) in [
+            (Channel::RgbaRed, 0.1),
+            (Channel::RgbaGreen, 0.8),
+            (Channel::RgbaBlue, 0.1),
+            (Channel::RgbaAlpha, 1.0),
+        ] {
+            let mut plane = ChannelPlane::new();
+            plane.insert(
+                tanova_render::TileCoord::new(0, 1),
+                Arc::new(tanova_render::TileBuffer::new_uniform(value)),
+            );
+            partial.insert_channel(channel, plane);
+        }
+        let mut partial_packet = Packet::new();
+        partial_packet.insert(partial);
+        viewer.set_frame(
+            &FrameNotification::frame(NodeId(1), 2, Arc::new(partial_packet))
+                .with_viewport_roi(Some(roi)),
+        );
+        let output = context.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = viewer.show(ui, &graph, Some(NodeId(1)));
+                    });
+                });
+            },
+        );
+        let deltas = output
+            .textures_delta
+            .set
+            .get(&texture_id)
+            .expect("viewer texture delta");
+        assert_eq!(deltas.len(), 1);
+        let delta = &deltas[0];
+        assert_eq!(
+            delta.pos,
+            Some([0, 0]),
+            "ROI frame must use a partial upload instead of replacing the canvas"
+        );
+        assert_eq!(delta.image.size(), [256, 256]);
+        output.drop_without_applying_deltas();
+
+        assert_eq!(viewer.texture.as_ref().expect("texture").size(), [512, 512]);
+        let pixel = |x: usize, y: usize| {
+            let start = (y * 512 + x) * 4;
+            [
+                viewer.upload_rgba8[start],
+                viewer.upload_rgba8[start + 1],
+                viewer.upload_rgba8[start + 2],
+                viewer.upload_rgba8[start + 3],
+            ]
+        };
+        assert_eq!(pixel(10, 10), [26, 204, 26, 255], "ROI pixel updates");
+        assert_eq!(pixel(300, 10), red, "top-right exterior stays intact");
+        assert_eq!(pixel(10, 300), red, "bottom-left exterior stays intact");
+        assert_eq!(pixel(300, 300), red, "bottom-right exterior stays intact");
+    }
+
+    fn uniform_rgba_packet(format: &Format, value: [f32; 4]) -> Arc<Packet> {
+        let mut raster = Raster2D::for_format(format.clone());
+        for (channel, plane_value) in [
+            (Channel::RgbaRed, value[0]),
+            (Channel::RgbaGreen, value[1]),
+            (Channel::RgbaBlue, value[2]),
+            (Channel::RgbaAlpha, value[3]),
+        ] {
+            let mut plane = ChannelPlane::new();
+            for tile in format.to_bbox().tile_coords() {
+                plane.insert(
+                    tile,
+                    Arc::new(tanova_render::TileBuffer::new_uniform(plane_value)),
+                );
+            }
+            raster.insert_channel(channel, plane);
+        }
+        let mut packet = Packet::new();
+        packet.insert(raster);
+        Arc::new(packet)
+    }
+
+    fn single_tile_rgba_packet(
+        format: &Format,
+        tile: tanova_render::TileCoord,
+        value: [f32; 4],
+    ) -> Arc<Packet> {
+        let mut raster = Raster2D::for_format(format.clone());
+        for (channel, plane_value) in [
+            (Channel::RgbaRed, value[0]),
+            (Channel::RgbaGreen, value[1]),
+            (Channel::RgbaBlue, value[2]),
+            (Channel::RgbaAlpha, value[3]),
+        ] {
+            let mut plane = ChannelPlane::new();
+            plane.insert(
+                tile,
+                Arc::new(tanova_render::TileBuffer::new_uniform(plane_value)),
+            );
+            raster.insert_channel(channel, plane);
+        }
+        let mut packet = Packet::new();
+        packet.insert(raster);
+        Arc::new(packet)
+    }
+
+    #[test]
+    fn viewer2_partial_roi_upload_preserves_exterior_pixels() {
+        let context = egui::Context::default();
+        let (_, graph) = corner_pin_test_scene();
+        let mut viewer = ViewerPanel::with_id(2);
+        viewer.viewer_node = Some(NodeId(1));
+        let format = Format::new("viewer 2 partial ROI", 512, 512, 1.0);
+        let red = [204, 26, 26, 255];
+
+        let full = uniform_rgba_packet(&format, [0.8, 0.1, 0.1, 1.0]);
+        viewer.set_secondary_frame_with_roi(Some(NodeId(1)), 1, 1.0, full, None);
+        let _ = run_corner_viewer(&context, &mut viewer, &graph, vec![]);
+        let texture_id = viewer.texture.as_ref().expect("viewer2 texture").id();
+        assert_eq!(viewer.upload_rgba8.len(), 512 * 512 * 4);
+        assert_eq!(&viewer.upload_rgba8[0..4], &red);
+        assert_eq!(viewer.frame_viewport_roi, None);
+
+        // Only the visible top-left tile is present; a full upload would turn
+        // every exterior tile black. The secondary path must preserve the ROI
+        // and perform a partial texture update instead.
+        let roi = ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+        };
+        let partial = single_tile_rgba_packet(
+            &format,
+            tanova_render::TileCoord::new(0, 1),
+            [0.1, 0.8, 0.1, 1.0],
+        );
+        viewer.set_secondary_frame_with_roi(Some(NodeId(1)), 2, 1.0, partial, Some(roi));
+        assert_eq!(viewer.frame_viewport_roi, Some(roi));
+
+        let output = context.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = viewer.show(ui, &graph, Some(NodeId(1)));
+                    });
+                });
+            },
+        );
+        let deltas = output
+            .textures_delta
+            .set
+            .get(&texture_id)
+            .expect("viewer2 texture delta");
+        assert_eq!(deltas.len(), 1);
+        let delta = &deltas[0];
+        assert_eq!(
+            delta.pos,
+            Some([0, 0]),
+            "VIEWER 2 ROI frame must use a partial upload instead of flashing black"
+        );
+        assert_eq!(delta.image.size(), [256, 256]);
+        output.drop_without_applying_deltas();
+
+        assert_eq!(viewer.texture.as_ref().expect("texture").size(), [512, 512]);
+        let pixel = |x: usize, y: usize| {
+            let start = (y * 512 + x) * 4;
+            [
+                viewer.upload_rgba8[start],
+                viewer.upload_rgba8[start + 1],
+                viewer.upload_rgba8[start + 2],
+                viewer.upload_rgba8[start + 3],
+            ]
+        };
+        assert_eq!(pixel(10, 10), [26, 204, 26, 255], "ROI pixel updates");
+        assert_eq!(pixel(300, 10), red, "top-right exterior stays intact");
+        assert_eq!(pixel(10, 300), red, "bottom-left exterior stays intact");
+        assert_eq!(pixel(300, 300), red, "bottom-right exterior stays intact");
+    }
+
+    #[test]
+    fn panning_throttles_and_dispatches_roi_without_waiting_for_release() {
+        let ctx = egui::Context::default();
+        let mut viewer = ViewerPanel::with_id(1);
+        viewer.viewer_node = Some(NodeId(1));
+        let first = ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 512,
+            max_y: 512,
+        };
+        let second = ViewportRoi {
+            min_x: 256,
+            min_y: 0,
+            max_x: 768,
+            max_y: 512,
+        };
+        let mut messages = Vec::new();
+
+        viewer.dispatch_viewport_roi(Some(first), true, false, &ctx, &mut messages);
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages.first().is_some_and(|message| matches!(
+                message,
+                KernelMessage::SetViewportRoi(Some(roi)) if *roi == first
+            )),
+            "first pan ROI must dispatch immediately: {messages:?}"
+        );
+        assert!(viewer.roi_in_flight_since.is_some());
+
+        // Before the first ROI frame lands, a newer pan ROI must not preempt
+        // the render already in flight.
+        viewer.dispatch_viewport_roi(Some(second), true, false, &ctx, &mut messages);
+        assert_eq!(
+            messages.len(),
+            1,
+            "a second ROI while the first render is in flight must be suppressed"
+        );
+        std::thread::sleep(ROI_PAN_THROTTLE + Duration::from_millis(5));
+        viewer.dispatch_viewport_roi(Some(second), true, false, &ctx, &mut messages);
+        assert_eq!(
+            messages.len(),
+            1,
+            "in-flight protection must hold before ROI_IN_FLIGHT_MAX_WAIT elapses"
+        );
+
+        // Once a frame arrives, set_frame clears the in-flight guard and live
+        // panning can stream the next ROI without waiting for pan release.
+        let mut packet = Packet::new();
+        packet.insert(Raster2D::for_format(Format::new(
+            "pan ROI", 1024, 1024, 1.0,
+        )));
+        viewer.set_frame(&FrameNotification::frame(NodeId(1), 1, Arc::new(packet)));
+        assert!(viewer.roi_in_flight_since.is_none());
+
+        std::thread::sleep(ROI_PAN_THROTTLE + Duration::from_millis(5));
+        viewer.dispatch_viewport_roi(Some(second), true, false, &ctx, &mut messages);
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages.last().is_some_and(|message| matches!(
+                message,
+                KernelMessage::SetViewportRoi(Some(roi)) if *roi == second
+            )),
+            "pan ROI must dispatch once the throttle window elapses: {messages:?}"
         );
     }
 

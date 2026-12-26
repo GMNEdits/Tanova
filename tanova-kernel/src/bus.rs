@@ -635,7 +635,7 @@ pub enum KernelMessage {
     /// Atomically route a Nuke-style physical `Viewer` node at `target_node`.
     ///
     /// The kernel reuses (or creates) a `Viewer` cartridge, replaces the input
-    /// on `PortId(0)`, binds the viewer, bumps the epoch, and renders — all in
+    /// on `PortId(0)`, binds the viewer, bumps the epoch, and renders - all in
     /// one message so immediate-mode UI cannot race itself.
     RouteNukeViewer {
         /// Node the physical Viewer should look through.
@@ -1051,7 +1051,7 @@ pub struct NodePerfSample {
 
 /// Exact failure report for one node during a viewer render pass.
 ///
-/// `node` is the failing origin — never a downstream consumer — so the UI can
+/// `node` is the failing origin - never a downstream consumer - so the UI can
 /// paint `"ERR"`/`"CRASH"` on the right card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeErrorInfo {
@@ -1083,6 +1083,8 @@ pub struct FrameNotification {
     pub proxy_scale: f32,
     /// The evaluated packet, ready for the UI to inspect.
     pub packet: Arc<Packet>,
+    /// Viewport ROI used to render the packet, or `None` for a full frame.
+    pub viewport_roi: Option<ViewportRoi>,
 }
 
 impl FrameNotification {
@@ -1093,6 +1095,7 @@ impl FrameNotification {
             epoch,
             proxy_scale: 1.0,
             packet,
+            viewport_roi: None,
         }
     }
 
@@ -1103,7 +1106,14 @@ impl FrameNotification {
             epoch,
             proxy_scale: 1.0,
             packet: Arc::new(Packet::new()),
+            viewport_roi: None,
         }
+    }
+
+    /// Records the viewport ROI the rendered pixels are authoritative for.
+    pub fn with_viewport_roi(mut self, viewport_roi: Option<ViewportRoi>) -> Self {
+        self.viewport_roi = viewport_roi;
+        self
     }
 
     /// `true` when this notification carries no displayable payload.
@@ -1753,11 +1763,25 @@ fn coalesce_batch(batch: Vec<KernelMessage>) -> Vec<KernelMessage> {
                 *last = *roi;
                 true
             }
+            (
+                KernelMessage::SetSecondaryViewerRoi(roi),
+                Some(KernelMessage::SetSecondaryViewerRoi(last)),
+            ) => {
+                *last = *roi;
+                true
+            }
             // Only the latest proxy scale matters; collapse consecutive
             // `SetProxyScale`s so a burst of proxy toggles evaluates once.
             (
                 KernelMessage::SetProxyScale(scale),
                 Some(KernelMessage::SetProxyScale(last_scale)),
+            ) => {
+                *last_scale = *scale;
+                true
+            }
+            (
+                KernelMessage::SetSecondaryViewerProxy(scale),
+                Some(KernelMessage::SetSecondaryViewerProxy(last_scale)),
             ) => {
                 *last_scale = *scale;
                 true
@@ -2390,6 +2414,7 @@ impl SecondaryViewer {
                 epoch: current,
                 proxy_scale: proxy,
                 packet,
+                viewport_roi: self.roi,
             });
         }
     }
@@ -2592,7 +2617,8 @@ fn kernel_loop(
             && let Some(packet) = playback.get(key)
         {
             dag.note_viewer_time(&base_ctx);
-            let mut frame = FrameNotification::frame(key.0, viewer_epoch.bump(), packet);
+            let mut frame = FrameNotification::frame(key.0, viewer_epoch.bump(), packet)
+                .with_viewport_roi(base_ctx.viewport_roi());
             frame.proxy_scale = base_ctx.proxy_scale();
             displayed_target = Some(key.0);
             viewer_preempted = false;
@@ -3502,7 +3528,8 @@ fn render_viewer(
             let _ = events.send(KernelEvent::PerfSnapshot(dag.take_perf_samples()));
             // A clean render clears any stale error badge.
             let _ = events.send(KernelEvent::NodeErrors(Vec::new()));
-            let mut frame = FrameNotification::frame(target, current_epoch, packet);
+            let mut frame = FrameNotification::frame(target, current_epoch, packet)
+                .with_viewport_roi(context.viewport_roi());
             frame.proxy_scale = context.proxy_scale();
             RenderOutcome::Frame(frame)
         }
