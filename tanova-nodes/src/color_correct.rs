@@ -151,7 +151,8 @@ impl NodeTrait for ColorCorrectNode {
         if op.mix == 0.0 || !active.iter().any(|&enabled| enabled) {
             return Ok(crate::util::raster_packet(output));
         }
-        for tile in input.bbox.tile_coords() {
+        let roi = crate::blur::raster_roi(ctx, input.format.to_bbox());
+        for tile in tanova_render::tile_coords_for_roi(input.bbox, roi) {
             let region = tile.to_bbox().intersection(&input.bbox);
             let uniform =
                 uniform_rgba(input, tile, region).zip(uniform_mask_value(mask, tile, region));
@@ -325,6 +326,49 @@ mod tests {
                 .channels
                 .values()
                 .all(|p| p.iter().all(|(_, b)| b.is_uniform().is_some()))
+        );
+    }
+
+    #[test]
+    fn color_correct_culls_tiles_to_viewport_roi() {
+        use tanova_kernel::{EvalContext, ViewportRoi};
+        use tanova_render::{Channel, Format, Raster2D, TileBuffer};
+
+        let format = Format::new("CC_ROI", 512, 512, 1.0);
+        let mut src = Raster2D::for_format(format);
+        for channel in [
+            Channel::RgbaRed,
+            Channel::RgbaGreen,
+            Channel::RgbaBlue,
+            Channel::RgbaAlpha,
+        ] {
+            let mut plane = tanova_render::ChannelPlane::new();
+            for tile in src.bbox.tile_coords() {
+                plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.5)));
+            }
+            src.insert_channel(channel, plane);
+        }
+
+        let mut knobs = default_knobs();
+        knobs.insert("gain", KnobValue::Color([2.0, 2.0, 2.0, 1.0]));
+        let node = ColorCorrectNode::from_knobs(knobs);
+
+        let mut ctx = EvalContext::new();
+        ctx.insert(ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+        });
+        let out = node
+            .evaluate(&ctx, &[crate::util::raster_packet(src)])
+            .expect("color_correct roi evaluate");
+        let raster = out.get::<Raster2D>().expect("output raster");
+        let red_plane = raster.channel(&Channel::RgbaRed).expect("red plane");
+        assert_eq!(
+            red_plane.len(),
+            1,
+            "only the single 256x256 tile inside ViewportRoi should be evaluated"
         );
     }
 }

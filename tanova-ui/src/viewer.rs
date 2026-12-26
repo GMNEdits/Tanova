@@ -688,9 +688,17 @@ impl ViewerPanel {
             max_x: upper(right * scale, width),
             max_y: upper((format.max_y as f32 - bottom) * scale, height),
         };
+        let roi_w = i64::from(roi.max_x - roi.min_x).max(0);
+        let roi_h = i64::from(roi.max_y - roi.min_y).max(0);
+        let full_area = i64::from(width) * i64::from(height);
+        let roi_area = roi_w * roi_h;
+        // Smart Fit: only switch the kernel to a clipped ViewportRoi when it
+        // skips at least 25% of the frame, avoiding redundant full-frame
+        // recomputes when clicking Fit after slight zoom edits.
         (roi.min_x < roi.max_x
             && roi.min_y < roi.max_y
-            && (roi.min_x != 0 || roi.min_y != 0 || roi.max_x != width || roi.max_y != height))
+            && full_area > 0
+            && roi_area * 4 < full_area * 3)
             .then_some(roi)
     }
 
