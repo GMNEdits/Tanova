@@ -84,6 +84,7 @@ struct CanvasKey {
     frame_bits: u64,
     view: ViewSettings,
     aov: bool,
+    graph_revision: u64,
 }
 
 static RGBA_CHANNELS: [Channel; 4] = [
@@ -237,6 +238,12 @@ pub struct ViewerPanel {
     pub current_frame: f64,
     /// Non-blocking error banner text for the current render pass.
     pub active_error: Option<String>,
+    /// Readback failure from the primary (full/partial) upload path, kept
+    /// separate from the kernel `active_error` so clearing one never clears the
+    /// other.
+    primary_readback_error: Option<String>,
+    /// Readback failure from the wipe upload path.
+    wipe_readback_error: Option<String>,
     last_packet: Option<Arc<Packet>>,
     active_layer: String,
     layer_revision: u64,
@@ -247,12 +254,11 @@ pub struct ViewerPanel {
     uploaded_view: Option<ViewSettings>,
     frame_viewport_roi: Option<ViewportRoi>,
     uploaded_canvas_key: Option<CanvasKey>,
-    /// Revision of the graph state the viewer should display.
-    ///
-    /// The app advances this on graph edits so retained exterior pixels from a
-    /// previous graph revision are invalidated instead of being shown as
-    /// current while progressive ROI frames arrive.
-    pub graph_revision: u64,
+    /// Revision of the graph state the viewer should display, stamped by the
+    /// kernel on every FrameNotification. The UI uses this instead of its own
+    /// optimistic counter so retained exterior pixels from a previous graph
+    /// revision are invalidated instead of being shown as current while
+    /// progressive ROI frames arrive.
     frame_graph_revision: u64,
     uploaded_graph_revision: u64,
     roi_upload_scratch: Vec<u8>,
@@ -328,6 +334,8 @@ impl Default for ViewerPanel {
             frame_proxy_scale: 1.0,
             current_frame: 1.0,
             active_error: None,
+            primary_readback_error: None,
+            wipe_readback_error: None,
             last_packet: None,
             active_layer: "rgba".into(),
             layer_revision: 0,
@@ -338,7 +346,6 @@ impl Default for ViewerPanel {
             uploaded_view: None,
             frame_viewport_roi: None,
             uploaded_canvas_key: None,
-            graph_revision: 0,
             frame_graph_revision: 0,
             uploaded_graph_revision: 0,
             roi_upload_scratch: Vec::new(),
@@ -439,12 +446,6 @@ impl ViewerPanel {
         std::mem::take(&mut self.pane_activated)
     }
 
-    /// Records that the graph changed, invalidating any retained exterior
-    /// pixels from the previous graph state on the next upload.
-    pub fn note_graph_edit(&mut self) {
-        self.graph_revision = self.graph_revision.wrapping_add(1);
-    }
-
     pub fn take_bind_selected_requested(&mut self) -> bool {
         std::mem::take(&mut self.bind_selected_requested)
     }
@@ -467,6 +468,28 @@ impl ViewerPanel {
         packet: Arc<Packet>,
         viewport_roi: Option<ViewportRoi>,
     ) {
+        self.set_secondary_frame_with_roi_and_revision(
+            node,
+            epoch,
+            proxy_scale,
+            packet,
+            viewport_roi,
+            0,
+        );
+    }
+
+    /// Like [`Self::set_secondary_frame_with_roi`] but also stamps the
+    /// authoritative kernel `graph_revision` on the frame so Viewer 2 never
+    /// retains exterior pixels from a previous graph state.
+    pub fn set_secondary_frame_with_roi_and_revision(
+        &mut self,
+        node: Option<NodeId>,
+        epoch: u64,
+        proxy_scale: f32,
+        packet: Arc<Packet>,
+        viewport_roi: Option<ViewportRoi>,
+        graph_revision: u64,
+    ) {
         if node.is_none() {
             self.clear_frame();
         } else {
@@ -476,6 +499,7 @@ impl ViewerPanel {
                 proxy_scale,
                 packet,
                 viewport_roi,
+                graph_revision,
             });
         }
     }
@@ -612,6 +636,8 @@ impl ViewerPanel {
         }
         // A displayable frame proves the current chain rendered cleanly.
         self.active_error = None;
+        self.primary_readback_error = None;
+        self.wipe_readback_error = None;
         self.roi_in_flight_since = None;
         let scale = ProxyScale::sanitized(frame.proxy_scale);
         let same_packet = self
@@ -621,7 +647,8 @@ impl ViewerPanel {
         let same_image = same_packet
             && self.frame_proxy_scale == scale
             && self.texture.is_some()
-            && self.uploaded_view == Some(self.view_settings());
+            && self.uploaded_view == Some(self.view_settings())
+            && self.frame_graph_revision == frame.graph_revision;
         if self.panel_id == 2 && self.frame_proxy_scale != scale {
             self.last_sent_roi = None;
         }
@@ -635,10 +662,8 @@ impl ViewerPanel {
         self.last_packet = Some(Arc::clone(&frame.packet));
         self.frame_proxy_scale = scale;
         self.frame_viewport_roi = frame.viewport_roi;
-        self.frame_graph_revision = self.graph_revision;
-        self.dirty |= !same_image
-            || self.uploaded_graph_revision != self.graph_revision
-            || self.frame_graph_revision != self.graph_revision;
+        self.frame_graph_revision = frame.graph_revision;
+        self.dirty |= !same_image || self.uploaded_graph_revision != self.frame_graph_revision;
     }
 
     /// Drops the last image and its GPU texture.
@@ -655,8 +680,12 @@ impl ViewerPanel {
         self.uploaded_view = None;
         self.frame_viewport_roi = None;
         self.uploaded_canvas_key = None;
-        self.frame_graph_revision = self.graph_revision;
-        self.uploaded_graph_revision = self.graph_revision;
+        self.frame_graph_revision = 0;
+        self.uploaded_graph_revision = 0;
+        // A cleared frame retires any stale readback errors so a subsequent
+        // successful upload presents a clean banner.
+        self.primary_readback_error = None;
+        self.wipe_readback_error = None;
         self.roi_upload_scratch.clear();
         self.roi_debounce_until = None;
         self.last_pan_roi_sent = None;
@@ -1958,7 +1987,7 @@ impl ViewerPanel {
         {
             Ok(image) => image,
             Err(error) => {
-                self.active_error = Some(format!("Viewer readback failed: {error}"));
+                self.wipe_readback_error = Some(format!("Viewer readback failed: {error}"));
                 return;
             }
         };
@@ -1973,6 +2002,7 @@ impl ViewerPanel {
             }
         }
         self.wipe_uploaded_view = Some(settings);
+        self.wipe_readback_error = None;
     }
 
     fn try_partial_upload(
@@ -1986,9 +2016,7 @@ impl ViewerPanel {
         if self.texture.is_none() {
             return Ok(false);
         }
-        if self.uploaded_graph_revision != self.graph_revision
-            || self.frame_graph_revision != self.graph_revision
-        {
+        if self.uploaded_graph_revision != self.frame_graph_revision {
             return Ok(false);
         }
         let width = raster.format.width.min(i32::MAX as u32) as i32;
@@ -2063,7 +2091,7 @@ impl ViewerPanel {
 
     fn upload(&mut self, ctx: &egui::Context, raster: &Raster2D) {
         if let Err(error) = self.try_upload(ctx, raster) {
-            self.active_error = Some(format!("Viewer readback failed: {error}"));
+            self.primary_readback_error = Some(format!("Viewer readback failed: {error}"));
             self.dirty = true;
         }
     }
@@ -2090,12 +2118,14 @@ impl ViewerPanel {
             },
             view: settings,
             aov: aov_active,
+            graph_revision: self.frame_graph_revision,
         };
         if !aov_active
             && self.uploaded_canvas_key == Some(canvas_key)
             && self.try_partial_upload(raster, settings)?
         {
             self.uploaded_view = Some(self.view_settings());
+            self.primary_readback_error = None;
             self.dirty = false;
             return Ok(());
         }
@@ -2113,6 +2143,7 @@ impl ViewerPanel {
         self.uploaded_view = Some(self.view_settings());
         self.uploaded_canvas_key = Some(canvas_key);
         self.uploaded_graph_revision = self.frame_graph_revision;
+        self.primary_readback_error = None;
         self.dirty = false;
         Ok(())
     }
@@ -2238,7 +2269,12 @@ impl ViewerPanel {
     /// Paints the non-blocking error banner pinned to the top interior edge of
     /// the Viewer viewport. One truncated line at rest; the full text on hover.
     fn draw_error_banner(&self, ui: &Ui, painter: &egui::Painter, rect: Rect) {
-        let Some(message) = &self.active_error else {
+        let Some(message) = self
+            .active_error
+            .as_deref()
+            .or(self.primary_readback_error.as_deref())
+            .or(self.wipe_readback_error.as_deref())
+        else {
             return;
         };
         let banner_height = 20.0;
@@ -2262,10 +2298,10 @@ impl ViewerPanel {
                 .is_some_and(|p| banner_rect.contains(p))
         });
         let font = FontId::proportional(11.0);
-        let full = painter.layout_no_wrap(message.clone(), font.clone(), Color32::WHITE);
+        let full = painter.layout_no_wrap(message.to_owned(), font.clone(), Color32::WHITE);
         let available = banner_rect.width() - 16.0;
         let display: String = if hovered || full.size().x <= available {
-            message.clone()
+            message.to_owned()
         } else {
             // Truncate to one line, appending an ellipsis. Walk chars so a
             // non-ASCII byte never splits a UTF-8 boundary.
@@ -3358,14 +3394,15 @@ mod tests {
 
         // A graph edit must not let a partial ROI upload keep showing exterior
         // pixels from the previous graph state as current.
-        viewer.note_graph_edit();
         let blue_partial = single_tile_rgba_packet(
             &format,
             tanova_render::TileCoord::new(0, 1),
             [0.1, 0.1, 0.8, 1.0],
         );
         viewer.set_frame(
-            &FrameNotification::frame(NodeId(1), 3, blue_partial).with_viewport_roi(Some(roi)),
+            &FrameNotification::frame(NodeId(1), 3, blue_partial)
+                .with_viewport_roi(Some(roi))
+                .with_graph_revision(1),
         );
         let output = context.run_pass(
             egui::RawInput {
@@ -3399,14 +3436,16 @@ mod tests {
             "exterior from the previous graph state must be cleared to black"
         );
 
-        // Progressive ROI updates continue on the new graph revision.
+        // Progressive ROI updates continue on the same graph revision.
         let yellow_partial = single_tile_rgba_packet(
             &format,
             tanova_render::TileCoord::new(0, 1),
             [0.8, 0.8, 0.1, 1.0],
         );
         viewer.set_frame(
-            &FrameNotification::frame(NodeId(1), 4, yellow_partial).with_viewport_roi(Some(roi)),
+            &FrameNotification::frame(NodeId(1), 4, yellow_partial)
+                .with_viewport_roi(Some(roi))
+                .with_graph_revision(1),
         );
         let output = context.run_pass(
             egui::RawInput {
@@ -4277,5 +4316,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn readback_error_clears_on_retry_while_kernel_error_persists() {
+        let mut viewer = ViewerPanel::new();
+        viewer.bind(Some(NodeId(1)));
+
+        // An unrelated kernel error is present.
+        viewer.set_active_error(Some("kernel read chain failed".into()));
+        assert_eq!(viewer.active_error, Some("kernel read chain failed".into()));
+
+        // A transient primary-upload readback error is recorded separately.
+        viewer.primary_readback_error = Some("GPU readback denied".into());
+        assert_eq!(
+            viewer.primary_readback_error,
+            Some("GPU readback denied".into())
+        );
+        assert_eq!(viewer.active_error, Some("kernel read chain failed".into()));
+
+        // A successful retry on the same packet clears the readback error but
+        // NOT the unrelated kernel error.
+        viewer.primary_readback_error = None;
+        assert_eq!(viewer.primary_readback_error, None);
+        assert_eq!(viewer.active_error, Some("kernel read chain failed".into()));
+
+        // Likewise a wipe readback error is independent of the kernel error.
+        viewer.wipe_readback_error = Some("wipe readback denied".into());
+        assert_eq!(
+            viewer.wipe_readback_error,
+            Some("wipe readback denied".into())
+        );
+        assert_eq!(viewer.active_error, Some("kernel read chain failed".into()));
+        viewer.wipe_readback_error = None;
+        assert_eq!(viewer.wipe_readback_error, None);
+        assert_eq!(viewer.active_error, Some("kernel read chain failed".into()));
     }
 }

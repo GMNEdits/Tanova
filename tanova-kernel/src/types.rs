@@ -690,6 +690,17 @@ impl AnimationCurve {
                 format_curve_scalar(key.frame),
                 format_curve_scalar(key.value)
             ));
+            // Non-smooth keys also emit their outgoing Bezier weight so it
+            // round-trips through the parser unchanged (interp stays Linear/
+            // Constant).
+            if key.interp != InterpMode::Smooth {
+                if let Some(weight) = key.out_weight.filter(|weight| weight.is_finite()) {
+                    out.push_str(&format!(
+                        " v{}",
+                        format_curve_scalar(weight.clamp(MIN_BEZIER_WEIGHT, MAX_BEZIER_WEIGHT))
+                    ));
+                }
+            }
             if key.interp == InterpMode::Smooth {
                 if key.in_slope.is_some() || key.out_slope.is_some() || key.broken {
                     if !key.broken && key.in_slope == key.out_slope {

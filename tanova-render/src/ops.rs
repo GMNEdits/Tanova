@@ -1829,6 +1829,10 @@ fn gather_mask_tile(mask: Option<&Raster2D>, tile: TileCoord) -> Result<Vec<f32>
                         out[base..base + run].copy_from_slice(&src[src_off..src_off + run]);
                     }
                 }
+            } else {
+                // Absent tile inside mask.bbox: read as 0.0, matching
+                // mask_value semantics, not the tile's outside value.
+                out[row_offset + col..row_offset + col + run].fill(0.0);
             }
             col += run;
         }
@@ -5559,6 +5563,51 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gather_mask_tile_absent_in_bounds_tile_is_zero() {
+        // Mask bbox covers 0..512 in both axes with outside_value 1.0 (inverted
+        // mask). The alpha plane has tile (1, 0) present but tile (0, 0)
+        // absent even though it lies inside mask.bbox.
+        let mut mask = Raster2D::new(
+            crate::Format::new("sparse-mask", 512, 512, 1.0),
+            BBox::new(0, 0, 512, 512),
+            EdgeMode::BlackOutside,
+        );
+        let mut alpha = ChannelPlane::new();
+        alpha.set_outside_value(1.0);
+        alpha.insert(TileCoord::new(1, 0), Arc::new(TileBuffer::new_uniform(1.0)));
+        // Tile (0, 0) is deliberately absent inside mask.bbox.
+        mask.insert_channel(Channel::RgbaAlpha, alpha);
+
+        // Inside mask.bbox but on the absent tile (0, 0): must be 0.0, not
+        // the outside value 1.0.
+        let inside = gather_mask_tile(Some(&mask), TileCoord::new(0, 0)).unwrap();
+        for value in &inside {
+            assert!(
+                (value - 0.0).abs() < 1e-6,
+                "absent in-bounds mask tile must be 0.0, got {value}"
+            );
+        }
+
+        // Outside mask.bbox: must keep the outside value 1.0.
+        let outside = gather_mask_tile(Some(&mask), TileCoord::new(2, 0)).unwrap();
+        for value in &outside {
+            assert!(
+                (value - 1.0).abs() < 1e-6,
+                "out-of-bounds mask tile must keep outside_value 1.0, got {value}"
+            );
+        }
+
+        // A missing mask is fully opaque 1.0.
+        let missing = gather_mask_tile(None, TileCoord::new(0, 0)).unwrap();
+        for value in &missing {
+            assert!(
+                (value - 1.0).abs() < 1e-6,
+                "missing mask must be fully opaque 1.0, got {value}"
+            );
         }
     }
 }

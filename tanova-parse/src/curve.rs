@@ -281,4 +281,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn non_smooth_key_preserves_outgoing_weight_through_tcl_round_trip() {
+        // A single non-smooth key with a custom outgoing weight must keep its
+        // interpolation mode and out_weight through a TCL round trip. Single
+        // keys avoid the parser quirk where a later `l`/`k` token reclassifies
+        // an earlier key.
+        for (interp, frame, value) in [
+            (InterpMode::Linear, 5.0, 50.0),
+            (InterpMode::Constant, 15.0, 150.0),
+        ] {
+            let mut curve = AnimationCurve::new();
+            curve.set_key(frame, value, interp);
+            assert!(curve.set_key_weights(0, None, Some(0.7)));
+
+            let tcl = curve.to_nuke_tcl();
+            assert!(
+                tcl.contains(" v0.7"),
+                "expected v0.7 token for {interp:?}, got: {tcl}"
+            );
+            let round_tripped =
+                parse_nuke_curve(&tcl).expect("non-smooth outgoing weight curve parses");
+            assert_eq!(
+                round_tripped.keys[0].interp, interp,
+                "{interp:?} must survive round trip"
+            );
+            assert_eq!(
+                round_tripped.keys[0].out_weight,
+                Some(0.7),
+                "out_weight must survive round trip for {interp:?}"
+            );
+            assert!(
+                (curve.evaluate(frame) - round_tripped.evaluate(frame)).abs() < 1e-6,
+                "evaluate mismatch at {frame} for {interp:?}"
+            );
+        }
+    }
 }

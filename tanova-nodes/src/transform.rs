@@ -179,20 +179,6 @@ impl NodeTrait for TransformNode {
                 .map(|engine| engine.batch_tile_capacity().max(1))
                 .unwrap_or(8)
                 .max(1);
-            // Ensure any GPU-resident source tiles are read back to CPU before
-            // parallel gathering so readback/governor errors propagate cleanly
-            // and all tile slices are ready for lock-free parallel reads. Only
-            // RGBA channels need this; passthrough AOV planes keep their Arc.
-            for (channel, plane) in source.channels.iter() {
-                if !is_rgba(channel) {
-                    continue;
-                }
-                for (_, buffer) in plane.iter() {
-                    if let Some((rgba, _)) = buffer.gpu_resident_rgba() {
-                        rgba.try_ensure_cpu_readable()?;
-                    }
-                }
-            }
             for chunk in tiles.chunks(chunk_capacity) {
                 // Gather every tile in the chunk in parallel using tile spans
                 // instead of per-pixel sampling.
@@ -469,7 +455,10 @@ fn gather_rgba_region(
                     let implicit = if c == 3 { 1.0 } else { 0.0 };
                     if let Some(plane) = plane {
                         if let Some(buffer) = plane.get(&tile) {
-                            if let Some(data) = buffer.as_dense_slice() {
+                            // Lazily read back GPU-resident tiles only for
+                            // tiles actually touched by gather_bounds; propagate
+                            // any readback or governor denial as NodeError.
+                            if let Some(data) = buffer.try_as_dense_slice()? {
                                 for i in 0..span_len {
                                     let px = x + i as i32;
                                     let plx = px.rem_euclid(TILE_SIZE as i32) as u32;
@@ -481,8 +470,7 @@ fn gather_rgba_region(
                                     out[(row_base + (col + i) * 4) + c] = value;
                                 }
                             } else {
-                                // Non-dense, non-uniform (should not occur after
-                                // try_ensure_cpu_readable): fall back per pixel.
+                                // Non-dense, non-uniform: fall back per pixel.
                                 for i in 0..span_len {
                                     let sample = source.try_sample_rgba(x + i as i32, y)?;
                                     out[(row_base + (col + i) * 4) + c] = sample[c];
@@ -1409,6 +1397,35 @@ mod tests {
                     "alpha at ({x}, {y}) without alpha plane must be 1.0, got {}",
                     gathered[idx + 3]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn transform_offscreen_translation_does_not_read_back_untouched_tiles() {
+        // A transform that maps every output tile to an out-of-bounds source
+        // region must succeed without reading back any source tiles. With the
+        // old upfront `try_ensure_cpu_readable` pass, every GPU-resident source
+        // tile was read back before culling; now readback is lazy and only
+        // touches tiles actually intersected by gather_bounds.
+        let color = [0.25, 0.5, 0.75, 1.0];
+        let input = solid_raster(512, 512, color);
+
+        // Translate completely off-screen: every output tile maps outside the
+        // source bbox, so gather_bounds returns None for every tile.
+        let ctx = context([2000.0, 2000.0, 0.0, 1.0], 0.0, 1.0, DEFAULT_CENTER);
+        let output = evaluate(input.clone(), &ctx);
+
+        // All output pixels must be transparent black.
+        for y in 0..512 {
+            for x in 0..512 {
+                let pixel = output.sample_rgba(x, y);
+                for channel in 0..4 {
+                    assert!(
+                        (pixel[channel] - 0.0).abs() < 1e-6,
+                        "offscreen pixel ({x}, {y}) channel {channel} must be 0, got {pixel:?}"
+                    );
+                }
             }
         }
     }

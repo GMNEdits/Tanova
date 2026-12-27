@@ -1085,6 +1085,12 @@ pub struct FrameNotification {
     pub packet: Arc<Packet>,
     /// Viewport ROI used to render the packet, or `None` for a full frame.
     pub viewport_roi: Option<ViewportRoi>,
+    /// Authoritative graph revision the kernel stamped on this frame.
+    ///
+    /// The UI uses this instead of its own optimistic counter so retained
+    /// exterior pixels from a previous graph revision are never mistaken for
+    /// current pixels.
+    pub graph_revision: u64,
 }
 
 impl FrameNotification {
@@ -1096,6 +1102,7 @@ impl FrameNotification {
             proxy_scale: 1.0,
             packet,
             viewport_roi: None,
+            graph_revision: 0,
         }
     }
 
@@ -1107,12 +1114,19 @@ impl FrameNotification {
             proxy_scale: 1.0,
             packet: Arc::new(Packet::new()),
             viewport_roi: None,
+            graph_revision: 0,
         }
     }
 
     /// Records the viewport ROI the rendered pixels are authoritative for.
     pub fn with_viewport_roi(mut self, viewport_roi: Option<ViewportRoi>) -> Self {
         self.viewport_roi = viewport_roi;
+        self
+    }
+
+    /// Records the authoritative graph revision the kernel stamped on this frame.
+    pub fn with_graph_revision(mut self, graph_revision: u64) -> Self {
+        self.graph_revision = graph_revision;
         self
     }
 
@@ -2360,12 +2374,14 @@ struct SecondaryViewer {
 }
 
 impl SecondaryViewer {
-    fn clear_frame(&self, epoch: u64, frames: &Sender<FrameNotification>) {
+    fn clear_frame(&self, epoch: u64, graph_revision: u64, frames: &Sender<FrameNotification>) {
         let mut frame = FrameNotification::cleared(None, epoch);
         frame.proxy_scale = self.proxy.0;
+        frame.graph_revision = graph_revision;
         let _ = frames.send(frame);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &mut self,
         dag: &mut Dag,
@@ -2374,6 +2390,7 @@ impl SecondaryViewer {
         epoch: &RenderEpoch,
         primary: Option<&(NodeId, std::sync::Weak<Packet>, u64)>,
         frames: &Sender<FrameNotification>,
+        graph_revision: u64,
     ) {
         let Some(node) = self.node.filter(|_| self.dirty) else {
             return;
@@ -2415,6 +2432,7 @@ impl SecondaryViewer {
                 proxy_scale: proxy,
                 packet,
                 viewport_roi: self.roi,
+                graph_revision,
             });
         }
     }
@@ -2448,6 +2466,11 @@ fn kernel_loop(
     let mut secondary = SecondaryViewer::default();
     let mut last_primary = None;
     let mut render_dirty = false;
+    // Authoritative graph revision: incremented only on pixel-changing graph
+    // edits and stamped on every frame the kernel emits. The UI uses this
+    // instead of its own optimistic counter so retained exterior pixels from
+    // a previous graph revision are invalidated.
+    let mut graph_revision: u64 = 0;
     let mut active_write: Option<ActiveWriteJob> = None;
     let mut viewer_preempted = false;
     let mut playback = PlaybackRamCache::new(&governor);
@@ -2473,7 +2496,11 @@ fn kernel_loop(
                         secondary.roi = None;
                         secondary.dirty = node.is_some();
                         if node.is_none() {
-                            secondary.clear_frame(epoch.current(), &secondary_frames);
+                            secondary.clear_frame(
+                                epoch.current(),
+                                graph_revision,
+                                &secondary_frames,
+                            );
                         }
                         continue;
                     }
@@ -2517,7 +2544,7 @@ fn kernel_loop(
                 ) {
                     wipe_node = None;
                     if secondary.node.take().is_some() {
-                        secondary.clear_frame(epoch.current(), &secondary_frames);
+                        secondary.clear_frame(epoch.current(), graph_revision, &secondary_frames);
                     }
                     secondary.roi = None;
                     secondary.dirty = false;
@@ -2544,6 +2571,7 @@ fn kernel_loop(
                     &governor,
                     &frames,
                     &mut render_dirty,
+                    &mut graph_revision,
                     &mut shutdown,
                     &mut active_write,
                     write_cancel,
@@ -2601,6 +2629,7 @@ fn kernel_loop(
                 &epoch,
                 last_primary.as_ref(),
                 &secondary_frames,
+                graph_revision,
             );
             continue;
         }
@@ -2618,7 +2647,8 @@ fn kernel_loop(
         {
             dag.note_viewer_time(&base_ctx);
             let mut frame = FrameNotification::frame(key.0, viewer_epoch.bump(), packet)
-                .with_viewport_roi(base_ctx.viewport_roi());
+                .with_viewport_roi(base_ctx.viewport_roi())
+                .with_graph_revision(graph_revision);
             frame.proxy_scale = base_ctx.proxy_scale();
             displayed_target = Some(key.0);
             viewer_preempted = false;
@@ -2648,6 +2678,7 @@ fn kernel_loop(
                     &epoch,
                     last_primary.as_ref(),
                     &secondary_frames,
+                    graph_revision,
                 );
             }
             continue;
@@ -2666,7 +2697,8 @@ fn kernel_loop(
             viewer_epoch,
             &events,
         ) {
-            RenderOutcome::Frame(notification) => {
+            RenderOutcome::Frame(mut notification) => {
+                notification.graph_revision = graph_revision;
                 if let Some(key) = key
                     && !notification.is_cleared()
                 {
@@ -2716,6 +2748,7 @@ fn kernel_loop(
             &epoch,
             last_primary.as_ref(),
             &secondary_frames,
+            graph_revision,
         );
         viewer_preempted = false;
         let _ = events.send(KernelEvent::MemoryStats {
@@ -3100,6 +3133,7 @@ fn apply_kernel_message(
     governor: &MemoryGovernor,
     frames: &Sender<FrameNotification>,
     render_dirty: &mut bool,
+    graph_revision: &mut u64,
     shutdown: &mut bool,
     active_write: &mut Option<ActiveWriteJob>,
     write_cancel: &WriteCancellation,
@@ -3189,6 +3223,7 @@ fn apply_kernel_message(
             {
                 let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
                 *render_dirty = true;
+                *graph_revision = graph_revision.wrapping_add(1);
             }
         }
         KernelMessage::PreviewKnob { node, knob, value } => {
@@ -3196,11 +3231,16 @@ fn apply_kernel_message(
                 dag.invalidate_downstream(node);
                 let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
                 *render_dirty = true;
+                *graph_revision = graph_revision.wrapping_add(1);
             }
         }
         KernelMessage::Execute(command) => {
+            let is_pixel_changing = !command.is_layout_only();
             if apply_and_record(dag, undo, events, command) == Some(true) {
                 *render_dirty = true;
+                if is_pixel_changing {
+                    *graph_revision = graph_revision.wrapping_add(1);
+                }
             }
         }
         KernelMessage::Undo => {
@@ -3209,6 +3249,9 @@ fn apply_kernel_message(
                     Ok(()) => {
                         dag.clear_cache();
                         *render_dirty = true;
+                        if !command.is_layout_only() {
+                            *graph_revision = graph_revision.wrapping_add(1);
+                        }
                         let _ = events.send(KernelEvent::Undone(command));
                         let _ = events.send(KernelEvent::DirtyStateChanged {
                             is_dirty: undo.is_dirty(),
@@ -3229,6 +3272,9 @@ fn apply_kernel_message(
                     Ok(_) => {
                         dag.clear_cache();
                         *render_dirty = true;
+                        if !command.is_layout_only() {
+                            *graph_revision = graph_revision.wrapping_add(1);
+                        }
                         let _ = events.send(KernelEvent::Redone(command));
                         let _ = events.send(KernelEvent::DirtyStateChanged {
                             is_dirty: undo.is_dirty(),
@@ -3276,6 +3322,7 @@ fn apply_kernel_message(
             dag.clear_cache();
             let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
             *render_dirty = true;
+            *graph_revision = graph_revision.wrapping_add(1);
             if mark_dirty {
                 undo.project_settings_dirty = true;
                 let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: true });
@@ -3320,6 +3367,7 @@ fn apply_kernel_message(
             dag.cache_mut().retain(|_, entry| entry.node_id != node);
             let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
             *render_dirty = true;
+            *graph_revision = graph_revision.wrapping_add(1);
         }
         KernelMessage::SetTime(frame) => {
             base_ctx.insert(Time(frame));
@@ -3344,12 +3392,16 @@ fn apply_kernel_message(
             *viewer_node = None;
             let _ = events.send(KernelEvent::EpochChanged(epoch.bump()));
             let _ = events.send(KernelEvent::DirtyStateChanged { is_dirty: false });
-            let _ = frames.send(FrameNotification::cleared(None, epoch.current()));
+            let _ = frames.send(
+                FrameNotification::cleared(None, epoch.current())
+                    .with_graph_revision(*graph_revision),
+            );
             let _ = events.send(KernelEvent::MemoryStats {
                 allocated_bytes: governor.allocated_bytes(),
                 max_bytes: governor.max_bytes(),
             });
             *render_dirty = true;
+            *graph_revision = graph_revision.wrapping_add(1);
         }
         KernelMessage::ReplaceDag {
             dag: new_dag,
@@ -3370,6 +3422,7 @@ fn apply_kernel_message(
                 max_bytes: governor.max_bytes(),
             });
             *render_dirty = true;
+            *graph_revision = graph_revision.wrapping_add(1);
         }
         KernelMessage::SaveScript { path } => {
             let dir = std::path::absolute(&path)
@@ -6631,5 +6684,66 @@ mod tests {
             previous: vec![c1],
         }];
         assert!(!batches_share_knob_session(&b1, &b2));
+    }
+
+    #[test]
+    fn graph_revision_advances_on_pixel_changing_edits_only() {
+        use crate::knobs::KnobValue;
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+
+        kernel
+            .send(KernelMessage::SetBaseContext(EvalContext::new()))
+            .expect("base context");
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::AddNode {
+                id: NodeId(1),
+                kind: "Constant".to_string(),
+                x: 0.0,
+                y: 0.0,
+            }))
+            .expect("add node");
+        kernel
+            .send(KernelMessage::SetViewerNode(Some(NodeId(1))))
+            .expect("set viewer");
+
+        // AddNode is pixel-changing, so graph_revision is already 1.
+        let frame = kernel
+            .frames()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("viewer should render automatically");
+        assert_eq!(frame.graph_revision, 1);
+
+        // A layout-only MoveNode does not trigger a render, so no frame is
+        // emitted. It must also not advance graph_revision; we verify this
+        // indirectly: after a subsequent pixel-changing edit, graph_revision
+        // must be exactly 2 (not 3).
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::MoveNode {
+                id: NodeId(1),
+                from_x: 0.0,
+                from_y: 0.0,
+                to_x: 10.0,
+                to_y: 10.0,
+            }))
+            .expect("move node");
+
+        // A pixel-changing PreviewKnob advances graph_revision by exactly 1.
+        kernel
+            .send(KernelMessage::PreviewKnob {
+                node: NodeId(1),
+                knob: "color".into(),
+                value: KnobValue::Color([1.0, 0.0, 0.0, 1.0]),
+            })
+            .expect("set knob");
+        let frame = kernel
+            .frames()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("viewer should render after knob change");
+        assert_eq!(
+            frame.graph_revision, 2,
+            "layout-only move must not add an extra graph_revision increment"
+        );
+
+        kernel.shutdown();
     }
 }

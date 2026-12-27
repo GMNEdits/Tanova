@@ -998,12 +998,13 @@ impl TanovaApp {
                 && frame.node == self.viewer2_node
                 && frame.proxy_scale == self.viewer2.proxy_scale
             {
-                self.viewer2.set_secondary_frame_with_roi(
+                self.viewer2.set_secondary_frame_with_roi_and_revision(
                     frame.node,
                     frame.epoch,
                     frame.proxy_scale,
                     frame.packet,
                     frame.viewport_roi,
+                    frame.graph_revision,
                 );
                 frame_received = true;
             }
@@ -1610,25 +1611,6 @@ impl TanovaApp {
             ) {
                 self.mark_autosave_dirty();
             }
-            // Any graph mutation can change rendered pixels. Advance both
-            // viewers' graph revisions so partial ROI uploads cannot retain
-            // exterior pixels from the previous graph state.
-            if matches!(
-                &message,
-                KernelMessage::Execute(_)
-                    | KernelMessage::PreviewKnob { .. }
-                    | KernelMessage::PreviewKnobCurve { .. }
-                    | KernelMessage::Undo
-                    | KernelMessage::Redo
-                    | KernelMessage::RouteNukeViewer { .. }
-                    | KernelMessage::ReloadNode { .. }
-                    | KernelMessage::ReplaceDag { .. }
-                    | KernelMessage::NewScript
-                    | KernelMessage::SetProjectSettings { .. }
-                    | KernelMessage::SetProjectDir(_)
-            ) {
-                self.note_viewer_graph_edit();
-            }
             if let KernelMessage::SetViewerNode(node) = &message {
                 self.viewer.bind(*node);
             }
@@ -1686,12 +1668,6 @@ impl TanovaApp {
                 self.awaiting_kernel = true;
             }
         }
-    }
-
-    /// Marks both viewer panes as displaying an outdated graph revision.
-    fn note_viewer_graph_edit(&mut self) {
-        self.viewer.note_graph_edit();
-        self.viewer2.note_graph_edit();
     }
 
     fn update_group_sources(&mut self, command: &UndoableCommand) {
@@ -1899,7 +1875,6 @@ impl TanovaApp {
         self.group_sources.clear();
         self.graph.set_project_format(self.base_project_format);
         self.reset_script_view(None);
-        self.note_viewer_graph_edit();
         let _ = self.kernel.send(KernelMessage::SetProjectDir(None));
         let _ = self.kernel.send(KernelMessage::ReplaceDag {
             dag: Box::new(dag),
@@ -1945,7 +1920,6 @@ impl TanovaApp {
         self.kernel
             .send(KernelMessage::SetProjectDir(project_directory(&path)))
             .map_err(|error| format!("kernel send failed: {error}"))?;
-        self.note_viewer_graph_edit();
         self.kernel
             .send(KernelMessage::ReplaceDag {
                 dag: Box::new(dag),
@@ -6182,7 +6156,6 @@ impl TanovaApp {
                 self.recovery_snapshot_lock = Self::acquire_recovery_lock(&snapshot);
                 self.recovery_snapshot_path = Some(snapshot.clone());
                 self.pending_recovery_queue.clear();
-                self.note_viewer_graph_edit();
                 let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
                 let _ = self.kernel.send(KernelMessage::ReplaceDag {
                     dag: Box::new(dag),
@@ -16694,7 +16667,28 @@ mod tests {
         wait_for_project_event(&mut app, |app| !app.save_in_flight);
         assert!(!app.is_dirty);
         assert!(app.last_script_error.is_none());
-        std::fs::rename(&original, &moved).expect("move project folder");
+        // Let the kernel finish evaluating the confirmed Read plate so the
+        // worker thread releases `plates/shot.0001.exr` before the folder is
+        // renamed. On Windows a still-open file handle makes the rename fail.
+        wait_for_project_event(&mut app, |app| {
+            app.last_frame
+                .as_ref()
+                .is_some_and(|frame| frame.node == Some(viewer))
+        });
+        let mut rename_retries = 0;
+        loop {
+            match std::fs::rename(&original, &moved) {
+                Ok(()) => break,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied && rename_retries < 20 =>
+                {
+                    rename_retries += 1;
+                    app.pump();
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => panic!("move project folder: {e}"),
+            }
+        }
         let old_epoch = app.epoch;
         app.execute_open_path(moved.join("project.tnv"))
             .expect("open moved project");
