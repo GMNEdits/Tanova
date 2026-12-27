@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::ops::{mask_value, uniform_mask_value, uniform_rgba};
+use tanova_render::ops::{try_mask_value, uniform_mask_value, uniform_rgba};
 use tanova_render::{
     BBox, Channel, ChannelPlane, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer, TileCoord,
     parallel_map_ordered, tile_coords_for_roi,
@@ -212,22 +212,30 @@ fn plane_tile_samples<'a>(
     channel: &Channel,
     tile: TileCoord,
     implicit_inside: f32,
-) -> TileSamples<'a> {
+) -> Result<TileSamples<'a>, NodeError> {
     let Some(plane) = raster.channels.get(channel) else {
-        return TileSamples::Const(implicit_inside);
+        return Ok(TileSamples::Const(implicit_inside));
     };
     match plane.get(&tile) {
-        Some(buffer) => match buffer.as_dense_slice() {
-            Some(values) => TileSamples::Dense(values),
-            None => TileSamples::Const(buffer.get(0, 0)),
+        Some(buffer) => match buffer.try_as_dense_slice()? {
+            Some(values) => Ok(TileSamples::Dense(values)),
+            None => match buffer.is_uniform() {
+                Some(value) => Ok(TileSamples::Const(value)),
+                None => Err(NodeError::Other(
+                    "tile without uniform value or dense slice".into(),
+                )),
+            },
         },
-        None => TileSamples::Const(0.0),
+        None => Ok(TileSamples::Const(0.0)),
     }
 }
 
-fn mask_tile_samples<'a>(mask: Option<&'a Raster2D>, tile: TileCoord) -> TileSamples<'a> {
+fn mask_tile_samples<'a>(
+    mask: Option<&'a Raster2D>,
+    tile: TileCoord,
+) -> Result<TileSamples<'a>, NodeError> {
     let Some(raster) = mask else {
-        return TileSamples::Const(1.0);
+        return Ok(TileSamples::Const(1.0));
     };
     if raster.channels.contains_key(&Channel::RgbaAlpha) {
         return plane_tile_samples(raster, &Channel::RgbaAlpha, tile, 0.0);
@@ -235,7 +243,7 @@ fn mask_tile_samples<'a>(mask: Option<&'a Raster2D>, tile: TileCoord) -> TileSam
     if raster.channels.contains_key(&Channel::RgbaRed) {
         return plane_tile_samples(raster, &Channel::RgbaRed, tile, 0.0);
     }
-    TileSamples::Const(1.0)
+    Ok(TileSamples::Const(1.0))
 }
 
 impl NodeTrait for ColorCorrectNode {
@@ -307,12 +315,12 @@ impl NodeTrait for ColorCorrectNode {
                 };
                 if interior {
                     let planes = [
-                        plane_tile_samples(input, &Channel::RgbaRed, tile, 0.0),
-                        plane_tile_samples(input, &Channel::RgbaGreen, tile, 0.0),
-                        plane_tile_samples(input, &Channel::RgbaBlue, tile, 0.0),
-                        plane_tile_samples(input, &Channel::RgbaAlpha, tile, 1.0),
+                        plane_tile_samples(input, &Channel::RgbaRed, tile, 0.0)?,
+                        plane_tile_samples(input, &Channel::RgbaGreen, tile, 0.0)?,
+                        plane_tile_samples(input, &Channel::RgbaBlue, tile, 0.0)?,
+                        plane_tile_samples(input, &Channel::RgbaAlpha, tile, 1.0)?,
                     ];
-                    let mask_samples = mask_tile_samples(mask, tile);
+                    let mask_samples = mask_tile_samples(mask, tile)?;
                     let mut r_out = if active[0] {
                         vec![0.0f32; TILE_PIXELS]
                     } else {
@@ -394,8 +402,8 @@ impl NodeTrait for ColorCorrectNode {
                     for x in 0..TILE_SIZE {
                         let wx = bounds.min_x + x as i32;
                         let wy = bounds.min_y + y as i32;
-                        let rgba = input.sample_rgba(wx, wy);
-                        let factor = mask_value(mask, wx, wy);
+                        let rgba = input.try_sample_rgba(wx, wy)?;
+                        let factor = try_mask_value(mask, wx, wy)?;
                         let out = op.apply_pixel(rgba, factor);
                         if active[0] {
                             r_out.push(out[0]);
@@ -625,7 +633,7 @@ mod tests {
         }
 
         let mut knobs = default_knobs();
-        knobs.insert("gain", KnobValue::Color([2.0, 2.0, 2.0, 1.0]));
+        knobs.insert("gain", KnobValue::Float(2.0));
         let node = ColorCorrectNode::from_knobs(knobs);
 
         let mut ctx = EvalContext::new();
@@ -634,6 +642,7 @@ mod tests {
             min_y: 0,
             max_x: 256,
             max_y: 256,
+            format_height: 512,
         });
         let out = node
             .evaluate(&ctx, &[crate::util::raster_packet(src)])
@@ -645,6 +654,54 @@ mod tests {
             1,
             "only the single 256x256 tile inside ViewportRoi should be evaluated"
         );
+    }
+
+    #[test]
+    fn viewport_roi_uses_reference_height_for_mismatched_masks() {
+        use tanova_kernel::{EvalContext, ViewportRoi};
+        use tanova_render::{Channel, ChannelPlane, Format, Raster2D, TileBuffer};
+
+        let main_format = Format::new("CC_MAIN", 512, 512, 1.0);
+        let mask_format = Format::new("CC_MASK", 1024, 1024, 1.0);
+        let mut main = Raster2D::for_format(main_format);
+        let mut mask = Raster2D::for_format(mask_format);
+        let tile = TileCoord::new(0, 1);
+        for channel in [
+            Channel::RgbaRed,
+            Channel::RgbaGreen,
+            Channel::RgbaBlue,
+            Channel::RgbaAlpha,
+        ] {
+            let mut plane = ChannelPlane::new();
+            plane.insert(tile, Arc::new(TileBuffer::new_uniform(0.25)));
+            main.insert_channel(channel, plane);
+        }
+        let mut mask_plane = ChannelPlane::new();
+        for mask_tile in mask.bbox.tile_coords() {
+            mask_plane.insert(mask_tile, Arc::new(TileBuffer::new_uniform(1.0)));
+        }
+        mask.insert_channel(Channel::RgbaAlpha, mask_plane);
+
+        let mut knobs = default_knobs();
+        knobs.insert("gain", KnobValue::Float(2.0));
+        let node = ColorCorrectNode::from_knobs(knobs);
+        let mut ctx = EvalContext::new();
+        ctx.insert(ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+            format_height: 512,
+        });
+        let mut main_packet = Packet::new();
+        main_packet.insert(main);
+        let mut mask_packet = Packet::new();
+        mask_packet.insert(mask);
+        let out = node
+            .evaluate(&ctx, &[main_packet, mask_packet])
+            .expect("mismatched-height color_correct evaluate");
+        let raster = out.get::<Raster2D>().expect("output raster");
+        assert_eq!(raster.sample_rgba(0, 256), [0.5, 0.5, 0.5, 0.25]);
     }
 
     fn parity_raster(
@@ -715,7 +772,10 @@ mod tests {
         let op = ColorCorrectOp::from_knobs(knobs);
         for y in input.bbox.min_y..input.bbox.max_y {
             for x in input.bbox.min_x..input.bbox.max_x {
-                let expected = op.apply_pixel(input.sample_rgba(x, y), mask_value(mask, x, y));
+                let expected = op.apply_pixel(
+                    input.sample_rgba(x, y),
+                    try_mask_value(mask, x, y).expect("mask sample"),
+                );
                 let actual = raster.sample_rgba(x, y);
                 assert_eq!(
                     actual.map(f32::to_bits),

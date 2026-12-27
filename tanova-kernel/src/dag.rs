@@ -2771,6 +2771,7 @@ fn feed_eval_context(hasher: &mut blake3::Hasher, ctx: &EvalContext) {
         for bound in [roi.min_x, roi.min_y, roi.max_x, roi.max_y] {
             hasher.update(&bound.to_le_bytes());
         }
+        hasher.update(&roi.format_height.to_le_bytes());
     }
 
     if let Some(dir) = ctx.project_dir() {

@@ -244,6 +244,7 @@ mod tests {
             min_y: 0,
             max_x: 128,
             max_y: 128,
+            format_height: 256,
         });
         let clipped = dag
             .evaluate_pull(target, &roi, &full_governor, &epoch, epoch.current())
@@ -267,6 +268,7 @@ mod tests {
             min_y: 128,
             max_x: 128,
             max_y: 256,
+            format_height: 256,
         });
         let bottom = dag
             .evaluate_pull(target, &roi, &full_governor, &epoch, epoch.current())
@@ -304,6 +306,7 @@ mod tests {
                 min_y: 0,
                 max_x: 128,
                 max_y: 128,
+                format_height: 256,
             });
             let visible = dag
                 .evaluate_pull(target, &roi, &governor, &epoch, epoch.current())

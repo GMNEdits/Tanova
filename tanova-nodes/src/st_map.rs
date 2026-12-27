@@ -752,6 +752,7 @@ mod tests {
             min_y: 0,
             max_x: 1,
             max_y: 1,
+            format_height: 512,
         });
         ctx.insert(ClipOutputToFormat);
         ctx.insert(MemoryGovernor::new(0));

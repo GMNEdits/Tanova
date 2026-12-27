@@ -3705,6 +3705,23 @@ pub fn spawn_node_message_with_workflow(
                                 }),
                         );
                     }
+                    if kind == "Transform" {
+                        if let Some((w, h)) = infer_upstream_format(mirror, up_id) {
+                            if w > 0 && h > 0 {
+                                commands.push(UndoableCommand::SetKnob {
+                                    node: new_id,
+                                    knob: "center".to_string(),
+                                    value: KnobValue::Color([
+                                        w as f32 * 0.5,
+                                        h as f32 * 0.5,
+                                        0.0,
+                                        0.0,
+                                    ]),
+                                    previous: KnobValue::Color([0.0, 0.0, 0.0, 0.0]),
+                                });
+                            }
+                        }
+                    }
 
                     // Push the downstream column down so the freshly spliced
                     // node never overlaps its neighbour. All moves ride in the
@@ -3804,6 +3821,18 @@ pub fn spawn_node_message_with_workflow(
                             }),
                     );
                 }
+                if kind == "Transform" {
+                    if let Some((w, h)) = infer_upstream_format(mirror, up_id) {
+                        if w > 0 && h > 0 {
+                            commands.push(UndoableCommand::SetKnob {
+                                node: new_id,
+                                knob: "center".to_string(),
+                                value: KnobValue::Color([w as f32 * 0.5, h as f32 * 0.5, 0.0, 0.0]),
+                                previous: KnobValue::Color([0.0, 0.0, 0.0, 0.0]),
+                            });
+                        }
+                    }
+                }
                 return KernelMessage::Execute(UndoableCommand::Batch(commands));
             }
         }
@@ -3828,6 +3857,29 @@ pub fn spawn_node_message_with_workflow(
     state.selected_nodes.clear();
     state.selected_nodes.insert(new_id);
     state.primary_selected = Some(new_id);
+
+    // Auto-center Transform on the project format when spawning standalone.
+    if kind == "Transform" {
+        if let Some((w, h)) = mirror.project_format().map(|f| (f.width, f.height)) {
+            if w > 0 && h > 0 {
+                return KernelMessage::Execute(UndoableCommand::Batch(vec![
+                    UndoableCommand::AddNode {
+                        id: new_id,
+                        kind: kind.to_string(),
+                        x,
+                        y,
+                    },
+                    UndoableCommand::SetKnob {
+                        node: new_id,
+                        knob: "center".to_string(),
+                        value: KnobValue::Color([w as f32 * 0.5, h as f32 * 0.5, 0.0, 0.0]),
+                        previous: KnobValue::Color([0.0, 0.0, 0.0, 0.0]),
+                    },
+                ]));
+            }
+        }
+    }
+
     message
 }
 
@@ -4728,14 +4780,18 @@ fn hit_sticky_note_resize_handle<'a>(
                 Pos2::new(bounds.left(), bounds.bottom() - band * 0.5),
                 Pos2::new(bounds.right(), bounds.bottom() + band * 0.5),
             );
-            if corner.contains(pointer) {
-                Some((node, BackdropResizeMode::Corner))
+            let mode = if corner.contains(pointer) {
+                Some(BackdropResizeMode::Corner)
             } else if right.contains(pointer) {
-                Some((node, BackdropResizeMode::RightEdge))
+                Some(BackdropResizeMode::RightEdge)
             } else if bottom.contains(pointer) {
-                Some((node, BackdropResizeMode::BottomEdge))
+                Some(BackdropResizeMode::BottomEdge)
             } else {
                 None
+            }?;
+            match hit_node(state, graph, pointer, rect) {
+                Some(frontmost) if frontmost != node.id => None,
+                _ => Some((node, mode)),
             }
         })
 }
@@ -7180,6 +7236,77 @@ mod tests {
         assert!(canvas.dragging_nodes && canvas.resizing_backdrop.is_none());
     }
 
+    #[test]
+    fn sticky_note_resize_handles_respect_frontmost_occlusion() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut graph = GraphMirror::default();
+        graph.apply_event(&KernelEvent::Applied(UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            x: 100.0,
+            y: 100.0,
+        }));
+        let mut canvas = NodeCanvasState::default();
+        run_canvas_pass(&ctx, screen, vec![], &mut canvas, &graph);
+        let rect = canvas.last_canvas_rect.expect("canvas bounds");
+        let note_bounds = node_screen_rect(&canvas, NodeId(1), rect, &graph);
+        let corner = note_bounds.right_bottom() - Vec2::splat(6.0);
+        let hit = hit_sticky_note_resize_handle(&canvas, &graph, corner, rect)
+            .expect("uncovered sticky handle should be hit-testable");
+        assert_eq!((hit.0.id, hit.1), (NodeId(1), BackdropResizeMode::Corner));
+
+        let world = canvas.screen_to_world(rect, corner) - NODE_SIZE * 0.5;
+        graph.apply_event(&KernelEvent::Applied(add_node(2, world.x, world.y)));
+        canvas.layout_nodes(&graph);
+        assert!(
+            hit_sticky_note_resize_handle(&canvas, &graph, corner, rect).is_none(),
+            "covered sticky handle must not win hit testing"
+        );
+        let messages = run_canvas_pass(
+            &ctx,
+            screen,
+            vec![egui::Event::PointerMoved(corner), button(corner, true)],
+            &mut canvas,
+            &graph,
+        );
+        assert!(messages.is_empty());
+        assert_eq!(canvas.primary_selected, Some(NodeId(2)));
+        assert!(canvas.dragging_nodes && canvas.resizing_backdrop.is_none());
+
+        let mut solo_graph = GraphMirror::default();
+        solo_graph.apply_event(&KernelEvent::Applied(UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            x: 100.0,
+            y: 100.0,
+        }));
+        let mut solo_canvas = NodeCanvasState::default();
+        run_canvas_pass(&ctx, screen, vec![], &mut solo_canvas, &solo_graph);
+        let rect = solo_canvas.last_canvas_rect.expect("canvas bounds");
+        let bounds = node_screen_rect(&solo_canvas, NodeId(1), rect, &solo_graph);
+        let corner = bounds.right_bottom() - Vec2::splat(6.0);
+        let messages = run_canvas_pass(
+            &ctx,
+            screen,
+            vec![egui::Event::PointerMoved(corner), button(corner, true)],
+            &mut solo_canvas,
+            &solo_graph,
+        );
+        assert!(messages.is_empty());
+        let resize = solo_canvas
+            .resizing_backdrop
+            .expect("uncovered sticky handle should start a resize");
+        assert_eq!(resize.node, NodeId(1));
+        assert_eq!(resize.mode, BackdropResizeMode::Corner);
+    }
+
     /// Sweeping an empty backdrop across existing cards must never capture or
     /// move them: the enclosed set is latched once, at mouse-down.
     #[test]
@@ -9443,5 +9570,117 @@ mod tests {
             Some(NodeId(9))
         );
         assert_eq!(graph.edge_count(), 1);
+    }
+
+    #[test]
+    fn transform_spawn_autocenters_to_upstream_format() {
+        use tanova_kernel::ProjectFormat;
+
+        // 2048x2048 project format with a CheckerBoard2 upstream.
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "CheckerBoard2".to_string(),
+            x: 100.0,
+            y: 100.0,
+        });
+        // Set format knobs on the CheckerBoard2 so infer_upstream_format finds 2048x2048.
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(1),
+            knob: "format_width".to_string(),
+            value: KnobValue::Int(2048),
+            previous: KnobValue::Int(256),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(1),
+            knob: "format_height".to_string(),
+            value: KnobValue::Int(2048),
+            previous: KnobValue::Int(256),
+        });
+        graph.set_project_format(ProjectFormat::new(2048, 2048));
+
+        let mut state = NodeCanvasState::default();
+        state.selected_nodes.insert(NodeId(1));
+        state.primary_selected = Some(NodeId(1));
+
+        match spawn_node_message_with_workflow(
+            &graph,
+            &mut state,
+            "Transform",
+            Pos2::ZERO,
+            RotoWorkflowMode::default(),
+        ) {
+            KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
+                assert!(
+                    commands.len() >= 2,
+                    "expected AddNode + SetKnob batch, got {commands:?}"
+                );
+                match &commands[0] {
+                    UndoableCommand::AddNode { id, kind, .. } => {
+                        assert_eq!(*id, NodeId(2));
+                        assert_eq!(kind, "Transform");
+                    }
+                    other => panic!("expected AddNode first, got {other:?}"),
+                }
+                // Find the SetKnob(center) anywhere in the batch.
+                let center_knob = commands.iter().find(|cmd| {
+                    matches!(
+                        cmd,
+                        UndoableCommand::SetKnob { knob, .. } if knob == "center"
+                    )
+                });
+                match center_knob {
+                    Some(UndoableCommand::SetKnob {
+                        node,
+                        knob,
+                        value,
+                        previous,
+                    }) => {
+                        assert_eq!(*node, NodeId(2));
+                        assert_eq!(knob, "center");
+                        assert_eq!(value, &KnobValue::Color([1024.0, 1024.0, 0.0, 0.0]));
+                        assert_eq!(previous, &KnobValue::Color([0.0, 0.0, 0.0, 0.0]));
+                    }
+                    other => panic!("expected SetKnob(center) in batch, got {other:?}"),
+                }
+            }
+            other => panic!("expected an atomic AddNode + SetKnob batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transform_spawn_autocenters_to_project_format_standalone() {
+        use tanova_kernel::ProjectFormat;
+
+        let mut graph = GraphMirror::default();
+        graph.set_project_format(ProjectFormat::new(2048, 2048));
+
+        let mut state = NodeCanvasState::default();
+
+        match spawn_node_message_with_workflow(
+            &graph,
+            &mut state,
+            "Transform",
+            Pos2::new(300.0, 200.0),
+            RotoWorkflowMode::default(),
+        ) {
+            KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
+                assert!(
+                    commands.len() >= 2,
+                    "expected AddNode + SetKnob batch, got {commands:?}"
+                );
+                match &commands[1] {
+                    UndoableCommand::SetKnob {
+                        node, knob, value, ..
+                    } => {
+                        assert_eq!(*node, NodeId(1));
+                        assert_eq!(knob, "center");
+                        assert_eq!(value, &KnobValue::Color([1024.0, 1024.0, 0.0, 0.0]));
+                    }
+                    other => panic!("expected SetKnob second, got {other:?}"),
+                }
+            }
+            other => panic!("expected an atomic AddNode + SetKnob batch, got {other:?}"),
+        }
     }
 }

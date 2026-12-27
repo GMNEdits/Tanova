@@ -175,12 +175,18 @@ pub struct ProjectDir(pub std::path::PathBuf);
 pub struct ClipOutputToFormat;
 
 /// Top-down raster-space region of interest with exclusive maximum bounds.
+///
+/// `format_height` is the height of the viewer/raster format the top-down
+/// bounds were computed against. Consumers map these bounds into their own
+/// bottom-up raster coordinates with this reference height so mismatched-height
+/// inputs stay coordinate-safe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ViewportRoi {
     pub min_x: i32,
     pub min_y: i32,
     pub max_x: i32,
     pub max_y: i32,
+    pub format_height: u32,
 }
 
 /// The active project format, carried top-down so every source cartridge

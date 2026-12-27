@@ -15,7 +15,8 @@ use egui::{
 #[allow(unused_imports)]
 use tanova_kernel::KnobValue;
 use tanova_kernel::{
-    FrameNotification, KernelMessage, NodeErrorInfo, NodeId, Packet, ProxyScale, ViewportRoi,
+    FrameNotification, KernelMessage, NodeError, NodeErrorInfo, NodeId, Packet, ProxyScale,
+    ViewportRoi,
 };
 use tanova_render::{
     BBox, Channel, ChannelPlane, DisplayTransform, EdgeMode, Raster2D, TileRange, ViewerChannel,
@@ -246,6 +247,14 @@ pub struct ViewerPanel {
     uploaded_view: Option<ViewSettings>,
     frame_viewport_roi: Option<ViewportRoi>,
     uploaded_canvas_key: Option<CanvasKey>,
+    /// Revision of the graph state the viewer should display.
+    ///
+    /// The app advances this on graph edits so retained exterior pixels from a
+    /// previous graph revision are invalidated instead of being shown as
+    /// current while progressive ROI frames arrive.
+    pub graph_revision: u64,
+    frame_graph_revision: u64,
+    uploaded_graph_revision: u64,
     roi_upload_scratch: Vec<u8>,
     roi_debounce_until: Option<Instant>,
     last_pan_roi_sent: Option<Instant>,
@@ -329,6 +338,9 @@ impl Default for ViewerPanel {
             uploaded_view: None,
             frame_viewport_roi: None,
             uploaded_canvas_key: None,
+            graph_revision: 0,
+            frame_graph_revision: 0,
+            uploaded_graph_revision: 0,
             roi_upload_scratch: Vec::new(),
             roi_debounce_until: None,
             last_pan_roi_sent: None,
@@ -425,6 +437,12 @@ impl ViewerPanel {
 
     pub fn take_activated(&mut self) -> bool {
         std::mem::take(&mut self.pane_activated)
+    }
+
+    /// Records that the graph changed, invalidating any retained exterior
+    /// pixels from the previous graph state on the next upload.
+    pub fn note_graph_edit(&mut self) {
+        self.graph_revision = self.graph_revision.wrapping_add(1);
     }
 
     pub fn take_bind_selected_requested(&mut self) -> bool {
@@ -617,7 +635,10 @@ impl ViewerPanel {
         self.last_packet = Some(Arc::clone(&frame.packet));
         self.frame_proxy_scale = scale;
         self.frame_viewport_roi = frame.viewport_roi;
-        self.dirty |= !same_image;
+        self.frame_graph_revision = self.graph_revision;
+        self.dirty |= !same_image
+            || self.uploaded_graph_revision != self.graph_revision
+            || self.frame_graph_revision != self.graph_revision;
     }
 
     /// Drops the last image and its GPU texture.
@@ -634,6 +655,8 @@ impl ViewerPanel {
         self.uploaded_view = None;
         self.frame_viewport_roi = None;
         self.uploaded_canvas_key = None;
+        self.frame_graph_revision = self.graph_revision;
+        self.uploaded_graph_revision = self.graph_revision;
         self.roi_upload_scratch.clear();
         self.roi_debounce_until = None;
         self.last_pan_roi_sent = None;
@@ -810,6 +833,7 @@ impl ViewerPanel {
             min_y: lower((format.max_y as f32 - top) * scale, height),
             max_x: upper(right * scale, width),
             max_y: upper((format.max_y as f32 - bottom) * scale, height),
+            format_height: raster.format.height,
         };
         let roi_w = i64::from(roi.max_x - roi.min_x).max(0);
         let roi_h = i64::from(roi.max_y - roi.min_y).max(0);
@@ -1433,11 +1457,12 @@ impl ViewerPanel {
             });
         } else {
             // Wrapped: a narrow single-viewer pane must never clip the trailing
-            // Proxy/Overlays controls off the right edge.
+            // Proxy/Overlays controls off the right edge. Controls wrap cleanly
+            // onto row 2 when the pane is narrow.
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.spacing_mut().button_padding.x = 3.0;
-                ui.spacing_mut().combo_width = 58.0;
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().button_padding.x = 2.0;
+                ui.spacing_mut().combo_width = 52.0;
                 self.toolbar_title(ui);
                 self.toolbar_wipe(ui);
                 self.toolbar_levels(ui);
@@ -1490,7 +1515,7 @@ impl ViewerPanel {
     }
 
     fn toolbar_levels(&mut self, ui: &mut Ui) {
-        let slider_width = if self.compact_toolbar { 44.0 } else { 58.0 };
+        let slider_width = if self.compact_toolbar { 44.0 } else { 48.0 };
         for (label, value, range) in [
             ("gain", &mut self.gain, 0.0..=4.0),
             ("gamma", &mut self.gamma, 0.2..=4.0),
@@ -1508,14 +1533,12 @@ impl ViewerPanel {
                 .inner;
             self.dirty |= response.changed();
         }
-        ui.horizontal(|ui| {
-            ui.label(format!("{:.0}%", self.zoom * 100.0));
-            if ui.button("Fit").clicked() {
-                self.zoom = 1.0;
-                self.pan = Vec2::ZERO;
-                ui.ctx().request_repaint();
-            }
-        });
+        ui.label(format!("{:.0}%", self.zoom * 100.0));
+        if ui.button("Fit").clicked() {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn toolbar_channels(&mut self, ui: &mut Ui) {
@@ -1605,25 +1628,23 @@ impl ViewerPanel {
     }
 
     fn toolbar_proxy(&mut self, ui: &mut Ui, messages: &mut Vec<KernelMessage>) {
-        ui.horizontal(|ui| {
-            if !self.compact_toolbar {
-                ui.label("Proxy:");
+        if !self.compact_toolbar {
+            ui.label("Proxy:");
+        }
+        for (scale, label) in [(1.0, "1:1"), (0.5, "1:2"), (0.25, "1:4")] {
+            if ui
+                .selectable_label(self.proxy_scale == scale, label)
+                .clicked()
+                && self.proxy_scale != scale
+            {
+                self.proxy_scale = scale;
+                messages.push(if self.panel_id == 2 {
+                    KernelMessage::SetSecondaryViewerProxy(scale)
+                } else {
+                    KernelMessage::SetProxyScale(scale)
+                });
             }
-            for (scale, label) in [(1.0, "1:1"), (0.5, "1:2"), (0.25, "1:4")] {
-                if ui
-                    .selectable_label(self.proxy_scale == scale, label)
-                    .clicked()
-                    && self.proxy_scale != scale
-                {
-                    self.proxy_scale = scale;
-                    messages.push(if self.panel_id == 2 {
-                        KernelMessage::SetSecondaryViewerProxy(scale)
-                    } else {
-                        KernelMessage::SetProxyScale(scale)
-                    });
-                }
-            }
-        });
+        }
     }
 
     fn toolbar_overlays(&mut self, ui: &mut Ui) {
@@ -1875,7 +1896,7 @@ impl ViewerPanel {
         )
     }
 
-    fn display_image(&mut self, raster: &Raster2D) -> ColorImage {
+    fn display_image(&mut self, raster: &Raster2D) -> Result<ColorImage, NodeError> {
         let layer = if self.last_packet.is_some() {
             self.effective_layer()
         } else {
@@ -1895,26 +1916,29 @@ impl ViewerPanel {
         settings: ViewSettings,
         aov: Option<[Option<&Channel>; 4]>,
         scratch: &mut Vec<u8>,
-    ) -> ColorImage {
+    ) -> Result<ColorImage, NodeError> {
         let (gain, gamma, transform, channel, _) = settings;
         let width = raster.format.width.max(1) as usize;
         let height = raster.format.height.max(1) as usize;
         scratch.resize(width * height * 4, 0);
         if let Some(aov) = aov {
-            write_aov_display(raster, aov, settings, scratch);
+            write_aov_display(raster, aov, settings, scratch)?;
         } else {
-            raster.write_top_left_rgba8_with_view_into(
+            raster.try_write_top_left_rgba8_with_view_into(
                 raster.format.to_bbox(),
                 f32::from_bits(gain),
                 f32::from_bits(gamma),
                 transform,
                 channel,
                 scratch,
-            );
+            )?;
         }
         // The compositor already premultiplies RGB. Keep additive RGB even
         // when alpha is zero, and avoid multiplying translucent edges twice.
-        ColorImage::from_rgba_premultiplied([width, height], scratch)
+        Ok(ColorImage::from_rgba_premultiplied(
+            [width, height],
+            scratch,
+        ))
     }
 
     fn upload_wipe(&mut self, ctx: &egui::Context) {
@@ -1930,7 +1954,14 @@ impl ViewerPanel {
         if self.wipe_uploaded_view == Some(settings) {
             return;
         }
-        let image = Self::image_for_view(raster, settings, aov, &mut self.wipe_scratch_rgba8);
+        let image = match Self::image_for_view(raster, settings, aov, &mut self.wipe_scratch_rgba8)
+        {
+            Ok(image) => image,
+            Err(error) => {
+                self.active_error = Some(format!("Viewer readback failed: {error}"));
+                return;
+            }
+        };
         match &mut self.wipe_texture {
             Some(texture) => texture.set(image, viewer_texture_options()),
             None => {
@@ -1944,27 +1975,36 @@ impl ViewerPanel {
         self.wipe_uploaded_view = Some(settings);
     }
 
-    fn try_partial_upload(&mut self, raster: &Raster2D, settings: ViewSettings) -> bool {
+    fn try_partial_upload(
+        &mut self,
+        raster: &Raster2D,
+        settings: ViewSettings,
+    ) -> Result<bool, NodeError> {
         let Some(roi) = self.frame_viewport_roi else {
-            return false;
+            return Ok(false);
         };
         if self.texture.is_none() {
-            return false;
+            return Ok(false);
+        }
+        if self.uploaded_graph_revision != self.graph_revision
+            || self.frame_graph_revision != self.graph_revision
+        {
+            return Ok(false);
         }
         let width = raster.format.width.min(i32::MAX as u32) as i32;
         let height = raster.format.height.min(i32::MAX as u32) as i32;
         if width <= 0 || height <= 0 {
-            return false;
+            return Ok(false);
         }
         let min_x = roi.min_x.clamp(0, width);
         let max_x = roi.max_x.clamp(0, width);
         let min_y = roi.min_y.clamp(0, height);
         let max_y = roi.max_y.clamp(0, height);
         if min_x >= max_x || min_y >= max_y {
-            return false;
+            return Ok(false);
         }
         if min_x == 0 && min_y == 0 && max_x == width && max_y == height {
-            return false;
+            return Ok(false);
         }
         let wid = width as usize;
         let hei = height as usize;
@@ -1974,28 +2014,28 @@ impl ViewerPanel {
             .checked_mul(hei)
             .and_then(|pixels| pixels.checked_mul(4))
         else {
-            return false;
+            return Ok(false);
         };
         if self.upload_rgba8.len() != full_len {
-            return false;
+            return Ok(false);
         }
         let Some(roi_len) = roi_w
             .checked_mul(roi_h)
             .and_then(|pixels| pixels.checked_mul(4))
         else {
-            return false;
+            return Ok(false);
         };
         self.roi_upload_scratch.resize(roi_len, 0);
         let display_bbox = BBox::new(min_x, height - max_y, max_x, height - min_y);
         let (gain, gamma, transform, channel, _) = settings;
-        raster.write_top_left_rgba8_with_view_into(
+        raster.try_write_top_left_rgba8_with_view_into(
             display_bbox,
             f32::from_bits(gain),
             f32::from_bits(gamma),
             transform,
             channel,
             &mut self.roi_upload_scratch[..roi_len],
-        );
+        )?;
         // Keep the full-canvas mirror coherent while leaving exterior pixels untouched.
         let row_bytes = roi_w * 4;
         let full_row_bytes = wid * 4;
@@ -2018,10 +2058,17 @@ impl ViewerPanel {
                 viewer_texture_options(),
             );
         }
-        true
+        Ok(true)
     }
 
     fn upload(&mut self, ctx: &egui::Context, raster: &Raster2D) {
+        if let Err(error) = self.try_upload(ctx, raster) {
+            self.active_error = Some(format!("Viewer readback failed: {error}"));
+            self.dirty = true;
+        }
+    }
+
+    fn try_upload(&mut self, ctx: &egui::Context, raster: &Raster2D) -> Result<(), NodeError> {
         let layer = if self.last_packet.is_some() {
             self.effective_layer()
         } else {
@@ -2046,13 +2093,13 @@ impl ViewerPanel {
         };
         if !aov_active
             && self.uploaded_canvas_key == Some(canvas_key)
-            && self.try_partial_upload(raster, settings)
+            && self.try_partial_upload(raster, settings)?
         {
             self.uploaded_view = Some(self.view_settings());
             self.dirty = false;
-            return;
+            return Ok(());
         }
-        let image = self.display_image(raster);
+        let image = self.display_image(raster)?;
         match &mut self.texture {
             Some(texture) => texture.set(image, viewer_texture_options()),
             None => {
@@ -2065,7 +2112,9 @@ impl ViewerPanel {
         }
         self.uploaded_view = Some(self.view_settings());
         self.uploaded_canvas_key = Some(canvas_key);
+        self.uploaded_graph_revision = self.frame_graph_revision;
         self.dirty = false;
+        Ok(())
     }
 
     fn draw_hud(
@@ -2111,37 +2160,58 @@ impl ViewerPanel {
         let [px, py] = logical_to_raster_pixel(raster, [x as f32, y as f32], scale);
         let layer = self.effective_layer();
         let aov = resolve_aov(raster, layer);
-        let rgba = aov.map_or_else(
-            || raster.sample_rgba(px, py),
-            |channels| {
-                let planes =
-                    channels.map(|channel| channel.and_then(|channel| raster.channel(channel)));
-                sample_aov(raster, planes, px, py)
-            },
-        );
+        // The primary image may be a partial ROI packet whose exterior tiles
+        // are absent while the texture retains pixels from an earlier frame.
+        // Never report those retained exterior pixels as a zero sample.
+        let outside_delivered_roi = tag != "[B] "
+            && self
+                .frame_viewport_roi
+                .is_some_and(|roi| !viewport_roi_contains_pixel(roi, raster, px, py));
+        let rgba = if outside_delivered_roi {
+            None
+        } else {
+            let sampled = aov.map_or_else(
+                || raster.try_sample_rgba(px, py),
+                |channels| {
+                    let planes =
+                        channels.map(|channel| channel.and_then(|channel| raster.channel(channel)));
+                    sample_aov(raster, planes, px, py)
+                },
+            );
+            sampled.ok()
+        };
         let layer_tag = aov.map(|_| format!("[{}] ", crate::printable_node_label(layer)));
         let layer_tag = layer_tag.as_deref().unwrap_or("");
-        let [r, g, b, a] = rgba;
-        let rgb = apply_viewer_display_rgb(rgba, self.gain, self.gamma, self.display_transform);
-        let [dr, dg, db] = rgb;
-        let name = match self.display_transform {
-            DisplayTransform::Linear => "Linear",
-            DisplayTransform::Srgb => "sRGB",
-            DisplayTransform::Rec709 => "Rec.709",
-            DisplayTransform::AcesTonemap => "ACES",
-        };
-        let luma = rec709_luma(rgb);
         let color = Color32::from_rgb(220, 220, 225);
-        let linear = painter.layout_no_wrap(
-            format!("{tag}{layer_tag}XY: ({x}, {y}) | Lin: R {r:.3} G {g:.3} B {b:.3} A {a:.3}"),
-            FontId::monospace(11.0),
-            color,
-        );
-        let display = painter.layout_no_wrap(
-            format!("Disp ({name}): R {dr:.3} G {dg:.3} B {db:.3} | Y(709): {luma:.3}"),
-            FontId::monospace(11.0),
-            color,
-        );
+        let (linear_text, display_text, rgb) = match rgba {
+            Some(rgba) => {
+                let [r, g, b, a] = rgba;
+                let rgb =
+                    apply_viewer_display_rgb(rgba, self.gain, self.gamma, self.display_transform);
+                let [dr, dg, db] = rgb;
+                let name = match self.display_transform {
+                    DisplayTransform::Linear => "Linear",
+                    DisplayTransform::Srgb => "sRGB",
+                    DisplayTransform::Rec709 => "Rec.709",
+                    DisplayTransform::AcesTonemap => "ACES",
+                };
+                let luma = rec709_luma(rgb);
+                (
+                    format!(
+                        "{tag}{layer_tag}XY: ({x}, {y}) | Lin: R {r:.3} G {g:.3} B {b:.3} A {a:.3}"
+                    ),
+                    format!("Disp ({name}): R {dr:.3} G {dg:.3} B {db:.3} | Y(709): {luma:.3}"),
+                    Some(rgb),
+                )
+            }
+            None => (
+                format!("{tag}{layer_tag}XY: ({x}, {y}) | Sample unavailable"),
+                "Disp: unavailable".to_string(),
+                None,
+            ),
+        };
+        let linear = painter.layout_no_wrap(linear_text, FontId::monospace(11.0), color);
+        let display = painter.layout_no_wrap(display_text, FontId::monospace(11.0), color);
         let width = linear.size().x.max(display.size().x + 16.0) + 12.0;
         let height = linear.size().y + display.size().y + 6.0;
         let hud = Rect::from_min_size(
@@ -2154,11 +2224,14 @@ impl ViewerPanel {
         let swatch = second + Vec2::new(display.size().x + 6.0, (display.size().y - 10.0) * 0.5);
         painter.galley(first, linear, color);
         painter.galley(second, display, color);
-        let [r, g, b] = rgb.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let swatch_color = rgb.map_or(Color32::from_rgb(80, 80, 85), |rgb| {
+            let [r, g, b] = rgb.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Color32::from_rgb(r, g, b)
+        });
         painter.rect_filled(
             Rect::from_min_size(swatch, Vec2::splat(10.0)),
             0,
-            Color32::from_rgb(r, g, b),
+            swatch_color,
         );
     }
 
@@ -2217,22 +2290,35 @@ impl ViewerPanel {
     }
 }
 
-fn sample_aov(raster: &Raster2D, planes: [Option<&ChannelPlane>; 4], x: i32, y: i32) -> [f32; 4] {
+fn viewport_roi_contains_pixel(roi: ViewportRoi, raster: &Raster2D, x: i32, y: i32) -> bool {
+    let reference_height = if roi.format_height == 0 {
+        raster.format.height.min(i32::MAX as u32) as i32
+    } else {
+        roi.format_height.min(i32::MAX as u32) as i32
+    };
+    let bottom_min_y = reference_height.saturating_sub(roi.max_y);
+    let bottom_max_y = reference_height.saturating_sub(roi.min_y);
+    x >= roi.min_x && x < roi.max_x && y >= bottom_min_y && y < bottom_max_y
+}
+
+fn sample_aov(
+    raster: &Raster2D,
+    planes: [Option<&ChannelPlane>; 4],
+    x: i32,
+    y: i32,
+) -> Result<[f32; 4], NodeError> {
     if !raster.bbox.contains(x, y) && raster.edge_mode == EdgeMode::BlackOutside {
-        return [0.0; 4];
+        return Ok([0.0; 4]);
     }
-    std::array::from_fn(|slot| {
-        planes[slot].map_or_else(
-            || {
-                if slot == 3 && raster.bbox.contains(x, y) {
-                    1.0
-                } else {
-                    0.0
-                }
-            },
-            |plane| plane.sample(x, y, raster.bbox, raster.edge_mode),
-        )
-    })
+    let mut rgba = [0.0; 4];
+    for (slot, value) in rgba.iter_mut().enumerate() {
+        *value = match planes[slot] {
+            Some(plane) => plane.try_sample(x, y, raster.bbox, raster.edge_mode)?,
+            None if slot == 3 && raster.bbox.contains(x, y) => 1.0,
+            None => 0.0,
+        };
+    }
+    Ok(rgba)
 }
 
 fn write_aov_display(
@@ -2240,7 +2326,7 @@ fn write_aov_display(
     channels: [Option<&Channel>; 4],
     settings: ViewSettings,
     scratch: &mut [u8],
-) {
+) -> Result<(), NodeError> {
     let (gain, gamma, transform, channel, _) = settings;
     let bbox = raster.format.to_bbox();
     let width = bbox.width() as usize;
@@ -2270,7 +2356,7 @@ fn write_aov_display(
         for pixel in scratch.chunks_exact_mut(4) {
             pixel.copy_from_slice(&black);
         }
-        return;
+        return Ok(());
     }
     for pixel in scratch.chunks_exact_mut(4) {
         pixel.copy_from_slice(&black);
@@ -2283,7 +2369,7 @@ fn write_aov_display(
                 if !overlap.contains(x, y) {
                     let index = offset(x, y);
                     scratch[index..index + 4]
-                        .copy_from_slice(&encode(sample_aov(raster, planes, x, y)));
+                        .copy_from_slice(&encode(sample_aov(raster, planes, x, y)?));
                 }
             }
         }
@@ -2292,38 +2378,40 @@ fn write_aov_display(
         let bounds = tile.to_bbox();
         let region = bounds.intersection(&overlap);
         let buffers = planes.map(|plane| plane.and_then(|plane| plane.get(&tile)));
-        let sample = |x, y| {
-            std::array::from_fn(|slot| {
-                buffers[slot].map_or_else(
-                    || {
-                        if slot == 3 && planes[3].is_none() {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    },
-                    |buffer| buffer.get(x, y),
-                )
-            })
+        let sample = |x: u32, y: u32| -> Result<[f32; 4], NodeError> {
+            let mut rgba = [0.0; 4];
+            for (slot, value) in rgba.iter_mut().enumerate() {
+                *value = match buffers[slot] {
+                    Some(buffer) => buffer.try_get(x, y)?,
+                    None if slot == 3 && planes[3].is_none() => 1.0,
+                    None => 0.0,
+                };
+            }
+            Ok(rgba)
         };
-        let uniform = buffers
-            .iter()
-            .flatten()
-            .all(|buffer| !buffer.is_dense())
-            .then(|| encode(sample(0, 0)));
+        let uniform = if buffers.iter().flatten().all(|buffer| !buffer.is_dense()) {
+            Some(encode(sample(0, 0)?))
+        } else {
+            None
+        };
         for y in region.min_y..region.max_y {
             let start = offset(region.min_x, y);
             let end = start + region.width() as usize * 4;
             for (x, pixel) in
                 (region.min_x..region.max_x).zip(scratch[start..end].chunks_exact_mut(4))
             {
-                let encoded = uniform.unwrap_or_else(|| {
-                    encode(sample((x - bounds.min_x) as u32, (y - bounds.min_y) as u32))
-                });
+                let encoded = match uniform {
+                    Some(encoded) => encoded,
+                    None => encode(sample(
+                        (x - bounds.min_x) as u32,
+                        (y - bounds.min_y) as u32,
+                    )?),
+                };
                 pixel.copy_from_slice(&encoded);
             }
         }
     }
+    Ok(())
 }
 
 /// Draws a checkerboard pattern behind the viewer viewport.
@@ -2368,6 +2456,7 @@ mod tests {
             min_y: 128,
             max_x: 384,
             max_y: 256,
+            format_height: 512,
         };
         assert_eq!(
             logical_roi_bounds(roi, 540, 0.5),
@@ -2459,29 +2548,35 @@ mod tests {
         let raster = aov_raster();
         let mut viewer = ViewerPanel::default();
         assert_eq!(
-            viewer.display_image(&raster).pixels[0].to_array(),
+            viewer.display_image(&raster).expect("display image").pixels[0].to_array(),
             [0, 0, 0, 255]
         );
         viewer.set_active_layer("depth.Z");
         assert_eq!(
-            viewer.display_image(&raster).pixels[0].to_array(),
+            viewer.display_image(&raster).expect("display image").pixels[0].to_array(),
             [128, 128, 128, 255]
         );
         viewer.gain = 2.0;
-        assert_eq!(viewer.display_image(&raster).pixels[0].to_array(), [255; 4]);
+        assert_eq!(
+            viewer.display_image(&raster).expect("display image").pixels[0].to_array(),
+            [255; 4]
+        );
         viewer.gain = 1.0;
         viewer.set_active_layer("spec");
         assert_eq!(
-            viewer.display_image(&raster).pixels[0].to_array(),
+            viewer.display_image(&raster).expect("display image").pixels[0].to_array(),
             [255, 0, 0, 255]
         );
         viewer.channel = ViewerChannel::Green;
         assert_eq!(
-            viewer.display_image(&raster).pixels[0].to_array(),
+            viewer.display_image(&raster).expect("display image").pixels[0].to_array(),
             [0, 0, 0, 255]
         );
         viewer.channel = ViewerChannel::Alpha;
-        assert_eq!(viewer.display_image(&raster).pixels[0].to_array(), [255; 4]);
+        assert_eq!(
+            viewer.display_image(&raster).expect("display image").pixels[0].to_array(),
+            [255; 4]
+        );
     }
 
     #[test]
@@ -2566,7 +2661,7 @@ mod tests {
 
         let mut viewer = ViewerPanel::new();
         viewer.channel = ViewerChannel::Rgba;
-        let image = viewer.display_image(&raster);
+        let image = viewer.display_image(&raster).expect("display image");
         assert_eq!(image.size, [4, 1]);
         assert_eq!(image.pixels[0].to_array(), [209, 13, 140, 0]);
         assert_eq!(image.pixels[1].to_array(), [0; 4]);
@@ -2581,7 +2676,7 @@ mod tests {
         ] {
             viewer.channel = channel;
             assert_eq!(
-                viewer.display_image(&raster).pixels[0].to_array(),
+                viewer.display_image(&raster).expect("display image").pixels[0].to_array(),
                 [expected, expected, expected, 255]
             );
         }
@@ -2626,13 +2721,13 @@ mod tests {
         assert_eq!(viewer.channel, ViewerChannel::Rgb);
         // Default `[RGB]` stays opaque and keeps the unkeyed RGB planks.
         assert_eq!(
-            viewer.display_image(raster).pixels[0].to_array(),
+            viewer.display_image(raster).expect("display image").pixels[0].to_array(),
             [0, 204, 153, 255]
         );
         // `[RGBA]` exposes the raw keyed alpha for transparency display.
         viewer.channel = ViewerChannel::Rgba;
         assert_eq!(
-            viewer.display_image(raster).pixels[0].to_array(),
+            viewer.display_image(raster).expect("display image").pixels[0].to_array(),
             [0, 204, 153, 0]
         );
 
@@ -2656,7 +2751,11 @@ mod tests {
         let premult_raster = premulted.get::<Raster2D>().expect("premult raster");
         let mut viewer = ViewerPanel::new();
         assert_eq!(
-            viewer.display_image(premult_raster).pixels[0].to_array(),
+            viewer
+                .display_image(premult_raster)
+                .expect("display image")
+                .pixels[0]
+                .to_array(),
             [0, 0, 0, 255],
             "premultiplied transparent pixels are opaque black in [RGB]"
         );
@@ -2930,7 +3029,8 @@ mod tests {
                 min_x: 256,
                 min_y: 256,
                 max_x: 768,
-                max_y: 768
+                max_y: 768,
+                format_height: 1024,
             })
         );
         let messages = run_corner_viewer(&context, &mut viewer, &graph, vec![]);
@@ -3003,6 +3103,7 @@ mod tests {
             min_y: 0,
             max_x: 256,
             max_y: 256,
+            format_height: 512,
         };
         let mut partial = Raster2D::for_format(format);
         for (channel, value) in [
@@ -3139,6 +3240,7 @@ mod tests {
             min_y: 0,
             max_x: 256,
             max_y: 256,
+            format_height: 512,
         };
         let partial = single_tile_rgba_packet(
             &format,
@@ -3193,6 +3295,257 @@ mod tests {
     }
 
     #[test]
+    fn graph_edit_invalidates_stale_exterior_before_progressive_roi_updates() {
+        let context = egui::Context::default();
+        let (mut viewer, graph) = corner_pin_test_scene();
+        viewer.viewer_node = Some(NodeId(1));
+        let format = Format::new("graph revision ROI", 512, 512, 1.0);
+        let roi = ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+            format_height: 512,
+        };
+        let full = uniform_rgba_packet(&format, [0.8, 0.1, 0.1, 1.0]);
+        viewer.set_frame(&FrameNotification::frame(NodeId(1), 1, full));
+        let _ = run_corner_viewer(&context, &mut viewer, &graph, vec![]);
+        let texture_id = viewer.texture.as_ref().expect("viewer texture").id();
+        let red = [204, 26, 26, 255];
+        let pixel = |viewer: &ViewerPanel, x: usize, y: usize| {
+            let start = (y * 512 + x) * 4;
+            [
+                viewer.upload_rgba8[start],
+                viewer.upload_rgba8[start + 1],
+                viewer.upload_rgba8[start + 2],
+                viewer.upload_rgba8[start + 3],
+            ]
+        };
+
+        let green_partial = single_tile_rgba_packet(
+            &format,
+            tanova_render::TileCoord::new(0, 1),
+            [0.1, 0.8, 0.1, 1.0],
+        );
+        viewer.set_frame(
+            &FrameNotification::frame(NodeId(1), 2, green_partial).with_viewport_roi(Some(roi)),
+        );
+        let output = context.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = viewer.show(ui, &graph, Some(NodeId(1)));
+                    });
+                });
+            },
+        );
+        assert_eq!(
+            output
+                .textures_delta
+                .set
+                .get(&texture_id)
+                .and_then(|deltas| deltas.first())
+                .and_then(|delta| delta.pos),
+            Some([0, 0])
+        );
+        output.drop_without_applying_deltas();
+        assert_eq!(pixel(&viewer, 10, 10), [26, 204, 26, 255]);
+        assert_eq!(pixel(&viewer, 300, 10), red);
+
+        // A graph edit must not let a partial ROI upload keep showing exterior
+        // pixels from the previous graph state as current.
+        viewer.note_graph_edit();
+        let blue_partial = single_tile_rgba_packet(
+            &format,
+            tanova_render::TileCoord::new(0, 1),
+            [0.1, 0.1, 0.8, 1.0],
+        );
+        viewer.set_frame(
+            &FrameNotification::frame(NodeId(1), 3, blue_partial).with_viewport_roi(Some(roi)),
+        );
+        let output = context.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = viewer.show(ui, &graph, Some(NodeId(1)));
+                    });
+                });
+            },
+        );
+        let deltas = output
+            .textures_delta
+            .set
+            .get(&texture_id)
+            .expect("viewer texture delta");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(
+            deltas[0].pos, None,
+            "graph edits must invalidate retained exterior with a full upload"
+        );
+        assert_eq!(deltas[0].image.size(), [512, 512]);
+        output.drop_without_applying_deltas();
+        assert_eq!(pixel(&viewer, 10, 10), [26, 26, 204, 255]);
+        assert_eq!(
+            pixel(&viewer, 300, 10),
+            [0, 0, 0, 255],
+            "exterior from the previous graph state must be cleared to black"
+        );
+
+        // Progressive ROI updates continue on the new graph revision.
+        let yellow_partial = single_tile_rgba_packet(
+            &format,
+            tanova_render::TileCoord::new(0, 1),
+            [0.8, 0.8, 0.1, 1.0],
+        );
+        viewer.set_frame(
+            &FrameNotification::frame(NodeId(1), 4, yellow_partial).with_viewport_roi(Some(roi)),
+        );
+        let output = context.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = viewer.show(ui, &graph, Some(NodeId(1)));
+                    });
+                });
+            },
+        );
+        let deltas = output
+            .textures_delta
+            .set
+            .get(&texture_id)
+            .expect("viewer texture delta");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].pos, Some([0, 0]));
+        assert_eq!(deltas[0].image.size(), [256, 256]);
+        output.drop_without_applying_deltas();
+        assert_eq!(pixel(&viewer, 10, 10), [204, 204, 26, 255]);
+        assert_eq!(
+            pixel(&viewer, 300, 10),
+            [0, 0, 0, 255],
+            "progressive ROI updates must not restore stale exterior"
+        );
+    }
+
+    fn output_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn collect(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn viewer_output(
+        context: &egui::Context,
+        viewer: &mut ViewerPanel,
+        graph: &GraphMirror,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        context.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = viewer.show(ui, graph, Some(NodeId(1)));
+                    });
+                });
+            },
+        )
+    }
+
+    #[test]
+    fn hud_marks_pixels_outside_delivered_roi_unavailable() {
+        let context = egui::Context::default();
+        let (mut viewer, graph) = corner_pin_test_scene();
+        viewer.viewer_node = Some(NodeId(1));
+        let format = Format::new("HUD ROI", 512, 512, 1.0);
+        let roi = ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+            format_height: 512,
+        };
+        let partial = single_tile_rgba_packet(
+            &format,
+            tanova_render::TileCoord::new(0, 1),
+            [0.1, 0.8, 0.1, 1.0],
+        );
+        viewer.set_frame(
+            &FrameNotification::frame(NodeId(1), 1, partial).with_viewport_roi(Some(roi)),
+        );
+        let output = viewer_output(&context, &mut viewer, &graph, Vec::new());
+        output.drop_without_applying_deltas();
+        let image_rect = viewer.image_rect_for_test.expect("viewer image rect");
+
+        // Bottom-left of the image is retained exterior outside the top-left ROI.
+        let outside = image_rect.left_bottom() + Vec2::new(12.0, -12.0);
+        let output = viewer_output(
+            &context,
+            &mut viewer,
+            &graph,
+            vec![egui::Event::PointerMoved(outside)],
+        );
+        let texts = output_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts.iter().any(|text| text.contains("Sample unavailable")),
+            "HUD must mark exterior samples unavailable: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains("Lin:")),
+            "HUD must not report zero for retained exterior pixels: {texts:?}"
+        );
+
+        // Top-left lies inside the delivered ROI tile and reports real values.
+        let inside = image_rect.left_top() + Vec2::new(12.0, 12.0);
+        let output = viewer_output(
+            &context,
+            &mut viewer,
+            &graph,
+            vec![egui::Event::PointerMoved(inside)],
+        );
+        let texts = output_texts(&output);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts.iter().any(|text| text.contains("Lin:")),
+            "HUD must sample pixels inside the delivered ROI: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("Sample unavailable")),
+            "HUD inside the delivered ROI must be available: {texts:?}"
+        );
+    }
+
+    #[test]
     fn panning_throttles_and_dispatches_roi_without_waiting_for_release() {
         let ctx = egui::Context::default();
         let mut viewer = ViewerPanel::with_id(1);
@@ -3202,12 +3555,14 @@ mod tests {
             min_y: 0,
             max_x: 512,
             max_y: 512,
+            format_height: 512,
         };
         let second = ViewportRoi {
             min_x: 256,
             min_y: 0,
             max_x: 768,
             max_y: 512,
+            format_height: 512,
         };
         let mut messages = Vec::new();
 
@@ -3865,6 +4220,62 @@ mod tests {
                 (rect(label).center().y - y).abs() < 4.0,
                 "{label} wrapped at {width}: {labels:?}"
             );
+        }
+    }
+
+    #[test]
+    fn viewer_1v_toolbar_proxy_and_overlays_not_clipped() {
+        for width in [960.0, 600.0] {
+            let mut viewer = ViewerPanel::new();
+            viewer.bind(Some(NodeId(3)));
+            let ctx = egui::Context::default();
+            crate::install_studio_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 720.0));
+            let mut messages = Vec::new();
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            viewer.show_toolbar(ui, &mut messages);
+                        });
+                    });
+                },
+            );
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut labels = Vec::new();
+            for shape in &output.shapes {
+                walk(&shape.shape, &mut labels);
+            }
+            output.drop_without_applying_deltas();
+
+            // Proxy buttons and Overlays must not clip past the right edge.
+            for label in ["1:1", "1:2", "1:4", "Overlays"] {
+                let (_, rect) = labels
+                    .iter()
+                    .find(|(text, _)| text == label)
+                    .unwrap_or_else(|| panic!("missing {label} at {width}: {labels:?}"));
+                assert!(
+                    rect.right() <= screen.right() + 1.0,
+                    "{label} clips past right edge at {width}: {rect:?} > {screen:?}"
+                );
+            }
         }
     }
 }

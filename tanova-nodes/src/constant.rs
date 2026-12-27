@@ -216,6 +216,7 @@ mod tests {
             min_y: 0,
             max_x: 256,
             max_y: 256,
+            format_height: 512,
         });
         let out = node.evaluate(&ctx, &[]).expect("constant roi evaluate");
         let raster = out.get::<Raster2D>().expect("output raster");

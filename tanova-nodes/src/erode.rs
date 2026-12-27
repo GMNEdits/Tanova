@@ -228,6 +228,7 @@ pub(crate) mod tests {
             min_y: 3,
             max_x: 12,
             max_y: 7,
+            format_height: 32,
         });
         let inputs = node.upstream_inputs(&proxy, &[PortId(0), PortId(1)]);
         assert_eq!(inputs[0].1.viewport_roi().expect("main ROI").min_x, 2);

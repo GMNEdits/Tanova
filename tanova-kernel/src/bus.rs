@@ -6266,6 +6266,7 @@ mod tests {
             min_y: 0,
             max_x: 256,
             max_y: 256,
+            format_height: 512,
         };
         kernel
             .send(KernelMessage::SetSecondaryViewerRoi(Some(roi)))
@@ -6432,6 +6433,7 @@ mod tests {
             min_y: 256,
             max_x: 512,
             max_y: 512,
+            format_height: 512,
         };
         let mut context = EvalContext::new();
         context.insert(ContextFrameExporter(Arc::new(|packet, _, ctx, _| {

@@ -1610,6 +1610,25 @@ impl TanovaApp {
             ) {
                 self.mark_autosave_dirty();
             }
+            // Any graph mutation can change rendered pixels. Advance both
+            // viewers' graph revisions so partial ROI uploads cannot retain
+            // exterior pixels from the previous graph state.
+            if matches!(
+                &message,
+                KernelMessage::Execute(_)
+                    | KernelMessage::PreviewKnob { .. }
+                    | KernelMessage::PreviewKnobCurve { .. }
+                    | KernelMessage::Undo
+                    | KernelMessage::Redo
+                    | KernelMessage::RouteNukeViewer { .. }
+                    | KernelMessage::ReloadNode { .. }
+                    | KernelMessage::ReplaceDag { .. }
+                    | KernelMessage::NewScript
+                    | KernelMessage::SetProjectSettings { .. }
+                    | KernelMessage::SetProjectDir(_)
+            ) {
+                self.note_viewer_graph_edit();
+            }
             if let KernelMessage::SetViewerNode(node) = &message {
                 self.viewer.bind(*node);
             }
@@ -1667,6 +1686,12 @@ impl TanovaApp {
                 self.awaiting_kernel = true;
             }
         }
+    }
+
+    /// Marks both viewer panes as displaying an outdated graph revision.
+    fn note_viewer_graph_edit(&mut self) {
+        self.viewer.note_graph_edit();
+        self.viewer2.note_graph_edit();
     }
 
     fn update_group_sources(&mut self, command: &UndoableCommand) {
@@ -1874,6 +1899,7 @@ impl TanovaApp {
         self.group_sources.clear();
         self.graph.set_project_format(self.base_project_format);
         self.reset_script_view(None);
+        self.note_viewer_graph_edit();
         let _ = self.kernel.send(KernelMessage::SetProjectDir(None));
         let _ = self.kernel.send(KernelMessage::ReplaceDag {
             dag: Box::new(dag),
@@ -1919,6 +1945,7 @@ impl TanovaApp {
         self.kernel
             .send(KernelMessage::SetProjectDir(project_directory(&path)))
             .map_err(|error| format!("kernel send failed: {error}"))?;
+        self.note_viewer_graph_edit();
         self.kernel
             .send(KernelMessage::ReplaceDag {
                 dag: Box::new(dag),
@@ -6155,6 +6182,7 @@ impl TanovaApp {
                 self.recovery_snapshot_lock = Self::acquire_recovery_lock(&snapshot);
                 self.recovery_snapshot_path = Some(snapshot.clone());
                 self.pending_recovery_queue.clear();
+                self.note_viewer_graph_edit();
                 let _ = self.kernel.send(KernelMessage::SetProjectDir(source_dir));
                 let _ = self.kernel.send(KernelMessage::ReplaceDag {
                     dag: Box::new(dag),

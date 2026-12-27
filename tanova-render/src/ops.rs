@@ -17,9 +17,9 @@ use crate::pool::{parallel_map_ordered, worker_thread_count};
 use crate::shader::{
     BlurParams, GpuComputeEngine, GpuTileInput, GradeParams, MergeParams, TransformParams,
 };
-use crate::tile::{
-    Channel, ChannelPlane, GpuResidentRgba, Raster2D, TileBuffer, extract_padded_tile,
-};
+#[cfg(test)]
+use crate::tile::extract_padded_tile;
+use crate::tile::{Channel, ChannelPlane, GpuResidentRgba, Raster2D, TileBuffer};
 
 /// Which channels a `Grade` operation processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -911,18 +911,24 @@ fn mask_outside_value(raster: &Raster2D) -> f32 {
 /// Out-of-bounds samples return the mask's `outside_value` (default `0.0`) so
 /// an inverted standalone `Roto` evaluates to opaque outside its own `bbox`.
 pub fn mask_value(mask: Option<&Raster2D>, x: i32, y: i32) -> f32 {
+    try_mask_value(mask, x, y).unwrap_or(0.0)
+}
+
+/// Fallible mask sampling: propagates GPU readback failures instead of
+/// substituting zero.
+pub fn try_mask_value(mask: Option<&Raster2D>, x: i32, y: i32) -> Result<f32, NodeError> {
     let Some(raster) = mask else {
-        return 1.0;
+        return Ok(1.0);
     };
     if !raster.bbox.contains(x, y) {
-        return mask_outside_value(raster);
+        return Ok(mask_outside_value(raster));
     }
     if raster.channels.contains_key(&Channel::RgbaAlpha) {
-        raster.sample(&Channel::RgbaAlpha, x, y)
+        raster.try_sample(&Channel::RgbaAlpha, x, y)
     } else if raster.channels.contains_key(&Channel::RgbaRed) {
-        raster.sample(&Channel::RgbaRed, x, y)
+        raster.try_sample(&Channel::RgbaRed, x, y)
     } else {
-        1.0
+        Ok(1.0)
     }
 }
 
@@ -1458,17 +1464,17 @@ pub fn grade_raster(
             for chunk in dense_tiles.chunks(capacity) {
                 let gathered: Vec<(usize, PreparedGradeInput, Vec<f32>)> = chunk
                     .iter()
-                    .map(|&(index, tile)| {
+                    .map(|&(index, tile)| -> Result<_, NodeError> {
                         if let Some(gpu_buf) = raster_gpu_resident_buffer(input, tile) {
-                            let mask_values = gather_mask_values(mask, tile);
-                            (index, PreparedGradeInput::Gpu(gpu_buf), mask_values)
+                            let mask_values = gather_mask_tile(mask, tile)?;
+                            Ok((index, PreparedGradeInput::Gpu(gpu_buf), mask_values))
                         } else {
                             let (input_pixels, mask_values) =
-                                gather_grade_inputs(input, mask, tile);
-                            (index, PreparedGradeInput::Cpu(input_pixels), mask_values)
+                                gather_grade_inputs(input, mask, tile)?;
+                            Ok((index, PreparedGradeInput::Cpu(input_pixels), mask_values))
                         }
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()?;
                 let batch: Vec<(GpuTileInput<'_>, &[f32])> = gathered
                     .iter()
                     .map(|(_, input_src, mask_values)| {
@@ -1492,7 +1498,8 @@ pub fn grade_raster(
                         output_buf,
                         Arc::clone(&device),
                         Arc::clone(&queue),
-                    ));
+                        governor,
+                    )?);
                     slots[index] = Some(TileResult::GpuResident(resident));
                 }
             }
@@ -1519,7 +1526,7 @@ pub fn grade_raster(
                         ));
                     }
 
-                    let (input_pixels, mask_values) = gather_grade_inputs(input, mask, tile);
+                    let (input_pixels, mask_values) = gather_grade_inputs(input, mask, tile)?;
                     let output_pixels = input_pixels
                         .chunks_exact(4)
                         .zip(mask_values.iter())
@@ -1587,8 +1594,8 @@ fn for_each_resolved_span(
     bbox: BBox,
     edge_mode: EdgeMode,
     tile: TileCoord,
-    mut visit: impl FnMut(usize, usize, usize, TileCoord, usize, usize),
-) {
+    mut visit: impl FnMut(usize, usize, usize, TileCoord, usize, usize) -> Result<(), NodeError>,
+) -> Result<(), NodeError> {
     let stride = TILE_SIZE as usize;
     let (origin_x, origin_y) = tile.origin_world();
 
@@ -1636,10 +1643,11 @@ fn for_each_resolved_span(
                     _ => break,
                 }
             }
-            visit(col, row, run, source_tile, lx as usize, ly as usize);
+            visit(col, row, run, source_tile, lx as usize, ly as usize)?;
             col += run;
         }
     }
+    Ok(())
 }
 
 /// Gathers one tile's four RGBA planes directly from their dense slices.
@@ -1648,7 +1656,7 @@ fn for_each_resolved_span(
 /// removes the `IndexMap`/`HashMap` traffic that dominated CPU tile gathering.
 /// Output is interleaved `R,G,B,A` in Bottom-Left row-major order and matches
 /// [`rgba_at`] pixel for pixel.
-fn gather_rgba_tile(raster: &Raster2D, tile: TileCoord) -> Vec<f32> {
+fn gather_rgba_tile(raster: &Raster2D, tile: TileCoord) -> Result<Vec<f32>, NodeError> {
     let planes: [Option<&ChannelPlane>; 4] = [
         raster.channel(&Channel::RgbaRed),
         raster.channel(&Channel::RgbaGreen),
@@ -1704,8 +1712,10 @@ fn gather_rgba_tile(raster: &Raster2D, tile: TileCoord) -> Vec<f32> {
                         }
                     }
                     None => {
-                        let Some(src) = buffer.as_dense_slice() else {
-                            continue;
+                        let Some(src) = buffer.try_as_dense_slice()? else {
+                            return Err(NodeError::Other(
+                                "GPU-resident tile has neither uniform nor dense values".into(),
+                            ));
                         };
                         let src_off = ly * stride + lx;
                         for k in 0..run {
@@ -1725,8 +1735,9 @@ fn gather_rgba_tile(raster: &Raster2D, tile: TileCoord) -> Vec<f32> {
                     }
                 }
             }
+            Ok(())
         },
-    );
+    )?;
 
     // Post-pass: fill out-of-`bbox` pixels with channel `outside_value`s when
     // `edge_mode` is `BlackOutside` and any channel has non-zero `outside_value`.
@@ -1750,7 +1761,7 @@ fn gather_rgba_tile(raster: &Raster2D, tile: TileCoord) -> Vec<f32> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Gathers one tile of mask values, matching [`mask_value`] exactly.
@@ -1758,9 +1769,9 @@ fn gather_rgba_tile(raster: &Raster2D, tile: TileCoord) -> Vec<f32> {
 /// A missing mask is fully opaque (`1.0`). Pixels outside the mask's `bbox` are
 /// the mask's `outside_value` (default `0.0`), while pixels inside read the
 /// alpha plane when present, then the red plane, then fall back to `1.0`.
-fn gather_mask_tile(mask: Option<&Raster2D>, tile: TileCoord) -> Vec<f32> {
+fn gather_mask_tile(mask: Option<&Raster2D>, tile: TileCoord) -> Result<Vec<f32>, NodeError> {
     let Some(mask) = mask else {
-        return vec![1.0f32; TILE_PIXELS];
+        return Ok(vec![1.0f32; TILE_PIXELS]);
     };
     let plane = mask
         .channel(&Channel::RgbaAlpha)
@@ -1782,7 +1793,7 @@ fn gather_mask_tile(mask: Option<&Raster2D>, tile: TileCoord) -> Vec<f32> {
     let mut out = vec![outside; TILE_PIXELS];
 
     if x_start >= x_end || y_start >= y_end {
-        return out;
+        return Ok(out);
     }
 
     let col_start = (x_start - origin_x) as usize;
@@ -1808,10 +1819,14 @@ fn gather_mask_tile(mask: Option<&Raster2D>, tile: TileCoord) -> Vec<f32> {
                 match buffer.is_uniform() {
                     Some(value) => out[base..base + run].fill(value),
                     None => {
-                        if let Some(src) = buffer.as_dense_slice() {
-                            let src_off = ly as usize * stride + lx as usize;
-                            out[base..base + run].copy_from_slice(&src[src_off..src_off + run]);
-                        }
+                        let Some(src) = buffer.try_as_dense_slice()? else {
+                            return Err(NodeError::Other(
+                                "GPU-resident mask tile has neither uniform nor dense values"
+                                    .into(),
+                            ));
+                        };
+                        let src_off = ly as usize * stride + lx as usize;
+                        out[base..base + run].copy_from_slice(&src[src_off..src_off + run]);
                     }
                 }
             }
@@ -1819,15 +1834,18 @@ fn gather_mask_tile(mask: Option<&Raster2D>, tile: TileCoord) -> Vec<f32> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 fn gather_grade_inputs(
     input: &Raster2D,
     mask: Option<&Raster2D>,
     tile: TileCoord,
-) -> (Vec<f32>, Vec<f32>) {
-    (gather_rgba_tile(input, tile), gather_mask_tile(mask, tile))
+) -> Result<(Vec<f32>, Vec<f32>), NodeError> {
+    Ok((
+        gather_rgba_tile(input, tile)?,
+        gather_mask_tile(mask, tile)?,
+    ))
 }
 
 /// One `Merge2` evaluation request.
@@ -2023,29 +2041,16 @@ pub fn merge_raster_with_also_merge(
             for chunk in dense_tiles.chunks(capacity) {
                 let gathered: Vec<GatheredMergeTile> = chunk
                     .iter()
-                    .map(|&(index, tile)| {
-                        let bg_gpu = raster_gpu_resident_buffer(background, tile);
-                        let fg_gpu = raster_gpu_resident_buffer(foreground, tile);
-                        let (bg_in, fg_in, gathered_mask_values) = match (bg_gpu, fg_gpu) {
-                            (Some(bg), Some(fg)) => (
-                                PreparedMergeInput::Gpu(bg),
-                                PreparedMergeInput::Gpu(fg),
-                                gather_mask_values(mask, tile),
-                            ),
-                            (bg_opt, fg_opt) => {
-                                let (bg_pixels, fg_pixels, mask_vals) =
-                                    gather_merge_inputs(background, foreground, mask, tile);
-                                (
-                                    bg_opt
-                                        .map(PreparedMergeInput::Gpu)
-                                        .unwrap_or(PreparedMergeInput::Cpu(bg_pixels)),
-                                    fg_opt
-                                        .map(PreparedMergeInput::Gpu)
-                                        .unwrap_or(PreparedMergeInput::Cpu(fg_pixels)),
-                                    mask_vals,
-                                )
-                            }
+                    .map(|&(index, tile)| -> Result<_, NodeError> {
+                        let bg_in = match raster_gpu_resident_buffer(background, tile) {
+                            Some(buf) => PreparedMergeInput::Gpu(buf),
+                            None => PreparedMergeInput::Cpu(gather_rgba_tile(background, tile)?),
                         };
+                        let fg_in = match raster_gpu_resident_buffer(foreground, tile) {
+                            Some(buf) => PreparedMergeInput::Gpu(buf),
+                            None => PreparedMergeInput::Cpu(gather_rgba_tile(foreground, tile)?),
+                        };
+                        let gathered_mask_values = gather_mask_tile(mask, tile)?;
                         let mask_values = if invert_connected_mask {
                             gathered_mask_values
                                 .iter()
@@ -2054,14 +2059,14 @@ pub fn merge_raster_with_also_merge(
                         } else {
                             gathered_mask_values
                         };
-                        GatheredMergeTile {
+                        Ok(GatheredMergeTile {
                             index,
                             background: bg_in,
                             foreground: fg_in,
                             mask_values,
-                        }
+                        })
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()?;
                 let batch: Vec<(GpuTileInput<'_>, GpuTileInput<'_>, &[f32])> = gathered
                     .iter()
                     .map(|tile| {
@@ -2089,7 +2094,8 @@ pub fn merge_raster_with_also_merge(
                         output_buf,
                         Arc::clone(&device),
                         Arc::clone(&queue),
-                    ));
+                        governor,
+                    )?);
                     slots[tile.index] = Some(MergeTileResult::GpuResident(resident));
                 }
             }
@@ -2130,7 +2136,7 @@ pub fn merge_raster_with_also_merge(
                     }
 
                     let (background_pixels, foreground_pixels, gathered_mask_values) =
-                        gather_merge_inputs(background, foreground, mask, tile);
+                        gather_merge_inputs(background, foreground, mask, tile)?;
                     let mask_values: Vec<f32> = if invert_connected_mask {
                         gathered_mask_values
                             .iter()
@@ -2234,31 +2240,6 @@ fn raster_gpu_resident_buffer(raster: &Raster2D, tile: TileCoord) -> Option<Arc<
     shared.map(|rgba| Arc::clone(rgba.buffer()))
 }
 
-fn gather_mask_values(mask: Option<&Raster2D>, tile: TileCoord) -> Vec<f32> {
-    let mut values = vec![1.0; TILE_PIXELS];
-    let Some(mask_raster) = mask else {
-        return values;
-    };
-    let mask_plane = mask_raster
-        .channel(&Channel::RgbaAlpha)
-        .or_else(|| mask_raster.channel(&Channel::RgbaRed));
-    let Some(plane) = mask_plane else {
-        values.fill(0.0);
-        return values;
-    };
-    let (origin_x, origin_y) = tile.origin_world();
-    let stride = TILE_SIZE as usize;
-    for ly in 0..TILE_SIZE {
-        let wy = origin_y + ly as i32;
-        for lx in 0..TILE_SIZE {
-            let wx = origin_x + lx as i32;
-            values[ly as usize * stride + lx as usize] =
-                plane.sample(wx, wy, mask_raster.bbox, mask_raster.edge_mode);
-        }
-    }
-    values
-}
-
 fn insert_gpu_resident(
     planes: [&mut ChannelPlane; 4],
     tile: TileCoord,
@@ -2342,8 +2323,8 @@ fn merge_aov_planes(
         for &tile in tiles {
             let bounds = tile.to_bbox();
             let region = bounds.intersection(&output_bbox);
-            let b = b.tile(tile, region);
-            let a = a.tile(tile, region);
+            let b = b.tile(tile, region)?;
+            let a = a.tile(tile, region)?;
             let samples = if carry && single_side && fg.is_none() {
                 // The background value is both the input and the carried result.
                 [
@@ -2359,19 +2340,19 @@ fn merge_aov_planes(
                     b,
                     a,
                     if needs_alpha {
-                        bg_alpha.tile(tile, region)
+                        bg_alpha.tile(tile, region)?
                     } else {
                         ScalarTile::uniform(0.0)
                     },
                     if needs_alpha {
-                        fg_alpha.tile(tile, region)
+                        fg_alpha.tile(tile, region)?
                     } else {
                         ScalarTile::uniform(0.0)
                     },
-                    matte.map_or_else(
-                        || ScalarTile::uniform(1.0),
-                        |source| source.tile(tile, region),
-                    ),
+                    match matte {
+                        Some(source) => source.tile(tile, region)?,
+                        None => ScalarTile::uniform(1.0),
+                    },
                 ]
             };
             let scalar = |[b, a, ba, aa, mask]: [f32; 5]| {
@@ -2460,34 +2441,36 @@ impl<'a> ScalarInput<'a> {
         }
     }
 
-    fn tile(self, tile: TileCoord, region: BBox) -> ScalarTile<'a> {
+    fn tile(self, tile: TileCoord, region: BBox) -> Result<ScalarTile<'a>, NodeError> {
         let inside = bbox_contains(self.bbox, region);
         if !inside
             && self.edge != EdgeMode::BlackOutside
             && let Some(plane) = self.plane
         {
-            return ScalarTile {
-                data: ScalarData::Gathered(extract_padded_tile(
+            return Ok(ScalarTile {
+                data: ScalarData::Gathered(crate::tile::try_extract_padded_tile(
                     plane, tile, 0, self.bbox, self.edge,
-                )),
+                )?),
                 boundary: None,
-            };
+            });
         }
         if region.intersection(&self.bbox).is_empty() {
-            return ScalarTile::uniform(self.outside);
+            return Ok(ScalarTile::uniform(self.outside));
         }
         let data = match self.plane {
             Some(plane) => match plane.get(&tile) {
-                Some(buffer) => match buffer.as_dense_slice() {
+                Some(buffer) => match buffer.try_as_dense_slice()? {
                     Some(slice) => ScalarData::Borrowed(slice),
-                    None => ScalarData::Uniform(buffer.is_uniform().unwrap_or(0.0)),
+                    None => ScalarData::Uniform(buffer.is_uniform().ok_or_else(|| {
+                        NodeError::Other("tile without uniform value or dense slice".into())
+                    })?),
                 },
                 None => ScalarData::Uniform(0.0),
             },
             None => ScalarData::Uniform(self.missing),
         };
         let boundary = (!inside).then_some((self.bbox, self.outside));
-        ScalarTile { data, boundary }
+        Ok(ScalarTile { data, boundary })
     }
 }
 
@@ -2606,17 +2589,20 @@ pub fn downsample_raster(
             {
                 return Ok(Arc::new(TileBuffer::new_uniform(value)));
             }
-            let sample = |x, y| {
+            let sample = |x, y| -> Result<f32, NodeError> {
                 // Resolve each tap independently through the bbox/edge mode:
                 // exterior taps read transparent black in `BlackOutside` and
                 // clamp/mirror/bounce for the other modes.
                 let Some((rx, ry)) = input.edge_mode.resolve_coord(x, y, source) else {
-                    return 0.0;
+                    return Ok(0.0);
                 };
                 let (coord, lx, ly) = world_to_tile(rx, ry);
                 let index =
                     (coord.ty - first.ty) as usize * columns + (coord.tx - first.tx) as usize;
-                grid[index].map_or(0.0, |buf| buf.get(lx, ly))
+                match grid[index] {
+                    Some(buf) => buf.try_get(lx, ly),
+                    None => Ok(0.0),
+                }
             };
             let blend = |a: f32, b: f32, weight: f32| {
                 if a.to_bits() == b.to_bits() || weight == 0.0 {
@@ -2628,7 +2614,7 @@ pub fn downsample_raster(
             // Reserve the dense tile before allocating it, including in workers.
             let mut buffer = TileBuffer::new_dense(0.0, governor)?;
             let pixels = buffer
-                .as_dense_slice_mut()
+                .try_as_dense_slice_mut(governor)?
                 .ok_or_else(|| NodeError::Other("downsample tile is not dense".into()))?;
             let (ox, oy) = tile.origin_world();
             let left = (region.min_x - ox) as usize;
@@ -2637,11 +2623,11 @@ pub fn downsample_raster(
                 let offset = (row + bottom) * TILE_SIZE as usize + left;
                 for (pixel, &(x0, x1, fx)) in pixels[offset..offset + xs.len()].iter_mut().zip(&xs)
                 {
-                    let lower = blend(sample(x0, y0), sample(x1, y0), fx);
+                    let lower = blend(sample(x0, y0)?, sample(x1, y0)?, fx);
                     *pixel = if y0 == y1 {
                         lower
                     } else {
-                        blend(lower, blend(sample(x0, y1), sample(x1, y1), fx), fy)
+                        blend(lower, blend(sample(x0, y1)?, sample(x1, y1)?, fx), fy)
                     };
                 }
             }
@@ -2842,17 +2828,19 @@ pub fn perspective_warp_raster(
     Ok(output)
 }
 
+type GatheredMergeInputs = (Vec<f32>, Vec<f32>, Vec<f32>);
+
 fn gather_merge_inputs(
     background: &Raster2D,
     foreground: &Raster2D,
     mask: Option<&Raster2D>,
     tile: TileCoord,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    (
-        gather_rgba_tile(background, tile),
-        gather_rgba_tile(foreground, tile),
-        gather_mask_tile(mask, tile),
-    )
+) -> Result<GatheredMergeInputs, NodeError> {
+    Ok((
+        gather_rgba_tile(background, tile)?,
+        gather_rgba_tile(foreground, tile)?,
+        gather_mask_tile(mask, tile)?,
+    ))
 }
 
 fn insert_uniform(plane: &mut ChannelPlane, tile: TileCoord, value: f32) {
@@ -3183,27 +3171,27 @@ pub fn defocus_raster_with_roi(
             }
 
             // Dense path.
-            let red_padded = extract_padded_tile(
+            let red_padded = crate::tile::try_extract_padded_tile(
                 input.channel(&Channel::RgbaRed).unwrap_or(&empty_plane),
                 tile,
                 apron as u32,
                 input.bbox,
                 input.edge_mode,
-            );
-            let green_padded = extract_padded_tile(
+            )?;
+            let green_padded = crate::tile::try_extract_padded_tile(
                 input.channel(&Channel::RgbaGreen).unwrap_or(&empty_plane),
                 tile,
                 apron as u32,
                 input.bbox,
                 input.edge_mode,
-            );
-            let blue_padded = extract_padded_tile(
+            )?;
+            let blue_padded = crate::tile::try_extract_padded_tile(
                 input.channel(&Channel::RgbaBlue).unwrap_or(&empty_plane),
                 tile,
                 apron as u32,
                 input.bbox,
                 input.edge_mode,
-            );
+            )?;
 
             let alpha_plane = input.channel(&Channel::RgbaAlpha);
             let alpha_missing = alpha_plane.is_none();
@@ -3226,13 +3214,13 @@ pub fn defocus_raster_with_roi(
 
             let alpha_padded = if alpha_uniform.is_none() {
                 if let Some(plane) = alpha_plane {
-                    Some(extract_padded_tile(
+                    Some(crate::tile::try_extract_padded_tile(
                         plane,
                         tile,
                         apron as u32,
                         input.bbox,
                         input.edge_mode,
-                    ))
+                    )?)
                 } else {
                     Some(extract_implicit_alpha_padded(input, tile, apron as u32))
                 }
@@ -3270,10 +3258,10 @@ pub fn defocus_raster_with_roi(
                 y: ly_start..ly_end,
                 prefix_rows: py_start..py_end,
             };
-            let (origin_x, origin_y) = tile.origin_world();
-            let mix = |x, y| {
-                (op.mix * mask_value(mask, origin_x + x as i32, origin_y + y as i32))
-                    .clamp(0.0, 1.0) as f64
+            let mask_values = gather_mask_tile(mask, tile)?;
+            let mix = |x: usize, y: usize| -> f64 {
+                let index = y * TILE_SIZE as usize + x;
+                (op.mix * mask_values[index]).clamp(0.0, 1.0) as f64
             };
             let mut out = vec![0.0; TILE_PIXELS * 4];
             if let Some(alpha) = alpha_uniform {
@@ -4581,7 +4569,8 @@ mod tests {
                 }
             }
 
-            let (grade_pixels, grade_masks) = gather_grade_inputs(&input, Some(&mask), tile);
+            let (grade_pixels, grade_masks) =
+                gather_grade_inputs(&input, Some(&mask), tile).expect("grade gather");
             assert_eq!(
                 grade_pixels, reference_pixels,
                 "grade gather mismatch at ({tx}, {ty})"
@@ -4592,7 +4581,7 @@ mod tests {
             );
 
             let (background, foreground, merge_masks) =
-                gather_merge_inputs(&input, &input, Some(&mask), tile);
+                gather_merge_inputs(&input, &input, Some(&mask), tile).expect("merge gather");
             assert_eq!(
                 background, reference_pixels,
                 "merge background mismatch at ({tx}, {ty})"
@@ -5511,7 +5500,7 @@ mod tests {
         let t0 = TileCoord::new(0, 0);
         let g1_red = gpu_g1.channel(&Channel::RgbaRed).unwrap().get(&t0).unwrap();
         assert!(g1_red.is_gpu_resident());
-        assert_eq!(g1_red.governed_bytes(), crate::TILE_BYTES);
+        assert_eq!(g1_red.governed_bytes(), 4 * crate::TILE_BYTES);
 
         let gpu_merge = merge_raster_with_also_merge(
             MergeRequest {
