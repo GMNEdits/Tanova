@@ -226,8 +226,6 @@ impl NodeTrait for TransformNode {
                     let tile_inverse = Mat3x3::translate(-(gx0 as f32), -(gy0 as f32))
                         .mul(&inverse)
                         .mul(&Mat3x3::translate(origin_x as f32, origin_y as f32));
-                    let params =
-                        TransformParams::new(&tile_inverse, gathered_width, gathered_height);
 
                     let gathered = match g.gathered {
                         Some(g) => g,
@@ -254,7 +252,13 @@ impl NodeTrait for TransformNode {
                         }
                     };
 
-                    if filter == SampleFilter::Bilinear && gpu.is_some() {
+                    if gpu.is_some() {
+                        let params = TransformParams::with_filter(
+                            &tile_inverse,
+                            gathered_width,
+                            gathered_height,
+                            filter,
+                        );
                         pending_gpu.push((g.tile, gathered, params));
                     } else {
                         cpu_tasks.push((
@@ -267,8 +271,8 @@ impl NodeTrait for TransformNode {
                     }
                 }
 
-                // Run CPU transforms in parallel for non-bilinear or no-GPU paths.
-                if !cpu_tasks.is_empty() && (filter != SampleFilter::Bilinear || gpu.is_none()) {
+                // Run CPU transforms in parallel when no GPU is available.
+                if !cpu_tasks.is_empty() {
                     let cpu_results: Vec<(TileCoord, Vec<f32>)> = parallel_map_ordered(
                         &cpu_tasks,
                         |(tile, gathered, matrix, width, height)| {
@@ -1427,6 +1431,115 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn hdr_patch_raster(width: i32, height: i32) -> Raster2D {
+        let mut raster = Raster2D::new(
+            Format::new("test", width as u32, height as u32, 1.0),
+            BBox::new(0, 0, width, height),
+            EdgeMode::BlackOutside,
+        );
+        let tiles_x = (width as u32).div_ceil(TILE_SIZE);
+        let tiles_y = (height as u32).div_ceil(TILE_SIZE);
+        let mut channels: [ChannelPlane; 4] = std::array::from_fn(|_| ChannelPlane::new());
+        for ty in 0..tiles_y as i32 {
+            for tx in 0..tiles_x as i32 {
+                let tile = TileCoord::new(tx, ty);
+                let mut data: [Vec<f32>; 4] =
+                    std::array::from_fn(|_| Vec::with_capacity(TILE_PIXELS));
+                for ly in 0..TILE_SIZE as usize {
+                    for lx in 0..TILE_SIZE as usize {
+                        let x = tx * TILE_SIZE as i32 + lx as i32;
+                        let y = ty * TILE_SIZE as i32 + ly as i32;
+                        let wx = x as f32 / width as f32;
+                        let wy = y as f32 / height as f32;
+                        data[0].push(2.0 + 0.02 * wx);
+                        data[1].push(-0.3 + 0.02 * wy);
+                        data[2].push(0.5 + 0.02 * wx * wy);
+                        let inside = (width / 5..width * 4 / 5).contains(&x)
+                            && (height / 4..height * 3 / 4).contains(&y);
+                        data[3].push(if inside { 1.0 } else { 0.0 });
+                    }
+                }
+                for (index, plane) in channels.iter_mut().enumerate() {
+                    let values = std::mem::take(&mut data[index]);
+                    plane.insert(
+                        tile,
+                        Arc::new(TileBuffer::from_vec(values, None).expect("dense tile")),
+                    );
+                }
+            }
+        }
+        for (index, channel) in [
+            Channel::RgbaRed,
+            Channel::RgbaGreen,
+            Channel::RgbaBlue,
+            Channel::RgbaAlpha,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            raster.insert_channel(
+                channel,
+                std::mem::replace(&mut channels[index], ChannelPlane::new()),
+            );
+        }
+        raster
+    }
+
+    #[test]
+    fn transform_node_gpu_all_filters_match_cpu() {
+        let Some(engine) = tanova_render::shared_test_engine() else {
+            eprintln!("no GPU adapter available; skipping Transform node GPU parity test");
+            return;
+        };
+        let width = 384;
+        let height = 384;
+        let source = hdr_patch_raster(width, height);
+        let translate = [3.4, -2.7, 0.0, 1.0];
+        let rotate = 13.0;
+        let scale = 0.86;
+        let center = [width as f32 / 2.0, height as f32 / 2.0, 0.0, 1.0];
+
+        for filter in ["impulse", "bilinear", "cubic", "mitchell", "lanczos4"] {
+            let cpu_ctx = context_filter(translate, rotate, scale, center, filter);
+            let cpu = evaluate(source.clone(), &cpu_ctx);
+
+            let mut gpu_ctx = context_filter(translate, rotate, scale, center, filter);
+            gpu_ctx.insert(engine.clone());
+            let gpu = evaluate(source.clone(), &gpu_ctx);
+
+            assert_eq!(cpu.bbox, gpu.bbox, "{filter} bbox mismatch");
+            let mut saw_hdr = false;
+            let mut saw_negative = false;
+            for y in 0..height {
+                for x in 0..width {
+                    let expected = cpu.sample_rgba(x, y);
+                    let actual = gpu.sample_rgba(x, y);
+                    for channel in 0..4 {
+                        assert!(
+                            (actual[channel] - expected[channel]).abs() <= 1e-4,
+                            "{filter}: ({x},{y}) channel {channel}: gpu {} vs cpu {}",
+                            actual[channel],
+                            expected[channel]
+                        );
+                    }
+                    assert!(
+                        (0.0..=1.0).contains(&actual[3]),
+                        "{filter}: alpha out of range at ({x},{y}): {}",
+                        actual[3]
+                    );
+                    if actual[0] > 1.5 {
+                        saw_hdr = true;
+                    }
+                    if actual[1] < -0.2 {
+                        saw_negative = true;
+                    }
+                }
+            }
+            assert!(saw_hdr, "{filter} lost HDR RGB above 1.0");
+            assert!(saw_negative, "{filter} lost negative RGB");
         }
     }
 }

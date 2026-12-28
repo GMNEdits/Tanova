@@ -16,7 +16,7 @@ use tanova_kernel::{EvalContext, NodeError};
 
 use crate::coords::{TILE_PIXELS, TILE_SIZE};
 use crate::matrix::Mat3x3;
-use crate::ops::{GradeOp, MergeOp};
+use crate::ops::{GradeOp, MergeOp, SampleFilter};
 
 /// Threads per workgroup axis. A 256-pixel tile needs `256 / 16 = 16` groups.
 pub const WORKGROUP_SIZE: u32 = 16;
@@ -156,18 +156,34 @@ pub struct TransformParams {
     pub inv_row1: [f32; 4],
     /// Third row of the inverse matrix, padded to `vec4`.
     pub inv_row2: [f32; 4],
-    /// `[gathered_width, gathered_height, 0, 0]`.
+    /// `[gathered_width, gathered_height, filter_code, 0]`.
+    ///
+    /// `filter_code` is `0 = Bilinear`, `1 = Impulse`, `2 = Cubic`,
+    /// `3 = Mitchell`, `4 = Lanczos4`. Zero is Bilinear so every existing
+    /// `[width, height, 0, 0]` uniform stays backwards-compatible.
     pub input_size: [u32; 4],
 }
 
 impl TransformParams {
     /// Packs the inverse matrix and gathered region size into GPU uniforms.
     pub fn new(matrix: &Mat3x3, width: u32, height: u32) -> Self {
+        Self::with_filter(matrix, width, height, SampleFilter::Bilinear)
+    }
+
+    /// Packs the inverse matrix, gathered region size, and reconstruction filter.
+    pub fn with_filter(matrix: &Mat3x3, width: u32, height: u32, filter: SampleFilter) -> Self {
+        let filter_code = match filter {
+            SampleFilter::Bilinear => 0,
+            SampleFilter::Impulse => 1,
+            SampleFilter::Cubic => 2,
+            SampleFilter::Mitchell => 3,
+            SampleFilter::Lanczos4 => 4,
+        };
         Self {
             inv_row0: matrix.row(0),
             inv_row1: matrix.row(1),
             inv_row2: matrix.row(2),
-            input_size: [width, height, 0, 0],
+            input_size: [width, height, filter_code, 0],
         }
     }
 }
@@ -1384,6 +1400,12 @@ impl GpuComputeEngine {
 
         let mut job_bytes = Vec::with_capacity(jobs.len());
         for (index, (gathered, params)) in jobs.iter().enumerate() {
+            if params.input_size[2] > 4 {
+                return Err(NodeError::Other(format!(
+                    "transform tile {index} unknown filter code {}",
+                    params.input_size[2]
+                )));
+            }
             let width = params.input_size[0] as usize;
             let height = params.input_size[1] as usize;
             let expected = width
@@ -1424,13 +1446,21 @@ impl GpuComputeEngine {
             .unwrap_or_else(|error| error.into_inner());
         let queue = &self.inner.queue;
 
+        // Lanczos4 evaluates an 8x8 = 64-tap kernel per pixel, so cap each
+        // submission at 4 tiles to stay well inside driver time budgets.
+        let max_tiles = if jobs.iter().any(|(_, params)| params.input_size[2] == 4) {
+            4
+        } else {
+            MAX_BATCH_TILES
+        };
+
         let mut outputs = Vec::with_capacity(jobs.len());
         let mut start = 0usize;
         while start < jobs.len() {
             let mut end = start;
             let mut input_span = 0u64;
             let mut input_offsets = Vec::new();
-            while end < jobs.len() && (end - start) < MAX_BATCH_TILES {
+            while end < jobs.len() && (end - start) < max_tiles {
                 let next_count = (end - start + 1) as u64;
                 let aligned_size = align_up(job_bytes[end], storage_align);
                 let next_input_span = input_span.saturating_add(aligned_size);
@@ -2554,15 +2584,112 @@ struct TransformParams {
     input_size: vec4<u32>,
 };
 
+struct AxisTaps {
+    index: array<i32, 8>,
+    weight: array<f32, 8>,
+    count: i32,
+};
+
 // Gathered input footprints can exceed the 64 KiB uniform limit, so pixels live
 // in storage buffers.
 @group(0) @binding(0) var<storage, read> input_pixels: array<vec4<f32>>;
 @group(0) @binding(1) var<uniform> params: TransformParams;
 @group(0) @binding(2) var<storage, read_write> output_pixels: array<vec4<f32>>;
 
-// Each bilinear tap is resolved independently: exterior taps read transparent
-// black, so the half-pixel strip before the first / after the last pixel
-// center blends against zero instead of being rejected outright.
+const PI: f32 = 3.141592653589793;
+
+// Rust's f32::round rounds halves away from zero, while WGSL round() is
+// round-to-even. This matches the CPU tap snapping for Impulse and integer
+// coordinates.
+fn round_half_away(x: f32) -> f32 {
+    return select(floor(x + 0.5), ceil(x - 0.5), x < 0.0);
+}
+
+fn cubic_kernel(t: f32, b: f32, c: f32) -> f32 {
+    let x = abs(t);
+    if (x <= 1.0) {
+        return ((12.0 - 9.0 * b - 6.0 * c) * x * x * x
+            + (-18.0 + 12.0 * b + 6.0 * c) * x * x
+            + (6.0 - 2.0 * b)) / 6.0;
+    }
+    if (x < 2.0) {
+        return ((-b - 6.0 * c) * x * x * x
+            + (6.0 * b + 30.0 * c) * x * x
+            + (-12.0 * b - 48.0 * c) * x
+            + (8.0 * b + 24.0 * c)) / 6.0;
+    }
+    return 0.0;
+}
+
+fn sinc(x: f32) -> f32 {
+    if (abs(x) < 1e-8) {
+        return 1.0;
+    }
+    let pi_x = PI * x;
+    return sin(pi_x) / pi_x;
+}
+
+fn lanczos4_kernel(t: f32) -> f32 {
+    if (abs(t) < 4.0) {
+        return sinc(t) * sinc(t / 4.0);
+    }
+    return 0.0;
+}
+
+fn kernel_weight(t: f32, mode: u32) -> f32 {
+    if (mode == 2u) {
+        return cubic_kernel(t, 0.0, 0.5);
+    }
+    if (mode == 3u) {
+        return cubic_kernel(t, 1.0 / 3.0, 1.0 / 3.0);
+    }
+    if (mode == 4u) {
+        return lanczos4_kernel(t);
+    }
+    return 0.0;
+}
+
+// Builds the normalized 1D tap list for one axis, mirroring filter_taps().
+fn build_taps(coordinate: f32, base: i32, mode: u32) -> AxisTaps {
+    var taps = AxisTaps(
+        array<i32, 8>(0, 0, 0, 0, 0, 0, 0, 0),
+        array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        0,
+    );
+    let rounded = round_half_away(coordinate);
+    if (abs(coordinate - rounded) < 1e-6 || mode == 1u) {
+        taps.index[0] = i32(rounded);
+        taps.weight[0] = 1.0;
+        taps.count = 1;
+        return taps;
+    }
+    let radius: i32 = select(2, 4, mode == 4u);
+    let len: i32 = radius * 2;
+    let start: i32 = base - (radius - 1);
+    var sum = 0.0;
+    for (var k = 0; k < len; k += 1) {
+        let index = start + k;
+        let weight = kernel_weight(coordinate - f32(index), mode);
+        taps.index[k] = index;
+        taps.weight[k] = weight;
+        sum = sum + weight;
+    }
+    if (abs(sum) > 1e-6) {
+        for (var k = 0; k < len; k += 1) {
+            taps.weight[k] = taps.weight[k] / sum;
+        }
+        taps.count = len;
+    } else {
+        taps.index[0] = base;
+        taps.weight[0] = 1.0;
+        taps.count = 1;
+    }
+    return taps;
+}
+
+// Each tap is resolved independently: exterior taps read transparent black, so
+// the half-pixel strip before the first / after the last pixel center blends
+// against zero instead of being rejected outright.
 fn sample_tap(ix: i32, iy: i32, width: i32, height: i32) -> vec4<f32> {
     if (ix < 0 || iy < 0 || ix >= width || iy >= height) {
         return vec4<f32>(0.0);
@@ -2591,22 +2718,53 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let width = i32(params.input_size.x);
     let height = i32(params.input_size.y);
+    let filter_mode = params.input_size.z;
+
+    // Impulse: nearest pixel center.
+    if (filter_mode == 1u) {
+        let tx = i32(round_half_away(uv.x));
+        let ty = i32(round_half_away(uv.y));
+        let result = sample_tap(tx, ty, width, height);
+        output_pixels[index] = vec4<f32>(result.rgb, clamp(result.a, 0.0, 1.0));
+        return;
+    }
+
+    // Bilinear keeps the historical 2x2 fast path exact.
+    if (filter_mode == 0u) {
+        let x0 = i32(floor(uv.x));
+        let y0 = i32(floor(uv.y));
+        let fx = uv.x - f32(x0);
+        let fy = uv.y - f32(y0);
+        let x1 = x0 + 1;
+        let y1 = y0 + 1;
+
+        let c00 = sample_tap(x0, y0, width, height);
+        let c10 = sample_tap(x1, y0, width, height);
+        let c01 = sample_tap(x0, y1, width, height);
+        let c11 = sample_tap(x1, y1, width, height);
+
+        let top = mix(c00, c10, fx);
+        let bottom = mix(c01, c11, fx);
+        let result = mix(top, bottom, fy);
+        output_pixels[index] = vec4<f32>(result.rgb, clamp(result.a, 0.0, 1.0));
+        return;
+    }
+
     let x0 = i32(floor(uv.x));
     let y0 = i32(floor(uv.y));
-    let fx = uv.x - f32(x0);
-    let fy = uv.y - f32(y0);
-    let x1 = x0 + 1;
-    let y1 = y0 + 1;
+    let taps_x = build_taps(uv.x, x0, filter_mode);
+    let taps_y = build_taps(uv.y, y0, filter_mode);
 
-    let c00 = sample_tap(x0, y0, width, height);
-    let c10 = sample_tap(x1, y0, width, height);
-    let c01 = sample_tap(x0, y1, width, height);
-    let c11 = sample_tap(x1, y1, width, height);
-
-    let top = mix(c00, c10, fx);
-    let bottom = mix(c01, c11, fx);
-    let result = mix(top, bottom, fy);
-    output_pixels[index] = vec4<f32>(result.rgb, clamp(result.a, 0.0, 1.0));
+    var acc = vec4<f32>(0.0);
+    for (var j = 0; j < taps_y.count; j += 1) {
+        for (var i = 0; i < taps_x.count; i += 1) {
+            let weight = taps_x.weight[i] * taps_y.weight[j];
+            if (weight != 0.0) {
+                acc = acc + sample_tap(taps_x.index[i], taps_y.index[j], width, height) * weight;
+            }
+        }
+    }
+    output_pixels[index] = vec4<f32>(acc.rgb, clamp(acc.a, 0.0, 1.0));
 }
 "#;
 
@@ -2681,31 +2839,42 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-#[cfg(test)]
-pub(crate) fn shared_test_engine() -> Option<GpuComputeEngine> {
+/// Creates a shared headless compute engine when a GPU adapter is available.
+///
+/// Used by cartridge parity tests that compare GPU output against the CPU
+/// reference; returns `None` on machines without a usable adapter.
+pub fn shared_test_engine() -> Option<GpuComputeEngine> {
     static ENGINE: std::sync::OnceLock<Option<GpuComputeEngine>> = std::sync::OnceLock::new();
     ENGINE.get_or_init(create_test_engine).clone()
 }
 
-#[cfg(test)]
 fn create_test_engine() -> Option<GpuComputeEngine> {
     let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = block_on_future(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         force_fallback_adapter: false,
         compatible_surface: None,
         apply_limit_buckets: false,
     }))
     .ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = block_on_future(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("tanova-test-device"),
         ..Default::default()
     }))
     .ok()?;
-    Some(
-        GpuComputeEngine::try_new(Arc::new(device), Arc::new(queue))
-            .expect("GPU shaders compile on the test adapter"),
-    )
+    GpuComputeEngine::try_new(Arc::new(device), Arc::new(queue))
+}
+
+fn block_on_future<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    loop {
+        match std::future::Future::poll(future.as_mut(), &mut context) {
+            std::task::Poll::Ready(output) => return output,
+            std::task::Poll::Pending => std::thread::yield_now(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3704,5 +3873,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gpu_transform_tiles_all_filters_match_cpu_parity() {
+        let Some(engine) = shared_test_engine() else {
+            eprintln!("no GPU adapter available; skipping transform all-filters parity test");
+            return;
+        };
+
+        let width = 512u32;
+        let height = 512u32;
+        let mut gathered = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let wx = x as f32 / width as f32;
+                let wy = y as f32 / height as f32;
+                let r = 2.0 + 0.02 * wx;
+                let g = -0.3 + 0.02 * wy;
+                let b = 0.5 + 0.02 * wx * wy;
+                let inside_patch = (140..340).contains(&x) && (150..330).contains(&y);
+                let a = if inside_patch { 1.0 } else { 0.0 };
+                gathered.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+
+        let affine = Mat3x3::translate(128.37, 127.62)
+            .mul(&Mat3x3::scale(0.93, 1.06))
+            .mul(&Mat3x3::rotate(0.19))
+            .mul(&Mat3x3::translate(-128.0, -128.0));
+        let projective = Mat3x3::from_quad_to_quad(
+            [[0.0, 0.0], [256.0, 0.0], [256.0, 256.0], [0.0, 256.0]],
+            [
+                [110.0, 110.0],
+                [410.0, 120.0],
+                [400.0, 410.0],
+                [115.0, 405.0],
+            ],
+        )
+        .expect("perspective quad");
+        let matrix = projective.mul(&affine);
+
+        for filter in crate::ops::SampleFilter::ALL {
+            let params = TransformParams::with_filter(&matrix, width, height, filter);
+            let cpu = crate::ops::transform_gathered_rgba_with_filter(
+                &gathered, width, height, &matrix, filter,
+            );
+            let gpu = engine
+                .transform_tiles(&[(&gathered, params)])
+                .expect("gpu transform")
+                .into_iter()
+                .next()
+                .expect("one tile");
+            assert_eq!(gpu.len(), cpu.len());
+            let mut saw_hdr = false;
+            for (i, (actual, expected)) in gpu.chunks_exact(4).zip(cpu.chunks_exact(4)).enumerate()
+            {
+                for channel in 0..4 {
+                    assert!(
+                        (actual[channel] - expected[channel]).abs() <= 1e-4,
+                        "{filter:?} pixel {i} channel {channel}: gpu {} vs cpu {}",
+                        actual[channel],
+                        expected[channel]
+                    );
+                }
+                assert!(
+                    (0.0..=1.0).contains(&actual[3]),
+                    "{filter:?} alpha out of range at pixel {i}: {}",
+                    actual[3]
+                );
+                if actual[0] > 1.0 || actual[1] > 1.0 || actual[2] > 1.0 {
+                    saw_hdr = true;
+                }
+            }
+            assert!(saw_hdr, "{filter:?} did not preserve HDR RGB above 1.0");
+        }
+
+        let mut invalid = TransformParams::with_filter(
+            &matrix,
+            width,
+            height,
+            crate::ops::SampleFilter::Bilinear,
+        );
+        invalid.input_size[2] = 99;
+        assert!(
+            engine.transform_tiles(&[(&gathered, invalid)]).is_err(),
+            "unknown filter code must be rejected"
+        );
     }
 }
