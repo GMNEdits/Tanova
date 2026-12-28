@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use image::{DynamicImage, ImageBuffer, ImageFormat, ImageReader};
 use tanova_kernel::{MemoryGovernor, NodeError};
@@ -155,22 +155,60 @@ pub fn write_image_to_path_with_exr_options(
     channels_mode: &str,
     exr_options: ExrWriteOptions,
 ) -> Result<(), NodeError> {
+    write_image_to_path_with_options_and_cancel(path, raster, channels_mode, exr_options, None)
+}
+
+/// Writes a native still or an EXR with EXR-only options and cooperative
+/// cancellation.
+///
+/// When `cancel` becomes `true` before or during encoding, any temporary file
+/// is removed and the destination path is left untouched.
+pub fn write_image_to_path_with_options_and_cancel(
+    path: &Path,
+    raster: &Raster2D,
+    channels_mode: &str,
+    exr_options: ExrWriteOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), NodeError> {
+    const ROW_CANCEL_STRIDE: u32 = 16;
+
+    exr::check_cancelled(cancel)?;
     let format = match MediaFormat::from_path(path) {
         Some(MediaFormat::Png) => ImageFormat::Png,
         Some(MediaFormat::Jpeg) => ImageFormat::Jpeg,
         Some(MediaFormat::Tiff) => ImageFormat::Tiff,
         Some(MediaFormat::Exr) | None => {
-            return exr::write_exr_with_options(path, raster, channels_mode, exr_options);
+            return exr::write_exr_with_options_and_cancel(
+                path,
+                raster,
+                channels_mode,
+                exr_options,
+                cancel,
+            );
         }
     };
 
     let error = |detail: &dyn std::fmt::Display| {
         NodeError::ExecutionFailed(format!("Write image {}: {detail}", path.display()))
     };
+    let map_io_error = |err: std::io::Error| {
+        if exr::is_write_cancelled_io_error(&err)
+            || (exr::is_cancelled(cancel) && err.kind() == std::io::ErrorKind::Other)
+        {
+            NodeError::Cancelled
+        } else {
+            error(&err)
+        }
+    };
+    let map_image_error = |err: image::ImageError| match err {
+        image::ImageError::IoError(io_err) => map_io_error(io_err),
+        other => error(&other),
+    };
     if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| error(&err))?;
     }
     exr::check_free_disk_space(path, 1024 * 1024)?;
+    exr::check_cancelled(cancel)?;
 
     let bounds = raster.format.to_bbox();
     let width = bounds.width().max(1) as u32;
@@ -187,41 +225,80 @@ pub fn write_image_to_path_with_exr_options(
             })
     };
     let data = if format == ImageFormat::Tiff {
-        DynamicImage::ImageRgba16(ImageBuffer::from_fn(width, height, |x, y| {
-            image::Rgba(pixel(x, y).map(|v| (v * 65535.0).round() as u16))
-        }))
+        let mut buffer = ImageBuffer::new(width, height);
+        for y in 0..height {
+            if y % ROW_CANCEL_STRIDE == 0 {
+                exr::check_cancelled(cancel)?;
+            }
+            for x in 0..width {
+                buffer.put_pixel(
+                    x,
+                    y,
+                    image::Rgba(pixel(x, y).map(|v| (v * 65535.0).round() as u16)),
+                );
+            }
+        }
+        DynamicImage::ImageRgba16(buffer)
     } else if format == ImageFormat::Jpeg {
-        DynamicImage::ImageRgb8(ImageBuffer::from_fn(width, height, |x, y| {
-            let [r, g, b, _] = pixel(x, y).map(|v| (v * 255.0).round() as u8);
-            image::Rgb([r, g, b])
-        }))
+        let mut buffer = ImageBuffer::new(width, height);
+        for y in 0..height {
+            if y % ROW_CANCEL_STRIDE == 0 {
+                exr::check_cancelled(cancel)?;
+            }
+            for x in 0..width {
+                let [r, g, b, _] = pixel(x, y).map(|v| (v * 255.0).round() as u8);
+                buffer.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+        }
+        DynamicImage::ImageRgb8(buffer)
     } else {
-        DynamicImage::ImageRgba8(ImageBuffer::from_fn(width, height, |x, y| {
-            image::Rgba(pixel(x, y).map(|v| (v * 255.0).round() as u8))
-        }))
+        let mut buffer = ImageBuffer::new(width, height);
+        for y in 0..height {
+            if y % ROW_CANCEL_STRIDE == 0 {
+                exr::check_cancelled(cancel)?;
+            }
+            for x in 0..width {
+                buffer.put_pixel(
+                    x,
+                    y,
+                    image::Rgba(pixel(x, y).map(|v| (v * 255.0).round() as u8)),
+                );
+            }
+        }
+        DynamicImage::ImageRgba8(buffer)
     };
 
+    exr::check_cancelled(cancel)?;
     let serial = NEXT_IMAGE_TEMP.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(
         ".tanova_img_tmp_{}_{serial}.tmp",
         std::process::id()
     ));
+    let mut temp_guard = exr::TempFileGuard::new(temp.clone());
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)
         .map_err(|err| error(&err))?;
-    let result = (|| {
-        let mut writer = BufWriter::new(file);
-        data.write_to(&mut writer, format)
-            .map_err(|err| error(&err))?;
-        writer.flush().map_err(|err| error(&err))?;
-        writer.get_ref().sync_all().map_err(|err| error(&err))?;
-        drop(writer);
+    let mut writer = BufWriter::new(file);
+    let write_result = {
+        let mut cancellable = exr::CancellableSeekWriter::new(&mut writer, cancel);
+        data.write_to(&mut cancellable, format)
+            .map_err(map_image_error)
+            .and_then(|()| cancellable.flush().map_err(map_io_error))
+    };
+    let result = write_result.and_then(|()| {
+        exr::check_cancelled(cancel)?;
+        writer.flush().map_err(map_io_error)?;
+        writer.get_ref().sync_all().map_err(map_io_error)
+    });
+    drop(writer);
+    let result = result.and_then(|()| {
+        exr::check_cancelled(cancel)?;
         fs::rename(&temp, path).map_err(|err| error(&err))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    });
+    if result.is_ok() {
+        temp_guard.disarm();
     }
     result
 }
@@ -364,6 +441,105 @@ mod tests {
         };
         assert_eq!(raster.sample_rgba(0, 0), pixel.0);
         assert_eq!(cache.cached_bytes(), 0);
+        assert!(fs::read_dir(&dir.0).expect("list fixtures").all(|entry| {
+            entry
+                .expect("entry")
+                .path()
+                .extension()
+                .is_some_and(|suffix| suffix != "tmp")
+        }));
+    }
+
+    #[test]
+    fn write_png_cancelled_mid_encode_leaves_no_temp_or_corrupt_file() {
+        let serial = NEXT_IMAGE_TEMP.fetch_add(1, Ordering::Relaxed);
+        let dir = TestDir(std::env::temp_dir().join(format!(
+            "tanova-still-cancel-{}-{serial}",
+            std::process::id()
+        )));
+        fs::create_dir_all(&dir.0).expect("create test dir");
+        let path = dir.0.join("frame.png");
+        let raster = Raster2D::new(
+            Format::new("test", 64, 64, 1.0),
+            BBox::new(0, 0, 64, 64),
+            EdgeMode::BlackOutside,
+        );
+
+        // Pre-seed a valid PNG and confirm pre-cancelled write leaves it intact.
+        write_image_to_path(&path, &raster, "rgba").expect("seed png");
+        let original = fs::read(&path).expect("read seeded png");
+
+        let pre_cancel = AtomicBool::new(true);
+        let err = write_image_to_path_with_options_and_cancel(
+            &path,
+            &raster,
+            "rgba",
+            ExrWriteOptions::default(),
+            Some(&pre_cancel),
+        )
+        .expect_err("pre-cancelled png write must abort");
+        assert_eq!(err, NodeError::Cancelled);
+        assert_eq!(fs::read(&path).expect("seeded png unchanged"), original);
+
+        // Deterministically flip cancel after the first write call during PNG encode.
+        struct CancelAfterFirstWrite<'a, W> {
+            inner: W,
+            cancel: &'a AtomicBool,
+            wrote_once: bool,
+        }
+        impl<W: Write> Write for CancelAfterFirstWrite<'_, W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                if !self.wrote_once {
+                    self.wrote_once = true;
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl<W: std::io::Seek> std::io::Seek for CancelAfterFirstWrite<'_, W> {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let mid_cancel = AtomicBool::new(false);
+        let temp = dir.0.join(".tanova_img_tmp_mid.tmp");
+        let temp_guard = exr::TempFileGuard::new(temp.clone());
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .expect("open temp");
+        let image = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            64,
+            64,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let mut inner = BufWriter::new(file);
+        let encode_err = {
+            let mut hook = CancelAfterFirstWrite {
+                inner: &mut inner,
+                cancel: &mid_cancel,
+                wrote_once: false,
+            };
+            let mut cancellable = exr::CancellableSeekWriter::new(&mut hook, Some(&mid_cancel));
+            image
+                .write_to(&mut cancellable, ImageFormat::Png)
+                .expect_err("png encode must stop once cancelled")
+        };
+        assert!(matches!(
+            encode_err,
+            image::ImageError::IoError(ref io_err) if exr::is_write_cancelled_io_error(io_err) || (exr::is_cancelled(Some(&mid_cancel)) && io_err.kind() == std::io::ErrorKind::Other)
+        ));
+        drop(inner);
+        assert!(temp.exists());
+        drop(temp_guard);
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&path).expect("target png untouched"), original);
         assert!(fs::read_dir(&dir.0).expect("list fixtures").all(|entry| {
             entry
                 .expect("entry")

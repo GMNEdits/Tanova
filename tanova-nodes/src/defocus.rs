@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{DefocusOp, Raster2D, defocus_raster_with_roi};
+use tanova_render::{DefocusOp, EvalContextGpu, Raster2D, defocus_raster_with_roi_and_gpu};
 
 use crate::util::{float_knob, format_float, raster_input};
 
@@ -92,7 +92,7 @@ impl NodeTrait for DefocusNode {
 
         let governor = ctx.governor();
         let roi = crate::blur::effective_roi(ctx, input.format.to_bbox());
-        let output = defocus_raster_with_roi(input, mask, &op, roi, governor)?;
+        let output = defocus_raster_with_roi_and_gpu(input, mask, &op, roi, governor, ctx.gpu())?;
 
         Ok(crate::util::raster_packet(output))
     }

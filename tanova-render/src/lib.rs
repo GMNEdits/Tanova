@@ -33,9 +33,9 @@ pub use matte_ops::{
 pub use ops::{
     DefocusOp, GradeChannels, GradeOp, MergeOp, MergeRequest, SampleFilter,
     blur_padded_planes_serial, blur_padded_rgba, blur_padded_rgba_serial, blur_padded_tile,
-    defocus_raster, defocus_raster_with_roi, downsample_raster, grade_raster, is_rgba_channel,
-    mask_value, merge_pixel, merge_raster, perspective_warp_raster, rgba_at,
-    transform_gathered_rgba, transform_gathered_rgba_with_filter, transform_gathered_tile,
+    defocus_raster, defocus_raster_with_roi, defocus_raster_with_roi_and_gpu, downsample_raster,
+    grade_raster, is_rgba_channel, mask_value, merge_pixel, merge_raster, perspective_warp_raster,
+    rgba_at, transform_gathered_rgba, transform_gathered_rgba_with_filter, transform_gathered_tile,
 };
 pub use roto::{
     ROTO_WORLD_LIMIT, RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape,
@@ -48,8 +48,8 @@ pub use scopes::{
     vectorscope_targets,
 };
 pub use shader::{
-    BlurParams, DISPATCH_SIZE, EvalContextGpu, GpuComputeEngine, GpuTileInput, GradeParams,
-    MergeParams, TransformParams, WORKGROUP_SIZE,
+    BlurParams, DISPATCH_SIZE, DefocusParams, EvalContextGpu, GpuComputeEngine, GpuTileInput,
+    GradeParams, MergeParams, TransformParams, WORKGROUP_SIZE,
 };
 pub use tile::{
     Channel, ChannelPlane, DisplayTransform, GpuResidentRgba, Raster2D, TILE_BYTES, TileBuffer,

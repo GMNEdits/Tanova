@@ -166,6 +166,10 @@ pub struct View(pub String);
 #[derive(Debug, Clone, Copy)]
 pub struct RenderForExport;
 
+/// Cooperative cancellation flag shared with an active Write job's exporter.
+#[derive(Debug, Clone)]
+pub struct WriteCancelFlag(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
+
 /// Directory containing the active `.tnv`/`.nk` project file (used to resolve relative media paths).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectDir(pub std::path::PathBuf);
@@ -1037,6 +1041,10 @@ pub enum NodeError {
     /// A non-graph operation (e.g. disk write) failed.
     #[error("execution failed: {0}")]
     ExecutionFailed(String),
+
+    /// A cooperative cancellation flag stopped an in-flight operation.
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 /// The cartridge contract implemented by every node.

@@ -172,6 +172,60 @@ impl TransformParams {
     }
 }
 
+/// `Defocus` uniforms: anti-aliased elliptical disk parameters plus the
+/// gathered padded region's geometry and an optional mask blend.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct DefocusParams {
+    /// Disk radius in pixels (clamped `0.0..=24.0`).
+    pub radius: f32,
+    /// Anamorphic aspect (`radius_x / radius_y`, clamped `0.25..=4.0`).
+    pub aspect: f32,
+    /// Blend between untouched and defocused result (`0.0..=1.0`).
+    pub mix: f32,
+    /// Precomputed `1.0 / weight_sum` so the GPU matches CPU normalization exactly.
+    pub inv_weight_sum: f32,
+    /// Horizontal disk radius in pixels (`<= 24`).
+    pub r_x: u32,
+    /// Vertical disk radius in pixels (`<= 24`).
+    pub r_y: u32,
+    /// Apron halo on every side (`r_x.max(r_y)`).
+    pub apron: u32,
+    /// Row stride of the padded input buffer in pixels (`TILE_SIZE + 2 * apron`).
+    pub padded_width: u32,
+    /// Inclusive-exclusive active rectangle `[lx_start, ly_start, lx_end, ly_end]`;
+    /// pixels outside write transparent black.
+    pub active_rect: [u32; 4],
+}
+
+impl DefocusParams {
+    /// Packs the defocus geometry into GPU-ready uniforms (48 bytes, 16-byte aligned).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        radius: f32,
+        aspect: f32,
+        mix: f32,
+        inv_weight_sum: f32,
+        r_x: u32,
+        r_y: u32,
+        apron: u32,
+        padded_width: u32,
+        active_rect: [u32; 4],
+    ) -> Self {
+        Self {
+            radius,
+            aspect,
+            mix,
+            inv_weight_sum,
+            r_x,
+            r_y,
+            apron,
+            padded_width,
+            active_rect,
+        }
+    }
+}
+
 /// One compiled compute pass: its bind-group layout and pipeline.
 struct ComputePass {
     layout: wgpu::BindGroupLayout,
@@ -193,6 +247,7 @@ struct EnginePasses {
     blur_h: ComputePass,
     blur_v: ComputePass,
     transform: ComputePass,
+    defocus: ComputePass,
 }
 
 struct MergePasses {
@@ -333,6 +388,21 @@ impl GpuComputeEngine {
                 storage_read_write(),
             ],
         );
+        let defocus = build_pass(
+            device,
+            "tanova-defocus",
+            DEFOCUS_WGSL,
+            &[
+                storage_read(),
+                storage_read(),
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                storage_read_write(),
+            ],
+        );
 
         let internal_ok = no_pipeline_error(internal.pop());
         let validation_ok = no_pipeline_error(validation.pop());
@@ -342,6 +412,7 @@ impl GpuComputeEngine {
             blur_h,
             blur_v,
             transform,
+            defocus,
         })
     }
 
@@ -1465,6 +1536,269 @@ impl GpuComputeEngine {
         Ok(outputs)
     }
 
+    /// Runs the optical disk `Defocus` over one padded RGBA tile plus a mask tile.
+    ///
+    /// Thin compatibility wrapper over [`Self::defocus_tiles`].
+    pub fn defocus_tile(
+        &self,
+        padded: &[f32],
+        mask: &[f32],
+        params: &DefocusParams,
+    ) -> Result<Vec<f32>, NodeError> {
+        self.defocus_tiles(&[(padded, mask, *params)])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NodeError::Other("defocus batch returned no output tile".to_string()))
+    }
+
+    /// Runs `Defocus` over a batch of padded RGBA tiles plus mask tiles, each
+    /// with its own `DefocusParams`.
+    ///
+    /// Padded and mask storage buffers are packed with storage-buffer offset
+    /// alignment; per-tile `DefocusParams` uniforms are packed with uniform
+    /// buffer offset alignment. All dispatches plus output copies for a chunk
+    /// are encoded into one command encoder, submitted once, and read back with
+    /// a single map and device poll per chunk.
+    ///
+    /// Sub-chunking is radius-aware so large radii (`r > 12`) never trip GPU
+    /// driver timeouts on Windows/iGPU: at most 2 tiles per submit when
+    /// `r > 12`, at most 4 when `r > 6`, otherwise `MAX_BATCH_TILES`.
+    pub fn defocus_tiles(
+        &self,
+        jobs: &[(&[f32], &[f32], DefocusParams)],
+    ) -> Result<Vec<Vec<f32>>, NodeError> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let device = &self.inner.device;
+        let limits = device.limits();
+        let storage_align = u64::from(limits.min_storage_buffer_offset_alignment).max(1);
+        let uniform_align = u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
+        let max_binding = limits.max_storage_buffer_binding_size;
+        let max_buffer = limits.max_buffer_size;
+
+        let uniform_bytes = std::mem::size_of::<DefocusParams>() as u64;
+        let uniform_stride = align_up(uniform_bytes, uniform_align);
+        // Max padded width: TILE_SIZE + 2 * 24 (max apron).
+        let max_padded_width = TILE_SIZE + 48;
+        let max_padded_bytes = max_padded_width as u64 * max_padded_width as u64 * 4;
+        let _padded_stride = align_up(max_padded_bytes, storage_align);
+        let mask_stride = align_up(TILE_MASK_BYTES, storage_align);
+        let output_stride = align_up(TILE_RGBA_BYTES, storage_align);
+
+        // Validate every job up front.
+        for (index, (padded, mask, params)) in jobs.iter().enumerate() {
+            let expected = (params.padded_width as usize)
+                .checked_mul(params.padded_width as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| {
+                    NodeError::Other(format!("defocus tile {index} padded dimensions overflow"))
+                })?;
+            if padded.len() != expected {
+                return Err(NodeError::Other(format!(
+                    "defocus tile {index} padded input needs {expected} floats, got {}",
+                    padded.len()
+                )));
+            }
+            if mask.len() != TILE_PIXELS {
+                return Err(NodeError::Other(format!(
+                    "defocus tile {index} mask needs {TILE_PIXELS} floats, got {}",
+                    mask.len()
+                )));
+            }
+            if params.r_x > 24 || params.r_y > 24 {
+                return Err(NodeError::Other(format!(
+                    "defocus tile {index} radius exceeds 24 (r_x={}, r_y={})",
+                    params.r_x, params.r_y
+                )));
+            }
+            if params.apron < params.r_x.max(params.r_y) {
+                return Err(NodeError::Other(format!(
+                    "defocus tile {index} apron {} smaller than max radius {}",
+                    params.apron,
+                    params.r_x.max(params.r_y)
+                )));
+            }
+            if params.padded_width != TILE_SIZE + 2 * params.apron {
+                return Err(NodeError::Other(format!(
+                    "defocus tile {index} padded_width {} != TILE_SIZE + 2 * apron {}",
+                    params.padded_width,
+                    TILE_SIZE + 2 * params.apron
+                )));
+            }
+            if !params.aspect.is_finite() || params.aspect <= 0.0 {
+                return Err(NodeError::Other(format!(
+                    "defocus tile {index} invalid aspect {}",
+                    params.aspect
+                )));
+            }
+            let padded_bytes = padded.len() as u64 * 4;
+            if padded_bytes == 0 || padded_bytes > max_binding || padded_bytes > max_buffer {
+                return Err(NodeError::Other(format!(
+                    "defocus tile {index} padded buffer ({padded_bytes} bytes) exceeds device limits"
+                )));
+            }
+        }
+
+        let passes = self.passes()?;
+        let mut scratch = self
+            .inner
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let queue = &self.inner.queue;
+
+        let mut outputs = Vec::with_capacity(jobs.len());
+        let mut start = 0usize;
+        while start < jobs.len() {
+            // Sub-chunk by radius for TDR safety on large kernels.
+            let radius_cap = if jobs[start..].iter().any(|(_, _, p)| p.r_x.max(p.r_y) > 12) {
+                2usize
+            } else if jobs[start..].iter().any(|(_, _, p)| p.r_x.max(p.r_y) > 6) {
+                4usize
+            } else {
+                MAX_BATCH_TILES
+            };
+            let mut end = start;
+            let mut padded_span = 0u64;
+            let mut mask_span = 0u64;
+            let mut uniform_span = 0u64;
+            let mut output_span = 0u64;
+            while end < jobs.len() && (end - start) < radius_cap {
+                let next_count = (end - start + 1) as u64;
+                let aligned_padded = align_up(defocus_padded_bytes(&jobs[end].2), storage_align);
+                let next_padded_span = padded_span.saturating_add(aligned_padded);
+                let next_mask_span = mask_span.saturating_add(mask_stride);
+                let next_uniform_span = uniform_stride.saturating_mul(next_count);
+                let next_output_span = output_stride.saturating_mul(next_count);
+                if end > start
+                    && (next_padded_span > max_buffer
+                        || next_mask_span > max_buffer
+                        || next_uniform_span > max_buffer
+                        || next_output_span > max_buffer)
+                {
+                    break;
+                }
+                padded_span = next_padded_span;
+                mask_span = next_mask_span;
+                uniform_span = next_uniform_span;
+                output_span = next_output_span;
+                end += 1;
+            }
+
+            let tile_count = end - start;
+            let padded_buffer = scratch_buffer(
+                &mut scratch.input,
+                device,
+                "tanova-defocus-batch-padded",
+                padded_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let mask_buffer = scratch_buffer(
+                &mut scratch.mask,
+                device,
+                "tanova-defocus-batch-mask",
+                mask_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let uniform = scratch_buffer(
+                &mut scratch.uniform,
+                device,
+                "tanova-defocus-batch-uniform",
+                uniform_span,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            )
+            .clone();
+            let output = scratch_buffer(
+                &mut scratch.output,
+                device,
+                "tanova-defocus-batch-output",
+                output_span,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+            .clone();
+
+            // Per-tile storage offsets for padded input (variable stride due to
+            // per-tile apron) and mask input (fixed stride).
+            let mut padded_offsets = Vec::with_capacity(tile_count);
+            let mut running_padded = 0u64;
+            let mut running_mask = 0u64;
+            for (index, (padded, mask, params)) in jobs[start..end].iter().enumerate() {
+                let padded_bytes = padded.len() as u64 * 4;
+                padded_offsets.push((running_padded, padded_bytes as usize));
+                queue.write_buffer(&padded_buffer, running_padded, bytemuck::cast_slice(padded));
+                running_padded =
+                    running_padded.saturating_add(align_up(padded_bytes, storage_align));
+                queue.write_buffer(&mask_buffer, running_mask, bytemuck::cast_slice(mask));
+                running_mask = running_mask.saturating_add(mask_stride);
+                queue.write_buffer(
+                    &uniform,
+                    index as u64 * uniform_stride,
+                    bytemuck::bytes_of(params),
+                );
+            }
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-defocus-batch-encoder"),
+            });
+            for (local_idx, (_padded, _, params)) in jobs[start..end].iter().enumerate() {
+                let offset = local_idx as u64;
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tanova-defocus-batch-bind-group"),
+                    layout: &passes.defocus.layout,
+                    entries: &[
+                        binding_range(
+                            0,
+                            &padded_buffer,
+                            padded_offsets[local_idx].0,
+                            defocus_padded_bytes(params),
+                        ),
+                        binding_range(
+                            1,
+                            &mask_buffer,
+                            local_idx as u64 * mask_stride,
+                            TILE_MASK_BYTES,
+                        ),
+                        binding_range(2, &uniform, offset * uniform_stride, uniform_bytes),
+                        binding_range(3, &output, offset * output_stride, TILE_RGBA_BYTES),
+                    ],
+                });
+                Self::encode_dispatch(
+                    &mut encoder,
+                    &passes.defocus.pipeline,
+                    &bind_group,
+                    DISPATCH_SIZE,
+                );
+            }
+
+            let staging_span = TILE_RGBA_BYTES * tile_count as u64;
+            let staging = scratch_buffer(
+                &mut scratch.staging,
+                device,
+                "tanova-batch-readback",
+                staging_span,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            )
+            .clone();
+            for index in 0..tile_count {
+                let offset = index as u64;
+                encoder.copy_buffer_to_buffer(
+                    &output,
+                    offset * output_stride,
+                    &staging,
+                    offset * TILE_RGBA_BYTES,
+                    TILE_RGBA_BYTES,
+                );
+            }
+            outputs.extend(self.submit_batch_readback(encoder, &staging, tile_count)?);
+            start = end;
+        }
+        Ok(outputs)
+    }
+
     fn encode_dispatch(
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::ComputePipeline,
@@ -1677,6 +2011,11 @@ fn align_up(value: u64, alignment: u64) -> u64 {
     } else {
         value + alignment - remainder
     }
+}
+
+/// Bytes of one padded RGBA input buffer for `params`: `padded_width * padded_width * 4`.
+fn defocus_padded_bytes(params: &DefocusParams) -> u64 {
+    params.padded_width as u64 * params.padded_width as u64 * 16
 }
 
 #[derive(Default)]
@@ -2268,6 +2607,77 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let bottom = mix(c01, c11, fx);
     let result = mix(top, bottom, fy);
     output_pixels[index] = vec4<f32>(result.rgb, clamp(result.a, 0.0, 1.0));
+}
+"#;
+
+const DEFOCUS_WGSL: &str = r#"
+struct DefocusParams {
+    radius: f32,
+    aspect: f32,
+    mix: f32,
+    inv_weight_sum: f32,
+    r_x: u32,
+    r_y: u32,
+    apron: u32,
+    padded_width: u32,
+    active_rect: vec4<u32>,
+};
+
+// Padded input tile (stride = padded_width), mask tile (stride = 256), and
+// output tile (stride = 256) all live in storage buffers because they can
+// exceed the 64 KiB uniform limit.
+@group(0) @binding(0) var<storage, read> input_pixels: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> mask_values: array<f32>;
+@group(0) @binding(2) var<uniform> params: DefocusParams;
+@group(0) @binding(3) var<storage, read_write> output_pixels: array<vec4<f32>>;
+
+// Elliptical disk weight at (dx, dy): radius + 0.5 - distance, clamped [0,1].
+fn disk_weight(dx: f32, dy: f32, params: DefocusParams) -> f32 {
+    let nx = dx / params.aspect;
+    let dist = sqrt(nx * nx + dy * dy);
+    return clamp(params.radius + 0.5 - dist, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = i32(id.x);
+    let y = i32(id.y);
+    if (x >= 256 || y >= 256) {
+        return;
+    }
+
+    // Outside the active rectangle: transparent black.
+    if (x < i32(params.active_rect.x) || x >= i32(params.active_rect.z) ||
+        y < i32(params.active_rect.y) || y >= i32(params.active_rect.w)) {
+        output_pixels[u32(y) * 256u + u32(x)] = vec4<f32>(0.0);
+        return;
+    }
+
+    let cx = x + i32(params.apron);
+    let cy = y + i32(params.apron);
+    let rx = i32(params.r_x);
+    let ry = i32(params.r_y);
+    let stride = i32(params.padded_width);
+
+    var acc = vec4<f32>(0.0);
+    var dy = -ry;
+    while (dy <= ry) {
+        var dx = -rx;
+        while (dx <= rx) {
+            let weight = disk_weight(f32(dx), f32(dy), params);
+            if (weight > 1e-6) {
+                let idx = u32(cy + dy) * u32(stride) + u32(cx + dx);
+                acc = acc + input_pixels[idx] * weight;
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+
+    let convolved = acc * params.inv_weight_sum;
+    let original = input_pixels[u32(cy) * u32(stride) + u32(cx)];
+    let amount = clamp(params.mix * mask_values[u32(y) * 256u + u32(x)], 0.0, 1.0);
+    output_pixels[u32(y) * 256u + u32(x)] = original + (convolved - original) * amount;
 }
 "#;
 
@@ -3185,6 +3595,112 @@ mod tests {
                 assert!(
                     (a - b).abs() < 1e-5,
                     "transform batch mismatch at tile {tile_idx} float {i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_defocus_tiles_batch_matches_cpu_across_chunk_boundary() {
+        let Some(engine) = shared_test_engine() else {
+            eprintln!("no GPU adapter available; skipping defocus batch parity test");
+            return;
+        };
+
+        // 12 tiles exceeds MAX_BATCH_TILES (8), so the batch is split across
+        // multiple dispatch chunks. Each chunk must produce identical output to
+        // the same tiles dispatched individually.
+        const TILE_COUNT: usize = 12;
+        let radius = 4.0f32;
+        let aspect = 1.0f32;
+        let mix = 1.0f32;
+        let r_x = 4i32;
+        let r_y = 4i32;
+        let apron = 4usize;
+        let padded_width = TILE_SIZE + 2 * apron as u32;
+
+        // Disk weight sum for CPU-normalized convolution (matches the GPU
+        // kernel's inv_weight_sum uniform).
+        let mut weight_sum = 0.0f64;
+        for dy in -r_y..=r_y {
+            for dx in -r_x..=r_x {
+                let dist = ((dx as f32 / aspect).powi(2) + (dy as f32).powi(2)).sqrt();
+                let weight = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if weight > 1e-6 {
+                    weight_sum += if (weight - 1.0).abs() <= 1e-6 {
+                        1.0
+                    } else {
+                        weight as f64
+                    };
+                }
+            }
+        }
+        let inv_weight_sum = 1.0 / weight_sum;
+
+        let mut individual_refs = Vec::new();
+        let mut padded_storage: Vec<Vec<f32>> = Vec::new();
+        let mut mask_storage: Vec<Vec<f32>> = Vec::new();
+        let mut params_storage: Vec<DefocusParams> = Vec::new();
+
+        for _tile_idx in 0..TILE_COUNT {
+            // Padded RGBA input with a deterministic per-tile pattern.
+            let padded_size = (padded_width as usize).pow(2);
+            let mut padded = vec![0.0f32; padded_size * 4];
+            for p in 0..padded_size {
+                let v = (p as f32 / padded_size as f32) * 0.5 + 0.5;
+                padded[p * 4] = v;
+                padded[p * 4 + 1] = v * 0.7;
+                padded[p * 4 + 2] = v * 0.3;
+                padded[p * 4 + 3] = 1.0;
+            }
+            let mask = vec![1.0f32; TILE_PIXELS];
+            let params = DefocusParams::new(
+                radius,
+                aspect,
+                mix,
+                inv_weight_sum as f32,
+                r_x as u32,
+                r_y as u32,
+                apron as u32,
+                padded_width,
+                [0, 0, padded_width, padded_width],
+            );
+
+            // Individual single-job dispatch as the per-tile reference.
+            individual_refs.push(
+                engine
+                    .defocus_tile(&padded, &mask, &params)
+                    .expect("defocus tile"),
+            );
+
+            padded_storage.push(padded);
+            mask_storage.push(mask);
+            params_storage.push(params);
+        }
+
+        // Build job slices only after all storage is populated.
+        let jobs: Vec<(&[f32], &[f32], DefocusParams)> = padded_storage
+            .iter()
+            .zip(mask_storage.iter())
+            .zip(params_storage.iter())
+            .map(|((padded, mask), params)| (padded.as_slice(), mask.as_slice(), *params))
+            .collect();
+
+        let batch_outputs = engine.defocus_tiles(&jobs).expect("defocus batch");
+        assert_eq!(batch_outputs.len(), TILE_COUNT, "batch output count");
+
+        for (i, (batch_out, individual_out)) in
+            batch_outputs.iter().zip(&individual_refs).enumerate()
+        {
+            assert_eq!(
+                batch_out.len(),
+                individual_out.len(),
+                "tile {i} length mismatch"
+            );
+            for (j, (a, b)) in batch_out.iter().zip(individual_out).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "tile {i} float {j}: batch {a} vs individual {b}"
                 );
             }
         }

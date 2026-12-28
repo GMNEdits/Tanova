@@ -15,7 +15,8 @@ use crate::coords::{
 use crate::matrix::Mat3x3;
 use crate::pool::{parallel_map_ordered, worker_thread_count};
 use crate::shader::{
-    BlurParams, GpuComputeEngine, GpuTileInput, GradeParams, MergeParams, TransformParams,
+    BlurParams, DefocusParams, GpuComputeEngine, GpuTileInput, GradeParams, MergeParams,
+    TransformParams,
 };
 #[cfg(test)]
 use crate::tile::extract_padded_tile;
@@ -3341,6 +3342,362 @@ pub fn defocus_raster_with_roi(
     Ok(output)
 }
 
+/// Classification of a single tile after the uniform fast-path check.
+#[derive(Debug)]
+enum PreparedDefocusTile {
+    /// Tile is uniform (RGBA + mask all constant): convolves to itself.
+    Uniform([f32; 4]),
+    /// Tile needs GPU dense dispatch.
+    Gpu {
+        tile: TileCoord,
+        padded_rgba: Vec<f32>,
+        mask: Vec<f32>,
+        params: DefocusParams,
+        alpha_uniform: Option<f32>,
+        full_tile_active: bool,
+    },
+}
+
+/// GPU-accelerated variant of [`defocus_raster_with_roi`] that dispatches tile
+/// batches through [`GpuComputeEngine::defocus_tiles`].
+///
+/// When `gpu` is `None`, or the guard conditions fail, this delegates to
+/// [`defocus_raster_with_roi`]. When `gpu` is `Some`, tiles are gathered in
+/// bounded chunks and processed on the GPU, with uniform fast-path tiles
+/// inserted directly and dense tiles dispatched via `engine.defocus_tiles`.
+pub fn defocus_raster_with_roi_and_gpu(
+    input: &Raster2D,
+    mask: Option<&Raster2D>,
+    op: &DefocusOp,
+    roi: Option<BBox>,
+    governor: Option<&MemoryGovernor>,
+    gpu: Option<&GpuComputeEngine>,
+) -> Result<Raster2D, NodeError> {
+    let Some(engine) = gpu else {
+        return defocus_raster_with_roi(input, mask, op, roi, governor);
+    };
+
+    // Guard against non-finite knob values before clamping.
+    if !op.radius.is_finite()
+        || !op.aspect.is_finite()
+        || !op.mix.is_finite()
+        || op.radius <= 0.01
+        || op.mix <= 0.0
+    {
+        return defocus_raster_with_roi(input, mask, op, roi, governor);
+    }
+
+    let radius = op.radius.clamp(0.0, 24.0);
+    let aspect = op.aspect.clamp(0.25, 4.0);
+    let r_x = ((radius * aspect).ceil() as i32).min(24);
+    let r_y = (radius.ceil() as i32).min(24);
+
+    let apron = r_x.max(r_y) as usize;
+    let stride = TILE_SIZE as usize + 2 * apron;
+    let empty_plane = ChannelPlane::new();
+
+    let output_bbox = BBox::new(
+        input.bbox.min_x.saturating_sub(r_x),
+        input.bbox.min_y.saturating_sub(r_y),
+        input.bbox.max_x.saturating_add(r_x),
+        input.bbox.max_y.saturating_add(r_y),
+    );
+
+    // Exact f64 weight sum, identical to `defocus_raster_with_roi`.
+    let mut weight_sum = 0.0f64;
+    for dy in -r_y..=r_y {
+        for dx in -r_x..=r_x {
+            let dist = ((dx as f32 / aspect).powi(2) + (dy as f32).powi(2)).sqrt();
+            let weight = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if weight > 1e-6 {
+                weight_sum += if (weight - 1.0).abs() <= 1e-6 {
+                    1.0
+                } else {
+                    weight as f64
+                };
+            }
+        }
+    }
+    // Guard against a degenerate kernel with zero total weight.
+    if weight_sum <= 0.0 {
+        return Ok(input.clone());
+    }
+    let inv_weight_sum = 1.0 / weight_sum;
+
+    // Zero-copy non-RGBA AOVs: share the input's planes by Arc clone, only
+    // RGBA channels are recomputed below.
+    let mut output = Raster2D::new(input.format.clone(), output_bbox, input.edge_mode);
+    for (channel, plane) in input.channels.iter() {
+        if !is_rgba_channel(channel) {
+            output.insert_channel(channel.clone(), plane.clone());
+        }
+    }
+
+    let mut red = ChannelPlane::new();
+    let mut green = ChannelPlane::new();
+    let mut blue = ChannelPlane::new();
+    let mut alpha = ChannelPlane::new();
+
+    // Bounded-chunk GPU dispatch.
+    let mut chunk_capacity = engine.batch_tile_capacity().max(1);
+    if apron > 12 {
+        chunk_capacity = chunk_capacity.min(2);
+    } else if apron > 6 {
+        chunk_capacity = chunk_capacity.min(4);
+    }
+
+    let tiles: Vec<TileCoord> = tile_coords_for_roi(output_bbox, roi);
+    for chunk in tiles.chunks(chunk_capacity) {
+        // Classify each tile in this chunk: uniform fast path vs GPU dense path.
+        let tile_results = parallel_map_ordered(chunk, |&tile| {
+            let tile_bbox = tile.to_bbox();
+            let padded_region = BBox::new(
+                tile_bbox.min_x.saturating_sub(r_x),
+                tile_bbox.min_y.saturating_sub(r_y),
+                tile_bbox.max_x.saturating_add(r_x),
+                tile_bbox.max_y.saturating_add(r_y),
+            );
+
+            // Uniform fast path: when the whole padded region (and the mask)
+            // collapses to one value, the convolved tile is that same value.
+            let channels = [
+                Channel::RgbaRed,
+                Channel::RgbaGreen,
+                Channel::RgbaBlue,
+                Channel::RgbaAlpha,
+            ];
+            if let [Some(r), Some(g), Some(b), Some(a)] =
+                channels.map(|channel| region_uniform_value(input, &channel, padded_region))
+                && region_mask_uniform(mask, padded_region).is_some()
+            {
+                // A uniform region convolves to itself; blending with itself is a no-op.
+                return Ok(PreparedDefocusTile::Uniform([r, g, b, a]));
+            }
+
+            // Empty active intersection: transparent black.
+            let active = tile_bbox.intersection(&output_bbox);
+            if active.is_empty() {
+                return Ok(PreparedDefocusTile::Uniform([0.0, 0.0, 0.0, 0.0]));
+            }
+
+            // Dense path: extract padded RGBA and resolve alpha.
+            let red_padded = crate::tile::try_extract_padded_tile(
+                input.channel(&Channel::RgbaRed).unwrap_or(&empty_plane),
+                tile,
+                apron as u32,
+                input.bbox,
+                input.edge_mode,
+            )?;
+            let green_padded = crate::tile::try_extract_padded_tile(
+                input.channel(&Channel::RgbaGreen).unwrap_or(&empty_plane),
+                tile,
+                apron as u32,
+                input.bbox,
+                input.edge_mode,
+            )?;
+            let blue_padded = crate::tile::try_extract_padded_tile(
+                input.channel(&Channel::RgbaBlue).unwrap_or(&empty_plane),
+                tile,
+                apron as u32,
+                input.bbox,
+                input.edge_mode,
+            )?;
+
+            let alpha_plane = input.channel(&Channel::RgbaAlpha);
+            let alpha_missing = alpha_plane.is_none();
+
+            let alpha_uniform = if alpha_missing {
+                if padded_region.is_empty() {
+                    Some(0.0)
+                } else if bbox_contains(input.bbox, padded_region) {
+                    Some(1.0)
+                } else if padded_region.intersection(&input.bbox).is_empty() {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            } else {
+                region_uniform_value(input, &Channel::RgbaAlpha, padded_region)
+            };
+
+            let alpha_padded = if alpha_uniform.is_none() {
+                if let Some(plane) = alpha_plane {
+                    Some(crate::tile::try_extract_padded_tile(
+                        plane,
+                        tile,
+                        apron as u32,
+                        input.bbox,
+                        input.edge_mode,
+                    )?)
+                } else {
+                    Some(extract_implicit_alpha_padded(input, tile, apron as u32))
+                }
+            } else {
+                None
+            };
+
+            // Active rectangle for the GPU kernel.
+            let lx_start = (active.min_x - tile_bbox.min_x) as u32;
+            let ly_start = (active.min_y - tile_bbox.min_y) as u32;
+            let lx_end = (active.max_x - tile_bbox.min_x) as u32;
+            let ly_end = (active.max_y - tile_bbox.min_y) as u32;
+            let active_rect = [lx_start, ly_start, lx_end, ly_end];
+            let full_tile_active = active_rect == [0, 0, TILE_SIZE, TILE_SIZE];
+
+            // Interleave padded RGBA into a single buffer for the GPU.
+            let mut padded_rgba = vec![0.0f32; stride * stride * 4];
+            for py in 0..stride {
+                let row = py * stride;
+                for px in 0..stride {
+                    let base = (row + px) * 4;
+                    padded_rgba[base] = red_padded[row + px];
+                    padded_rgba[base + 1] = green_padded[row + px];
+                    padded_rgba[base + 2] = blue_padded[row + px];
+                    padded_rgba[base + 3] = match (alpha_padded.as_deref(), alpha_uniform) {
+                        (Some(ap), _) => ap[row + px],
+                        (None, Some(a)) => a,
+                        (None, None) => 1.0,
+                    };
+                }
+            }
+
+            let mask_values = gather_mask_tile(mask, tile)?;
+
+            let params = DefocusParams::new(
+                radius,
+                aspect,
+                op.mix.clamp(0.0, 1.0),
+                inv_weight_sum as f32,
+                r_x as u32,
+                r_y as u32,
+                apron as u32,
+                stride as u32,
+                active_rect,
+            );
+
+            Ok(PreparedDefocusTile::Gpu {
+                tile,
+                padded_rgba,
+                mask: mask_values,
+                params,
+                alpha_uniform,
+                full_tile_active,
+            })
+        })?;
+
+        // Separate uniform inserts from GPU dispatches.
+        type GpuMetaEntry = (
+            TileCoord,
+            Vec<f32>,
+            Vec<f32>,
+            DefocusParams,
+            Option<f32>,
+            bool,
+        );
+        let mut gpu_meta: Vec<GpuMetaEntry> = Vec::new();
+
+        for (tile, prepared) in chunk.iter().zip(tile_results) {
+            match prepared {
+                PreparedDefocusTile::Uniform(pixel) => {
+                    insert_uniform(&mut red, *tile, pixel[0]);
+                    insert_uniform(&mut green, *tile, pixel[1]);
+                    insert_uniform(&mut blue, *tile, pixel[2]);
+                    insert_uniform(&mut alpha, *tile, pixel[3]);
+                }
+                PreparedDefocusTile::Gpu {
+                    tile: gpu_tile,
+                    padded_rgba,
+                    mask,
+                    params,
+                    alpha_uniform,
+                    full_tile_active,
+                } => {
+                    gpu_meta.push((
+                        gpu_tile,
+                        padded_rgba,
+                        mask,
+                        params,
+                        alpha_uniform,
+                        full_tile_active,
+                    ));
+                }
+            }
+        }
+
+        // Build job slices from owned data, then dispatch this chunk's GPU tiles.
+        let jobs: Vec<(&[f32], &[f32], DefocusParams)> = gpu_meta
+            .iter()
+            .map(|(_, padded_rgba, mask, params, _, _)| {
+                (padded_rgba.as_slice(), mask.as_slice(), *params)
+            })
+            .collect();
+
+        if !jobs.is_empty() {
+            let gpu_outputs = engine.defocus_tiles(&jobs)?;
+            if gpu_outputs.len() != jobs.len() {
+                return Err(NodeError::Other(format!(
+                    "defocus batch returned {} tile results for {} tiles",
+                    gpu_outputs.len(),
+                    jobs.len()
+                )));
+            }
+            for ((tile, _, _, _, alpha_uniform, full_tile_active), pixels) in
+                gpu_meta.into_iter().zip(gpu_outputs)
+            {
+                if let Some(a) = alpha_uniform {
+                    if full_tile_active {
+                        // Zero-cost uniform alpha: never drifts from 1.0.
+                        insert_uniform(&mut alpha, tile, a);
+                        // Insert dense RGB only.
+                        let mut r_vals = Vec::with_capacity(TILE_PIXELS);
+                        let mut g_vals = Vec::with_capacity(TILE_PIXELS);
+                        let mut b_vals = Vec::with_capacity(TILE_PIXELS);
+                        for pixel in pixels.chunks_exact(4) {
+                            r_vals.push(pixel[0]);
+                            g_vals.push(pixel[1]);
+                            b_vals.push(pixel[2]);
+                        }
+                        red.insert(
+                            tile,
+                            Arc::new(TileBuffer::from_vec_or_uniform(r_vals, governor)?),
+                        );
+                        green.insert(
+                            tile,
+                            Arc::new(TileBuffer::from_vec_or_uniform(g_vals, governor)?),
+                        );
+                        blue.insert(
+                            tile,
+                            Arc::new(TileBuffer::from_vec_or_uniform(b_vals, governor)?),
+                        );
+                    } else {
+                        insert_dense(
+                            [&mut red, &mut green, &mut blue, &mut alpha],
+                            tile,
+                            &pixels,
+                            governor,
+                        )?;
+                    }
+                } else {
+                    insert_dense(
+                        [&mut red, &mut green, &mut blue, &mut alpha],
+                        tile,
+                        &pixels,
+                        governor,
+                    )?;
+                }
+            }
+        }
+
+        // Drop the chunk's gathered buffers before the next chunk.
+    }
+
+    output.insert_channel(Channel::RgbaRed, red);
+    output.insert_channel(Channel::RgbaGreen, green);
+    output.insert_channel(Channel::RgbaBlue, blue);
+    output.insert_channel(Channel::RgbaAlpha, alpha);
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     fn aov_fixture(planes: &[(Channel, f32)]) -> Raster2D {
@@ -5609,5 +5966,146 @@ mod tests {
                 "missing mask must be fully opaque 1.0, got {value}"
             );
         }
+    }
+
+    #[test]
+    fn gpu_defocus_raster_matches_cpu_with_mask_roi_and_missing_alpha() {
+        let engine = crate::shader::shared_test_engine();
+        let Some(engine) = engine else {
+            eprintln!("no GPU adapter available; skipping defocus GPU vs CPU test");
+            return;
+        };
+
+        // Build a 512x512 input (2x2 tiles) with no alpha plane.
+        let tile_size = TILE_SIZE as usize;
+        let mut input = Raster2D::new(
+            crate::Format::new("test", 512, 512, 1.0),
+            BBox::new(0, 0, 512, 512),
+            EdgeMode::BlackOutside,
+        );
+        for channel in [Channel::RgbaRed, Channel::RgbaGreen, Channel::RgbaBlue] {
+            let mut plane = ChannelPlane::new();
+            for ty in 0..2i32 {
+                for tx in 0..2i32 {
+                    let tile = TileCoord::new(tx, ty);
+                    let mut values = vec![0.0f32; TILE_PIXELS];
+                    for y in 0..tile_size {
+                        for x in 0..tile_size {
+                            let idx = y * tile_size + x;
+                            let wx = (tx as u32 * TILE_SIZE + x as u32) as f32 / 512.0;
+                            let wy = (ty as u32 * TILE_SIZE + y as u32) as f32 / 512.0;
+                            values[idx] = wx * 0.5 + wy * 0.3;
+                        }
+                    }
+                    if tile == TileCoord::new(0, 0) {
+                        values[128 * tile_size + 128] = 1.0;
+                    }
+                    plane.insert(tile, Arc::new(TileBuffer::from_vec(values, None).unwrap()));
+                }
+            }
+            input.insert_channel(channel, plane);
+        }
+
+        // Custom AOV plane (zero-copy passthrough).
+        let mut crypto_plane = ChannelPlane::new();
+        crypto_plane.insert(
+            TileCoord::new(0, 0),
+            Arc::new(TileBuffer::new_uniform(42.0)),
+        );
+        crypto_plane.insert(TileCoord::new(1, 1), Arc::new(TileBuffer::new_uniform(7.0)));
+        input.insert_channel(Channel::Custom("crypto.0".into()), crypto_plane);
+
+        // Nonuniform mask: left half 1.0, right half 0.25.
+        let mut mask = Raster2D::new(
+            crate::Format::new("test", 512, 512, 1.0),
+            BBox::new(0, 0, 512, 512),
+            EdgeMode::BlackOutside,
+        );
+        let mut mask_plane = ChannelPlane::new();
+        for ty in 0..2i32 {
+            for tx in 0..2i32 {
+                let tile = TileCoord::new(tx, ty);
+                let mut values = vec![0.0f32; TILE_PIXELS];
+                for y in 0..tile_size {
+                    for x in 0..tile_size {
+                        let wx = tx as u32 * TILE_SIZE + x as u32;
+                        values[y * tile_size + x] = if wx < 256 { 1.0 } else { 0.25 };
+                    }
+                }
+                mask_plane.insert(tile, Arc::new(TileBuffer::from_vec(values, None).unwrap()));
+            }
+        }
+        mask.insert_channel(Channel::RgbaAlpha, mask_plane);
+
+        let op = DefocusOp {
+            radius: 8.0,
+            aspect: 1.8,
+            mix: 0.65,
+        };
+        let governor = MemoryGovernor::new(64 * 1024 * 1024);
+        let roi = Some(BBox::new(64, 64, 448, 448));
+
+        // CPU reference.
+        let cpu = defocus_raster_with_roi(&input, Some(&mask), &op, roi, Some(&governor))
+            .expect("cpu defocus");
+
+        // GPU path: identical inputs, dispatched through engine.defocus_tiles.
+        let gpu = defocus_raster_with_roi_and_gpu(
+            &input,
+            Some(&mask),
+            &op,
+            roi,
+            Some(&governor),
+            Some(&engine),
+        )
+        .expect("gpu defocus");
+
+        // Compare every RGBA pixel in the ROI.
+        let cmp = BBox::new(64, 64, 448, 448);
+        for y in cmp.min_y..cmp.max_y {
+            for x in cmp.min_x..cmp.max_x {
+                let a = cpu.sample_rgba(x, y);
+                let b = gpu.sample_rgba(x, y);
+                for c in 0..4 {
+                    assert!(
+                        (a[c] - b[c]).abs() <= 1e-4,
+                        "({x},{y}) channel {c}: cpu {} vs gpu {}",
+                        a[c],
+                        b[c]
+                    );
+                }
+            }
+        }
+
+        // Interior alpha at pixel (128,128) should be 1.0 (missing alpha -> implicit opaque).
+        assert!(
+            (gpu.sample_rgba(128, 128)[3] - 1.0).abs() <= 1e-4,
+            "interior alpha should be ~1.0, got {}",
+            gpu.sample_rgba(128, 128)[3]
+        );
+
+        // AOV plane passes through with Arc::ptr_eq (zero-copy).
+        let cpu_crypto = cpu
+            .channel(&Channel::Custom("crypto.0".into()))
+            .expect("crypto");
+        let gpu_crypto = gpu
+            .channel(&Channel::Custom("crypto.0".into()))
+            .expect("crypto");
+        assert!(Arc::ptr_eq(
+            cpu_crypto
+                .get(&TileCoord::new(0, 0))
+                .expect("cpu crypto tile"),
+            gpu_crypto
+                .get(&TileCoord::new(0, 0))
+                .expect("gpu crypto tile")
+        ));
+        assert!(Arc::ptr_eq(
+            cpu_crypto
+                .get(&TileCoord::new(1, 1))
+                .expect("cpu crypto tile 1,1"),
+            gpu_crypto
+                .get(&TileCoord::new(1, 1))
+                .expect("gpu crypto tile 1,1")
+        ));
     }
 }
