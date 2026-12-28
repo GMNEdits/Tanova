@@ -178,15 +178,15 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 
 # Phase 14 (v0.8.8): Compositor UX Parity & Viewer Accuracy
 
-**Complete (Milestones 53-55).**
+**Complete (Milestones 53-56).**
 
 - [x] **Milestone 53 (Complete):** Compositor UX Parity & Viewer Accuracy — inline auto-splicing, `Grade` master slider + R/G/B/A vector split toggle + `channels`, opaque `[RGB]` default Viewer vs `[RGBA]` checkerboard. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 53.
 - [x] **Milestone 54 (Complete):** Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles - interactive Dope Sheet tab for numeric and Roto keys, safe Roto key deletion, weighted Curve Editor Bezier handles with `u`/`v` TCL round-trip, and live `PreviewKnob` retiming. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 54.
 - [x] **Milestone 55 (Complete):** Batched GPU Tile Dispatches, `TileStorage::GpuResident` & Expanded ROI / Smart `Fit` - batched `Grade`, `Merge2`, `Blur`, `Glow`, and bilinear `Transform` dispatch, zero-readback `GpuResident` chaining, expanded `ViewportRoi` culling with Smart `Fit`, progressive partial-ROI Viewer uploads, pre-paint pan/zoom, and parallel 4K `ColorCorrect` / `CheckerBoard2`. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 55.
+- [x] **Milestone 56 (Complete):** GPU `Defocus` (`DEFOCUS_WGSL`), GPU Higher-Order Spatial Filters & Cooperative Mid-Encode EXR Cancel - batched elliptical disk GPU defocus with TDR-safe chunking and CPU parity, all-filter GPU resampling for `Transform` and `CornerPin2D`, and cooperative mid-encode EXR/still cancellation with fallible exporter reads and typed cancel/error diagnostics. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 56.
 
-**Planned (Milestones 56-58).**
+**Planned (Milestones 57-58).**
 
-- [ ] **Milestone 56:** GPU `Defocus` (`DEFOCUS_WGSL`), GPU Higher-Order Spatial Filters & Cooperative Mid-Encode EXR Cancel.
 - [ ] **Milestone 57:** 2D Patch Tracker (`Tracker` Node).
 - [ ] **Milestone 58:** Basic `RotoPaint` & `v0.8.8` Cross-Platform Release.
 

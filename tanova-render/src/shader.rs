@@ -2842,27 +2842,37 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// Creates a shared headless compute engine when a GPU adapter is available.
 ///
 /// Used by cartridge parity tests that compare GPU output against the CPU
-/// reference; returns `None` on machines without a usable adapter.
-pub fn shared_test_engine() -> Option<GpuComputeEngine> {
-    static ENGINE: std::sync::OnceLock<Option<GpuComputeEngine>> = std::sync::OnceLock::new();
+/// reference; returns `Ok(None)` on machines without a usable adapter or
+/// device, and `Err` when a device was acquired but shader pipeline
+/// compilation failed.
+pub fn shared_test_engine() -> Result<Option<GpuComputeEngine>, String> {
+    static ENGINE: std::sync::OnceLock<Result<Option<GpuComputeEngine>, String>> =
+        std::sync::OnceLock::new();
     ENGINE.get_or_init(create_test_engine).clone()
 }
 
-fn create_test_engine() -> Option<GpuComputeEngine> {
+fn create_test_engine() -> Result<Option<GpuComputeEngine>, String> {
     let instance = wgpu::Instance::default();
-    let adapter = block_on_future(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let Ok(adapter) = block_on_future(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         force_fallback_adapter: false,
         compatible_surface: None,
         apply_limit_buckets: false,
-    }))
-    .ok()?;
-    let (device, queue) = block_on_future(adapter.request_device(&wgpu::DeviceDescriptor {
+    })) else {
+        return Ok(None);
+    };
+    let Ok((device, queue)) = block_on_future(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("tanova-test-device"),
         ..Default::default()
-    }))
-    .ok()?;
-    GpuComputeEngine::try_new(Arc::new(device), Arc::new(queue))
+    })) else {
+        return Ok(None);
+    };
+    match GpuComputeEngine::try_new(Arc::new(device), Arc::new(queue)) {
+        Some(engine) => Ok(Some(engine)),
+        None => Err(
+            "GPU adapter and device succeeded, but shader/pipeline compilation failed".to_string(),
+        ),
+    }
 }
 
 fn block_on_future<F: std::future::Future>(future: F) -> F::Output {
@@ -2905,7 +2915,8 @@ mod tests {
 
     #[test]
     fn shared_engine_dispatches_exact_pixels_from_four_threads() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping concurrent dispatch test");
             return;
         };
@@ -2957,7 +2968,8 @@ mod tests {
 
     #[test]
     fn gpu_grade_matches_cpu_fallback() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping Grade parity test");
             return;
         };
@@ -2999,7 +3011,7 @@ mod tests {
 
     #[test]
     fn extreme_grade_gamma_stays_finite_and_matches_gpu() {
-        let engine = shared_test_engine();
+        let engine = shared_test_engine().expect("GPU shader/pipeline compilation failed");
         let pixels = [
             [-2.5, 0.0, 25.0, 0.0],
             [-0.5, 0.18, 12.0, 1e-6],
@@ -3038,7 +3050,8 @@ mod tests {
 
     #[test]
     fn gpu_blur_matches_cpu_fallback() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping Blur parity test");
             return;
         };
@@ -3078,7 +3091,8 @@ mod tests {
 
     #[test]
     fn gpu_transform_matches_cpu_bilinear_fallback() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping Transform parity test");
             return;
         };
@@ -3155,7 +3169,7 @@ mod tests {
             raster
         }
 
-        let engine = shared_test_engine();
+        let engine = shared_test_engine().expect("GPU shader/pipeline compilation failed");
         let a = [1.0, 0.3, 0.1, 1.0];
         let b = [0.18, 0.35, 0.65, 1.0];
         let ops = [
@@ -3211,7 +3225,7 @@ mod tests {
     #[test]
     fn overlay_hard_light_and_soft_light_preserve_background_where_foreground_is_transparent_on_cpu_and_gpu()
      {
-        let engine = shared_test_engine();
+        let engine = shared_test_engine().expect("GPU shader/pipeline compilation failed");
         let foreground = [1.0, 0.3, 0.1, 1.0];
         let background = [0.18, 0.35, 0.65, 1.0];
         let black = [0.0, 0.0, 0.0, 1.0];
@@ -3279,7 +3293,7 @@ mod tests {
 
     #[test]
     fn grade_unpremult_changes_semi_transparent_offset_and_gamma_on_cpu_and_gpu() {
-        let engine = shared_test_engine();
+        let engine = shared_test_engine().expect("GPU shader/pipeline compilation failed");
         let rgba = [0.25, 0.25, 0.25, 0.5];
         for (unpremult, offset_result) in [(false, 0.45_f32), (true, 0.35_f32)] {
             for gamma in [1.0, 2.0] {
@@ -3334,7 +3348,8 @@ mod tests {
                 "CPU RGBA unpremult: {cpu:?} vs {expected}"
             );
         }
-        if let Some(engine) = shared_test_engine() {
+        if let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        {
             let gpu = engine
                 .grade_tile(
                     &input.repeat(TILE_PIXELS),
@@ -3377,7 +3392,8 @@ mod tests {
             "CPU Alpha unselected red became non-positive-infinity: {cpu_alpha:?}"
         );
 
-        if let Some(engine) = shared_test_engine() {
+        if let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        {
             let gpu_rgb = engine
                 .grade_tile(
                     &rgb_input.repeat(TILE_PIXELS),
@@ -3408,7 +3424,8 @@ mod tests {
 
     #[test]
     fn gpu_merge_matches_cpu_fallback() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping Merge2 parity test");
             return;
         };
@@ -3470,7 +3487,8 @@ mod tests {
 
     #[test]
     fn batched_grade_tiles_edge_cases_chunking_and_cpu_parity() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping batched Grade test");
             return;
         };
@@ -3560,7 +3578,8 @@ mod tests {
 
     #[test]
     fn batched_merge_tiles_edge_cases_multi_tile_parity_and_cpu_parity() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping batched Merge2 test");
             return;
         };
@@ -3684,7 +3703,8 @@ mod tests {
 
     #[test]
     fn gpu_blur_tiles_batch_matches_single_tile_across_chunk_boundary() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             return;
         };
         assert!(
@@ -3729,7 +3749,8 @@ mod tests {
 
     #[test]
     fn gpu_transform_tiles_batch_matches_single_tile_with_variable_inputs() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             return;
         };
         assert!(engine.transform_tiles(&[]).unwrap().is_empty());
@@ -3771,7 +3792,8 @@ mod tests {
 
     #[test]
     fn gpu_defocus_tiles_batch_matches_cpu_across_chunk_boundary() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping defocus batch parity test");
             return;
         };
@@ -3877,7 +3899,8 @@ mod tests {
 
     #[test]
     fn gpu_transform_tiles_all_filters_match_cpu_parity() {
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping transform all-filters parity test");
             return;
         };

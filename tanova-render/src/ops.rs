@@ -2666,6 +2666,8 @@ pub fn perspective_warp_raster(
     perspective_warp_raster_with_gpu(input, forward_matrix, output_bbox, filter, governor, None)
 }
 
+type CpuWarpTile = (TileCoord, [f32; 4], [Option<Vec<f32>>; 4]);
+
 /// One output tile prepared for either GPU dispatch or CPU fallback.
 enum PreparedWarpTile {
     Gpu {
@@ -2684,21 +2686,21 @@ enum PreparedWarpTile {
 
 /// Gathers a rectangular interleaved RGBA region through the resolved sampler.
 fn gather_warp_region(
-    sample: &(impl Fn(i32, i32) -> [f32; 4] + Sync),
+    sample: &(impl Fn(i32, i32) -> Result<[f32; 4], NodeError> + Sync),
     gx0: i32,
     gy0: i32,
     gx1: i32,
     gy1: i32,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, NodeError> {
     let width = (gx1 - gx0) as usize;
     let height = (gy1 - gy0) as usize;
     let mut out = Vec::with_capacity(width * height * 4);
     for y in gy0..gy1 {
         for x in gx0..gx1 {
-            out.extend_from_slice(&sample(x, y));
+            out.extend_from_slice(&sample(x, y)?);
         }
     }
-    out
+    Ok(out)
 }
 
 /// GPU-accelerated inverse-sampled perspective warp of `input` over
@@ -2756,29 +2758,21 @@ pub fn perspective_warp_raster_with_gpu(
     .map(|channel| input.channel(&channel));
     let alpha_missing = planes[3].is_none();
 
-    enum SourceTile<'a> {
-        Dense(&'a [f32]),
-        Uniform(f32),
-    }
-
-    // Resolve every source tile once, propagating GPU readback failures.
-    let grid: Vec<[Option<SourceTile<'_>>; 4]> = TileRange::from_bbox(bbox)
-        .map(|tile| -> Result<[Option<SourceTile<'_>>; 4], NodeError> {
-            let mut slots: [Option<SourceTile<'_>>; 4] = [None, None, None, None];
+    // Resolve source tile handles without reading GPU-resident tiles. Each
+    // sample reads a tile lazily so off-screen warps never trigger readback.
+    let grid: Vec<[Option<&TileBuffer>; 4]> = TileRange::from_bbox(bbox)
+        .map(|tile| {
+            let mut slots: [Option<&TileBuffer>; 4] = [None, None, None, None];
             for (slot, plane) in slots.iter_mut().zip(planes) {
                 if let Some(buffer) = plane.and_then(|plane| plane.get(&tile)) {
-                    if let Some(data) = buffer.try_as_dense_slice()? {
-                        *slot = Some(SourceTile::Dense(data));
-                    } else if let Some(value) = buffer.is_uniform() {
-                        *slot = Some(SourceTile::Uniform(value));
-                    }
+                    *slot = Some(buffer.as_ref());
                 }
             }
-            Ok(slots)
+            slots
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
 
-    let sample = |x: i32, y: i32| -> [f32; 4] {
+    let sample = |x: i32, y: i32| -> Result<[f32; 4], NodeError> {
         let mut rgba = [0.0; 4];
         if let Some((rx, ry)) = input.edge_mode.resolve_coord(x, y, bbox) {
             let (tile, lx, ly) = world_to_tile(rx, ry);
@@ -2786,10 +2780,7 @@ pub fn perspective_warp_raster_with_gpu(
             if let Some(entries) = grid.get(slot) {
                 for (value, entry) in rgba.iter_mut().zip(entries) {
                     *value = match entry {
-                        Some(SourceTile::Dense(data)) => {
-                            data[ly as usize * TILE_SIZE as usize + lx as usize]
-                        }
-                        Some(SourceTile::Uniform(value)) => *value,
+                        Some(buffer) => buffer.try_get(lx, ly)?,
                         None => 0.0,
                     };
                 }
@@ -2798,9 +2789,9 @@ pub fn perspective_warp_raster_with_gpu(
         if alpha_missing {
             rgba[3] = if bbox.contains(x, y) { 1.0 } else { 0.0 };
         }
-        rgba
+        Ok(rgba)
     };
-    let filtered = |x: f32, y: f32| -> [f32; 4] {
+    let filtered = |x: f32, y: f32| -> Result<[f32; 4], NodeError> {
         let x0 = x.floor() as i32;
         let y0 = y.floor() as i32;
         let mut out = [0.0; 4];
@@ -2810,10 +2801,10 @@ pub fn perspective_warp_raster_with_gpu(
             let x1 = x0.saturating_add(1);
             let y1 = y0.saturating_add(1);
             let [a, b, c, d] = [
-                sample(x0, y0),
-                sample(x1, y0),
-                sample(x0, y1),
-                sample(x1, y1),
+                sample(x0, y0)?,
+                sample(x1, y0)?,
+                sample(x0, y1)?,
+                sample(x1, y1)?,
             ];
             for i in 0..4 {
                 let top = a[i] * (1.0 - fx) + b[i] * fx;
@@ -2827,7 +2818,7 @@ pub fn perspective_warp_raster_with_gpu(
                 for &(ty, wy) in &ys[..ny] {
                     let weight = wx * wy;
                     if weight != 0.0 {
-                        for (value, tap) in out.iter_mut().zip(sample(tx, ty)) {
+                        for (value, tap) in out.iter_mut().zip(sample(tx, ty)?) {
                             *value += tap * weight;
                         }
                     }
@@ -2835,24 +2826,24 @@ pub fn perspective_warp_raster_with_gpu(
             }
         }
         out[3] = out[3].clamp(0.0, 1.0);
-        out
+        Ok(out)
     };
 
-    let compute_cpu_tile = |&tile: &TileCoord| -> (TileCoord, [f32; 4], [Option<Vec<f32>>; 4]) {
+    let compute_cpu_tile = |&tile: &TileCoord| -> Result<CpuWarpTile, NodeError> {
         let (origin_x, origin_y) = tile.origin_world();
-        let pixel = |lx, ly| {
-            inverse
-                .project_point((origin_x + lx) as f32 + 0.5, (origin_y + ly) as f32 + 0.5)
-                .map_or([0.0; 4], |source| {
-                    filtered(source[0] - 0.5, source[1] - 0.5)
-                })
+        let pixel = |lx, ly| -> Result<[f32; 4], NodeError> {
+            match inverse.project_point((origin_x + lx) as f32 + 0.5, (origin_y + ly) as f32 + 0.5)
+            {
+                Some(source) => filtered(source[0] - 0.5, source[1] - 0.5),
+                None => Ok([0.0; 4]),
+            }
         };
         let x_start = output_bbox.min_x.saturating_sub(origin_x).max(0);
         let y_start = output_bbox.min_y.saturating_sub(origin_y).max(0);
         let x_end = output_bbox.max_x.saturating_sub(origin_x).min(tile_size);
         let y_end = output_bbox.max_y.saturating_sub(origin_y).min(tile_size);
 
-        let first = pixel(x_start, y_start);
+        let first = pixel(x_start, y_start)?;
         let mut planes: [Option<Vec<f32>>; 4] = [None, None, None, None];
         for ly in y_start..y_end {
             let row = ly as usize * TILE_SIZE as usize;
@@ -2860,7 +2851,7 @@ pub fn perspective_warp_raster_with_gpu(
             // value, and only pixels inside the data window are sampled.
             let start = if ly == y_start { x_start + 1 } else { x_start };
             for lx in start..x_end {
-                let rgba = pixel(lx, ly);
+                let rgba = pixel(lx, ly)?;
                 let i = row + lx as usize;
                 for (c, plane) in planes.iter_mut().enumerate() {
                     if let Some(values) = plane {
@@ -2873,7 +2864,7 @@ pub fn perspective_warp_raster_with_gpu(
                 }
             }
         }
-        (tile, first, planes)
+        Ok((tile, first, planes))
     };
 
     let mut red = ChannelPlane::new();
@@ -2901,15 +2892,18 @@ pub fn perspective_warp_raster_with_gpu(
                     let (origin_x, origin_y) = tile.origin_world();
                     let x_start = output_bbox.min_x.saturating_sub(origin_x).max(0);
                     let y_start = output_bbox.min_y.saturating_sub(origin_y).max(0);
+                    let x_end = output_bbox.max_x.saturating_sub(origin_x).min(tile_size);
+                    let y_end = output_bbox.max_y.saturating_sub(origin_y).min(tile_size);
 
-                    // Test all four tile pixel-center corners. Requiring
+                    // Test all four active pixel-center corners. Requiring
                     // w > 1e-6 at every corner guarantees the inverse
-                    // homography is convex and horizon-free across the whole
-                    // tile.
-                    let min_fx = origin_x as f32 + 0.5;
-                    let min_fy = origin_y as f32 + 0.5;
-                    let max_fx = origin_x as f32 + tile_size as f32 - 0.5;
-                    let max_fy = origin_y as f32 + tile_size as f32 - 0.5;
+                    // homography is convex and horizon-free across the
+                    // tile's bounded output window without reading tiles
+                    // only referenced outside that window.
+                    let min_fx = origin_x as f32 + x_start as f32 + 0.5;
+                    let min_fy = origin_y as f32 + y_start as f32 + 0.5;
+                    let max_fx = origin_x as f32 + x_end as f32 - 0.5;
+                    let max_fy = origin_y as f32 + y_end as f32 - 0.5;
                     let corners = [
                         (min_fx, min_fy),
                         (max_fx, min_fy),
@@ -2981,8 +2975,10 @@ pub fn perspective_warp_raster_with_gpu(
                                     }
                                     None => false,
                                 };
-                                if within_budget {
-                                    let gathered = gather_warp_region(&sample, gx0, gy0, gx1, gy1);
+                                let impulse_rounding_shifted =
+                                    filter == SampleFilter::Impulse && (gx0 != 0 || gy0 != 0);
+                                if within_budget && !impulse_rounding_shifted {
+                                    let gathered = gather_warp_region(&sample, gx0, gy0, gx1, gy1)?;
                                     // CPU maps output pixel centers through
                                     // `inverse`, then subtracts 0.5 to reach
                                     // pixel-index space and the gathered origin.
@@ -3011,7 +3007,7 @@ pub fn perspective_warp_raster_with_gpu(
                         }
                     }
 
-                    let (tile, first, planes) = compute_cpu_tile(&tile);
+                    let (tile, first, planes) = compute_cpu_tile(&tile)?;
                     Ok(PreparedWarpTile::Cpu {
                         tile,
                         first,
@@ -3110,12 +3106,11 @@ pub fn perspective_warp_raster_with_gpu(
         }
     } else {
         let results = if use_parallel {
-            parallel_map_ordered(&tiles, |tile| Ok(compute_cpu_tile(tile)))?
+            parallel_map_ordered(&tiles, compute_cpu_tile)?
         } else {
             tiles
                 .iter()
                 .map(compute_cpu_tile)
-                .map(Ok)
                 .collect::<Result<Vec<_>, NodeError>>()?
         };
         for (tile, first, planes) in results {
@@ -3877,7 +3872,7 @@ pub fn defocus_raster_with_roi_and_gpu(
             let params = DefocusParams::new(
                 radius,
                 aspect,
-                op.mix.clamp(0.0, 1.0),
+                op.mix,
                 inv_weight_sum as f32,
                 r_x as u32,
                 r_y as u32,
@@ -4279,7 +4274,8 @@ mod tests {
                 "CPU RGBA unpremult: {cpu:?} vs {expected}"
             );
         }
-        if let Some(engine) = shared_test_engine() {
+        if let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        {
             let gpu = engine
                 .grade_tile(
                     &input.repeat(TILE_PIXELS),
@@ -4324,7 +4320,8 @@ mod tests {
             "CPU Alpha unselected red became non-positive-infinity: {cpu_alpha:?}"
         );
 
-        if let Some(engine) = shared_test_engine() {
+        if let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        {
             let gpu_rgb = engine
                 .grade_tile(
                     &rgb_input.repeat(TILE_PIXELS),
@@ -4450,7 +4447,9 @@ mod tests {
             }
         }
 
-        let Some(engine) = crate::shader::shared_test_engine() else {
+        let Some(engine) =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping Merge2 GPU parity test");
             return;
         };
@@ -4709,7 +4708,9 @@ mod tests {
         }
 
         // GPU vs CPU parity within 1e-4.
-        if let Some(engine) = crate::shader::shared_test_engine() {
+        if let Some(engine) =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        {
             let gpu = blur_padded_tile(&padded, radius, sigma, padded_width, true, Some(&engine))
                 .expect("blur dispatch");
             assert_eq!(gpu.len(), crate::shader::TILE_RGBA_VALUES);
@@ -5402,7 +5403,8 @@ mod tests {
     fn merge_extreme_hdr_matches_gpu() {
         use crate::shader::{MergeParams, TILE_RGBA_VALUES, shared_test_engine};
 
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping extreme-HDR Merge2 GPU parity test");
             return;
         };
@@ -5510,7 +5512,8 @@ mod tests {
     fn grade_extreme_values_match_gpu() {
         use crate::shader::{GradeParams, shared_test_engine};
 
-        let Some(engine) = shared_test_engine() else {
+        let Some(engine) = shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping extreme Grade GPU parity test");
             return;
         };
@@ -5583,7 +5586,7 @@ mod tests {
         use crate::{BBox, Channel, ChannelPlane, EdgeMode, Format, MergeOp, Raster2D, TileBuffer};
         use std::sync::Arc;
 
-        let engine = shared_test_engine();
+        let engine = shared_test_engine().expect("GPU shader/pipeline compilation failed");
 
         // Background: 64x64 plate, uniform orange [0.8, 0.4, 0.2, 1.0].
         let mut bg = Raster2D::new(
@@ -5876,7 +5879,9 @@ mod tests {
 
     #[test]
     fn batched_gpu_grade_matches_cpu_for_modes_masks_and_mixed_tiles() {
-        let Some(engine) = crate::shader::shared_test_engine() else {
+        let Some(engine) =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping batched Grade raster test");
             return;
         };
@@ -5968,7 +5973,9 @@ mod tests {
 
     #[test]
     fn batched_gpu_merge_matches_cpu_for_masks_hdr_and_also_merge() {
-        let Some(engine) = crate::shader::shared_test_engine() else {
+        let Some(engine) =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping batched Merge2 raster test");
             return;
         };
@@ -6281,7 +6288,8 @@ mod tests {
 
     #[test]
     fn gpu_defocus_raster_matches_cpu_with_mask_roi_and_missing_alpha() {
-        let engine = crate::shader::shared_test_engine();
+        let engine =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed");
         let Some(engine) = engine else {
             eprintln!("no GPU adapter available; skipping defocus GPU vs CPU test");
             return;
@@ -6531,7 +6539,9 @@ mod tests {
 
     #[test]
     fn gpu_perspective_warp_all_filters_match_cpu_and_fallback_on_horizon() {
-        let Some(engine) = crate::shader::shared_test_engine() else {
+        let Some(engine) =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping perspective warp GPU parity test");
             return;
         };
@@ -6701,7 +6711,9 @@ mod tests {
 
     #[test]
     fn transform_gathered_tile_dispatches_every_filter_with_and_without_gpu() {
-        let Some(engine) = crate::shader::shared_test_engine() else {
+        let Some(engine) =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping gathered tile dispatch test");
             return;
         };
@@ -6759,5 +6771,216 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn perspective_warp_lazy_source_readback_skips_unreachable_gpu_tiles() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }));
+        let Ok(adapter) = adapter else {
+            eprintln!("no GPU adapter available; skipping lazy warp readback test");
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("lazy-warp-readback-device"),
+                ..Default::default()
+            }))
+        else {
+            eprintln!("no GPU device available; skipping lazy warp readback test");
+            return;
+        };
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let engine = GpuComputeEngine::try_new(Arc::clone(&device), Arc::clone(&queue))
+            .expect("GPU shader/pipeline compilation failed");
+        let small_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unreadable-warp-source-buffer"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let rgba = Arc::new(
+            GpuResidentRgba::new(Arc::new(small_buffer), device, queue, None)
+                .expect("small gpu-resident tile constructs"),
+        );
+        let mut input = Raster2D::new(
+            crate::Format::new("unreadable-warp", 64, 64, 1.0),
+            BBox::new(0, 0, 64, 64),
+            EdgeMode::BlackOutside,
+        );
+        let mut red = ChannelPlane::new();
+        red.insert(
+            TileCoord::new(0, 0),
+            Arc::new(
+                TileBuffer::from_gpu_resident(Arc::clone(&rgba), 0, None)
+                    .expect("gpu-resident tile"),
+            ),
+        );
+        input.insert_channel(Channel::RgbaRed, red);
+        let matrix = Mat3x3::identity();
+
+        let offscreen = BBox::new(128, 128, 160, 160);
+        let output = perspective_warp_raster_with_gpu(
+            &input,
+            &matrix,
+            offscreen,
+            SampleFilter::Bilinear,
+            None,
+            Some(&engine),
+        )
+        .expect("off-screen warp must not read back unreachable source tiles");
+        assert_eq!(output.sample_rgba(128, 128), [0.0, 0.0, 0.0, 0.0]);
+
+        let onscreen = BBox::new(0, 0, 64, 64);
+        let result = perspective_warp_raster_with_gpu(
+            &input,
+            &matrix,
+            onscreen,
+            SampleFilter::Bilinear,
+            None,
+            Some(&engine),
+        );
+        assert!(
+            result.is_err(),
+            "on-screen warp touching the unreadable tile must fail"
+        );
+    }
+
+    #[test]
+    fn perspective_warp_impulse_half_pixel_shift_matches_cpu_bit_for_bit() {
+        let Some(engine) =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
+            eprintln!("no GPU adapter available; skipping impulse rounding test");
+            return;
+        };
+        let input = warp_test_raster(
+            "impulse-half-pixel",
+            64,
+            64,
+            EdgeMode::BlackOutside,
+            true,
+            false,
+        );
+        let matrix = Mat3x3::translate(0.5, 0.5);
+        let output_bbox = BBox::new(-16, -16, 80, 80);
+        let cpu =
+            perspective_warp_raster(&input, &matrix, output_bbox, SampleFilter::Impulse, None)
+                .expect("cpu impulse warp");
+        let gpu = perspective_warp_raster_with_gpu(
+            &input,
+            &matrix,
+            output_bbox,
+            SampleFilter::Impulse,
+            None,
+            Some(&engine),
+        )
+        .expect("gpu impulse warp");
+        for y in output_bbox.min_y..output_bbox.max_y {
+            for x in output_bbox.min_x..output_bbox.max_x {
+                let expected = cpu.sample_rgba(x, y);
+                let actual = gpu.sample_rgba(x, y);
+                for channel in 0..4 {
+                    assert_eq!(
+                        actual[channel].to_bits(),
+                        expected[channel].to_bits(),
+                        "impulse mismatch at ({x},{y}) channel {channel}: {actual:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn defocus_gpu_mix_above_one_with_mask_matches_cpu() {
+        let Some(engine) =
+            crate::shader::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
+            eprintln!("no GPU adapter available; skipping defocus mix/mask test");
+            return;
+        };
+        let size = 64u32;
+        let bbox = BBox::new(0, 0, size as i32, size as i32);
+        let mut input = Raster2D::new(
+            crate::Format::new("defocus-mix", size, size, 1.0),
+            bbox,
+            EdgeMode::BlackOutside,
+        );
+        let mut red = ChannelPlane::new();
+        let mut values = vec![0.0f32; TILE_PIXELS];
+        let center = 32usize * TILE_SIZE as usize + 32;
+        values[center] = 1.0;
+        red.insert(
+            TileCoord::new(0, 0),
+            Arc::new(TileBuffer::from_vec(values, None).expect("dense tile")),
+        );
+        input.insert_channel(Channel::RgbaRed, red);
+
+        let mut mask = Raster2D::new(
+            crate::Format::new("defocus-mask", size, size, 1.0),
+            bbox,
+            EdgeMode::BlackOutside,
+        );
+        let mut mask_plane = ChannelPlane::new();
+        let mask_value = Arc::new(TileBuffer::new_uniform(0.25));
+        for tile in bbox.tile_coords() {
+            mask_plane.insert(tile, Arc::clone(&mask_value));
+        }
+        mask.insert_channel(Channel::RgbaAlpha, mask_plane);
+
+        let op = DefocusOp {
+            radius: 4.0,
+            aspect: 1.0,
+            mix: 2.0,
+        };
+        let governor = MemoryGovernor::new(16 * 1024 * 1024);
+        let cpu = defocus_raster_with_roi(&input, Some(&mask), &op, None, Some(&governor))
+            .expect("cpu defocus");
+        let gpu = defocus_raster_with_roi_and_gpu(
+            &input,
+            Some(&mask),
+            &op,
+            None,
+            Some(&governor),
+            Some(&engine),
+        )
+        .expect("gpu defocus");
+        let full_blur = defocus_raster_with_roi(
+            &input,
+            None,
+            &DefocusOp {
+                radius: 4.0,
+                aspect: 1.0,
+                mix: 1.0,
+            },
+            None,
+            Some(&governor),
+        )
+        .expect("cpu full defocus");
+        let blurred_center = full_blur.sample_rgba(32, 32)[0];
+        let expected_center = 1.0 + 0.5 * (blurred_center - 1.0);
+        for y in 0..size as i32 {
+            for x in 0..size as i32 {
+                let expected = cpu.sample_rgba(x, y);
+                let actual = gpu.sample_rgba(x, y);
+                for channel in 0..4 {
+                    assert!(
+                        (actual[channel] - expected[channel]).abs() <= 1e-4,
+                        "defocus mix/mask mismatch at ({x},{y}) channel {channel}: {actual:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            (gpu.sample_rgba(32, 32)[0] - expected_center).abs() <= 1e-4,
+            "mix 2.0 * mask 0.25 should use 0.5 amount: gpu {} vs expected {expected_center}",
+            gpu.sample_rgba(32, 32)[0]
+        );
     }
 }

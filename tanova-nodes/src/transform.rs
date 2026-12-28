@@ -1490,7 +1490,9 @@ mod tests {
 
     #[test]
     fn transform_node_gpu_all_filters_match_cpu() {
-        let Some(engine) = tanova_render::shared_test_engine() else {
+        let Some(engine) =
+            tanova_render::shared_test_engine().expect("GPU shader/pipeline compilation failed")
+        else {
             eprintln!("no GPU adapter available; skipping Transform node GPU parity test");
             return;
         };

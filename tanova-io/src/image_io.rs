@@ -213,16 +213,15 @@ pub fn write_image_to_path_with_options_and_cancel(
     let bounds = raster.format.to_bbox();
     let width = bounds.width().max(1) as u32;
     let height = bounds.height().max(1) as u32;
-    let pixel = |x: u32, y: u32| {
-        raster
-            .sample_rgba(bounds.min_x + x as i32, bounds.max_y - 1 - y as i32)
-            .map(|v| {
-                if v.is_finite() {
-                    v.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
+    let pixel = |x: u32, y: u32| -> Result<[f32; 4], NodeError> {
+        let pixel = raster.try_sample_rgba(bounds.min_x + x as i32, bounds.max_y - 1 - y as i32)?;
+        Ok(pixel.map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }))
     };
     let data = if format == ImageFormat::Tiff {
         let mut buffer = ImageBuffer::new(width, height);
@@ -234,7 +233,7 @@ pub fn write_image_to_path_with_options_and_cancel(
                 buffer.put_pixel(
                     x,
                     y,
-                    image::Rgba(pixel(x, y).map(|v| (v * 65535.0).round() as u16)),
+                    image::Rgba(pixel(x, y)?.map(|v| (v * 65535.0).round() as u16)),
                 );
             }
         }
@@ -246,7 +245,7 @@ pub fn write_image_to_path_with_options_and_cancel(
                 exr::check_cancelled(cancel)?;
             }
             for x in 0..width {
-                let [r, g, b, _] = pixel(x, y).map(|v| (v * 255.0).round() as u8);
+                let [r, g, b, _] = pixel(x, y)?.map(|v| (v * 255.0).round() as u8);
                 buffer.put_pixel(x, y, image::Rgb([r, g, b]));
             }
         }
@@ -261,7 +260,7 @@ pub fn write_image_to_path_with_options_and_cancel(
                 buffer.put_pixel(
                     x,
                     y,
-                    image::Rgba(pixel(x, y).map(|v| (v * 255.0).round() as u8)),
+                    image::Rgba(pixel(x, y)?.map(|v| (v * 255.0).round() as u8)),
                 );
             }
         }
@@ -274,12 +273,12 @@ pub fn write_image_to_path_with_options_and_cancel(
         ".tanova_img_tmp_{}_{serial}.tmp",
         std::process::id()
     ));
-    let mut temp_guard = exr::TempFileGuard::new(temp.clone());
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)
         .map_err(|err| error(&err))?;
+    let mut temp_guard = exr::TempFileGuard::new(temp.clone());
     let mut writer = BufWriter::new(file);
     let write_result = {
         let mut cancellable = exr::CancellableSeekWriter::new(&mut writer, cancel);

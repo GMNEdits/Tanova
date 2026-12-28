@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Milestone 56 - GPU Defocus, GPU Higher-Order Spatial Filters & Cooperative Mid-Encode EXR Cancel
+
+GPU Defocus, all-filter GPU spatial resampling for Transform and CornerPin2D, and cooperative mid-encode cancellation for EXR and still exports.
+
+### Added
+
+- **GPU `Defocus` (`DEFOCUS_WGSL`):** Batched elliptical disk convolution with TDR-safe chunking, bounded host gather, uniform alpha/tile preservation, mask/mix parity, and CPU fallback.
+- **GPU Higher-Order Spatial Filters (`TRANSFORM_WGSL`, `Transform`, `CornerPin2D`):** Extended GPU resampling from bilinear-only to all 5 `SampleFilter` modes (`Impulse`, `Bilinear`, `Cubic`, `Mitchell`, `Lanczos4`) with exact CPU parity, unclamped HDR RGB + clamped alpha, lazy source tile readback, and horizon-aware CPU fallback.
+- **Cooperative Mid-Encode EXR & Still Cancel (`tanova-io`, `Write`, `tanova-kernel`):** Mid-frame cancellation across scanline gathering, half-float conversion, and block compression via `CancellableSeekWriter` with safe temp-file cleanup, fallible exporter reads before atomic rename, and typed cancel vs error diagnostics.
+
 ### Milestone 55 - Batched GPU Tile Dispatches, TileStorage::GpuResident & Expanded ROI / Smart Fit
 
 Batched GPU tile dispatches, zero-readback GPU tile chaining, expanded ROI culling with Smart Fit, 4K Viewer smoothness, and UI polish.
@@ -17,6 +27,7 @@ Batched GPU tile dispatches, zero-readback GPU tile chaining, expanded ROI culli
 - **`TileStorage::GpuResident` Zero-Readback Chaining (`tanova-render/src/{tile.rs,shader.rs,ops.rs,lib.rs}`):** Added `GpuResidentRgba` (erased behind an internal `Send + Sync` backend trait) with `OnceLock` lazy CPU readback and `MemoryGovernor` permit accounting, keeping chained `Grade` and `Merge2` tiles resident on GPU with zero intermediate CPU roundtrips.
 - **Expanded ROI Culling, Smart `Fit` & 4K Viewer Smoothness (`tanova-nodes/src/{color_correct.rs,constant.rs,checkerboard.rs}`, `tanova-kernel/src/bus.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):** Expanded `ViewportRoi` culling to `ColorCorrect` and `Constant`, added a 75% Smart `Fit` area threshold, stamped authoritative `FrameNotification.viewport_roi` for both `1V` and `2V` progressive partial-ROI texture uploads, added pre-paint pan/zoom navigation, `Nearest` mag / `Linear` min texture filtering, throttled in-flight-safe live pan ROI dispatch, parallel row-template `CheckerBoard2`, and parallel direct-slice `ColorCorrect` with `gamma == 1.0` `powf` bypass.
 - **UI Polish (`tanova-ui/src/{canvas.rs,viewer.rs}`):** Added interactive `StickyNote` corner/edge resize handles (`bdwidth`/`bdheight`) with UTF-8 line wrapping and fixed compact `2V` Viewer toolbar `[Bind]` wrapping at `475 px`.
+- **Milestone 55 Pass 1 & Pass 2 Hardening:** Fallible GPU-resident readbacks, kernel-authoritative `graph_revision`, `Transform` ROI culling/identity bypass/auto-center, `1V` toolbar fit, and Windows test stabilization.
 
 ### Milestone 54C - Forward-Safe Schema v2, Central Animation Keymap, Stretch Box & Dope Sheet Copy/Paste
 

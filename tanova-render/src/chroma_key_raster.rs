@@ -1317,7 +1317,12 @@ mod tests {
             dilate: 1.0,
             ..ChromaKeyParams::default()
         };
-        let result = rasterize_chroma_key(&plate, Some(&mask), &params, None);
+        let readable_plate = raster(BBox::new(0, 0, 256, 256), [0.1, 0.7, 0.1, 1.0]);
+        assert!(
+            rasterize_chroma_key(&readable_plate, None, &params, None).is_ok(),
+            "readable plate should key without a mask"
+        );
+        let result = rasterize_chroma_key(&readable_plate, Some(&mask), &params, None);
         assert!(
             result.is_err(),
             "chroma key should fail on GPU-resident mask apron readback"

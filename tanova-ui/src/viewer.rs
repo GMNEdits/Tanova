@@ -708,6 +708,7 @@ impl ViewerPanel {
         self.wipe_ready = false;
         self.wipe_dragging = false;
         self.wipe_scratch_rgba8 = Vec::new();
+        self.wipe_readback_error = None;
     }
 
     pub fn set_wipe_packet(

@@ -555,12 +555,12 @@ fn write_atomically(
     check_cancelled(cancel)?;
     let serial = NEXT_WRITE_TEMP.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(".tanova_tmp_{}_{serial}.tmp", std::process::id()));
-    let mut temp_guard = TempFileGuard::new(temp.clone());
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)
         .map_err(|error| write_io_error(path, "Create EXR temporary file for", error))?;
+    let mut temp_guard = TempFileGuard::new(temp.clone());
     let mut writer = BufWriter::new(file);
     let result = encode(&mut writer).and_then(|()| {
         check_cancelled(cancel)?;
@@ -675,10 +675,10 @@ pub fn write_exr_with_options_and_cancel(
         let nuke_y = (bounds.max_y - 1) - exr_y as i32;
         for exr_x in 0..width {
             let nuke_x = bounds.min_x + exr_x as i32;
-            r_data.push(raster.sample(&Channel::RgbaRed, nuke_x, nuke_y));
-            g_data.push(raster.sample(&Channel::RgbaGreen, nuke_x, nuke_y));
-            b_data.push(raster.sample(&Channel::RgbaBlue, nuke_x, nuke_y));
-            a_data.push(raster.sample(&Channel::RgbaAlpha, nuke_x, nuke_y));
+            r_data.push(raster.try_sample(&Channel::RgbaRed, nuke_x, nuke_y)?);
+            g_data.push(raster.try_sample(&Channel::RgbaGreen, nuke_x, nuke_y)?);
+            b_data.push(raster.try_sample(&Channel::RgbaBlue, nuke_x, nuke_y)?);
+            a_data.push(raster.try_sample(&Channel::RgbaAlpha, nuke_x, nuke_y)?);
         }
     }
 
@@ -715,7 +715,12 @@ pub fn write_exr_with_options_and_cancel(
                         let nuke_y = (bounds.max_y - 1) - exr_y as i32;
                         for exr_x in 0..width {
                             let nuke_x = bounds.min_x + exr_x as i32;
-                            z_data.push(plane.sample(nuke_x, nuke_y, bounds, raster.edge_mode));
+                            z_data.push(plane.try_sample(
+                                nuke_x,
+                                nuke_y,
+                                bounds,
+                                raster.edge_mode,
+                            )?);
                         }
                     }
                     channel_list.push(AnyChannel::new(
@@ -740,12 +745,12 @@ pub fn write_exr_with_options_and_cancel(
                             let nuke_y = (bounds.max_y - 1) - exr_y as i32;
                             for exr_x in 0..width {
                                 let nuke_x = bounds.min_x + exr_x as i32;
-                                custom_data.push(plane.sample(
+                                custom_data.push(plane.try_sample(
                                     nuke_x,
                                     nuke_y,
                                     bounds,
                                     raster.edge_mode,
-                                ));
+                                )?);
                             }
                         }
                         channel_list.push(AnyChannel::new(

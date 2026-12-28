@@ -2133,7 +2133,6 @@ impl ActiveWriteJob {
                     (path, false, start.elapsed().as_secs_f64() * 1000.0)
                 }
                 Err(NodeError::Cancelled) => return Some(WriteOutcome::Cancelled),
-                Err(_) if cancel.load(Ordering::SeqCst) => return Some(WriteOutcome::Cancelled),
                 Err(error) => return Some(WriteOutcome::Failed(error.to_string())),
             }
         };
@@ -3361,6 +3360,7 @@ fn apply_kernel_message(
                     is_dirty: undo.is_dirty(),
                 });
                 *render_dirty = true;
+                *graph_revision = graph_revision.wrapping_add(1);
             }
         }
         KernelMessage::RequestRender => {
@@ -3369,6 +3369,7 @@ fn apply_kernel_message(
         KernelMessage::TriggerRender => {
             dag.cache_mut().clear();
             *render_dirty = true;
+            *graph_revision = graph_revision.wrapping_add(1);
         }
         KernelMessage::ReloadNode { node } => {
             dag.invalidate_downstream(node);
@@ -5866,6 +5867,84 @@ mod tests {
             KernelEvent::WriteFailed { .. }
                 | KernelEvent::WriteCompleted { .. }
                 | KernelEvent::ScriptError { .. }
+        )));
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn write_job_cancel_flag_does_not_mask_genuine_exporter_failure() {
+        let kernel = KernelHandle::spawn().expect("kernel");
+        let (entered_tx, entered_rx) = unbounded();
+        let (release_tx, release_rx) = unbounded();
+
+        let mut context = EvalContext::new();
+        context.insert(Time(42.0));
+        context.insert(ProxyScale(0.25));
+        context.insert(ContextFrameExporter(Arc::new(move |_, _, ctx, _| {
+            let cancel_flag = ctx
+                .get::<crate::types::WriteCancelFlag>()
+                .expect("ActiveWriteJob must attach WriteCancelFlag")
+                .0
+                .clone();
+            entered_tx.send(()).expect("signal entered export");
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release export");
+            assert!(
+                cancel_flag.load(Ordering::SeqCst),
+                "cancel_write_render must flip the context WriteCancelFlag"
+            );
+            Err(NodeError::ExecutionFailed("disk full".into()))
+        })));
+
+        let mut dag = Dag::new();
+        let (evaluated, _evaluations) = unbounded();
+        let (_pull_tx, pull_rx) = unbounded();
+        dag.add_node_with_implementation(
+            WRITE_PROBE,
+            "Write",
+            Arc::new(WriteProbe {
+                evaluated,
+                blocked_frame: None,
+                release: pull_rx,
+            }),
+        )
+        .expect("probe");
+        kernel
+            .send(KernelMessage::SetBaseContext(context))
+            .expect("context");
+        kernel
+            .send(KernelMessage::ReplaceDag {
+                dag: Box::new(dag),
+                viewer_target: Some(WRITE_PROBE),
+            })
+            .expect("graph");
+        assert_viewer_context(&kernel);
+        while kernel.events().try_recv().is_ok() {}
+
+        start_write(&kernel, 3, 1, false);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("exporter entered");
+        kernel.cancel_write_render();
+        release_tx.send(()).expect("unblock exporter");
+
+        assert!(matches!(
+            write_event(&kernel),
+            KernelEvent::WriteStarted { .. }
+        ));
+        let failed = write_event(&kernel);
+        assert!(
+            matches!(
+                failed,
+                KernelEvent::WriteFailed { frame: 1, ref message, .. }
+                    if message.contains("disk full")
+            ),
+            "expected preserved diagnostic, got {failed:?}"
+        );
+        assert!(kernel.events().try_iter().all(|event| !matches!(
+            event,
+            KernelEvent::WriteCancelled { .. } | KernelEvent::WriteCompleted { .. }
         )));
         kernel.shutdown();
     }

@@ -19147,4 +19147,94 @@ Constant {
         let _ = std::fs::remove_dir_all(&recovery_dir);
         app.kernel.shutdown();
     }
+
+    #[test]
+    fn unreadable_gpu_resident_export_fails_without_publishing_or_temp_files() {
+        let _gpu_lock = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(gpu) = pollster::block_on(init_gpu()) else {
+            eprintln!("no GPU adapter available; skipping unreadable export test");
+            return;
+        };
+        let small_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unreadable-export-buffer"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let rgba = Arc::new(
+            tanova_render::GpuResidentRgba::new(
+                Arc::new(small_buffer),
+                gpu.device.clone(),
+                gpu.queue.clone(),
+                None,
+            )
+            .expect("small gpu-resident tile constructs"),
+        );
+        let mut raster = Raster2D::new(
+            tanova_render::Format::new("unreadable", 16, 16, 1.0),
+            tanova_render::BBox::new(0, 0, 16, 16),
+            tanova_render::EdgeMode::BlackOutside,
+        );
+        let mut red = tanova_render::ChannelPlane::new();
+        red.insert(
+            tanova_render::TileCoord::new(0, 0),
+            Arc::new(
+                tanova_render::TileBuffer::from_gpu_resident(Arc::clone(&rgba), 0, None)
+                    .expect("gpu-resident tile wrapper"),
+            ),
+        );
+        raster.insert_channel(tanova_render::Channel::RgbaRed, red);
+
+        let root = std::env::temp_dir().join(format!(
+            "tanova-io-readback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::create_dir_all(&root).expect("fixture directory");
+        let exr_path = root.join("plate.exr");
+        let png_path = root.join("plate.png");
+        std::fs::write(&exr_path, b"original exr").expect("seed exr");
+        std::fs::write(&png_path, b"original png").expect("seed png");
+
+        let exr_result = tanova_io::write_exr_with_options_and_cancel(
+            &exr_path,
+            &raster,
+            "rgba",
+            tanova_io::ExrWriteOptions::default(),
+            None,
+        );
+        assert!(
+            exr_result.is_err(),
+            "EXR export must propagate GPU readback failure"
+        );
+        let png_result = tanova_io::write_image_to_path_with_options_and_cancel(
+            &png_path,
+            &raster,
+            "rgba",
+            tanova_io::ExrWriteOptions::default(),
+            None,
+        );
+        assert!(
+            png_result.is_err(),
+            "still export must propagate GPU readback failure"
+        );
+
+        assert_eq!(std::fs::read(&exr_path).expect("read exr"), b"original exr");
+        assert_eq!(std::fs::read(&png_path).expect("read png"), b"original png");
+        assert!(
+            std::fs::read_dir(&root)
+                .expect("list fixture directory")
+                .all(|entry| entry
+                    .expect("directory entry")
+                    .path()
+                    .extension()
+                    .is_none_or(|extension| extension != "tmp")),
+            "failed exports must leave no temporary files behind"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
