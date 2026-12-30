@@ -73,6 +73,7 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "Ramp",
     "Roto",
     "CornerPin2D",
+    "Tracker",
     "Defocus",
     "Glow",
     "ChromaKey",

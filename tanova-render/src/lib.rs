@@ -18,6 +18,7 @@ pub mod roto;
 pub mod scopes;
 pub mod shader;
 pub mod tile;
+pub mod tracker;
 
 pub use chroma_key_raster::{ChromaKeyParams, ChromaKeyView, ChromaMaskMode, rasterize_chroma_key};
 pub use color::{ColorSpace, CubeLut, CubeLutKind, colorspace_raster, cube_lut_raster};
@@ -55,6 +56,11 @@ pub use shader::{
 pub use tile::{
     Channel, ChannelPlane, DisplayTransform, GpuResidentRgba, Raster2D, TILE_BYTES, TileBuffer,
     ViewerChannel, apply_viewer_display_rgb, extract_padded_tile, rec709_luma,
+};
+pub use tracker::{
+    TrackChannel, TrackMatchResult, TrackPatchConfig, TrackPatternMode, TrackPointSample,
+    TrackerSimilarityParams, TrackerTransformMode, solve_tracker_matrix, solve_tracker_similarity,
+    track_patch_between_rasters,
 };
 
 pub use pool::parallel_map_ordered;

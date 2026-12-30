@@ -61,6 +61,7 @@ fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
         "Shuffle",
         "Switch",
         "TimeOffset",
+        "Tracker",
         "Unpremult",
         "Viewer",
         "Write",
@@ -82,6 +83,11 @@ fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
             }
             "ColorCorrect" => {
                 knobs.insert("gamma", KnobValue::Float(0.01));
+            }
+            "Tracker" => {
+                knobs.insert("transform", KnobValue::Text("match_move".into()));
+                knobs.insert("track1_ref", KnobValue::Color([0.0, 0.0, 0.0, 0.0]));
+                knobs.insert("track1", KnobValue::Color([1.5, 0.5, 0.0, 0.0]));
             }
             _ => {}
         }
