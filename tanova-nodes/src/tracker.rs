@@ -11,12 +11,13 @@
 use std::sync::Arc;
 
 use tanova_kernel::{
-    EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
-    PortId,
+    AnimationCurve, Dag, EvalContext, InterpMode, KnobTable, KnobValue, NodeCartridgeDescriptor,
+    NodeError, NodeId, NodeTrait, Packet, PortId, Time, UndoableCommand,
 };
 use tanova_render::{
-    BBox, EvalContextGpu, Mat3x3, SampleFilter, TrackPointSample, TrackerTransformMode,
-    perspective_warp_raster_with_gpu, solve_tracker_matrix,
+    BBox, EvalContextGpu, Mat3x3, SampleFilter, TrackPointSample, TrackerSimilarityParams,
+    TrackerTransformMode, perspective_warp_raster_with_gpu, solve_tracker_matrix,
+    solve_tracker_similarity,
 };
 
 use crate::util::{
@@ -374,6 +375,272 @@ inventory::submit! {
         default_knobs,
         factory,
     }
+}
+
+/// Export target solved from a [`TrackerNode`]'s track curves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrackerExportKind {
+    /// Bake match-move similarity into a `Transform` node.
+    TransformMatchMove,
+    /// Bake stabilize similarity into a `Transform` node.
+    TransformStabilize,
+    /// Bake projective match into a `CornerPin2D` node.
+    CornerPinMatchMove,
+    /// Bake projective stabilize into a `CornerPin2D` node.
+    CornerPinStabilize,
+}
+
+impl TrackerExportKind {
+    /// Target cartridge kind for this export.
+    pub fn node_kind(self) -> &'static str {
+        match self {
+            Self::TransformMatchMove | Self::TransformStabilize => "Transform",
+            Self::CornerPinMatchMove | Self::CornerPinStabilize => "CornerPin2D",
+        }
+    }
+}
+
+fn tracker_export_frames(dag: &Dag, tracker_node: NodeId, enabled: &[usize]) -> Vec<f64> {
+    let mut frames: Vec<f64> = Vec::new();
+    if let Some(node) = dag.node(tracker_node) {
+        for &track in enabled {
+            let knob_name = format!("track{track}");
+            if let Some(curves) = node.curves.get(&knob_name) {
+                for curve in curves {
+                    for key in &curve.keys {
+                        if key.frame.is_finite() {
+                            frames.push(key.frame);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    frames.sort_by(|a, b| a.total_cmp(b));
+    frames.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+    if frames.is_empty() {
+        frames.push(dag.current_frame());
+    }
+    frames
+}
+
+fn tracker_export_points(knobs: &KnobTable) -> Vec<TrackPointSample> {
+    let mut points = Vec::with_capacity(4);
+    for (index, &default_position) in DEFAULT_TRACK_POSITIONS.iter().enumerate() {
+        let track = index + 1;
+        if !bool_knob(knobs, &format!("track{track}_enable"), index == 0) {
+            continue;
+        }
+        let default_color = [default_position[0], default_position[1], 0.0, 0.0];
+        let current = color_knob(knobs, &format!("track{track}"), default_color);
+        let reference = color_knob(knobs, &format!("track{track}_ref"), default_color);
+        points.push(TrackPointSample {
+            reference: [reference[0], reference[1]],
+            current: [current[0], current[1]],
+            use_translate: bool_knob(knobs, &format!("track{track}_t"), true),
+            use_rotate: bool_knob(knobs, &format!("track{track}_r"), false),
+            use_scale: bool_knob(knobs, &format!("track{track}_s"), false),
+        });
+    }
+    points
+}
+
+fn color_curve_key(curves: &mut [AnimationCurve; 4], frame: f64, value: [f64; 4]) {
+    for (channel, curve) in curves.iter_mut().enumerate() {
+        curve.set_key(frame, value[channel], InterpMode::Linear);
+    }
+}
+
+fn finish_color_curves(curves: [AnimationCurve; 4]) -> Vec<AnimationCurve> {
+    curves.into_iter().collect()
+}
+
+fn set_curve_command(node: NodeId, name: &str, curves: Vec<AnimationCurve>) -> UndoableCommand {
+    UndoableCommand::SetKnobCurve {
+        node,
+        name: name.to_string(),
+        curves,
+        previous: Vec::new(),
+    }
+}
+
+/// Builds one atomic undo batch that adds a `Transform` or `CornerPin2D` node
+/// and bakes the tracker's enabled track curves into that node.
+///
+/// The frame union is every keyframe across enabled tracks' `track{i}` curves,
+/// or the DAG's current frame when no keys exist. `format_size` is the logical
+/// project format `(width, height)` used to map the four corner-pin handles.
+pub fn build_tracker_export_batch(
+    dag: &Dag,
+    tracker_node: NodeId,
+    new_node_id: NodeId,
+    kind: TrackerExportKind,
+    format_size: (u32, u32),
+) -> Result<UndoableCommand, NodeError> {
+    let node = dag
+        .node(tracker_node)
+        .ok_or(NodeError::UnknownNode(tracker_node.0))?;
+    if node.kind != "Tracker" {
+        return Err(NodeError::Other(format!(
+            "node #{} is {} and cannot be exported as a Tracker",
+            tracker_node.0, node.kind
+        )));
+    }
+    if dag.node(new_node_id).is_some() {
+        return Err(NodeError::NodeAlreadyExists(new_node_id.0));
+    }
+    let Some(snapshot) = dag.snapshot_node(tracker_node) else {
+        return Err(NodeError::UnknownNode(tracker_node.0));
+    };
+    let mut enabled = Vec::new();
+    for index in 0..4 {
+        let track = index + 1;
+        if bool_knob(&node.knobs, &format!("track{track}_enable"), index == 0) {
+            enabled.push(track);
+        }
+    }
+    let frames = tracker_export_frames(dag, tracker_node, &enabled);
+
+    let mut resolved_tables = Vec::with_capacity(frames.len());
+    for &frame in &frames {
+        let mut ctx = EvalContext::new();
+        ctx.insert(Time(frame));
+        resolved_tables.push(dag.resolve_node_knobs(tracker_node, &ctx)?);
+    }
+
+    let mut commands = Vec::new();
+    let node_kind = kind.node_kind();
+    commands.push(UndoableCommand::AddNode {
+        id: new_node_id,
+        kind: node_kind.to_string(),
+        x: snapshot.x + 180.0,
+        y: snapshot.y + 60.0,
+    });
+
+    let filter_value = text_knob(&resolved_tables[0], "filter", DEFAULT_FILTER);
+    commands.push(UndoableCommand::SetKnob {
+        node: new_node_id,
+        knob: "filter".to_string(),
+        value: KnobValue::Text(filter_value),
+        previous: KnobValue::Text(DEFAULT_FILTER.to_string()),
+    });
+
+    match kind {
+        TrackerExportKind::TransformMatchMove | TrackerExportKind::TransformStabilize => {
+            let stabilize = matches!(kind, TrackerExportKind::TransformStabilize);
+            let mut translate_curves: [AnimationCurve; 4] =
+                std::array::from_fn(|_| AnimationCurve::new());
+            let mut center_curves: [AnimationCurve; 4] =
+                std::array::from_fn(|_| AnimationCurve::new());
+            let mut rotate_curve = AnimationCurve::new();
+            let mut scale_curve = AnimationCurve::new();
+            let mut previous_rotation: Option<f64> = None;
+            for (&frame, knobs) in frames.iter().zip(resolved_tables.iter()) {
+                let points = tracker_export_points(knobs);
+                let params = solve_tracker_similarity(&points).unwrap_or(TrackerSimilarityParams {
+                    translate: [0.0, 0.0],
+                    rotate_deg: 0.0,
+                    scale: 1.0,
+                    center: [0.0, 0.0],
+                });
+                let mut rotation = f64::from(params.rotate_deg);
+                if let Some(previous) = previous_rotation {
+                    while rotation - previous > 180.0 {
+                        rotation -= 360.0;
+                    }
+                    while rotation - previous < -180.0 {
+                        rotation += 360.0;
+                    }
+                }
+                previous_rotation = Some(rotation);
+                let translate = [
+                    f64::from(params.translate[0]),
+                    f64::from(params.translate[1]),
+                ];
+                let center = [f64::from(params.center[0]), f64::from(params.center[1])];
+                let scale = f64::from(params.scale);
+                if stabilize {
+                    color_curve_key(
+                        &mut translate_curves,
+                        frame,
+                        [-translate[0], -translate[1], 0.0, 1.0],
+                    );
+                    color_curve_key(
+                        &mut center_curves,
+                        frame,
+                        [center[0] + translate[0], center[1] + translate[1], 0.0, 1.0],
+                    );
+                    rotate_curve.set_key(frame, -rotation, InterpMode::Linear);
+                    let inverse_scale = if scale.abs() > 1e-9 { 1.0 / scale } else { 1.0 };
+                    scale_curve.set_key(frame, inverse_scale, InterpMode::Linear);
+                } else {
+                    color_curve_key(
+                        &mut translate_curves,
+                        frame,
+                        [translate[0], translate[1], 0.0, 1.0],
+                    );
+                    color_curve_key(&mut center_curves, frame, [center[0], center[1], 0.0, 1.0]);
+                    rotate_curve.set_key(frame, rotation, InterpMode::Linear);
+                    scale_curve.set_key(frame, scale, InterpMode::Linear);
+                }
+            }
+            commands.push(set_curve_command(
+                new_node_id,
+                "translate",
+                finish_color_curves(translate_curves),
+            ));
+            commands.push(set_curve_command(
+                new_node_id,
+                "center",
+                finish_color_curves(center_curves),
+            ));
+            commands.push(set_curve_command(new_node_id, "rotate", vec![rotate_curve]));
+            commands.push(set_curve_command(new_node_id, "scale", vec![scale_curve]));
+        }
+        TrackerExportKind::CornerPinMatchMove | TrackerExportKind::CornerPinStabilize => {
+            let mode = if matches!(kind, TrackerExportKind::CornerPinMatchMove) {
+                TrackerTransformMode::CornerPinMatch
+            } else {
+                TrackerTransformMode::CornerPinStabilize
+            };
+            let width = f64::from(format_size.0.max(1));
+            let height = f64::from(format_size.1.max(1));
+            let format_corners = [[0.0f64, 0.0], [width, 0.0], [width, height], [0.0, height]];
+            let mut corner_curves: [[AnimationCurve; 4]; 4] =
+                std::array::from_fn(|_| std::array::from_fn(|_| AnimationCurve::new()));
+            for (&frame, knobs) in frames.iter().zip(resolved_tables.iter()) {
+                let points = tracker_export_points(knobs);
+                let matrix = solve_tracker_matrix(&points, mode);
+                for (corner_index, corner) in format_corners.iter().enumerate() {
+                    let mapped = matrix
+                        .as_ref()
+                        .and_then(|matrix| matrix.project_point(corner[0] as f32, corner[1] as f32))
+                        .filter(|mapped| mapped[0].is_finite() && mapped[1].is_finite())
+                        .unwrap_or([corner[0] as f32, corner[1] as f32]);
+                    color_curve_key(
+                        &mut corner_curves[corner_index],
+                        frame,
+                        [f64::from(mapped[0]), f64::from(mapped[1]), 0.0, 0.0],
+                    );
+                }
+            }
+            for (corner_index, curves) in corner_curves.into_iter().enumerate() {
+                commands.push(set_curve_command(
+                    new_node_id,
+                    &format!("to{}", corner_index + 1),
+                    finish_color_curves(curves),
+                ));
+            }
+            commands.push(UndoableCommand::SetKnob {
+                node: new_node_id,
+                knob: "invert".to_string(),
+                value: KnobValue::Bool(false),
+                previous: KnobValue::Bool(false),
+            });
+        }
+    }
+
+    Ok(UndoableCommand::Batch(commands))
 }
 
 #[cfg(test)]
@@ -833,5 +1100,248 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
         }
+    }
+
+    fn exported_curve_keys(frames: &[(f64, [f32; 2])]) -> Vec<AnimationCurve> {
+        let mut x = AnimationCurve::new();
+        let mut y = AnimationCurve::new();
+        let mut z = AnimationCurve::new();
+        let mut w = AnimationCurve::new();
+        for &(frame, position) in frames {
+            x.set_key(frame, f64::from(position[0]), InterpMode::Linear);
+            y.set_key(frame, f64::from(position[1]), InterpMode::Linear);
+            z.set_key(frame, 0.0, InterpMode::Linear);
+            w.set_key(frame, 0.0, InterpMode::Linear);
+        }
+        vec![x, y, z, w]
+    }
+
+    fn export_test_dag(transform_mode: &str) -> (Dag, NodeId) {
+        use tanova_kernel::ProjectFormat;
+        let mut dag = Dag::new();
+        dag.set_project_format(Some(ProjectFormat::new(256, 256)));
+        let tracker = NodeId(1);
+        dag.add_node_at(tracker, "Tracker", 10.0, 20.0)
+            .expect("add Tracker");
+        dag.set_knob(tracker, "transform", KnobValue::Text(transform_mode.into()))
+            .expect("set transform");
+        let refs = [
+            [32.0f32, 32.0f32],
+            [224.0, 36.0],
+            [220.0, 224.0],
+            [36.0, 216.0],
+        ];
+        let currents = [
+            [(36.0f32, 30.0f32), (44.0, 26.0), (52.0, 22.0)],
+            [(230.0, 38.0), (236.0, 42.0), (242.0, 46.0)],
+            [(224.0, 230.0), (230.0, 238.0), (236.0, 246.0)],
+            [(30.0, 220.0), (26.0, 226.0), (22.0, 232.0)],
+        ];
+        for index in 0..4 {
+            let track = index + 1;
+            dag.set_knob(
+                tracker,
+                format!("track{track}_enable"),
+                KnobValue::Bool(true),
+            )
+            .expect("enable track");
+            dag.set_knob(
+                tracker,
+                format!("track{track}_ref"),
+                KnobValue::Color([refs[index][0], refs[index][1], 0.0, 0.0]),
+            )
+            .expect("set ref");
+            dag.set_knob(tracker, format!("track{track}_t"), KnobValue::Bool(true))
+                .expect("t");
+            dag.set_knob(tracker, format!("track{track}_r"), KnobValue::Bool(true))
+                .expect("r");
+            dag.set_knob(tracker, format!("track{track}_s"), KnobValue::Bool(true))
+                .expect("s");
+            let frames = [
+                (1.0, [currents[index][0].0, currents[index][0].1]),
+                (2.0, [currents[index][1].0, currents[index][1].1]),
+                (3.0, [currents[index][2].0, currents[index][2].1]),
+            ];
+            dag.apply_command(UndoableCommand::SetKnobCurve {
+                node: tracker,
+                name: format!("track{track}"),
+                curves: exported_curve_keys(&frames),
+                previous: Vec::new(),
+            })
+            .expect("set track curve");
+        }
+        (dag, tracker)
+    }
+
+    #[test]
+    fn tracker_export_all_four_kinds_match_tracker_node_output() {
+        let source = patterned_raster("source", 256, 256, 0.0, 0.0);
+        let cases = [
+            (
+                "match_move",
+                TrackerExportKind::TransformMatchMove,
+                "Transform",
+            ),
+            (
+                "stabilize",
+                TrackerExportKind::TransformStabilize,
+                "Transform",
+            ),
+            (
+                "corner_pin_match",
+                TrackerExportKind::CornerPinMatchMove,
+                "CornerPin2D",
+            ),
+            (
+                "corner_pin_stabilize",
+                TrackerExportKind::CornerPinStabilize,
+                "CornerPin2D",
+            ),
+        ];
+        for (mode, kind, expected_kind) in cases {
+            let (mut dag, tracker) = export_test_dag(mode);
+            dag.set_knob(tracker, "filter", KnobValue::Text("cubic".into()))
+                .expect("set filter");
+            let new_id = NodeId(9);
+            let batch = build_tracker_export_batch(&dag, tracker, new_id, kind, (256, 256))
+                .expect("build export batch");
+            let applied = dag.apply_command(batch.clone()).expect("apply export");
+            assert_eq!(dag.node(new_id).expect("new node").kind, expected_kind);
+            let exported = dag.snapshot_node(new_id).expect("new snapshot");
+            assert!((exported.x - 190.0).abs() < 1e-4);
+            assert!((exported.y - 80.0).abs() < 1e-4);
+            assert_eq!(
+                dag.node(new_id).and_then(|node| node.knobs.get("filter")),
+                Some(&KnobValue::Text("cubic".into()))
+            );
+
+            for frame in [1.0f64, 2.0, 3.0] {
+                let mut ctx = EvalContext::new();
+                ctx.insert(Time(frame));
+                let tracker_knobs = dag
+                    .resolve_node_knobs(tracker, &ctx)
+                    .expect("resolve tracker");
+                ctx.insert(tracker_knobs);
+                let tracker_raster = TrackerNode::new()
+                    .evaluate(&ctx, &[packet(source.clone())])
+                    .expect("evaluate tracker")
+                    .get::<Raster2D>()
+                    .expect("tracker raster")
+                    .clone();
+                let mut export_ctx = EvalContext::new();
+                export_ctx.insert(Time(frame));
+                let export_knobs = dag
+                    .resolve_node_knobs(new_id, &export_ctx)
+                    .expect("resolve exported");
+                export_ctx.insert(export_knobs);
+                let exported_raster = if expected_kind == "Transform" {
+                    crate::transform::TransformNode::new()
+                        .evaluate(&export_ctx, &[packet(source.clone())])
+                        .expect("evaluate Transform")
+                        .get::<Raster2D>()
+                        .expect("transform raster")
+                        .clone()
+                } else {
+                    crate::corner_pin::CornerPinNode::new()
+                        .evaluate(&export_ctx, &[packet(source.clone())])
+                        .expect("evaluate CornerPin2D")
+                        .get::<Raster2D>()
+                        .expect("corner raster")
+                        .clone()
+                };
+                for (x, y) in [(80, 80), (128, 128), (176, 132), (150, 100)] {
+                    let expected = tracker_raster.sample_rgba(x, y);
+                    let actual = exported_raster.sample_rgba(x, y);
+                    for column in 0..4 {
+                        assert!(
+                            (actual[column] - expected[column]).abs() < 0.08,
+                            "{mode} ({x},{y}) frame {frame} col {column}: expected {expected:?}, got {actual:?}"
+                        );
+                    }
+                }
+            }
+
+            dag.undo_command(&applied)
+                .expect("single undo export batch");
+            assert!(
+                dag.node(new_id).is_none(),
+                "{mode} export must undo in a single step"
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_export_unwraps_rotation_across_half_turn() {
+        use tanova_kernel::ProjectFormat;
+        let mut dag = Dag::new();
+        dag.set_project_format(Some(ProjectFormat::new(256, 256)));
+        let tracker = NodeId(1);
+        dag.add_node_at(tracker, "Tracker", 0.0, 0.0)
+            .expect("add Tracker");
+        dag.set_knob(tracker, "transform", KnobValue::Text("match_move".into()))
+            .expect("mode");
+        // Two tracks rotating around (128,128): 170 deg at frame 1, 190 deg at frame 2.
+        let center = (128.0f64, 128.0f64);
+        let base = [(-60.0f64, -40.0), (60.0, 40.0)];
+        for (index, offset) in base.iter().enumerate() {
+            let track = index + 1;
+            dag.set_knob(
+                tracker,
+                format!("track{track}_enable"),
+                KnobValue::Bool(true),
+            )
+            .expect("enable");
+            dag.set_knob(
+                tracker,
+                format!("track{track}_ref"),
+                KnobValue::Color([
+                    (center.0 + offset.0) as f32,
+                    (center.1 + offset.1) as f32,
+                    0.0,
+                    0.0,
+                ]),
+            )
+            .expect("ref");
+            dag.set_knob(tracker, format!("track{track}_t"), KnobValue::Bool(true))
+                .expect("t");
+            dag.set_knob(tracker, format!("track{track}_r"), KnobValue::Bool(true))
+                .expect("r");
+            let mut x = AnimationCurve::new();
+            let mut y = AnimationCurve::new();
+            for (frame, degrees) in [(1.0f64, 170.0f64), (2.0, 190.0)] {
+                let radians = degrees.to_radians();
+                let x_value = center.0 + offset.0 * radians.cos() - offset.1 * radians.sin();
+                let y_value = center.1 + offset.0 * radians.sin() + offset.1 * radians.cos();
+                x.set_key(frame, x_value, InterpMode::Linear);
+                y.set_key(frame, y_value, InterpMode::Linear);
+            }
+            dag.apply_command(UndoableCommand::SetKnobCurve {
+                node: tracker,
+                name: format!("track{track}"),
+                curves: vec![x, y],
+                previous: Vec::new(),
+            })
+            .expect("curve");
+        }
+        let batch = build_tracker_export_batch(
+            &dag,
+            tracker,
+            NodeId(7),
+            TrackerExportKind::TransformMatchMove,
+            (256, 256),
+        )
+        .expect("batch");
+        dag.apply_command(batch).expect("apply");
+        let mut ctx = EvalContext::new();
+        ctx.insert(Time(2.0));
+        let knobs = dag.resolve_node_knobs(NodeId(7), &ctx).expect("knobs");
+        let rotate = match knobs.get("rotate") {
+            Some(KnobValue::Float(value)) => *value,
+            other => panic!("expected rotate curve value, got {other:?}"),
+        };
+        assert!(
+            (rotate - 190.0).abs() < 0.5,
+            "rotation must unwrap continuously, got {rotate}"
+        );
     }
 }

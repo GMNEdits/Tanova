@@ -21,11 +21,15 @@ use tanova_kernel::command::GroupMetadata;
 use tanova_kernel::dag::ProjectSettings;
 use tanova_kernel::{
     Dag, Edge, EvalContext, FrameNotification, KernelEvent, KernelHandle, KernelMessage, KnobTable,
-    KnobValue, MemoryGovernor, NodeId, Packet, PortId, ProjectFormat, UndoableCommand,
-    find_cartridge, recommended_gui_memory_cap_bytes,
+    KnobValue, MemoryGovernor, NodeError, NodeId, Packet, PortId, ProjectFormat, TrackDirection,
+    TrackPatchJobMatch, TrackPatchJobSpec, UndoableCommand, find_cartridge,
+    recommended_gui_memory_cap_bytes, with_patch_tracker,
 };
 use tanova_parse::load_nk_into_dag;
-use tanova_render::{GpuComputeEngine, Raster2D, RotoDocument};
+use tanova_render::{
+    GpuComputeEngine, Raster2D, RotoDocument, TrackChannel, TrackPatchConfig,
+    track_patch_between_rasters,
+};
 use tanova_ui::properties::{
     PropertiesCardMode as UiCardMode, PropertiesKnobLayout as UiKnobLayout, PropertiesQuickStyle,
 };
@@ -619,6 +623,83 @@ struct ProjectSettingsModalState {
     just_opened: bool,
 }
 
+/// Runtime progress for the active background tracking job, if any.
+#[derive(Debug, Clone)]
+pub struct ActiveTrackState {
+    /// Tracker node being tracked.
+    pub node: NodeId,
+    /// Direction and step shape of the job.
+    pub direction: TrackDirection,
+    /// First frame argument of the job.
+    pub start_frame: i64,
+    /// Last frame argument of the job.
+    pub end_frame: i64,
+    /// Number of frames completed so far.
+    pub completed_frames: usize,
+    /// Total number of frames in the job.
+    pub total_frames: usize,
+    /// Last frame reported by progress events.
+    pub current_frame: i64,
+    /// Last one-based track index reported.
+    pub current_track: usize,
+    /// Last matched patch center in logical pixels.
+    pub last_position: [f32; 2],
+    /// Last match confidence.
+    pub last_confidence: f32,
+    /// True when any reported match was low confidence.
+    pub low_confidence: bool,
+}
+
+/// Matches a tracker patch between two pulled raster packets using the shared
+/// renderer implementation, converting between logical and proxy raster spaces.
+fn track_patch_packets(
+    reference: &Packet,
+    target: &Packet,
+    spec: &TrackPatchJobSpec,
+) -> Result<TrackPatchJobMatch, NodeError> {
+    let reference_raster = reference.get::<Raster2D>().ok_or_else(|| {
+        NodeError::Other("tracker reference frame has no raster payload".to_string())
+    })?;
+    let target_raster = target.get::<Raster2D>().ok_or_else(|| {
+        NodeError::Other("tracker target frame has no raster payload".to_string())
+    })?;
+    let scale = if spec.proxy_scale.is_finite() {
+        spec.proxy_scale.clamp(0.125, 1.0)
+    } else {
+        1.0
+    };
+    let scale_axis = |value: f32| -> f32 { if value.is_finite() { value.abs() } else { 0.0 } };
+    let extent = |half_size: [f32; 2]| -> [u32; 2] {
+        [
+            (scale_axis(half_size[0]) * scale).round().clamp(1.0, 128.0) as u32,
+            (scale_axis(half_size[1]) * scale).round().clamp(1.0, 128.0) as u32,
+        ]
+    };
+    let config = TrackPatchConfig {
+        pattern_half_size: extent(spec.pattern_half_size),
+        search_half_size: extent(spec.search_half_size),
+        channel: TrackChannel::from_name(&spec.channel).unwrap_or_default(),
+        min_confidence: spec.min_confidence,
+    };
+    let ref_pos = [
+        spec.reference_position[0] * scale,
+        spec.reference_position[1] * scale,
+    ];
+    let initial_guess = [spec.initial_guess[0] * scale, spec.initial_guess[1] * scale];
+    let matched = track_patch_between_rasters(
+        reference_raster,
+        ref_pos,
+        target_raster,
+        initial_guess,
+        &config,
+    )?;
+    Ok(TrackPatchJobMatch {
+        position: [matched.position[0] / scale, matched.position[1] / scale],
+        confidence: matched.confidence,
+        low_confidence: matched.low_confidence,
+    })
+}
+
 struct RenameModalState {
     node_id: NodeId,
     input: String,
@@ -712,6 +793,10 @@ struct TanovaApp {
     default_knobs_cache: HashMap<String, KnobTable>,
     pub render_dialog: Option<RenderDialogState>,
     return_to_render_dialog: Option<RenderDialogState>,
+    /// Active background tracking job, if any.
+    pub active_track: Option<ActiveTrackState>,
+    /// Last tracking status message, if any.
+    pub last_track_status: Option<String>,
 
     /// Last render status message (pure ASCII).
     pub last_render_status: Option<String>,
@@ -831,6 +916,8 @@ impl TanovaApp {
             default_knobs_cache: HashMap::new(),
             render_dialog: None,
             return_to_render_dialog: None,
+            active_track: None,
+            last_track_status: None,
             last_render_status: None,
             last_sent_time: None,
             in_flight_knob_edits: 0,
@@ -900,6 +987,7 @@ impl TanovaApp {
         context.insert(tanova_kernel::ContextFramePathResolver(Arc::new(
             tanova_nodes::resolve_write_output_path_in_context,
         )));
+        with_patch_tracker(&mut context, Arc::new(track_patch_packets));
         context.insert(tanova_kernel::bus::ExrHeaderValidator(Arc::new(
             tanova_io::is_resumable_image,
         )));
@@ -982,6 +1070,11 @@ impl TanovaApp {
                     | KernelEvent::WriteCompleted { .. }
                     | KernelEvent::WriteCancelled { .. }
                     | KernelEvent::WriteFailed { .. }
+                    | KernelEvent::TrackStarted { .. }
+                    | KernelEvent::TrackProgress { .. }
+                    | KernelEvent::TrackCompleted { .. }
+                    | KernelEvent::TrackCancelled { .. }
+                    | KernelEvent::TrackFailed { .. }
             ) {
                 command_acknowledged = true;
             }
@@ -1160,6 +1253,98 @@ impl TanovaApp {
                 } else {
                     self.last_render_status = Some(format!("Rendered {frames_written} frame(s)"));
                 }
+            }
+            KernelEvent::TrackStarted {
+                node,
+                direction,
+                total_frames,
+                start_frame,
+                end_frame,
+            } => {
+                self.active_track = Some(ActiveTrackState {
+                    node: *node,
+                    direction: *direction,
+                    start_frame: *start_frame,
+                    end_frame: *end_frame,
+                    completed_frames: 0,
+                    total_frames: *total_frames,
+                    current_frame: *start_frame,
+                    current_track: 1,
+                    last_position: [0.0, 0.0],
+                    last_confidence: 0.0,
+                    low_confidence: false,
+                });
+                self.last_track_status = Some(format!("Tracking {total_frames} frame(s)"));
+            }
+            KernelEvent::TrackProgress {
+                node,
+                frame,
+                track,
+                completed_frames,
+                total_frames,
+                position,
+                confidence,
+                low_confidence,
+            } => {
+                if let Some(active) = self.active_track.as_mut()
+                    && active.node == *node
+                {
+                    active.completed_frames = *completed_frames;
+                    active.total_frames = *total_frames;
+                    active.current_frame = *frame;
+                    active.current_track = *track;
+                    active.last_position = *position;
+                    active.last_confidence = *confidence;
+                    active.low_confidence |= *low_confidence;
+                }
+                self.last_track_status = Some(format!(
+                    "Tracked frame {frame}, track {track} ({completed_frames}/{total_frames})"
+                ));
+            }
+            KernelEvent::TrackCompleted {
+                node,
+                frames_tracked,
+            } => {
+                if self
+                    .active_track
+                    .as_ref()
+                    .is_none_or(|active| active.node == *node)
+                {
+                    self.active_track = None;
+                }
+                self.last_track_status = Some(format!("Tracked {frames_tracked} frame(s)"));
+            }
+            KernelEvent::TrackCancelled {
+                node,
+                frames_tracked,
+            } => {
+                if self
+                    .active_track
+                    .as_ref()
+                    .is_none_or(|active| active.node == *node)
+                {
+                    self.active_track = None;
+                }
+                self.last_track_status = Some(format!(
+                    "Tracking cancelled ({frames_tracked} frame(s) tracked)"
+                ));
+            }
+            KernelEvent::TrackFailed {
+                node,
+                frame,
+                frames_tracked,
+                message,
+            } => {
+                if self
+                    .active_track
+                    .as_ref()
+                    .is_none_or(|active| active.node == *node)
+                {
+                    self.active_track = None;
+                }
+                self.last_track_status = Some(format!(
+                    "Tracking failed at frame {frame} after {frames_tracked} frame(s): {message}"
+                ));
             }
             KernelEvent::PlaybackCacheUpdated(frames) => {
                 self.viewer.set_cached_frames(frames.clone())
@@ -1567,6 +1752,125 @@ impl TanovaApp {
         }
 
         self.dispatch(messages);
+    }
+
+    /// Reconstructs a temporary kernel DAG snapshot from the UI graph mirror.
+    #[allow(dead_code)]
+    fn mirror_to_dag(&self) -> Result<Dag, String> {
+        let mut dag = Dag::new();
+        let format = self
+            .graph
+            .project_format()
+            .unwrap_or(self.base_project_format);
+        dag.set_project_format(Some(format));
+        dag.set_current_frame(self.timeline.current);
+        for node in self.graph.nodes() {
+            dag.add_node_at(node.id, node.kind.clone(), node.x, node.y)
+                .map_err(|error| error.to_string())?;
+            for (name, value) in node.knobs.iter() {
+                dag.set_knob(node.id, (*name).to_string(), value.clone())
+                    .map_err(|error| error.to_string())?;
+            }
+            let cloned_source = node.clone_source;
+            if let Some(dag_node) = dag.node_mut(node.id) {
+                dag_node.curves.clone_from(&node.curves);
+                dag_node.expressions.clone_from(&node.expressions);
+            }
+            if let Some(source) = cloned_source {
+                dag.set_clone_source(node.id, Some(source))
+                    .map_err(|error| error.to_string())?;
+            }
+            if node.disabled {
+                dag.set_disabled(node.id, true)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        for edge in self.graph.edges() {
+            dag.connect_edge(Edge::new(
+                edge.from_node,
+                edge.from_port,
+                edge.to_node,
+                edge.to_port,
+            ))
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(dag)
+    }
+
+    /// Starts a background tracking job on `node`.
+    #[allow(dead_code)]
+    pub fn start_tracker_job(
+        &mut self,
+        node: NodeId,
+        direction: TrackDirection,
+        start_frame: i64,
+        end_frame: i64,
+        proxy_scale: f32,
+    ) -> Result<(), String> {
+        if self.active_track.is_some() {
+            return Err("a tracking job is already in progress".to_string());
+        }
+        if self.graph.node(node).is_none() {
+            return Err(format!("Tracker node #{} is not in the graph", node.0));
+        }
+        self.last_track_status = Some("Starting track".to_string());
+        self.awaiting_kernel = true;
+        if let Err(error) =
+            self.kernel
+                .start_track(node, direction, start_frame, end_frame, proxy_scale)
+        {
+            self.awaiting_kernel = false;
+            let message = format!("kernel send failed: {error}");
+            self.last_track_status = Some(message.clone());
+            return Err(message);
+        }
+        Ok(())
+    }
+
+    /// Requests cancellation of the active background tracking job.
+    #[allow(dead_code)]
+    pub fn cancel_tracker_job(&mut self) {
+        if self.active_track.is_some() {
+            self.last_track_status = Some("Cancelling track".to_string());
+            self.kernel.cancel_track();
+        }
+    }
+
+    /// Bakes a `Tracker` node's enabled tracks into a new `Transform` or
+    /// `CornerPin2D` node as one atomic undoable batch.
+    #[allow(dead_code)]
+    pub fn export_tracker_node(
+        &mut self,
+        tracker_node: NodeId,
+        kind: tanova_nodes::TrackerExportKind,
+    ) -> Result<NodeId, String> {
+        let dag = self.mirror_to_dag()?;
+        let floor = self
+            .graph
+            .nodes()
+            .iter()
+            .map(|node| node.id.0.saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        self.canvas.sync_next_node_id(floor);
+        let new_node_id = self.canvas.allocate_node_id();
+        let format = self
+            .graph
+            .project_format()
+            .unwrap_or(self.base_project_format);
+        let batch = tanova_nodes::build_tracker_export_batch(
+            &dag,
+            tracker_node,
+            new_node_id,
+            kind,
+            (format.width, format.height),
+        )
+        .map_err(|error| error.to_string())?;
+        self.dispatch(vec![KernelMessage::Execute(batch)]);
+        self.canvas.selected_nodes.clear();
+        self.canvas.selected_nodes.insert(new_node_id);
+        self.canvas.primary_selected = Some(new_node_id);
+        Ok(new_node_id)
     }
 
     /// Sends every message the UI asked for, syncing viewer state first.
@@ -19236,5 +19540,165 @@ Constant {
             "failed exports must leave no temporary files behind"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tracker_background_job_bakes_transform_export_and_single_undo() {
+        use tanova_kernel::{AnimationCurve, InterpMode};
+        tanova_nodes::ensure_linked();
+        let (_gpu_lock, gpu) = test_gpu();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        wait_for_project_event(&mut app, |app| app.graph.node_count() == 3);
+
+        let noise = NodeId(10);
+        let xform = NodeId(11);
+        let tracker = NodeId(12);
+        let mut translate_curves: Vec<AnimationCurve> =
+            (0..4).map(|_| AnimationCurve::new()).collect();
+        for (frame, x, y) in [
+            (1.0f64, 0.0f64, 0.0f64),
+            (2.0, 6.0, -4.0),
+            (3.0, 12.0, -8.0),
+        ] {
+            translate_curves[0].set_key(frame, x, InterpMode::Linear);
+            translate_curves[1].set_key(frame, y, InterpMode::Linear);
+            translate_curves[2].set_key(frame, 0.0, InterpMode::Linear);
+            translate_curves[3].set_key(frame, 1.0, InterpMode::Linear);
+        }
+        app.dispatch(vec![
+            KernelMessage::Execute(UndoableCommand::AddNode {
+                id: noise,
+                kind: "Noise".to_string(),
+                x: 30.0,
+                y: 380.0,
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: noise,
+                knob: "format_width".to_string(),
+                value: KnobValue::Int(256),
+                previous: KnobValue::Int(1920),
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: noise,
+                knob: "format_height".to_string(),
+                value: KnobValue::Int(256),
+                previous: KnobValue::Int(1080),
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: noise,
+                knob: "size".to_string(),
+                value: KnobValue::Float(24.0),
+                previous: KnobValue::Float(64.0),
+            }),
+            KernelMessage::Execute(UndoableCommand::AddNode {
+                id: xform,
+                kind: "Transform".to_string(),
+                x: 220.0,
+                y: 380.0,
+            }),
+            KernelMessage::Execute(UndoableCommand::AddNode {
+                id: tracker,
+                kind: "Tracker".to_string(),
+                x: 410.0,
+                y: 380.0,
+            }),
+            KernelMessage::Execute(UndoableCommand::ConnectEdge {
+                from_node: noise,
+                from_port: PortId(0),
+                to_node: xform,
+                to_port: PortId(0),
+            }),
+            KernelMessage::Execute(UndoableCommand::ConnectEdge {
+                from_node: xform,
+                from_port: PortId(0),
+                to_node: tracker,
+                to_port: PortId(0),
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnobCurve {
+                node: xform,
+                name: "translate".to_string(),
+                curves: translate_curves,
+                previous: Vec::new(),
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: tracker,
+                knob: "track1".to_string(),
+                value: KnobValue::Color([128.0, 128.0, 0.0, 0.0]),
+                previous: KnobValue::Color([128.0, 128.0, 0.0, 0.0]),
+            }),
+            KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: tracker,
+                knob: "track1_ref".to_string(),
+                value: KnobValue::Color([128.0, 128.0, 0.0, 0.0]),
+                previous: KnobValue::Color([128.0, 128.0, 0.0, 0.0]),
+            }),
+        ]);
+        wait_for_project_event(&mut app, |app| {
+            app.graph.node(noise).is_some()
+                && app.graph.node(xform).is_some()
+                && app.graph.node(tracker).is_some()
+        });
+
+        app.start_tracker_job(tracker, TrackDirection::Forward, 1, 3, 1.0)
+            .expect("start tracking job");
+        wait_for_project_event(&mut app, |app| {
+            app.active_track.is_none()
+                && app
+                    .last_track_status
+                    .as_deref()
+                    .is_some_and(|status| status.starts_with("Tracked"))
+        });
+        assert_eq!(app.last_track_status.as_deref(), Some("Tracked 3 frame(s)"));
+        let tracker_node = app.graph.node(tracker).expect("tracked tracker node");
+        let track_x = tracker_node
+            .curves
+            .get("track1")
+            .and_then(|curves| curves.first())
+            .expect("track1 x curve");
+        assert_eq!(track_x.keys.len(), 3);
+        let frame_two_x = track_x
+            .keys
+            .iter()
+            .find(|key| (key.frame - 2.0).abs() < 1e-6)
+            .expect("frame 2 key");
+        assert!(
+            (frame_two_x.value - 134.0).abs() < 0.75,
+            "expected tracked x near 134, got {}",
+            frame_two_x.value
+        );
+
+        let exported = app
+            .export_tracker_node(tracker, tanova_nodes::TrackerExportKind::TransformMatchMove)
+            .expect("export tracker as Transform");
+        wait_for_project_event(&mut app, |app| app.graph.node(exported).is_some());
+        let exported_node = app.graph.node(exported).expect("exported node");
+        assert_eq!(exported_node.kind, "Transform");
+        let translate_x = exported_node
+            .curves
+            .get("translate")
+            .and_then(|curves| curves.first())
+            .expect("baked translate x curve");
+        assert_eq!(translate_x.keys.len(), 3);
+        let baked_frame_two = translate_x
+            .keys
+            .iter()
+            .find(|key| (key.frame - 2.0).abs() < 1e-6)
+            .expect("baked frame 2 key");
+        assert!(
+            (baked_frame_two.value - 6.0).abs() < 0.75,
+            "expected baked translate near 6, got {}",
+            baked_frame_two.value
+        );
+
+        app.dispatch(vec![KernelMessage::Undo]);
+        wait_for_project_event(&mut app, |app| app.graph.node(exported).is_none());
+        app.cancel_tracker_job();
+        assert!(
+            app.graph
+                .node(tracker)
+                .is_some_and(|node| node.curves.contains_key("track1")),
+            "single undo must remove only the exported node and keep tracking curves"
+        );
+        app.kernel.shutdown();
     }
 }

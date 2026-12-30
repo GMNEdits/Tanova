@@ -89,7 +89,7 @@ pub use sticky_note::StickyNoteNode;
 pub use switch::SwitchNode;
 pub use text::TextNode;
 pub use time_offset::TimeOffsetNode;
-pub use tracker::TrackerNode;
+pub use tracker::{TrackerExportKind, TrackerNode, build_tracker_export_batch};
 pub use transform::TransformNode;
 pub use unpremult::UnpremultNode;
 pub use viewer::ViewerNode;

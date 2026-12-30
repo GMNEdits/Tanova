@@ -226,16 +226,36 @@ impl ScalarField {
     }
 }
 
-/// Two-dimensional prefix sums of a scalar value and its square.
+/// Two-dimensional prefix sums of a scalar value and its square, centered on
+/// the finite field mean so high pedestal values do not lose variance precision.
 struct PrefixSums {
     width: usize,
     height: usize,
+    mean: f64,
     sum: Vec<f64>,
     sum_sq: Vec<f64>,
 }
 
 impl PrefixSums {
     fn build(data: &[f64], width: usize, height: usize) -> Self {
+        let mut total = 0.0f64;
+        let mut finite_count = 0usize;
+        for &raw in data {
+            if raw.is_finite() {
+                total += raw;
+                finite_count += 1;
+            }
+        }
+        let mean = if finite_count > 0 {
+            let candidate = total / finite_count as f64;
+            if candidate.is_finite() {
+                candidate
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         let stride = width + 1;
         let mut sum = vec![0.0; stride * (height + 1)];
         let mut sum_sq = vec![0.0; stride * (height + 1)];
@@ -243,8 +263,8 @@ impl PrefixSums {
             let mut row_sum = 0.0;
             let mut row_sum_sq = 0.0;
             for x in 0..width {
-                let value = data.get(y * width + x).copied().unwrap_or(0.0);
-                let value = if value.is_finite() { value } else { 0.0 };
+                let raw = data.get(y * width + x).copied().unwrap_or(0.0);
+                let value = if raw.is_finite() { raw - mean } else { 0.0 };
                 row_sum += value;
                 row_sum_sq += value * value;
                 let target = (y + 1) * stride + (x + 1);
@@ -255,6 +275,7 @@ impl PrefixSums {
         Self {
             width,
             height,
+            mean,
             sum,
             sum_sq,
         }
@@ -410,7 +431,8 @@ fn score_patch(
         let field_row = (bottom + row) * field.width + left;
         let template_row = row * template.width;
         for column in 0..template.width {
-            dot += template.centered[template_row + column] * field.data[field_row + column];
+            dot += template.centered[template_row + column]
+                * (field.data[field_row + column] - prefix.mean);
         }
     }
     let denominator = template.norm * variance_sum.sqrt();
@@ -438,6 +460,14 @@ pub fn track_patch_between_rasters(
     initial_guess: [f32; 2],
     config: &TrackPatchConfig,
 ) -> Result<TrackMatchResult, NodeError> {
+    for (knob, position) in [("ref_pos", ref_pos), ("initial_guess", initial_guess)] {
+        if !position[0].is_finite() || !position[1].is_finite() {
+            return Err(NodeError::InvalidKnob {
+                knob: knob.to_string(),
+                reason: "coordinates must be finite".to_string(),
+            });
+        }
+    }
     let config = config.clamped();
     let channel = config.channel;
     let pattern_x = config.pattern_half_size[0] as i32;
@@ -698,77 +728,156 @@ pub fn solve_tracker_similarity(points: &[TrackPointSample]) -> Option<TrackerSi
     if valid.is_empty() {
         return None;
     }
-    let count = valid.len() as f64;
-    let mut ref_mean = [0.0f64; 2];
-    let mut cur_mean = [0.0f64; 2];
-    for point in &valid {
-        ref_mean[0] += f64::from(point.reference[0]);
-        ref_mean[1] += f64::from(point.reference[1]);
-        cur_mean[0] += f64::from(point.current[0]);
-        cur_mean[1] += f64::from(point.current[1]);
-    }
-    ref_mean[0] /= count;
-    ref_mean[1] /= count;
-    cur_mean[0] /= count;
-    cur_mean[1] /= count;
+    let t_pts: Vec<&TrackPointSample> = valid
+        .iter()
+        .copied()
+        .filter(|point| point.use_translate)
+        .collect();
+    let r_pts: Vec<&TrackPointSample> = valid
+        .iter()
+        .copied()
+        .filter(|point| point.use_rotate)
+        .collect();
+    let s_pts: Vec<&TrackPointSample> = valid
+        .iter()
+        .copied()
+        .filter(|point| point.use_scale)
+        .collect();
+    let rs_pts: Vec<&TrackPointSample> = valid
+        .iter()
+        .copied()
+        .filter(|point| point.use_rotate || point.use_scale)
+        .collect();
 
-    let any_translate = valid.iter().any(|point| point.use_translate);
-    let any_rotate = valid.iter().any(|point| point.use_rotate);
-    let any_scale = valid.iter().any(|point| point.use_scale);
+    let centroid = |subset: &[&TrackPointSample]| -> Option<([f64; 2], [f64; 2])> {
+        if subset.is_empty() {
+            return None;
+        }
+        let count = subset.len() as f64;
+        let mut ref_mean = [0.0f64; 2];
+        let mut cur_mean = [0.0f64; 2];
+        for point in subset {
+            ref_mean[0] += f64::from(point.reference[0]);
+            ref_mean[1] += f64::from(point.reference[1]);
+            cur_mean[0] += f64::from(point.current[0]);
+            cur_mean[1] += f64::from(point.current[1]);
+        }
+        ref_mean[0] /= count;
+        ref_mean[1] /= count;
+        cur_mean[0] /= count;
+        cur_mean[1] /= count;
+        Some((ref_mean, cur_mean))
+    };
 
-    let translate = if any_translate {
+    let t_means = centroid(&t_pts);
+    let rs_means = centroid(&rs_pts);
+    let overall_means = centroid(&valid);
+
+    let translate = if let Some((ref_mean, cur_mean)) = t_means {
         [cur_mean[0] - ref_mean[0], cur_mean[1] - ref_mean[1]]
     } else {
         [0.0, 0.0]
     };
 
-    let mut sum_ref_sq = 0.0f64;
-    let mut real = 0.0f64;
-    let mut imag = 0.0f64;
-    for point in &valid {
-        if !point.use_rotate && !point.use_scale {
-            continue;
-        }
-        let rx = f64::from(point.reference[0]) - ref_mean[0];
-        let ry = f64::from(point.reference[1]) - ref_mean[1];
-        let cx = f64::from(point.current[0]) - cur_mean[0];
-        let cy = f64::from(point.current[1]) - cur_mean[1];
-        sum_ref_sq += rx * rx + ry * ry;
-        real += cx * rx + cy * ry;
-        imag += cy * rx - cx * ry;
-    }
+    let sum_centered =
+        |subset: &[&TrackPointSample], means: ([f64; 2], [f64; 2])| -> (f64, f64, f64) {
+            let (ref_mean, cur_mean) = means;
+            let mut sum_ref_sq = 0.0f64;
+            let mut real = 0.0f64;
+            let mut imag = 0.0f64;
+            for point in subset {
+                let rx = f64::from(point.reference[0]) - ref_mean[0];
+                let ry = f64::from(point.reference[1]) - ref_mean[1];
+                let cx = f64::from(point.current[0]) - cur_mean[0];
+                let cy = f64::from(point.current[1]) - cur_mean[1];
+                sum_ref_sq += rx * rx + ry * ry;
+                real += cx * rx + cy * ry;
+                imag += cy * rx - cx * ry;
+            }
+            (sum_ref_sq, real, imag)
+        };
+
+    let any_rotate = !r_pts.is_empty();
+    let any_scale = !s_pts.is_empty();
+    let sets_differ = rs_pts
+        .iter()
+        .any(|point| point.use_rotate != point.use_scale);
 
     let mut rotation = 0.0f64;
     let mut scale = 1.0f64;
-    if sum_ref_sq > 1e-12 && (any_rotate || any_scale) {
-        if any_rotate && any_scale {
-            let magnitude = real.hypot(imag);
-            let solved_scale = magnitude / sum_ref_sq;
-            if solved_scale.is_finite() && solved_scale > 1e-6 {
-                scale = solved_scale;
-                rotation = imag.atan2(real);
+    if let Some(default_rs_means) = rs_means {
+        if sets_differ && any_rotate && any_scale && r_pts.len() >= 2 && s_pts.len() >= 2 {
+            if let Some(r_means) = centroid(&r_pts) {
+                let (sum_ref_sq, real, imag) = sum_centered(&r_pts, r_means);
+                if sum_ref_sq > 1e-12 {
+                    let candidate = imag.atan2(real);
+                    if candidate.is_finite() {
+                        rotation = candidate;
+                    }
+                }
             }
-        } else if any_scale {
-            let solved_scale = real / sum_ref_sq;
-            if solved_scale.is_finite() && solved_scale > 1e-6 {
-                scale = solved_scale;
+            if let Some(s_means) = centroid(&s_pts) {
+                let (sum_ref_sq, real, imag) = sum_centered(&s_pts, s_means);
+                if sum_ref_sq > 1e-12 {
+                    let sin = rotation.sin();
+                    let cos = rotation.cos();
+                    let aligned_real = real * cos + imag * sin;
+                    let candidate = aligned_real / sum_ref_sq;
+                    if candidate.is_finite() {
+                        scale = candidate.clamp(0.01, 100.0);
+                    }
+                }
             }
         } else {
-            rotation = imag.atan2(real);
+            let (sum_ref_sq, real, imag) = sum_centered(&rs_pts, default_rs_means);
+            if sum_ref_sq > 1e-12 {
+                if any_rotate && any_scale {
+                    let magnitude = real.hypot(imag);
+                    let candidate = magnitude / sum_ref_sq;
+                    if candidate.is_finite() {
+                        scale = candidate.clamp(0.01, 100.0);
+                        let angle = imag.atan2(real);
+                        if angle.is_finite() {
+                            rotation = angle;
+                        }
+                    }
+                } else if any_scale {
+                    let candidate = real / sum_ref_sq;
+                    if candidate.is_finite() {
+                        scale = candidate.clamp(0.01, 100.0);
+                    }
+                } else if any_rotate {
+                    let angle = imag.atan2(real);
+                    if angle.is_finite() {
+                        rotation = angle;
+                    }
+                }
+            }
         }
     }
     if !rotation.is_finite() {
         rotation = 0.0;
     }
-    if !scale.is_finite() || scale <= 1e-6 {
+    if !scale.is_finite() {
         scale = 1.0;
     }
+    scale = scale.clamp(0.01, 100.0);
+
+    let center = if let Some((ref_mean, _)) = t_means {
+        ref_mean
+    } else if let Some((ref_mean, _)) = rs_means {
+        ref_mean
+    } else if let Some((ref_mean, _)) = overall_means {
+        ref_mean
+    } else {
+        [0.0, 0.0]
+    };
 
     Some(TrackerSimilarityParams {
         translate: [translate[0] as f32, translate[1] as f32],
         rotate_deg: rotation.to_degrees() as f32,
         scale: scale as f32,
-        center: [ref_mean[0] as f32, ref_mean[1] as f32],
+        center: [center[0] as f32, center[1] as f32],
     })
 }
 
@@ -1291,5 +1400,94 @@ mod tests {
             assert!((x - current[0]).abs() < 1e-3, "{x} vs {current:?}");
             assert!((y - current[1]).abs() < 1e-3, "{y} vs {current:?}");
         }
+    }
+    #[test]
+    fn track_patch_rejects_non_finite_coordinates() {
+        let reference = flat_raster(64, 64, 0.4);
+        let target = flat_raster(64, 64, 0.4);
+        let config = TrackPatchConfig::default();
+        let cases = [
+            ([f32::NAN, 32.0], [32.0, 32.0], "ref_pos"),
+            ([32.0, f32::INFINITY], [32.0, 32.0], "ref_pos"),
+            ([32.0, 32.0], [f32::NEG_INFINITY, 32.0], "initial_guess"),
+            ([32.0, 32.0], [32.0, f32::NAN], "initial_guess"),
+        ];
+        for (ref_pos, initial_guess, expected_knob) in cases {
+            let error =
+                track_patch_between_rasters(&reference, ref_pos, &target, initial_guess, &config)
+                    .expect_err("non-finite coordinates must be rejected");
+            match error {
+                NodeError::InvalidKnob { knob, .. } => assert_eq!(knob, expected_knob),
+                other => panic!("expected InvalidKnob, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn track_patch_handles_large_pedestal_with_subpixel_precision() {
+        let reference = patterned_raster("reference", 256, 256, 0.0, 0.0, 1.0, 10000.0);
+        let target = patterned_raster("target", 256, 256, 6.35, -4.70, 1.0, 10000.0);
+        let result = track_patch_between_rasters(
+            &reference,
+            [128.0, 128.0],
+            &target,
+            [128.0, 128.0],
+            &TrackPatchConfig::default(),
+        )
+        .expect("pedestal track");
+        let expected = [128.0 + 6.35, 128.0 - 4.70];
+        assert!(
+            (result.position[0] - expected[0]).abs() < 0.12,
+            "x error too large: {result:?}"
+        );
+        assert!(
+            (result.position[1] - expected[1]).abs() < 0.12,
+            "y error too large: {result:?}"
+        );
+        assert!(result.confidence > 0.95, "{result:?}");
+        assert!(!result.low_confidence, "{result:?}");
+    }
+
+    #[test]
+    fn similarity_solves_mixed_translation_and_rotation_scale_flags() {
+        let t_ref = [[10.0f64, 10.0], [30.0, 20.0]];
+        let t_cur = [[17.0f64, 6.0], [37.0, 16.0]];
+        let center = [200.0f64, 150.0];
+        let angle = 20.0f64.to_radians();
+        let scale = 1.2f64;
+        let rs_ref = [[180.0f64, 140.0], [220.0, 150.0], [200.0, 170.0]];
+        let map = |point: [f64; 2]| -> [f32; 2] {
+            let dx = point[0] - center[0];
+            let dy = point[1] - center[1];
+            let rx = (dx * angle.cos() - dy * angle.sin()) * scale + center[0];
+            let ry = (dx * angle.sin() + dy * angle.cos()) * scale + center[1];
+            [rx as f32, ry as f32]
+        };
+        let mut points = Vec::new();
+        for index in 0..t_ref.len() {
+            points.push(TrackPointSample {
+                reference: [t_ref[index][0] as f32, t_ref[index][1] as f32],
+                current: [t_cur[index][0] as f32, t_cur[index][1] as f32],
+                use_translate: true,
+                use_rotate: false,
+                use_scale: false,
+            });
+        }
+        for point in rs_ref {
+            points.push(TrackPointSample {
+                reference: [point[0] as f32, point[1] as f32],
+                current: map(point),
+                use_translate: false,
+                use_rotate: true,
+                use_scale: true,
+            });
+        }
+        let params = solve_tracker_similarity(&points).expect("mixed similarity params");
+        assert!((params.translate[0] - 7.0).abs() < 1e-3, "{params:?}");
+        assert!((params.translate[1] + 4.0).abs() < 1e-3, "{params:?}");
+        assert!((params.rotate_deg - 20.0).abs() < 1e-3, "{params:?}");
+        assert!((params.scale - 1.2).abs() < 1e-4, "{params:?}");
+        assert!((params.center[0] - 20.0).abs() < 1e-3, "{params:?}");
+        assert!((params.center[1] - 15.0).abs() < 1e-3, "{params:?}");
     }
 }

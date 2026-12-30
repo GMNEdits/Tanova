@@ -486,6 +486,11 @@ impl GraphMirror {
             | KernelEvent::WriteFailed { .. }
             | KernelEvent::WriteFrameRendered { .. }
             | KernelEvent::WriteCompleted { .. }
+            | KernelEvent::TrackStarted { .. }
+            | KernelEvent::TrackProgress { .. }
+            | KernelEvent::TrackCompleted { .. }
+            | KernelEvent::TrackCancelled { .. }
+            | KernelEvent::TrackFailed { .. }
             | KernelEvent::PlaybackCacheUpdated(_)
             | KernelEvent::MemoryStats { .. } => {}
             KernelEvent::PerfSnapshot(samples) => {

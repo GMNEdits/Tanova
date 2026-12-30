@@ -20,8 +20,8 @@ use crate::governor::{MemoryGovernor, RenderEpoch};
 use crate::knobs::{KnobTable, KnobValue};
 use crate::registry::find_cartridge;
 use crate::types::{
-    AnimationCurve, ClipOutputToFormat, EvalContext, NodeError, Packet, ProjectDir, ProxyScale,
-    RenderForExport, Time, ViewportRoi,
+    AnimationCurve, ClipOutputToFormat, EvalContext, InterpMode, NodeError, Packet, ProjectDir,
+    ProxyScale, RenderForExport, Time, ViewportRoi,
 };
 
 /// Identifies a node instance in the graph.
@@ -68,6 +68,83 @@ pub struct ContextFramePathResolver(pub ContextFramePathResolverFn);
 /// Checks a candidate resume file without decoding its pixels.
 #[derive(Clone)]
 pub struct ExrHeaderValidator(pub Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+/// Direction and range shape for a background tracking job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrackDirection {
+    /// Track from `start_frame` to `end_frame` in ascending order.
+    Forward,
+    /// Track from `start_frame` to `end_frame` in descending order.
+    Backward,
+    /// Track exactly one frame after `start_frame`.
+    StepForward,
+    /// Track exactly one frame before `start_frame`.
+    StepBackward,
+}
+
+/// Per-track patch matching request passed to the injected tracker callback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackPatchJobSpec {
+    /// Tracker node owning the track.
+    pub node: NodeId,
+    /// One-based track index (`1..=4`).
+    pub track: usize,
+    /// Frame being matched.
+    pub frame: i64,
+    /// Pattern update mode (`keyframe` or `every_frame`).
+    pub pattern_mode: String,
+    /// Reference patch center in logical pixels.
+    pub reference_position: [f32; 2],
+    /// Initial guess for the matched patch center in logical pixels.
+    pub initial_guess: [f32; 2],
+    /// Pattern half extents in logical pixels.
+    pub pattern_half_size: [f32; 2],
+    /// Search half extents in logical pixels.
+    pub search_half_size: [f32; 2],
+    /// Scalar channel name (`luminance`, `red`, `green`, `blue`).
+    pub channel: String,
+    /// Minimum ZNCC confidence.
+    pub min_confidence: f32,
+    /// Proxy scale the rasters were pulled at.
+    pub proxy_scale: f32,
+}
+
+/// Result returned by the injected tracker callback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackPatchJobMatch {
+    /// Matched patch center in logical pixels.
+    pub position: [f32; 2],
+    /// ZNCC confidence clamped to `0.0..=1.0`.
+    pub confidence: f32,
+    /// `true` when the match is flat, ambiguous, or below the threshold.
+    pub low_confidence: bool,
+}
+
+/// Callback registered by the host (e.g. `tanova-app`) that matches one patch
+/// between a reference packet and a target packet.
+pub type PatchTrackerFn = Arc<
+    dyn Fn(&Packet, &Packet, &TrackPatchJobSpec) -> Result<TrackPatchJobMatch, NodeError>
+        + Send
+        + Sync,
+>;
+
+/// Wraps [`PatchTrackerFn`] for storage in [`EvalContext`]'s type map.
+#[derive(Clone)]
+pub struct PatchTracker(pub PatchTrackerFn);
+
+impl EvalContext {
+    /// Convenience builder hook mirroring `ContextFrameExporter`: installs a
+    /// patch tracker callback into the evaluation context and returns it.
+    pub fn with_patch_tracker(mut self, tracker: PatchTrackerFn) -> Self {
+        self.insert(PatchTracker(tracker));
+        self
+    }
+}
+
+/// Installs a patch tracker callback into an existing evaluation context.
+pub fn with_patch_tracker(context: &mut EvalContext, tracker: PatchTrackerFn) {
+    context.insert(PatchTracker(tracker));
+}
 
 /// Monotonic counter keeping temp-file names unique within one process.
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -696,6 +773,16 @@ pub enum KernelMessage {
     },
     /// Cancel the currently active Write render.
     CancelWriteRender,
+    /// Start a background tracking job on a `Tracker` node.
+    StartTrack {
+        node: NodeId,
+        direction: TrackDirection,
+        start_frame: i64,
+        end_frame: i64,
+        proxy_scale: f32,
+    },
+    /// Cancel the currently active tracking job.
+    CancelTrack,
     /// Ask the kernel thread to exit.
     Shutdown,
     /// Purge the DAG cache and any injected external cache (e.g. disk cache),
@@ -817,6 +904,63 @@ pub enum KernelEvent {
         frames_written: usize,
         /// Path of the last written frame, if any.
         last_path: Option<std::path::PathBuf>,
+    },
+    /// A tracking job was accepted.
+    TrackStarted {
+        /// Tracker node being tracked.
+        node: NodeId,
+        /// Direction and step shape.
+        direction: TrackDirection,
+        /// Total number of frames that will be tracked.
+        total_frames: usize,
+        /// First frame argument.
+        start_frame: i64,
+        /// Last frame argument.
+        end_frame: i64,
+    },
+    /// A single track produced a match for a frame.
+    TrackProgress {
+        /// Tracker node being tracked.
+        node: NodeId,
+        /// Frame that was matched.
+        frame: i64,
+        /// One-based track index.
+        track: usize,
+        /// Completed frame count so far.
+        completed_frames: usize,
+        /// Total frame count for the job.
+        total_frames: usize,
+        /// Matched patch center in logical pixels.
+        position: [f32; 2],
+        /// Match confidence.
+        confidence: f32,
+        /// True when the match is flat, ambiguous, or low confidence.
+        low_confidence: bool,
+    },
+    /// A tracking job finished and committed its keyframes.
+    TrackCompleted {
+        /// Tracker node that was tracked.
+        node: NodeId,
+        /// Number of frames tracked.
+        frames_tracked: usize,
+    },
+    /// A tracking job was cancelled (committing any tracked prefix).
+    TrackCancelled {
+        /// Tracker node that was tracked.
+        node: NodeId,
+        /// Number of frames tracked before cancellation.
+        frames_tracked: usize,
+    },
+    /// A tracking job failed and committed nothing.
+    TrackFailed {
+        /// Tracker node that failed.
+        node: NodeId,
+        /// Frame that failed.
+        frame: i64,
+        /// Number of frames tracked before the failure.
+        frames_tracked: usize,
+        /// Human-readable failure message.
+        message: String,
     },
     /// Memory usage reported after renders, NewScript, ReplaceDag,
     /// ExecuteWriteNode, and PurgeCache so the UI meter stays accurate.
@@ -1018,6 +1162,98 @@ impl PartialEq for KernelEvent {
                 node == other_node
                     && frames_written == other_frames_written
                     && last_path == other_last_path
+            }
+            (
+                Self::TrackStarted {
+                    node,
+                    direction,
+                    total_frames,
+                    start_frame,
+                    end_frame,
+                },
+                Self::TrackStarted {
+                    node: other_node,
+                    direction: other_direction,
+                    total_frames: other_total_frames,
+                    start_frame: other_start_frame,
+                    end_frame: other_end_frame,
+                },
+            ) => {
+                node == other_node
+                    && direction == other_direction
+                    && total_frames == other_total_frames
+                    && start_frame == other_start_frame
+                    && end_frame == other_end_frame
+            }
+            (
+                Self::TrackProgress {
+                    node,
+                    frame,
+                    track,
+                    completed_frames,
+                    total_frames,
+                    position,
+                    confidence,
+                    low_confidence,
+                },
+                Self::TrackProgress {
+                    node: other_node,
+                    frame: other_frame,
+                    track: other_track,
+                    completed_frames: other_completed_frames,
+                    total_frames: other_total_frames,
+                    position: other_position,
+                    confidence: other_confidence,
+                    low_confidence: other_low_confidence,
+                },
+            ) => {
+                node == other_node
+                    && frame == other_frame
+                    && track == other_track
+                    && completed_frames == other_completed_frames
+                    && total_frames == other_total_frames
+                    && position == other_position
+                    && confidence == other_confidence
+                    && low_confidence == other_low_confidence
+            }
+            (
+                Self::TrackCompleted {
+                    node,
+                    frames_tracked,
+                },
+                Self::TrackCompleted {
+                    node: other_node,
+                    frames_tracked: other_frames_tracked,
+                },
+            ) => node == other_node && frames_tracked == other_frames_tracked,
+            (
+                Self::TrackCancelled {
+                    node,
+                    frames_tracked,
+                },
+                Self::TrackCancelled {
+                    node: other_node,
+                    frames_tracked: other_frames_tracked,
+                },
+            ) => node == other_node && frames_tracked == other_frames_tracked,
+            (
+                Self::TrackFailed {
+                    node,
+                    frame,
+                    frames_tracked,
+                    message,
+                },
+                Self::TrackFailed {
+                    node: other_node,
+                    frame: other_frame,
+                    frames_tracked: other_frames_tracked,
+                    message: other_message,
+                },
+            ) => {
+                node == other_node
+                    && frame == other_frame
+                    && frames_tracked == other_frames_tracked
+                    && message == other_message
             }
             (
                 Self::MemoryStats {
@@ -1615,6 +1851,7 @@ pub struct KernelHandle {
     /// The worker's render epoch, shared so the UI can preempt a stale render.
     epoch: RenderEpoch,
     write_cancel: WriteCancellation,
+    track_cancel: WriteCancellation,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1636,6 +1873,8 @@ impl KernelHandle {
         let worker_epoch = epoch.clone();
         let write_cancel = WriteCancellation::default();
         let worker_cancel = write_cancel.clone();
+        let track_cancel = WriteCancellation::default();
+        let worker_track_cancel = track_cancel.clone();
         let thread = thread::Builder::new()
             .name("tanova-kernel".into())
             .spawn(move || {
@@ -1647,6 +1886,7 @@ impl KernelHandle {
                     governor,
                     worker_epoch,
                     &worker_cancel,
+                    &worker_track_cancel,
                 );
             })?;
 
@@ -1657,6 +1897,7 @@ impl KernelHandle {
             secondary_frames: secondary_rx,
             epoch,
             write_cancel,
+            track_cancel,
             thread: Some(thread),
         })
     }
@@ -1705,11 +1946,39 @@ impl KernelHandle {
         );
     }
 
+    /// Starts a background tracking job on `node`.
+    #[allow(clippy::result_large_err)]
+    pub fn start_track(
+        &self,
+        node: NodeId,
+        direction: TrackDirection,
+        start_frame: i64,
+        end_frame: i64,
+        proxy_scale: f32,
+    ) -> Result<(), SendError<KernelMessage>> {
+        self.track_cancel.reset_for_start();
+        self.messages.send(KernelMessage::StartTrack {
+            node,
+            direction,
+            start_frame,
+            end_frame,
+            proxy_scale,
+        })
+    }
+
+    /// Requests cancellation of the active tracking job and preempts its pull.
+    pub fn cancel_track(&self) {
+        self.track_cancel
+            .signal(&self.epoch, &self.messages, KernelMessage::CancelTrack);
+    }
+
     /// Asks the worker to stop and waits for it to exit.
     pub fn shutdown(mut self) {
         // Bump the render epoch first so any in-flight preemptible render
         // aborts immediately instead of blocking on `join()`.
         self.write_cancel
+            .signal(&self.epoch, &self.messages, KernelMessage::Shutdown);
+        self.track_cancel
             .signal(&self.epoch, &self.messages, KernelMessage::Shutdown);
         self.join();
     }
@@ -1726,6 +1995,8 @@ impl Drop for KernelHandle {
         // Bump the render epoch first so any in-flight preemptible render
         // aborts immediately instead of blocking on `join()`.
         self.write_cancel
+            .signal(&self.epoch, &self.messages, KernelMessage::Shutdown);
+        self.track_cancel
             .signal(&self.epoch, &self.messages, KernelMessage::Shutdown);
         self.join();
     }
@@ -2217,6 +2488,630 @@ impl ActiveWriteJob {
     }
 }
 
+fn track_default_position(index: usize) -> [f32; 2] {
+    const DEFAULTS: [[f32; 2]; 4] = [
+        [128.0, 128.0],
+        [384.0, 128.0],
+        [384.0, 384.0],
+        [128.0, 384.0],
+    ];
+    DEFAULTS.get(index).copied().unwrap_or([128.0, 128.0])
+}
+
+fn track_bool_knob(knobs: &KnobTable, name: &str, default: bool) -> bool {
+    match knobs.get(name) {
+        Some(KnobValue::Bool(value)) => *value,
+        _ => default,
+    }
+}
+
+fn track_float_knob(knobs: &KnobTable, name: &str, default: f32) -> f32 {
+    match knobs.get(name) {
+        Some(KnobValue::Float(value)) => *value as f32,
+        Some(KnobValue::Int(value)) => *value as f32,
+        _ => default,
+    }
+}
+
+fn track_text_knob(knobs: &KnobTable, name: &str, default: &str) -> String {
+    match knobs.get(name) {
+        Some(KnobValue::Text(value)) => value.clone(),
+        _ => default.to_string(),
+    }
+}
+
+fn track_color_knob(knobs: &KnobTable, name: &str, default: [f32; 4]) -> [f32; 4] {
+    match knobs.get(name) {
+        Some(KnobValue::Color(value)) => *value,
+        _ => default,
+    }
+}
+
+fn sanitize_track_proxy(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.125, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn track_frames(direction: TrackDirection, start_frame: i64, end_frame: i64) -> Vec<i64> {
+    match direction {
+        TrackDirection::Forward => {
+            if end_frame < start_frame {
+                Vec::new()
+            } else {
+                (start_frame..=end_frame).collect()
+            }
+        }
+        TrackDirection::Backward => {
+            if end_frame > start_frame {
+                Vec::new()
+            } else {
+                (end_frame..=start_frame).rev().collect()
+            }
+        }
+        TrackDirection::StepForward => start_frame
+            .checked_add(1)
+            .map(|frame| vec![frame])
+            .unwrap_or_default(),
+        TrackDirection::StepBackward => start_frame
+            .checked_sub(1)
+            .map(|frame| vec![frame])
+            .unwrap_or_default(),
+    }
+}
+
+struct TrackJobRequest {
+    node: NodeId,
+    direction: TrackDirection,
+    start_frame: i64,
+    end_frame: i64,
+    proxy_scale: f32,
+}
+
+#[derive(Debug, Clone)]
+struct TrackJobTrack {
+    index: usize,
+    reference_position: [f32; 2],
+    current_position: [f32; 2],
+    pattern_half_size: [f32; 2],
+    search_half_size: [f32; 2],
+    positions: BTreeMap<i64, [f32; 2]>,
+    confidence: f32,
+}
+
+enum TrackOutcome {
+    Completed,
+    Cancelled,
+    Failed { frame: i64, message: String },
+}
+
+struct ActiveTrackJob {
+    request: TrackJobRequest,
+    upstream: NodeId,
+    tracker: PatchTracker,
+    context: EvalContext,
+    proxy_scale: f32,
+    frames: Vec<i64>,
+    next_index: usize,
+    frames_tracked: usize,
+    tracks: Vec<TrackJobTrack>,
+    channel: String,
+    pattern_mode: String,
+    min_confidence: f32,
+    anchor_packet: Option<Arc<Packet>>,
+    previous_packet: Option<Arc<Packet>>,
+    anchor_ready: bool,
+}
+
+impl ActiveTrackJob {
+    fn start(
+        request: TrackJobRequest,
+        dag: &Dag,
+        base_ctx: &EvalContext,
+        events: &Sender<KernelEvent>,
+    ) -> Result<Self, String> {
+        let node = dag
+            .node(request.node)
+            .ok_or_else(|| format!("Tracker node #{} not found in graph", request.node.0))?;
+        if node.kind != "Tracker" {
+            return Err(format!(
+                "Node #{} is {} and cannot be tracked",
+                request.node.0, node.kind
+            ));
+        }
+        let tracker = base_ctx
+            .get::<PatchTracker>()
+            .cloned()
+            .ok_or_else(|| "no PatchTracker registered in EvalContext".to_string())?;
+        let upstream = dag
+            .edges()
+            .find(|edge| edge.to_node == request.node && edge.to_port == PortId(0))
+            .map(|edge| edge.from_node)
+            .ok_or_else(|| {
+                format!(
+                    "Tracker node #{} has no upstream input on port 0",
+                    request.node.0
+                )
+            })?;
+        let proxy_scale = sanitize_track_proxy(request.proxy_scale);
+        let mut context = base_ctx.clone();
+        context.remove::<ViewportRoi>();
+        context.remove::<ClipOutputToFormat>();
+        context.remove::<RenderForExport>();
+        context.insert(ProxyScale(proxy_scale));
+        let mut resolve_ctx = context.clone();
+        resolve_ctx.insert(Time(request.start_frame as f64));
+        let knobs = dag
+            .resolve_node_knobs(request.node, &resolve_ctx)
+            .map_err(|error| error.to_string())?;
+        let channel = track_text_knob(&knobs, "track_channel", "luminance");
+        let raw_pattern_mode = track_text_knob(&knobs, "pattern_mode", "keyframe");
+        let pattern_mode = if raw_pattern_mode.trim().eq_ignore_ascii_case("every_frame") {
+            "every_frame".to_string()
+        } else {
+            "keyframe".to_string()
+        };
+        let min_confidence = track_float_knob(&knobs, "min_confidence", 0.5);
+        let mut tracks = Vec::new();
+        for (index, default_position) in (0..4).zip([
+            track_default_position(0),
+            track_default_position(1),
+            track_default_position(2),
+            track_default_position(3),
+        ]) {
+            let track = index + 1;
+            if !track_bool_knob(&knobs, &format!("track{track}_enable"), index == 0) {
+                continue;
+            }
+            let default_color = [default_position[0], default_position[1], 0.0, 0.0];
+            let reference = track_color_knob(&knobs, &format!("track{track}_ref"), default_color);
+            let reference_position = [
+                if reference[0].is_finite() {
+                    reference[0]
+                } else {
+                    default_position[0]
+                },
+                if reference[1].is_finite() {
+                    reference[1]
+                } else {
+                    default_position[1]
+                },
+            ];
+            let current = track_color_knob(&knobs, &format!("track{track}"), default_color);
+            let current_position = [
+                if current[0].is_finite() {
+                    current[0]
+                } else {
+                    reference_position[0]
+                },
+                if current[1].is_finite() {
+                    current[1]
+                } else {
+                    reference_position[1]
+                },
+            ];
+            let pattern = track_color_knob(
+                &knobs,
+                &format!("track{track}_pattern"),
+                [16.0, 16.0, 0.0, 0.0],
+            );
+            let search = track_color_knob(
+                &knobs,
+                &format!("track{track}_search"),
+                [40.0, 40.0, 0.0, 0.0],
+            );
+            let pattern_half_size = [
+                if pattern[0].is_finite() {
+                    pattern[0].abs()
+                } else {
+                    16.0
+                },
+                if pattern[1].is_finite() {
+                    pattern[1].abs()
+                } else {
+                    16.0
+                },
+            ];
+            let search_half_size = [
+                if search[0].is_finite() {
+                    search[0].abs()
+                } else {
+                    40.0
+                },
+                if search[1].is_finite() {
+                    search[1].abs()
+                } else {
+                    40.0
+                },
+            ];
+            let mut positions = BTreeMap::new();
+            positions.insert(request.start_frame, current_position);
+            tracks.push(TrackJobTrack {
+                index: track,
+                reference_position,
+                current_position,
+                pattern_half_size,
+                search_half_size,
+                positions,
+                confidence: 1.0,
+            });
+        }
+        if tracks.is_empty() {
+            return Err(format!(
+                "Tracker node #{} has no enabled tracks",
+                request.node.0
+            ));
+        }
+        let frames = track_frames(request.direction, request.start_frame, request.end_frame);
+        let total_frames = frames.len();
+        let _ = events.send(KernelEvent::TrackStarted {
+            node: request.node,
+            direction: request.direction,
+            total_frames,
+            start_frame: request.start_frame,
+            end_frame: request.end_frame,
+        });
+        Ok(Self {
+            request,
+            upstream,
+            tracker,
+            context,
+            proxy_scale,
+            frames,
+            next_index: 0,
+            frames_tracked: 0,
+            tracks,
+            channel,
+            pattern_mode,
+            min_confidence,
+            anchor_packet: None,
+            previous_packet: None,
+            anchor_ready: false,
+        })
+    }
+
+    fn pull_frame(
+        &mut self,
+        frame: i64,
+        dag: &mut Dag,
+        governor: &MemoryGovernor,
+        epoch: &RenderEpoch,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Arc<Packet>>, String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut context = self.context.clone();
+        context.insert(Time(frame as f64));
+        dag.clear_cache();
+        let current_epoch = epoch.bump();
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match dag.evaluate_pull(self.upstream, &context, governor, epoch, current_epoch) {
+            Ok(packet) => {
+                if cancel.load(Ordering::SeqCst) {
+                    Ok(None)
+                } else {
+                    Ok(Some(packet))
+                }
+            }
+            Err(NodeError::Preempted) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn tick(
+        &mut self,
+        dag: &mut Dag,
+        governor: &MemoryGovernor,
+        epoch: &RenderEpoch,
+        cancel: &AtomicBool,
+        events: &Sender<KernelEvent>,
+    ) -> Option<TrackOutcome> {
+        if cancel.load(Ordering::SeqCst) {
+            return Some(TrackOutcome::Cancelled);
+        }
+        if self.frames.is_empty() {
+            return Some(TrackOutcome::Completed);
+        }
+        if !self.anchor_ready {
+            let start = self.request.start_frame;
+            let pulled = self.pull_frame(start, dag, governor, epoch, cancel);
+            match pulled {
+                Ok(Some(packet)) => {
+                    self.anchor_packet = Some(Arc::clone(&packet));
+                    self.previous_packet = Some(packet);
+                    self.anchor_ready = true;
+                }
+                Ok(None) => {
+                    return if cancel.load(Ordering::SeqCst) {
+                        Some(TrackOutcome::Cancelled)
+                    } else {
+                        None
+                    };
+                }
+                Err(message) => {
+                    return Some(TrackOutcome::Failed {
+                        frame: start,
+                        message,
+                    });
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Some(TrackOutcome::Cancelled);
+            }
+        }
+        let Some(&frame) = self.frames.get(self.next_index) else {
+            return Some(TrackOutcome::Completed);
+        };
+        let target = if frame == self.request.start_frame {
+            match self.anchor_packet.clone() {
+                Some(packet) => packet,
+                None => {
+                    return Some(TrackOutcome::Failed {
+                        frame,
+                        message: "missing anchor frame".to_string(),
+                    });
+                }
+            }
+        } else {
+            match self.pull_frame(frame, dag, governor, epoch, cancel) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => {
+                    return if cancel.load(Ordering::SeqCst) {
+                        Some(TrackOutcome::Cancelled)
+                    } else {
+                        None
+                    };
+                }
+                Err(message) => {
+                    return Some(TrackOutcome::Failed { frame, message });
+                }
+            }
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Some(TrackOutcome::Cancelled);
+        }
+        let every_frame = self.pattern_mode == "every_frame";
+        let reference = if every_frame {
+            self.previous_packet.clone()
+        } else {
+            self.anchor_packet.clone()
+        };
+        let Some(reference) = reference else {
+            return Some(TrackOutcome::Failed {
+                frame,
+                message: "missing reference frame".to_string(),
+            });
+        };
+        let callback = &self.tracker.0;
+        let node = self.request.node;
+        let channel = self.channel.clone();
+        let pattern_mode = self.pattern_mode.clone();
+        let min_confidence = self.min_confidence;
+        let proxy_scale = self.proxy_scale;
+        let mut matches = Vec::with_capacity(self.tracks.len());
+        for (track_slot, track) in self.tracks.iter().enumerate() {
+            let reference_position = if every_frame {
+                track.current_position
+            } else {
+                track.reference_position
+            };
+            let spec = TrackPatchJobSpec {
+                node,
+                track: track.index,
+                frame,
+                pattern_mode: pattern_mode.clone(),
+                reference_position,
+                initial_guess: track.current_position,
+                pattern_half_size: track.pattern_half_size,
+                search_half_size: track.search_half_size,
+                channel: channel.clone(),
+                min_confidence,
+                proxy_scale,
+            };
+            let matched = match callback(&reference, &target, &spec) {
+                Ok(matched) => matched,
+                Err(error) => {
+                    return Some(TrackOutcome::Failed {
+                        frame,
+                        message: error.to_string(),
+                    });
+                }
+            };
+            if !matched.position[0].is_finite() || !matched.position[1].is_finite() {
+                return Some(TrackOutcome::Failed {
+                    frame,
+                    message: format!("track {} returned non-finite coordinates", track.index),
+                });
+            }
+            let confidence = if matched.confidence.is_finite() {
+                matched.confidence.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            matches.push((
+                track_slot,
+                track.index,
+                matched.position,
+                confidence,
+                matched.low_confidence,
+            ));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Some(TrackOutcome::Cancelled);
+        }
+        self.next_index += 1;
+        self.frames_tracked += 1;
+        for (track_slot, track_index, position, confidence, low_confidence) in matches {
+            if let Some(track) = self.tracks.get_mut(track_slot) {
+                track.current_position = position;
+                track.confidence = confidence;
+                track.positions.insert(frame, position);
+            }
+            let _ = events.send(KernelEvent::TrackProgress {
+                node,
+                frame,
+                track: track_index,
+                completed_frames: self.frames_tracked,
+                total_frames: self.frames.len(),
+                position,
+                confidence,
+                low_confidence,
+            });
+        }
+        if every_frame {
+            self.previous_packet = Some(Arc::clone(&target));
+        }
+        if self.next_index >= self.frames.len() {
+            Some(TrackOutcome::Completed)
+        } else {
+            None
+        }
+    }
+
+    fn build_commit(&self, dag: &Dag) -> Option<UndoableCommand> {
+        let node = dag.node(self.request.node)?;
+        let mut commands = Vec::with_capacity(self.tracks.len() * 2);
+        for track in &self.tracks {
+            let knob_name = format!("track{}", track.index);
+            let previous = node.curves.get(&knob_name).cloned().unwrap_or_default();
+            let mut curves = previous.clone();
+            while curves.len() < 4 {
+                curves.push(AnimationCurve::new());
+            }
+            let base_color = match node.knobs.get(&knob_name) {
+                Some(KnobValue::Color(color)) => *color,
+                _ => [
+                    track.current_position[0],
+                    track.current_position[1],
+                    0.0,
+                    0.0,
+                ],
+            };
+            for channel in 2..4 {
+                if curves[channel].is_empty() {
+                    curves[channel].set_key(
+                        self.request.start_frame as f64,
+                        f64::from(base_color[channel]),
+                        InterpMode::Linear,
+                    );
+                }
+            }
+            for (frame, position) in &track.positions {
+                curves[0].set_key(*frame as f64, f64::from(position[0]), InterpMode::Linear);
+                curves[1].set_key(*frame as f64, f64::from(position[1]), InterpMode::Linear);
+            }
+            commands.push(UndoableCommand::SetKnobCurve {
+                node: self.request.node,
+                name: knob_name,
+                curves,
+                previous,
+            });
+            let confidence_knob = format!("track{}_confidence", track.index);
+            let previous_confidence = node
+                .knobs
+                .get(&confidence_knob)
+                .cloned()
+                .unwrap_or(KnobValue::Float(1.0));
+            commands.push(UndoableCommand::SetKnob {
+                node: self.request.node,
+                knob: confidence_knob,
+                value: KnobValue::Float(f64::from(track.confidence)),
+                previous: previous_confidence,
+            });
+        }
+        if commands.is_empty() {
+            None
+        } else {
+            Some(UndoableCommand::Batch(commands))
+        }
+    }
+
+    fn failure_frame(&self) -> i64 {
+        self.frames
+            .get(self.next_index)
+            .copied()
+            .or_else(|| self.frames.last().copied())
+            .unwrap_or(self.request.start_frame)
+    }
+
+    fn abort(self, events: &Sender<KernelEvent>) {
+        let _ = events.send(KernelEvent::TrackCancelled {
+            node: self.request.node,
+            frames_tracked: self.frames_tracked,
+        });
+    }
+
+    fn finish(
+        self,
+        outcome: TrackOutcome,
+        dag: &mut Dag,
+        undo: &mut UndoStack,
+        events: &Sender<KernelEvent>,
+        governor: &MemoryGovernor,
+    ) -> (bool, bool) {
+        let node = self.request.node;
+        let frames_tracked = self.frames_tracked;
+        let mut committed = false;
+        let mut needs_render = false;
+        if matches!(outcome, TrackOutcome::Completed | TrackOutcome::Cancelled)
+            && frames_tracked > 0
+            && !self.tracks.is_empty()
+        {
+            if let Some(command) = self.build_commit(dag) {
+                if let Some(render) = apply_and_record(dag, undo, events, command) {
+                    committed = true;
+                    needs_render = render;
+                } else {
+                    let frame = self.failure_frame();
+                    let _ = events.send(KernelEvent::TrackFailed {
+                        node,
+                        frame,
+                        frames_tracked,
+                        message: "could not commit tracking keyframes".to_string(),
+                    });
+                    let _ = events.send(KernelEvent::MemoryStats {
+                        allocated_bytes: governor.allocated_bytes(),
+                        max_bytes: governor.max_bytes(),
+                    });
+                    return (false, false);
+                }
+            }
+        }
+        match outcome {
+            TrackOutcome::Completed => {
+                let _ = events.send(KernelEvent::TrackCompleted {
+                    node,
+                    frames_tracked,
+                });
+            }
+            TrackOutcome::Cancelled => {
+                let _ = events.send(KernelEvent::TrackCancelled {
+                    node,
+                    frames_tracked,
+                });
+            }
+            TrackOutcome::Failed { frame, message } => {
+                let _ = events.send(KernelEvent::TrackFailed {
+                    node,
+                    frame,
+                    frames_tracked,
+                    message,
+                });
+            }
+        }
+        let _ = events.send(KernelEvent::MemoryStats {
+            allocated_bytes: governor.allocated_bytes(),
+            max_bytes: governor.max_bytes(),
+        });
+        (needs_render, committed)
+    }
+}
+
 type PlaybackKey = (NodeId, i64, u64, Option<OpHash>);
 
 struct PlaybackRamCache {
@@ -2451,6 +3346,7 @@ fn remember_primary_frame(
         .map(|node| (node, Arc::downgrade(&frame.packet), epoch))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kernel_loop(
     messages: Receiver<KernelMessage>,
     events: Sender<KernelEvent>,
@@ -2459,6 +3355,7 @@ fn kernel_loop(
     governor: MemoryGovernor,
     epoch: RenderEpoch,
     write_cancel: &WriteCancellation,
+    track_cancel: &WriteCancellation,
 ) {
     let mut undo = UndoStack::new();
     let mut dag = Dag::new();
@@ -2475,20 +3372,25 @@ fn kernel_loop(
     // a previous graph revision are invalidated.
     let mut graph_revision: u64 = 0;
     let mut active_write: Option<ActiveWriteJob> = None;
+    let mut active_track: Option<ActiveTrackJob> = None;
     let mut viewer_preempted = false;
     let mut playback = PlaybackRamCache::new(&governor);
 
     loop {
         // Idle kernels sleep. Export ticks and Viewer retries first poll all
         // queued work without waiting for a new message.
-        let mut pending =
-            if active_write.is_some() || viewer_preempted || render_dirty || secondary.dirty {
-                Vec::new()
-            } else if let Ok(first) = messages.recv() {
-                vec![first]
-            } else {
-                break;
-            };
+        let mut pending = if active_write.is_some()
+            || active_track.is_some()
+            || viewer_preempted
+            || render_dirty
+            || secondary.dirty
+        {
+            Vec::new()
+        } else if let Ok(first) = messages.recv() {
+            vec![first]
+        } else {
+            break;
+        };
         pending.extend(messages.try_iter());
         let mut shutdown = false;
         while !pending.is_empty() {
@@ -2577,7 +3479,9 @@ fn kernel_loop(
                     &mut graph_revision,
                     &mut shutdown,
                     &mut active_write,
+                    &mut active_track,
                     write_cancel,
+                    track_cancel,
                     message,
                 );
                 if old_target != viewer_node {
@@ -2619,6 +3523,24 @@ fn kernel_loop(
             {
                 job.finish(outcome, &mut dag, &events, &governor);
                 render_dirty = true;
+            }
+            continue;
+        }
+
+        if let Some(job) = active_track.as_mut() {
+            if let Some(outcome) =
+                job.tick(&mut dag, &governor, &epoch, &track_cancel.flag, &events)
+                && let Some(job) = active_track.take()
+            {
+                let (needs_render, committed) =
+                    job.finish(outcome, &mut dag, &mut undo, &events, &governor);
+                if needs_render {
+                    render_dirty = true;
+                }
+                if committed {
+                    graph_revision = graph_revision.wrapping_add(1);
+                    playback.invalidate(&events);
+                }
             }
             continue;
         }
@@ -3139,7 +4061,9 @@ fn apply_kernel_message(
     graph_revision: &mut u64,
     shutdown: &mut bool,
     active_write: &mut Option<ActiveWriteJob>,
+    active_track: &mut Option<ActiveTrackJob>,
     write_cancel: &WriteCancellation,
+    track_cancel: &WriteCancellation,
     message: KernelMessage,
 ) {
     if matches!(
@@ -3159,6 +4083,37 @@ fn apply_kernel_message(
     ) && let Some(job) = active_write.take()
     {
         job.finish(WriteOutcome::Cancelled, dag, events, governor);
+        *render_dirty = true;
+    }
+
+    if matches!(message, KernelMessage::CancelTrack) {
+        if let Some(job) = active_track.take() {
+            let (needs_render, committed) =
+                job.finish(TrackOutcome::Cancelled, dag, undo, events, governor);
+            if needs_render {
+                *render_dirty = true;
+            }
+            if committed {
+                *graph_revision = graph_revision.wrapping_add(1);
+            }
+        }
+        return;
+    }
+    if matches!(
+        message,
+        KernelMessage::Shutdown
+            | KernelMessage::Execute(_)
+            | KernelMessage::Undo
+            | KernelMessage::Redo
+            | KernelMessage::NewScript
+            | KernelMessage::ReplaceDag { .. }
+            | KernelMessage::ReloadNode { .. }
+            | KernelMessage::SetBaseContext(_)
+            | KernelMessage::SetProjectSettings { .. }
+    ) && let Some(job) = active_track.take()
+    {
+        job.abort(events);
+        dag.clear_cache();
         *render_dirty = true;
     }
 
@@ -3213,6 +4168,45 @@ fn apply_kernel_message(
                 Ok(job) => *active_write = Some(job),
                 Err(message) => {
                     let _ = events.send(KernelEvent::ScriptError { message });
+                }
+            }
+        }
+        return;
+    }
+
+    if let KernelMessage::StartTrack {
+        node,
+        direction,
+        start_frame,
+        end_frame,
+        proxy_scale,
+    } = message
+    {
+        if active_track.is_some() {
+            let _ = events.send(KernelEvent::TrackFailed {
+                node,
+                frame: start_frame,
+                frames_tracked: 0,
+                message: "A tracking job is already in progress".into(),
+            });
+        } else {
+            track_cancel.reset_for_start();
+            let request = TrackJobRequest {
+                node,
+                direction,
+                start_frame,
+                end_frame,
+                proxy_scale,
+            };
+            match ActiveTrackJob::start(request, dag, base_ctx, events) {
+                Ok(job) => *active_track = Some(job),
+                Err(message) => {
+                    let _ = events.send(KernelEvent::TrackFailed {
+                        node,
+                        frame: start_frame,
+                        frames_tracked: 0,
+                        message,
+                    });
                 }
             }
         }
@@ -3487,7 +4481,9 @@ fn apply_kernel_message(
         }
         KernelMessage::ExecuteWriteNode { .. }
         | KernelMessage::StartWriteRender { .. }
-        | KernelMessage::CancelWriteRender => {}
+        | KernelMessage::CancelWriteRender
+        | KernelMessage::StartTrack { .. }
+        | KernelMessage::CancelTrack => {}
         KernelMessage::Shutdown => {
             *shutdown = true;
         }
@@ -6917,6 +7913,456 @@ mod tests {
             "layout-only move must not add an extra graph_revision increment"
         );
 
+        kernel.shutdown();
+    }
+
+    fn constant_tracker_setup(kernel: &KernelHandle, tracker: NodeId) {
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::AddNode {
+                id: NodeId(1),
+                kind: "Constant".to_string(),
+                x: 0.0,
+                y: 0.0,
+            }))
+            .expect("add source");
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::AddNode {
+                id: tracker,
+                kind: "Tracker".to_string(),
+                x: 0.0,
+                y: 0.0,
+            }))
+            .expect("add tracker");
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::ConnectEdge {
+                from_node: NodeId(1),
+                from_port: PortId(0),
+                to_node: tracker,
+                to_port: PortId(0),
+            }))
+            .expect("wire tracker");
+    }
+
+    fn tracker_kernel(tracker: PatchTrackerFn) -> KernelHandle {
+        let kernel = KernelHandle::spawn().expect("kernel thread should spawn");
+        let context = EvalContext::new().with_patch_tracker(tracker);
+        kernel
+            .send(KernelMessage::SetBaseContext(context))
+            .expect("set base context");
+        kernel
+    }
+
+    fn fixed_position_tracker() -> PatchTrackerFn {
+        Arc::new(|_reference, _target, spec| {
+            Ok(TrackPatchJobMatch {
+                position: [100.0 + spec.frame as f32, 200.0 + spec.frame as f32 * 2.0],
+                confidence: 0.9,
+                low_confidence: false,
+            })
+        })
+    }
+
+    fn slow_position_tracker(delay_ms: u64) -> PatchTrackerFn {
+        Arc::new(move |_reference, _target, spec| {
+            thread::sleep(Duration::from_millis(delay_ms));
+            Ok(TrackPatchJobMatch {
+                position: [100.0 + spec.frame as f32, 200.0 + spec.frame as f32 * 2.0],
+                confidence: 0.9,
+                low_confidence: false,
+            })
+        })
+    }
+
+    fn collect_until_track_terminal(kernel: &KernelHandle) -> Vec<KernelEvent> {
+        let mut collected = Vec::new();
+        loop {
+            let event = kernel
+                .events()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("tracking job should emit a terminal event");
+            let terminal = matches!(
+                event,
+                KernelEvent::TrackCompleted { .. }
+                    | KernelEvent::TrackCancelled { .. }
+                    | KernelEvent::TrackFailed { .. }
+            );
+            collected.push(event);
+            if terminal {
+                return collected;
+            }
+        }
+    }
+
+    fn apply_track_start(
+        kernel: &KernelHandle,
+        tracker: NodeId,
+        direction: TrackDirection,
+        start: i64,
+        end: i64,
+    ) {
+        kernel
+            .start_track(tracker, direction, start, end, 1.0)
+            .expect("start track");
+    }
+
+    #[test]
+    fn kernel_track_forward_commits_five_frames_as_one_undo_batch() {
+        let kernel = tracker_kernel(fixed_position_tracker());
+        let tracker = NodeId(2);
+        constant_tracker_setup(&kernel, tracker);
+        apply_track_start(&kernel, tracker, TrackDirection::Forward, 1, 5);
+
+        let events = collect_until_track_terminal(&kernel);
+        let mut progress_frames = Vec::new();
+        let mut started_total = None;
+        let mut completed_frames = None;
+        let mut applied_batch = None;
+        let applied_before_completed = {
+            let applied_pos = events
+                .iter()
+                .position(|event| matches!(event, KernelEvent::Applied(UndoableCommand::Batch(_))));
+            let completed_pos = events
+                .iter()
+                .position(|event| matches!(event, KernelEvent::TrackCompleted { .. }));
+            applied_pos.zip(completed_pos).is_some_and(|(a, c)| a < c)
+        };
+        for event in &events {
+            match event {
+                KernelEvent::TrackStarted { total_frames, .. } => {
+                    started_total = Some(*total_frames)
+                }
+                KernelEvent::TrackProgress { frame, .. } => progress_frames.push(*frame),
+                KernelEvent::TrackCompleted { frames_tracked, .. } => {
+                    completed_frames = Some(*frames_tracked)
+                }
+                KernelEvent::Applied(UndoableCommand::Batch(commands)) => {
+                    applied_batch = Some(commands.clone());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(started_total, Some(5));
+        assert_eq!(progress_frames, vec![1, 2, 3, 4, 5]);
+        assert_eq!(completed_frames, Some(5));
+        assert!(
+            applied_before_completed,
+            "commit must precede TrackCompleted"
+        );
+        let commands = applied_batch.expect("single Batch commit");
+        let curves = commands
+            .iter()
+            .find_map(|command| match command {
+                UndoableCommand::SetKnobCurve { name, curves, .. } if name == "track1" => {
+                    Some(curves.clone())
+                }
+                _ => None,
+            })
+            .expect("track1 curve command");
+        assert_eq!(curves.len(), 4);
+        let keys_x = &curves[0].keys;
+        let keys_y = &curves[1].keys;
+        assert_eq!(keys_x.len(), 5);
+        assert_eq!(keys_y.len(), 5);
+        for (index, frame) in (1..=5).enumerate() {
+            assert_eq!(keys_x[index].frame, frame as f64);
+            assert!((keys_x[index].value - (100.0 + frame as f64)).abs() < 1e-4);
+            assert_eq!(keys_y[index].frame, frame as f64);
+            assert!((keys_y[index].value - (200.0 + frame as f64 * 2.0)).abs() < 1e-4);
+            assert!(matches!(keys_x[index].interp, InterpMode::Linear));
+        }
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                UndoableCommand::SetKnob { knob, value: KnobValue::Float(v), .. }
+                    if knob == "track1_confidence" && (*v - 0.9).abs() < 1e-6
+            )),
+            "confidence knob must be committed in the same batch"
+        );
+
+        kernel.send(KernelMessage::Undo).expect("undo");
+        let mut undone_batch = false;
+        for _ in 0..20 {
+            match kernel.events().recv_timeout(Duration::from_secs(2)) {
+                Ok(KernelEvent::Undone(UndoableCommand::Batch(_))) => {
+                    undone_batch = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(undone_batch, "tracking commit must undo in one step");
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn kernel_track_step_forward_and_backward_track_exactly_one_frame() {
+        let kernel = tracker_kernel(fixed_position_tracker());
+        let tracker = NodeId(2);
+        constant_tracker_setup(&kernel, tracker);
+
+        apply_track_start(&kernel, tracker, TrackDirection::StepForward, 5, 5);
+        let forward = collect_until_track_terminal(&kernel);
+        let forward_frames: Vec<i64> = forward
+            .iter()
+            .filter_map(|event| match event {
+                KernelEvent::TrackProgress { frame, .. } => Some(*frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forward_frames, vec![6]);
+        assert!(forward.iter().any(|event| matches!(
+            event,
+            KernelEvent::TrackCompleted {
+                frames_tracked: 1,
+                ..
+            }
+        )));
+
+        apply_track_start(&kernel, tracker, TrackDirection::StepBackward, 5, 5);
+        let backward = collect_until_track_terminal(&kernel);
+        let backward_frames: Vec<i64> = backward
+            .iter()
+            .filter_map(|event| match event {
+                KernelEvent::TrackProgress { frame, .. } => Some(*frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backward_frames, vec![4]);
+        assert!(backward.iter().any(|event| matches!(
+            event,
+            KernelEvent::TrackCompleted {
+                frames_tracked: 1,
+                ..
+            }
+        )));
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn kernel_track_empty_range_completes_with_zero_frames() {
+        let kernel = tracker_kernel(fixed_position_tracker());
+        let tracker = NodeId(2);
+        constant_tracker_setup(&kernel, tracker);
+        apply_track_start(&kernel, tracker, TrackDirection::Forward, 5, 4);
+        let events = collect_until_track_terminal(&kernel);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            KernelEvent::TrackCompleted {
+                frames_tracked: 0,
+                ..
+            }
+        )));
+        let started_pos = events
+            .iter()
+            .position(|event| matches!(event, KernelEvent::TrackStarted { .. }))
+            .expect("TrackStarted event");
+        assert!(
+            !events[started_pos..]
+                .iter()
+                .any(|event| matches!(event, KernelEvent::Applied(_))),
+            "empty track range must not commit an undo command"
+        );
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn kernel_track_cancel_commits_tracked_prefix_atomically() {
+        let kernel = tracker_kernel(slow_position_tracker(25));
+        let tracker = NodeId(2);
+        constant_tracker_setup(&kernel, tracker);
+        apply_track_start(&kernel, tracker, TrackDirection::Forward, 1, 8);
+
+        let mut events = Vec::new();
+        let mut cancel_sent = false;
+        loop {
+            let event = kernel
+                .events()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("cancel should finish the job");
+            let first_progress = matches!(event, KernelEvent::TrackProgress { .. });
+            events.push(event);
+            if first_progress && !cancel_sent {
+                kernel.cancel_track();
+                cancel_sent = true;
+            }
+            if matches!(
+                events.last(),
+                Some(
+                    KernelEvent::TrackCancelled { .. }
+                        | KernelEvent::TrackCompleted { .. }
+                        | KernelEvent::TrackFailed { .. }
+                )
+            ) {
+                break;
+            }
+        }
+        let cancelled = events.iter().find_map(|event| match event {
+            KernelEvent::TrackCancelled { frames_tracked, .. } => Some(*frames_tracked),
+            _ => None,
+        });
+        let cancelled = cancelled.expect("TrackCancelled event");
+        assert!(
+            (1..8).contains(&cancelled),
+            "partial prefix expected, got {cancelled}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, KernelEvent::TrackCompleted { .. })),
+            "cancelled job must not report completion"
+        );
+        let batch = events.iter().find_map(|event| match event {
+            KernelEvent::Applied(UndoableCommand::Batch(commands)) => Some(commands.clone()),
+            _ => None,
+        });
+        let commands = batch.expect("cancel prefix must commit one batch");
+        let curve_key_count = commands
+            .iter()
+            .find_map(|command| match command {
+                UndoableCommand::SetKnobCurve { name, curves, .. } if name == "track1" => {
+                    Some(curves[0].keys.len())
+                }
+                _ => None,
+            })
+            .expect("track1 curve");
+        assert_eq!(curve_key_count, cancelled);
+
+        kernel.send(KernelMessage::Undo).expect("undo");
+        let mut undone = false;
+        for _ in 0..20 {
+            match kernel.events().recv_timeout(Duration::from_secs(2)) {
+                Ok(KernelEvent::Undone(UndoableCommand::Batch(_))) => {
+                    undone = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(undone);
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn kernel_track_validation_rejects_unwired_zero_tracks_and_overlap() {
+        let kernel = tracker_kernel(slow_position_tracker(20));
+        let unwired = NodeId(4);
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::AddNode {
+                id: unwired,
+                kind: "Tracker".to_string(),
+                x: 0.0,
+                y: 0.0,
+            }))
+            .expect("add unwired tracker");
+        apply_track_start(&kernel, unwired, TrackDirection::Forward, 1, 2);
+        let events = collect_until_track_terminal(&kernel);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            KernelEvent::TrackFailed { node, frames_tracked: 0, .. } if *node == unwired
+        )));
+
+        let tracker = NodeId(2);
+        constant_tracker_setup(&kernel, tracker);
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: tracker,
+                knob: "track1_enable".to_string(),
+                value: KnobValue::Bool(false),
+                previous: KnobValue::Bool(true),
+            }))
+            .expect("disable track1");
+        apply_track_start(&kernel, tracker, TrackDirection::Forward, 1, 2);
+        let events = collect_until_track_terminal(&kernel);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            KernelEvent::TrackFailed { node, message, .. }
+                if *node == tracker && message.contains("no enabled tracks")
+        )));
+
+        kernel
+            .send(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: tracker,
+                knob: "track1_enable".to_string(),
+                value: KnobValue::Bool(true),
+                previous: KnobValue::Bool(false),
+            }))
+            .expect("enable track1");
+        apply_track_start(&kernel, tracker, TrackDirection::Forward, 1, 6);
+        // Wait for the job to start, then overlap another start request.
+        let mut overlap_checked = false;
+        for _ in 0..100 {
+            match kernel.events().recv_timeout(Duration::from_secs(2)) {
+                Ok(KernelEvent::TrackStarted { .. }) => {
+                    kernel
+                        .start_track(tracker, TrackDirection::Forward, 1, 6, 1.0)
+                        .expect("overlapping start");
+                    overlap_checked = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(overlap_checked, "first job should start");
+        let mut saw_overlap_failure = false;
+        let mut finished_first = false;
+        while !(saw_overlap_failure && finished_first) {
+            let event = kernel
+                .events()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("overlap rejection and first job terminal");
+            match event {
+                KernelEvent::TrackFailed { message, .. }
+                    if message.contains("already in progress") =>
+                {
+                    saw_overlap_failure = true;
+                }
+                KernelEvent::TrackCompleted { .. } | KernelEvent::TrackCancelled { .. } => {
+                    finished_first = true;
+                }
+                _ => {}
+            }
+        }
+        kernel.shutdown();
+    }
+
+    #[test]
+    fn kernel_track_new_script_aborts_job_without_stale_commit() {
+        let kernel = tracker_kernel(slow_position_tracker(25));
+        let tracker = NodeId(2);
+        constant_tracker_setup(&kernel, tracker);
+        apply_track_start(&kernel, tracker, TrackDirection::Forward, 1, 8);
+
+        // Wait until at least one frame is tracked, then reset the script.
+        let mut tracked_before_reset = false;
+        loop {
+            let event = kernel
+                .events()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("job should abort on NewScript");
+            match event {
+                KernelEvent::TrackProgress { .. } if !tracked_before_reset => {
+                    tracked_before_reset = true;
+                    kernel.send(KernelMessage::NewScript).expect("new script");
+                }
+                KernelEvent::TrackCancelled { .. } => break,
+                KernelEvent::TrackCompleted { .. } => {
+                    panic!("NewScript must abort tracking, not complete it")
+                }
+                _ => {}
+            }
+        }
+        assert!(tracked_before_reset);
+        // After NewScript clears the graph the old tracker no longer exists.
+        apply_track_start(&kernel, tracker, TrackDirection::Forward, 1, 2);
+        let events = collect_until_track_terminal(&kernel);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, KernelEvent::TrackFailed { .. }))
+        );
         kernel.shutdown();
     }
 }

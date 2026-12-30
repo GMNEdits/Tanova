@@ -468,6 +468,19 @@ impl Dag {
         self.project_format
     }
 
+    /// Returns the frame requested by the most recent evaluation (defaults to
+    /// `1.0` before any pull or viewer-time note).
+    pub fn current_frame(&self) -> f64 {
+        self.current_frame
+    }
+
+    /// Sets the frame returned by [`Dag::current_frame`] without evaluating.
+    pub fn set_current_frame(&mut self, frame: f64) {
+        if frame.is_finite() {
+            self.current_frame = frame;
+        }
+    }
+
     /// Returns the project-wide settings persisted in `Root { ... }`, if any.
     pub fn project_settings(&self) -> Option<ProjectSettings> {
         self.project_settings

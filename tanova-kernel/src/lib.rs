@@ -17,7 +17,8 @@ pub use bus::{
     ContextFrameExporter, ContextFrameExporterFn, ContextFramePathResolver,
     ContextFramePathResolverFn, ExternalCachePurger, FrameExporter, FrameNotification,
     FramePathResolver, KernelEvent, KernelHandle, KernelMessage, NodeErrorInfo, NodeId,
-    NodePerfSample, PortId, UndoStack, UndoableCommand, atomic_write_string,
+    NodePerfSample, PatchTracker, PatchTrackerFn, PortId, TrackDirection, TrackPatchJobMatch,
+    TrackPatchJobSpec, UndoStack, UndoableCommand, atomic_write_string, with_patch_tracker,
 };
 pub use command::{EdgeSnapshot, NodeSnapshot};
 pub use dag::{
