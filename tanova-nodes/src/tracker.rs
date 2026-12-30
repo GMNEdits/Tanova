@@ -404,12 +404,16 @@ fn tracker_export_frames(dag: &Dag, tracker_node: NodeId, enabled: &[usize]) -> 
     let mut frames: Vec<f64> = Vec::new();
     if let Some(node) = dag.node(tracker_node) {
         for &track in enabled {
-            let knob_name = format!("track{track}");
-            if let Some(curves) = node.curves.get(&knob_name) {
-                for curve in curves {
-                    for key in &curve.keys {
-                        if key.frame.is_finite() {
-                            frames.push(key.frame);
+            // Include both current (trackN) and reference (trackN_ref) curve
+            // keys so that animating only the reference position still
+            // produces a correct bake interval.
+            for knob_name in [format!("track{track}"), format!("track{track}_ref")] {
+                if let Some(curves) = node.curves.get(&knob_name) {
+                    for curve in curves {
+                        for key in &curve.keys {
+                            if key.frame.is_finite() {
+                                frames.push(key.frame);
+                            }
                         }
                     }
                 }

@@ -3545,6 +3545,7 @@ impl TanovaApp {
                 self.canvas.current_frame = self.timeline.current;
                 let selected = self.canvas.primary_selected;
                 self.properties.active_shape_index = self.viewer.overlay.active_shape_index;
+                self.viewer.overlay.active_tracker_index = self.properties.active_tracker_index;
 
                 // Sync WorkspacePreferences into PropertiesPanel::ux every frame
                 // so Preferences modal and quick-style pills take effect immediately.

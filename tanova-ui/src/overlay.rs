@@ -1164,7 +1164,7 @@ impl OverlayState {
 
         // ---- Active drag: update live preview value ----
         if let Some((drag_id, target)) = self.tracker_drag {
-            if drag_id == node_id && pointer_down {
+            if drag_id == node_id && (pointer_down || pointer_released) {
                 if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
                     let world = viewport.screen_to_image(pointer);
                     let changed = match target {
@@ -1234,6 +1234,28 @@ impl OverlayState {
             }
         }
 
+        // ---- Apply live drag values to track records for rendering ----
+        // So the center crosshair and pattern/search boxes follow the drag
+        // even before the kernel round-trips the committed knob values.
+        if let Some((drag_id, target)) = self.tracker_drag {
+            if drag_id == node_id {
+                if let Some(value) = self.tracker_drag_value {
+                    let track_idx = match target {
+                        TrackerDragTarget::Center(i)
+                        | TrackerDragTarget::PatternCorner(i, _)
+                        | TrackerDragTarget::SearchCorner(i, _) => i,
+                    };
+                    if let Some(track) = tracks.iter_mut().find(|t| t.index == track_idx) {
+                        match target {
+                            TrackerDragTarget::Center(_) => track.center = value,
+                            TrackerDragTarget::PatternCorner(_, _) => track.pattern = value,
+                            TrackerDragTarget::SearchCorner(_, _) => track.search = value,
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- Commit on release ----
         if pointer_released && self.tracker_drag.is_some_and(|(id, _)| id == node_id) {
             if let Some((_, target)) = self.tracker_drag.take() {
@@ -1279,16 +1301,20 @@ impl OverlayState {
                             let curves =
                                 set_curve_values(previous_curves.clone(), &value, current_frame);
                             out.commands.push(UndoableCommand::Batch(vec![
-                                set_cmd,
-                                UndoableCommand::SetKnobCurve {
-                                    node: node_id,
-                                    name: format!("track{i}"),
-                                    curves,
-                                    previous: previous_curves,
-                                },
+                                UndoableCommand::Batch(vec![
+                                    set_cmd,
+                                    UndoableCommand::SetKnobCurve {
+                                        node: node_id,
+                                        name: format!("track{i}"),
+                                        curves,
+                                        previous: previous_curves,
+                                    },
+                                ]),
                             ]));
                         } else {
-                            out.commands.push(set_cmd);
+                            out.commands.push(UndoableCommand::Batch(vec![
+                                UndoableCommand::Batch(vec![set_cmd]),
+                            ]));
                         }
 
                         // Smart ref sync: no animation curve AND at reference frame ->
@@ -1332,13 +1358,18 @@ impl OverlayState {
                             };
                             if !out.commands.is_empty() {
                                 // Wrap existing commands + ref into a new outer batch.
+                                // Each inner command is wrapped in its own batch so
+                                // consecutive tracking gestures never coalesce into
+                                // one undo entry.
                                 let existing = std::mem::take(&mut out.commands);
                                 out.commands.push(UndoableCommand::Batch(vec![
                                     UndoableCommand::Batch(existing),
-                                    ref_cmd,
+                                    UndoableCommand::Batch(vec![ref_cmd]),
                                 ]));
                             } else {
-                                out.commands.push(ref_cmd);
+                                out.commands.push(UndoableCommand::Batch(vec![
+                                    UndoableCommand::Batch(vec![ref_cmd]),
+                                ]));
                             }
                         }
                     }
@@ -1399,9 +1430,13 @@ impl OverlayState {
                             });
                         }
                         if commands.len() == 1 {
-                            out.commands.push(commands.remove(0));
+                            out.commands.push(UndoableCommand::Batch(vec![
+                                UndoableCommand::Batch(vec![commands.remove(0)]),
+                            ]));
                         } else {
-                            out.commands.push(UndoableCommand::Batch(commands));
+                            out.commands.push(UndoableCommand::Batch(vec![
+                                UndoableCommand::Batch(commands),
+                            ]));
                         }
                     }
                     TrackerDragTarget::SearchCorner(i, _) => {
@@ -1421,12 +1456,15 @@ impl OverlayState {
                             prev_color[2],
                             prev_color[3],
                         ]);
-                        out.commands.push(UndoableCommand::SetKnob {
-                            node: node_id,
-                            knob: knob_name,
-                            value,
-                            previous,
-                        });
+                        out.commands
+                            .push(UndoableCommand::Batch(vec![UndoableCommand::Batch(vec![
+                                UndoableCommand::SetKnob {
+                                    node: node_id,
+                                    knob: knob_name,
+                                    value,
+                                    previous,
+                                },
+                            ])]));
                     }
                 }
             }
@@ -1714,6 +1752,18 @@ impl OverlayState {
             return;
         }
 
+        // Base value for axes that have no animation curve (single-channel
+        // representation stores only X, Y falls back to the base knob value).
+        let base = node
+            .knobs
+            .get(&name)
+            .cloned()
+            .unwrap_or(KnobValue::Color([0.0; 4]));
+        let base_xy = match &base {
+            KnobValue::Color(c) => [c[0], c[1]],
+            _ => [0.0, 0.0],
+        };
+
         // Collect sorted keyframe times across X and Y curves.
         let mut times: Vec<f64> = Vec::new();
         for curve in curves.iter().take(2) {
@@ -1739,11 +1789,15 @@ impl OverlayState {
 
         let mut prev_screen: Option<Pos2> = None;
         for (_idx, &time) in times.iter().enumerate().step_by(stride.max(1)) {
-            let x = curves[0].evaluate(time) as f32;
-            let y = if curves.len() > 1 {
+            let x = if !curves[0].is_empty() {
+                curves[0].evaluate(time) as f32
+            } else {
+                base_xy[0]
+            };
+            let y = if curves.len() > 1 && !curves[1].is_empty() {
                 curves[1].evaluate(time) as f32
             } else {
-                0.0
+                base_xy[1]
             };
             let screen = viewport.image_to_screen(x, y);
             if let Some(prev) = prev_screen {
@@ -1766,6 +1820,18 @@ impl OverlayState {
         let Some(curves) = node.curves.get(&name) else {
             return;
         };
+
+        // Base value for axes that have no animation curve.
+        let base = node
+            .knobs
+            .get(&name)
+            .cloned()
+            .unwrap_or(KnobValue::Color([0.0; 4]));
+        let base_xy = match &base {
+            KnobValue::Color(c) => [c[0], c[1]],
+            _ => [0.0, 0.0],
+        };
+
         let mut times: Vec<f64> = Vec::new();
         for curve in curves.iter().take(2) {
             for key in &curve.keys {
@@ -1778,11 +1844,15 @@ impl OverlayState {
         times.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
 
         for time in times {
-            let x = curves[0].evaluate(time) as f32;
-            let y = if curves.len() > 1 {
+            let x = if !curves[0].is_empty() {
+                curves[0].evaluate(time) as f32
+            } else {
+                base_xy[0]
+            };
+            let y = if curves.len() > 1 && !curves[1].is_empty() {
                 curves[1].evaluate(time) as f32
             } else {
-                0.0
+                base_xy[1]
             };
             let screen = viewport.image_to_screen(x, y);
             painter.circle_filled(screen, 2.0, color);
@@ -1886,11 +1956,24 @@ impl OverlayState {
         // Draw magnified texture.
         painter.image(tex_id, loupe_rect, uv_rect, Color32::WHITE);
 
-        // Crisp center crosshair (center maps to UV (0.5, 0.5) of the crop).
-        // Actually center maps to UV (0.5, 0.5) of the crop.
+        // Crisp center crosshair. The center maps to UV (0.5, 0.5) of the
+        // unclamped crop, but when the crop is clamped at the texture edges
+        // the visible midpoint shifts. Map the center relative to the final
+        // clamped UV crop bounds so the marker stays on the tracked pixel.
+        let uv_rect = OverlayState::tracker_loupe_uv_rect(center, pattern, logical_w, logical_h);
+        let u_rel = if uv_rect.width() > 0.0 {
+            ((0.5 - uv_rect.min.x) / uv_rect.width()).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let v_rel = if uv_rect.height() > 0.0 {
+            ((0.5 - uv_rect.min.y) / uv_rect.height()).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let center_pos = Pos2::new(
-            loupe_rect.left() + 0.5 * loupe_rect.width(),
-            loupe_rect.top() + 0.5 * loupe_rect.height(),
+            loupe_rect.left() + u_rel * loupe_rect.width(),
+            loupe_rect.top() + v_rel * loupe_rect.height(),
         );
         let cross = 8.0;
         painter.line_segment(
@@ -4004,10 +4087,12 @@ mod tests {
             panic!("expected a single Batch command, got {outputs:?}");
         };
 
+        // Recursively walk the nested batch structure (each gesture is wrapped
+        // in Batch([Batch(...)])) to collect SetKnob commands.
         let mut found_track1 = false;
         let mut found_track1_ref = false;
-        // outer is &Vec<UndoableCommand>; flatten one level of nesting.
-        for cmd in outer.iter() {
+        let mut stack: Vec<&UndoableCommand> = outer.iter().collect();
+        while let Some(cmd) = stack.pop() {
             match cmd {
                 UndoableCommand::SetKnob { knob, value, .. } => {
                     if knob == "track1" {
@@ -4027,25 +4112,7 @@ mod tests {
                     }
                 }
                 UndoableCommand::Batch(batch) => {
-                    for inner in batch {
-                        if let UndoableCommand::SetKnob { knob, value, .. } = inner {
-                            if knob == "track1" {
-                                found_track1 = true;
-                                let KnobValue::Color(c) = value else {
-                                    panic!("expected Color value for track1");
-                                };
-                                assert!((c[0] - 140.0).abs() < 1e-4, "track1 x: {c:?}");
-                                assert!((c[1] - 150.0).abs() < 1e-4, "track1 y: {c:?}");
-                            } else if knob == "track1_ref" {
-                                found_track1_ref = true;
-                                let KnobValue::Color(rc) = value else {
-                                    panic!("expected Color value for track1_ref");
-                                };
-                                assert!((rc[0] - 140.0).abs() < 1e-4, "track1_ref x: {rc:?}");
-                                assert!((rc[1] - 150.0).abs() < 1e-4, "track1_ref y: {rc:?}");
-                            }
-                        }
-                    }
+                    stack.extend(batch.iter());
                 }
                 _ => {}
             }
@@ -4132,18 +4199,37 @@ mod tests {
         };
 
         let mut knob_names: Vec<String> = Vec::new();
-        // outer is &Vec<UndoableCommand>; flatten one level of nesting.
-        for cmd in outer.iter() {
+        let mut curve_knob_names: Vec<String> = Vec::new();
+        let mut curve_xy_at_frame5: Option<(f64, f64)> = None;
+        // Recursively walk the nested batch structure (each gesture is wrapped
+        // in Batch([Batch(...)])) to collect SetKnob / SetKnobCurve commands.
+        let mut stack: Vec<&UndoableCommand> = outer.iter().collect();
+        while let Some(cmd) = stack.pop() {
             match cmd {
                 UndoableCommand::SetKnob { knob, .. } => {
                     knob_names.push(knob.clone());
                 }
-                UndoableCommand::Batch(batch) => {
-                    for inner in batch {
-                        if let UndoableCommand::SetKnob { knob, .. } = inner {
-                            knob_names.push(knob.clone());
+                UndoableCommand::SetKnobCurve { name, curves, .. } => {
+                    curve_knob_names.push(name.clone());
+                    // Extract key values at frame 5.0 for X and Y curves.
+                    if name == "track1" && curves.len() >= 2 {
+                        let x_val = curves[0]
+                            .keys
+                            .iter()
+                            .find(|k| (k.frame - 5.0).abs() <= 1e-6)
+                            .map(|k| k.value);
+                        let y_val = curves[1]
+                            .keys
+                            .iter()
+                            .find(|k| (k.frame - 5.0).abs() <= 1e-6)
+                            .map(|k| k.value);
+                        if let (Some(x), Some(y)) = (x_val, y_val) {
+                            curve_xy_at_frame5 = Some((x, y));
                         }
                     }
+                }
+                UndoableCommand::Batch(batch) => {
+                    stack.extend(batch.iter());
                 }
                 _ => {}
             }
@@ -4154,9 +4240,19 @@ mod tests {
             "must find SetKnob(track1), got {knob_names:?}"
         );
         assert!(
+            curve_knob_names.iter().any(|k| k == "track1"),
+            "must find SetKnobCurve(track1), got {curve_knob_names:?}"
+        );
+        assert!(
             !knob_names.iter().any(|k| k == "track1_ref"),
             "track1_ref must not be synced for animated track, got {knob_names:?}"
         );
+        // The animated drag must key both X and Y at frame 5.
+        let Some((x_val, y_val)) = curve_xy_at_frame5 else {
+            panic!("SetKnobCurve(track1) must have keys at frame 5 for both X and Y");
+        };
+        assert!((x_val - 160.0).abs() < 1e-4, "curve X at frame 5: {x_val}");
+        assert!((y_val - 180.0).abs() < 1e-4, "curve Y at frame 5: {y_val}");
     }
 
     /// Pattern corner drag clamps extents to [4, 64] and bumps search to

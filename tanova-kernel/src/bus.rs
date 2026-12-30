@@ -3027,7 +3027,14 @@ impl ActiveTrackJob {
         if commands.is_empty() {
             None
         } else {
-            Some(UndoableCommand::Batch(commands))
+            // Wrap in an outer Batch so consecutive tracking commits never
+            // coalesce into a single undo entry. The inner Batch holds the
+            // actual knob edits; the outer wrapper prevents
+            // `batches_share_knob_session` from matching pairwise SetKnob /
+            // SetKnobCurve commands across jobs.
+            Some(UndoableCommand::Batch(vec![UndoableCommand::Batch(
+                commands,
+            )]))
         }
     }
 
@@ -3259,6 +3266,25 @@ fn invalidates_playback(message: &KernelMessage) -> bool {
         | KernelMessage::TriggerRender
         | KernelMessage::ReloadNode { .. }
         | KernelMessage::PurgeCache => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when a message should abort an in-progress tracking job.
+///
+/// Layout-only edits (e.g. `MoveNode`) cannot change pixels, so they must not
+/// cancel a tracking job; only edits that alter pixel data abort tracking.
+fn should_abort_tracking(message: &KernelMessage) -> bool {
+    match message {
+        KernelMessage::Shutdown
+        | KernelMessage::Undo
+        | KernelMessage::Redo
+        | KernelMessage::NewScript
+        | KernelMessage::ReplaceDag { .. }
+        | KernelMessage::ReloadNode { .. }
+        | KernelMessage::SetBaseContext(_)
+        | KernelMessage::SetProjectSettings { .. } => true,
+        KernelMessage::Execute(command) => !command.is_layout_only(),
         _ => false,
     }
 }
@@ -4095,22 +4121,18 @@ fn apply_kernel_message(
             }
             if committed {
                 *graph_revision = graph_revision.wrapping_add(1);
+                // Invalidate the cached Viewer frame so the next render cannot
+                // return the old transform after a cancel commit, mirroring the
+                // normal tracking-finish invalidation.
+                let mut frame = FrameNotification::cleared(None, epoch.current());
+                frame.graph_revision = *graph_revision;
+                let _ = frames.send(frame);
             }
         }
         return;
     }
-    if matches!(
-        message,
-        KernelMessage::Shutdown
-            | KernelMessage::Execute(_)
-            | KernelMessage::Undo
-            | KernelMessage::Redo
-            | KernelMessage::NewScript
-            | KernelMessage::ReplaceDag { .. }
-            | KernelMessage::ReloadNode { .. }
-            | KernelMessage::SetBaseContext(_)
-            | KernelMessage::SetProjectSettings { .. }
-    ) && let Some(job) = active_track.take()
+    if should_abort_tracking(&message)
+        && let Some(job) = active_track.take()
     {
         job.abort(events);
         dag.clear_cache();
@@ -8036,7 +8058,19 @@ mod tests {
                     completed_frames = Some(*frames_tracked)
                 }
                 KernelEvent::Applied(UndoableCommand::Batch(commands)) => {
-                    applied_batch = Some(commands.clone());
+                    // Tracking commits are wrapped in Batch([Batch(...)]) to
+                    // prevent undo coalescing; flatten one level to inspect
+                    // the inner commands.
+                    let mut flat: Vec<UndoableCommand> = Vec::new();
+                    for cmd in commands {
+                        match cmd {
+                            UndoableCommand::Batch(inner) => {
+                                flat.extend(inner.iter().cloned());
+                            }
+                            other => flat.push(other.clone()),
+                        }
+                    }
+                    applied_batch = Some(flat);
                 }
                 _ => {}
             }
@@ -8213,7 +8247,20 @@ mod tests {
             "cancelled job must not report completion"
         );
         let batch = events.iter().find_map(|event| match event {
-            KernelEvent::Applied(UndoableCommand::Batch(commands)) => Some(commands.clone()),
+            KernelEvent::Applied(UndoableCommand::Batch(commands)) => {
+                // Tracking commits are wrapped in Batch([Batch(...)]) to
+                // prevent undo coalescing; flatten one level.
+                let mut flat: Vec<UndoableCommand> = Vec::new();
+                for cmd in commands {
+                    match cmd {
+                        UndoableCommand::Batch(inner) => {
+                            flat.extend(inner.iter().cloned());
+                        }
+                        other => flat.push(other.clone()),
+                    }
+                }
+                Some(flat)
+            }
             _ => None,
         });
         let commands = batch.expect("cancel prefix must commit one batch");
