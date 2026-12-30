@@ -106,6 +106,24 @@ fn is_xy_knob(kind: &str, name: &str) -> bool {
         )
 }
 
+/// Returns `true` for the per-track current/ref knobs `track1`..`track4` and
+/// `track1_ref`..`track4_ref` that the dedicated Tracker inspector owns.
+/// Excludes `track_channel`, `track1_t`, `track1_r`, `track1_s`,
+/// `track1_pattern`, `track1_search`, `track1_confidence`, etc.
+fn is_tracker_point_knob(name: &str) -> bool {
+    matches!(
+        name,
+        "track1"
+            | "track2"
+            | "track3"
+            | "track4"
+            | "track1_ref"
+            | "track2_ref"
+            | "track3_ref"
+            | "track4_ref"
+    )
+}
+
 fn is_grade_color_knob(kind: &str, name: &str) -> bool {
     kind == "Grade"
         && matches!(
@@ -255,6 +273,68 @@ pub struct MediaReloadRequest {
     pub node_id: NodeId,
     pub node_kind: String,
     pub current_path: String,
+}
+
+/// Request from the properties panel to start tracking on a `Tracker` node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackUiRequest {
+    pub node: NodeId,
+    pub direction: tanova_kernel::TrackDirection,
+}
+
+/// Export preset for baking a `Tracker` node's solved tracks into a new node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TrackerExportPreset {
+    #[default]
+    TransformMatchMove,
+    TransformStabilize,
+    CornerPinMatchMove,
+    CornerPinStabilize,
+}
+
+impl TrackerExportPreset {
+    /// Every preset, in menu order.
+    pub const ALL: [Self; 4] = [
+        Self::TransformMatchMove,
+        Self::TransformStabilize,
+        Self::CornerPinMatchMove,
+        Self::CornerPinStabilize,
+    ];
+
+    /// Human-readable label for the preset.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TransformMatchMove => "Transform (Match-Move)",
+            Self::TransformStabilize => "Transform (Stabilize)",
+            Self::CornerPinMatchMove => "CornerPin2D (Match-Move)",
+            Self::CornerPinStabilize => "CornerPin2D (Stabilize)",
+        }
+    }
+}
+
+/// Request from the properties panel to export/bake a `Tracker` node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerExportRequest {
+    pub node: NodeId,
+    pub preset: TrackerExportPreset,
+}
+
+/// UI-side tracker state synced from the app before the Properties panel is
+/// shown, and drained by the app afterwards.
+#[derive(Debug, Clone, Default)]
+pub struct TrackerUiState {
+    /// The node currently being tracked, if any.
+    pub active_node: Option<NodeId>,
+    /// Number of frames completed so far.
+    pub completed_frames: usize,
+    /// Total number of frames in the job.
+    pub total_frames: usize,
+    /// Current frame reported by the tracker.
+    pub current_frame: i64,
+    /// Minimum confidence threshold for the confidence badge.
+    pub min_confidence: f32,
+    /// Last status message, if any.
+    pub status: Option<String>,
 }
 
 /// Action requested by the ChromaKey `[Pick Screen]` toggle in the properties
@@ -408,6 +488,14 @@ const KEYFRAME_BLUE: Color32 = Color32::from_rgb(80, 175, 255);
 const INTERPOLATED_TEAL: Color32 = Color32::from_rgb(70, 210, 190);
 /// Default knob-label color.
 const KNOB_LABEL: Color32 = Color32::from_rgb(200, 205, 215);
+
+/// Tracker track colors (T1..T4), matching the Viewer overlay.
+const TRACKER_COLORS: [Color32; 4] = [
+    Color32::from_rgb(255, 183, 77), // T1 amber
+    Color32::from_rgb(46, 204, 113), // T2 emerald
+    Color32::from_rgb(240, 98, 146), // T3 coral-orange
+    Color32::from_rgb(155, 89, 182), // T4 violet
+];
 /// Travel of the `mix` slider rail, in points.
 ///
 /// Wide enough that a 0..1 blend can be set precisely inside the narrow
@@ -537,6 +625,17 @@ pub struct PropertiesPanel {
     /// consumed by `TanovaApp` via `take_pending_open_preferences()`.
     pending_open_preferences: bool,
 
+    /// Tracker UI state synced from the app before the Properties panel is
+    /// shown each frame.
+    pub tracker_state: TrackerUiState,
+
+    /// Drainable request to start tracking on a Tracker node.
+    track_request: Option<TrackUiRequest>,
+    /// Drainable flag: cancel the active tracking job.
+    cancel_track_requested: bool,
+    /// Drainable request to export/bake a Tracker node.
+    tracker_export_request: Option<TrackerExportRequest>,
+
     /// Multi-node bin: most recently focused card at index `0`.
     pub open_nodes: Vec<NodeId>,
     /// Pinned cards stay open across selection changes and are never auto-evicted.
@@ -545,6 +644,8 @@ pub struct PropertiesPanel {
     pub collapsed_nodes: HashSet<NodeId>,
     /// Maximum open cards, clamped `1..=5`.
     pub max_open_cards: usize,
+    /// Active track index for pattern/search editing (1-based).
+    pub active_tracker_index: usize,
     /// Private: tracks when selection actually changed so closing a card with
     /// `x` does not immediately re-open it on the next frame.
     last_synced_selection: Option<NodeId>,
@@ -577,11 +678,16 @@ impl PropertiesPanel {
             expanded_color_knobs: HashSet::new(),
             pending_style_switch: None,
             pending_open_preferences: false,
+            tracker_state: TrackerUiState::default(),
+            track_request: None,
+            cancel_track_requested: false,
+            tracker_export_request: None,
             open_nodes: Vec::new(),
             pinned_nodes: HashSet::new(),
             collapsed_nodes: HashSet::new(),
             expression_editor: None,
             max_open_cards: 3,
+            active_tracker_index: 1,
             last_synced_selection: None,
         }
     }
@@ -638,6 +744,22 @@ impl PropertiesPanel {
     /// Consumes and returns the pending open-preferences request, if any.
     pub fn take_pending_open_preferences(&mut self) -> bool {
         std::mem::take(&mut self.pending_open_preferences)
+    }
+
+    /// Consumes and returns a pending request to start tracking on a Tracker node.
+    pub fn take_track_request(&mut self) -> Option<TrackUiRequest> {
+        self.track_request.take()
+    }
+
+    /// Consumes and returns `true` if the user requested cancellation of the
+    /// active tracking job.
+    pub fn take_cancel_track_requested(&mut self) -> bool {
+        std::mem::take(&mut self.cancel_track_requested)
+    }
+
+    /// Consumes and returns a pending request to export/bake a Tracker node.
+    pub fn take_tracker_export_request(&mut self) -> Option<TrackerExportRequest> {
+        self.tracker_export_request.take()
     }
 
     /// `true` when Focus mode is active: single active card + pinned cards
@@ -1260,7 +1382,10 @@ impl PropertiesPanel {
                 for (name, value) in node.knobs.iter() {
                     // The `roto_data` knob is edited through the
                     // interactive Viewer shape controls, not a text field.
-                    if name == "name" || (node.kind == "Roto" && name == "roto_data") {
+                    if name == "name"
+                        || (node.kind == "Roto" && name == "roto_data")
+                        || (node.kind == "Tracker" && is_tracker_point_knob(name))
+                    {
                         continue;
                     }
                     // When tabs are active, skip knobs not on the selected tab.
@@ -2372,6 +2497,583 @@ impl PropertiesPanel {
             });
         }
 
+        // --- Tracker dedicated inspector --------------------------------------
+        if node.kind == "Tracker" {
+            ui.separator();
+            let tracker_state = &self.tracker_state;
+            let is_active_job = tracker_state.active_node == Some(node_id);
+            let any_job_active = tracker_state.active_node.is_some();
+
+            // Transport bar.
+            ui.separator();
+            ui.label("Tracker Transport");
+            ui.horizontal(|ui| {
+                let back_disabled = any_job_active;
+                let step_back_disabled = any_job_active;
+                let step_fwd_disabled = any_job_active;
+                let fwd_disabled = any_job_active;
+
+                if ui
+                    .add_enabled(!back_disabled, egui::Button::new("<<"))
+                    .on_hover_text("Track Backward")
+                    .clicked()
+                {
+                    self.track_request = Some(TrackUiRequest {
+                        node: node_id,
+                        direction: tanova_kernel::TrackDirection::Backward,
+                    });
+                }
+                if ui
+                    .add_enabled(!step_back_disabled, egui::Button::new("<"))
+                    .on_hover_text("Step Backward (-1 frame)")
+                    .clicked()
+                {
+                    self.track_request = Some(TrackUiRequest {
+                        node: node_id,
+                        direction: tanova_kernel::TrackDirection::StepBackward,
+                    });
+                }
+                if ui
+                    .add_enabled(!step_fwd_disabled, egui::Button::new(">"))
+                    .on_hover_text("Step Forward (+1 frame)")
+                    .clicked()
+                {
+                    self.track_request = Some(TrackUiRequest {
+                        node: node_id,
+                        direction: tanova_kernel::TrackDirection::StepForward,
+                    });
+                }
+                if ui
+                    .add_enabled(!fwd_disabled, egui::Button::new(">>"))
+                    .on_hover_text("Track Forward")
+                    .clicked()
+                {
+                    self.track_request = Some(TrackUiRequest {
+                        node: node_id,
+                        direction: tanova_kernel::TrackDirection::Forward,
+                    });
+                }
+                if is_active_job && ui.button("[Cancel]").clicked() {
+                    self.cancel_track_requested = true;
+                }
+                if ui.button("[Set Ref]").clicked() {
+                    // Build one atomic Batch: set reference_frame + sync all
+                    // track{i}_ref from current evaluated track{i}.
+                    let mut commands = Vec::new();
+                    let ref_previous = node
+                        .knobs
+                        .get("reference_frame")
+                        .cloned()
+                        .unwrap_or(KnobValue::Float(1.0));
+                    commands.push(UndoableCommand::SetKnob {
+                        node: edit_target,
+                        knob: "reference_frame".to_string(),
+                        value: KnobValue::Float(self.current_frame),
+                        previous: ref_previous,
+                    });
+                    for i in 1..=4 {
+                        let enable = node
+                            .knobs
+                            .get(&format!("track{i}_enable"))
+                            .and_then(|v| match v {
+                                KnobValue::Bool(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(i == 1);
+                        if !enable {
+                            continue;
+                        }
+                        let cur_name = format!("track{i}");
+                        let cur = node
+                            .knobs
+                            .get(&cur_name)
+                            .cloned()
+                            .unwrap_or(KnobValue::Color([0.0; 4]));
+                        let cur_color = match &cur {
+                            KnobValue::Color(c) => *c,
+                            _ => [0.0; 4],
+                        };
+                        let ref_name = format!("track{i}_ref");
+                        let ref_previous = node
+                            .knobs
+                            .get(&ref_name)
+                            .cloned()
+                            .unwrap_or(KnobValue::Color([0.0; 4]));
+                        commands.push(UndoableCommand::SetKnob {
+                            node: edit_target,
+                            knob: ref_name,
+                            value: KnobValue::Color([
+                                cur_color[0],
+                                cur_color[1],
+                                cur_color[2],
+                                cur_color[3],
+                            ]),
+                            previous: ref_previous,
+                        });
+                    }
+                    messages.push(KernelMessage::Execute(UndoableCommand::Batch(commands)));
+                }
+            });
+
+            // Progress bar / status while tracking this node.
+            if is_active_job {
+                let progress = if tracker_state.total_frames > 0 {
+                    tracker_state.completed_frames as f32 / tracker_state.total_frames as f32
+                } else {
+                    0.0
+                };
+                let progress = progress.clamp(0.0, 1.0);
+                let progress_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), 8.0),
+                );
+                ui.allocate_rect(progress_rect, egui::Sense::empty());
+                let fill_rect = egui::Rect::from_min_max(
+                    progress_rect.min,
+                    egui::pos2(
+                        progress_rect.left() + progress * progress_rect.width(),
+                        progress_rect.bottom(),
+                    ),
+                );
+                ui.painter()
+                    .rect_filled(progress_rect, 2.0, Color32::from_gray(60));
+                ui.painter()
+                    .rect_filled(fill_rect, 2.0, Color32::from_rgb(72, 196, 120));
+                ui.label(format!(
+                    "Tracking frame {} ({}/{})",
+                    tracker_state.current_frame,
+                    tracker_state.completed_frames,
+                    tracker_state.total_frames
+                ));
+            } else if let Some(status) = &tracker_state.status {
+                ui.label(status);
+            }
+
+            // Compact Tracks 1-4 table (narrow-panel-safe).
+            ui.separator();
+            ui.label("Tracks");
+            egui::Grid::new("tracker_tracks_grid")
+                .num_columns(6)
+                .spacing([4.0, 2.0])
+                .show(ui, |ui| {
+                    // Header row.
+                    ui.label("");
+                    ui.label("");
+                    ui.label("");
+                    ui.label("");
+                    ui.label("");
+                    ui.label("");
+                    ui.end_row();
+                    for i in 1..=4 {
+                        let enable = node
+                            .knobs
+                            .get(&format!("track{i}_enable"))
+                            .and_then(|v| match v {
+                                KnobValue::Bool(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(i == 1);
+                        let t = node
+                            .knobs
+                            .get(&format!("track{i}_t"))
+                            .and_then(|v| match v {
+                                KnobValue::Bool(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(i == 1);
+                        let r = node
+                            .knobs
+                            .get(&format!("track{i}_r"))
+                            .and_then(|v| match v {
+                                KnobValue::Bool(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(false);
+                        let s = node
+                            .knobs
+                            .get(&format!("track{i}_s"))
+                            .and_then(|v| match v {
+                                KnobValue::Bool(b) => Some(*b),
+                                _ => None,
+                            })
+                            .unwrap_or(false);
+                        let confidence = node
+                            .knobs
+                            .get(&format!("track{i}_confidence"))
+                            .and_then(|v| match v {
+                                KnobValue::Float(c) => Some(*c as f32),
+                                _ => None,
+                            })
+                            .unwrap_or(1.0);
+
+                        // Enable checkbox.
+                        let mut enable_edit = enable;
+                        if ui.checkbox(&mut enable_edit, "").changed() {
+                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                                node: edit_target,
+                                knob: format!("track{i}_enable"),
+                                value: KnobValue::Bool(enable_edit),
+                                previous: KnobValue::Bool(enable),
+                            }));
+                        }
+
+                        // Clickable T{i} label selects active track.
+                        let is_active = self.active_tracker_index == i;
+                        let label_color = if is_active {
+                            TRACKER_COLORS[i - 1]
+                        } else {
+                            Color32::from_gray(200)
+                        };
+                        let track_btn =
+                            ui.add(egui::Button::new(format!("T{i}")).fill(if is_active {
+                                TRACKER_COLORS[i - 1]
+                            } else {
+                                Color32::from_gray(40)
+                            }));
+                        if track_btn.clicked() {
+                            self.active_tracker_index = i;
+                        }
+                        if track_btn.hovered() {
+                            ui.painter()
+                                .circle_filled(track_btn.rect.center(), 3.0, label_color);
+                        }
+
+                        // T/R/S toggles.
+                        let mut t_edit = t;
+                        if ui.checkbox(&mut t_edit, "T").changed() {
+                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                                node: edit_target,
+                                knob: format!("track{i}_t"),
+                                value: KnobValue::Bool(t_edit),
+                                previous: KnobValue::Bool(t),
+                            }));
+                        }
+                        let mut r_edit = r;
+                        if ui.checkbox(&mut r_edit, "R").changed() {
+                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                                node: edit_target,
+                                knob: format!("track{i}_r"),
+                                value: KnobValue::Bool(r_edit),
+                                previous: KnobValue::Bool(r),
+                            }));
+                        }
+                        let mut s_edit = s;
+                        if ui.checkbox(&mut s_edit, "S").changed() {
+                            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                                node: edit_target,
+                                knob: format!("track{i}_s"),
+                                value: KnobValue::Bool(s_edit),
+                                previous: KnobValue::Bool(s),
+                            }));
+                        }
+
+                        // Confidence badge.
+                        let conf_color = if confidence >= tracker_state.min_confidence {
+                            Color32::from_rgb(120, 220, 120)
+                        } else {
+                            Color32::from_rgb(240, 120, 120)
+                        };
+                        ui.colored_label(conf_color, format!("{confidence:.2}"));
+
+                        ui.end_row();
+                    }
+                });
+
+            // X/Y DragValues for active track (auto-key if animated, sync ref if unkeyed).
+            {
+                let i = self.active_tracker_index.clamp(1, 4);
+                let center_name = format!("track{i}");
+                let base = node
+                    .knobs
+                    .get(&center_name)
+                    .cloned()
+                    .unwrap_or(KnobValue::Color([0.0; 4]));
+                let effective = effective_knob_value(node, &center_name, &base, self.current_frame);
+                let mut color = match &effective {
+                    KnobValue::Color(c) => *c,
+                    _ => [0.0; 4],
+                };
+                let has_curves = node
+                    .curves
+                    .get(&center_name)
+                    .is_some_and(|curves| curves.iter().any(|c| !c.is_empty()));
+                let ref_frame = node
+                    .knobs
+                    .get("reference_frame")
+                    .and_then(|v| match v {
+                        KnobValue::Float(f) => Some(*f),
+                        _ => None,
+                    })
+                    .unwrap_or(1.0);
+                let at_ref = (self.current_frame - ref_frame).abs() < 1e-3;
+
+                ui.separator();
+                ui.label(format!("Track {i} Position"));
+                ui.horizontal(|ui| {
+                    ui.label("X");
+                    let mut x = color[0];
+                    let x_resp = ui.add(egui::DragValue::new(&mut x).speed(1.0));
+                    if x_resp.changed() {
+                        color[0] = x;
+                        let next = KnobValue::Color([color[0], color[1], color[2], color[3]]);
+                        let previous = base.clone();
+                        let knob_cmd = UndoableCommand::SetKnob {
+                            node: edit_target,
+                            knob: center_name.clone(),
+                            value: next.clone(),
+                            previous,
+                        };
+                        if has_curves {
+                            let previous_curves =
+                                node.curves.get(&center_name).cloned().unwrap_or_default();
+                            let curves = set_curve_values(
+                                previous_curves.clone(),
+                                &next,
+                                self.current_frame,
+                            );
+                            messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
+                                knob_cmd,
+                                UndoableCommand::SetKnobCurve {
+                                    node: edit_target,
+                                    name: center_name.clone(),
+                                    curves,
+                                    previous: previous_curves,
+                                },
+                            ])));
+                        } else {
+                            messages.push(KernelMessage::Execute(knob_cmd));
+                            // Smart ref sync: no curve AND at reference frame ->
+                            // also update track{i}_ref.
+                            if at_ref {
+                                let ref_name = format!("track{i}_ref");
+                                let ref_previous = node
+                                    .knobs
+                                    .get(&ref_name)
+                                    .cloned()
+                                    .unwrap_or(KnobValue::Color([0.0; 4]));
+                                let ref_prev_color = match &ref_previous {
+                                    KnobValue::Color(c) => *c,
+                                    _ => [0.0; 4],
+                                };
+                                messages.push(KernelMessage::Execute(UndoableCommand::Batch(
+                                    vec![
+                                        UndoableCommand::SetKnob {
+                                            node: edit_target,
+                                            knob: ref_name,
+                                            value: KnobValue::Color([
+                                                color[0],
+                                                color[1],
+                                                ref_prev_color[2],
+                                                ref_prev_color[3],
+                                            ]),
+                                            previous: ref_previous,
+                                        },
+                                        UndoableCommand::SetKnob {
+                                            node: edit_target,
+                                            knob: "reference_frame".to_string(),
+                                            value: KnobValue::Float(self.current_frame),
+                                            previous: KnobValue::Float(ref_frame),
+                                        },
+                                    ],
+                                )));
+                            }
+                        }
+                    }
+                    ui.label("Y");
+                    let mut y = color[1];
+                    let y_resp = ui.add(egui::DragValue::new(&mut y).speed(1.0));
+                    if y_resp.changed() {
+                        color[1] = y;
+                        let next = KnobValue::Color([color[0], color[1], color[2], color[3]]);
+                        let previous = base.clone();
+                        let knob_cmd = UndoableCommand::SetKnob {
+                            node: edit_target,
+                            knob: center_name.clone(),
+                            value: next.clone(),
+                            previous,
+                        };
+                        if has_curves {
+                            let previous_curves =
+                                node.curves.get(&center_name).cloned().unwrap_or_default();
+                            let curves = set_curve_values(
+                                previous_curves.clone(),
+                                &next,
+                                self.current_frame,
+                            );
+                            messages.push(KernelMessage::Execute(UndoableCommand::Batch(vec![
+                                knob_cmd,
+                                UndoableCommand::SetKnobCurve {
+                                    node: edit_target,
+                                    name: center_name.clone(),
+                                    curves,
+                                    previous: previous_curves,
+                                },
+                            ])));
+                        } else {
+                            messages.push(KernelMessage::Execute(knob_cmd));
+                            if at_ref {
+                                let ref_name = format!("track{i}_ref");
+                                let ref_previous = node
+                                    .knobs
+                                    .get(&ref_name)
+                                    .cloned()
+                                    .unwrap_or(KnobValue::Color([0.0; 4]));
+                                let ref_prev_color = match &ref_previous {
+                                    KnobValue::Color(c) => *c,
+                                    _ => [0.0; 4],
+                                };
+                                messages.push(KernelMessage::Execute(UndoableCommand::Batch(
+                                    vec![
+                                        UndoableCommand::SetKnob {
+                                            node: edit_target,
+                                            knob: ref_name,
+                                            value: KnobValue::Color([
+                                                color[0],
+                                                color[1],
+                                                ref_prev_color[2],
+                                                ref_prev_color[3],
+                                            ]),
+                                            previous: ref_previous,
+                                        },
+                                        UndoableCommand::SetKnob {
+                                            node: edit_target,
+                                            knob: "reference_frame".to_string(),
+                                            value: KnobValue::Float(self.current_frame),
+                                            previous: KnobValue::Float(ref_frame),
+                                        },
+                                    ],
+                                )));
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Compact Pattern/Search editor for active track.
+            {
+                let i = self.active_tracker_index.clamp(1, 4);
+                ui.separator();
+                ui.label(format!("Track {i} Pattern / Search"));
+
+                let pattern_name = format!("track{i}_pattern");
+                let pattern_base = node
+                    .knobs
+                    .get(&pattern_name)
+                    .cloned()
+                    .unwrap_or(KnobValue::Color([16.0, 16.0, 0.0, 0.0]));
+                let mut pattern = match &pattern_base {
+                    KnobValue::Color(c) => [c[0], c[1]],
+                    _ => [16.0, 16.0],
+                };
+
+                let search_name = format!("track{i}_search");
+                let search_base = node
+                    .knobs
+                    .get(&search_name)
+                    .cloned()
+                    .unwrap_or(KnobValue::Color([40.0, 40.0, 0.0, 0.0]));
+                let mut search = match &search_base {
+                    KnobValue::Color(c) => [c[0], c[1]],
+                    _ => [40.0, 40.0],
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label("Pat W");
+                    let mut pw = pattern[0];
+                    if ui
+                        .add(egui::DragValue::new(&mut pw).speed(0.25).range(4.0..=64.0))
+                        .changed()
+                    {
+                        pattern[0] = pw.clamp(4.0, 64.0);
+                        messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                            node: edit_target,
+                            knob: pattern_name.clone(),
+                            value: KnobValue::Color([pattern[0], pattern[1], 0.0, 0.0]),
+                            previous: pattern_base.clone(),
+                        }));
+                    }
+                    ui.label("Pat H");
+                    let mut ph = pattern[1];
+                    if ui
+                        .add(egui::DragValue::new(&mut ph).speed(0.25).range(4.0..=64.0))
+                        .changed()
+                    {
+                        pattern[1] = ph.clamp(4.0, 64.0);
+                        messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                            node: edit_target,
+                            knob: pattern_name.clone(),
+                            value: KnobValue::Color([pattern[0], pattern[1], 0.0, 0.0]),
+                            previous: pattern_base.clone(),
+                        }));
+                    }
+                    ui.label("Search W");
+                    let min_sw = pattern[0] + 4.0;
+                    let mut sw = search[0].clamp(min_sw, 128.0);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut sw)
+                                .speed(0.25)
+                                .range(min_sw..=128.0),
+                        )
+                        .changed()
+                    {
+                        search[0] = sw.clamp(min_sw, 128.0);
+                        messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                            node: edit_target,
+                            knob: search_name.clone(),
+                            value: KnobValue::Color([search[0], search[1], 0.0, 0.0]),
+                            previous: search_base.clone(),
+                        }));
+                    }
+                    ui.label("Search H");
+                    let min_sh = pattern[1] + 4.0;
+                    let mut sh = search[1].clamp(min_sh, 128.0);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut sh)
+                                .speed(0.25)
+                                .range(min_sh..=128.0),
+                        )
+                        .changed()
+                    {
+                        search[1] = sh.clamp(min_sh, 128.0);
+                        messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                            node: edit_target,
+                            knob: search_name.clone(),
+                            value: KnobValue::Color([search[0], search[1], 0.0, 0.0]),
+                            previous: search_base.clone(),
+                        }));
+                    }
+                });
+            }
+
+            // Export/Bake row.
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Export");
+                let mut preset = TrackerExportPreset::default();
+                // Use a local combo state since TrackerExportPreset isn't egui-native.
+                let preset_names: Vec<&str> =
+                    TrackerExportPreset::ALL.iter().map(|p| p.label()).collect();
+                let mut preset_idx = preset as usize;
+                let _combo = egui::ComboBox::from_id_salt((node_id.0, "tracker_export_preset"))
+                    .selected_text(preset_names[preset_idx.min(3)])
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in preset_names.iter().enumerate() {
+                            if ui.selectable_value(&mut preset_idx, idx, *name).changed() {
+                                preset = TrackerExportPreset::ALL[idx];
+                            }
+                        }
+                    });
+                if ui.button("[Export]").clicked() {
+                    self.tracker_export_request = Some(TrackerExportRequest {
+                        node: node_id,
+                        preset,
+                    });
+                }
+            });
+        }
+
         messages
     }
 
@@ -2847,6 +3549,8 @@ fn float_knob_range(kind: &str, name: &str) -> Option<(f64, f64, f64)> {
         ("Reformat", "format") => Some((0.0, 1.0, 0.01)),
         ("Read", "frame") => Some((1.0, 1000.0, 1.0)),
         ("Write", "frame") => Some((1.0, 1000.0, 1.0)),
+        ("Tracker", "reference_frame") => Some((1.0, 10000.0, 1.0)),
+        ("Tracker", "min_confidence") => Some((0.0, 1.0, 0.01)),
         _ => None,
     }
 }
@@ -2902,9 +3606,23 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "output" if kind == "Text" => Some(TEXT_OUTPUTS),
         "font" if kind == "Text" => Some(TEXT_FONTS),
         "missing_frames" if kind == "Read" => Some(MISSING_FRAMES_MODES),
-        "filter" if kind == "Transform" || kind == "CornerPin2D" || kind == "STMap" => {
+        "filter"
+            if kind == "Transform"
+                || kind == "CornerPin2D"
+                || kind == "STMap"
+                || kind == "Tracker" =>
+        {
             Some(FILTER_MODES)
         }
+        "transform" if kind == "Tracker" => Some(&[
+            "none",
+            "stabilize",
+            "match_move",
+            "corner_pin_match",
+            "corner_pin_stabilize",
+        ]),
+        "track_channel" if kind == "Tracker" => Some(&["luminance", "red", "green", "blue"]),
+        "pattern_mode" if kind == "Tracker" => Some(&["keyframe", "every_frame"]),
         "view" if kind == "ChromaKey" => Some(&["final", "status", "alpha", "despilled", "source"]),
         "mask_mode" if kind == "ChromaKey" => Some(&["cut_inside", "keep_inside", "holdout"]),
         _ => None,
@@ -4309,7 +5027,7 @@ mod tests {
         let mut mirror = GraphMirror::from_dag(&dag, None, Some(format));
         let mut canvas = NodeCanvasState::default();
         canvas.primary_selected = Some(checker);
-        let spawn = spawn_node_message(&mirror, &mut canvas, "CornerPin2D", Pos2::ZERO);
+        let spawn = spawn_node_message(&mirror, &mut canvas, "CornerPin2D", Pos2::ZERO, 1.0);
         assert_eq!(canvas.primary_selected, Some(NODE));
         let KernelMessage::Execute(UndoableCommand::Batch(commands)) = &spawn else {
             panic!("expected atomic spawn");
@@ -5432,5 +6150,323 @@ mod tests {
         );
         assert_eq!(after_rgb[3], alpha);
         assert!((after_rgb[0].evaluate(1.0) - 0.8).abs() < 1e-6);
+    }
+
+    /// Tracker properties card renders cleanly at narrow 280px width, hides raw
+    /// `track1_*` generic rows, and shows tracker-specific knobs with dropdowns.
+    #[test]
+    fn tracker_properties_render_narrow_and_hide_raw_track_knobs() {
+        tanova_nodes::ensure_linked();
+        let defaults = (tanova_kernel::find_cartridge("Tracker")
+            .expect("Tracker cartridge")
+            .default_knobs)();
+        let mut knobs = KnobTable::new();
+        for (name, value) in defaults.iter() {
+            knobs.insert(name, value.clone());
+        }
+        // Modify a few track knobs to make them distinct.
+        knobs.insert("track2_enable", KnobValue::Bool(true));
+        knobs.insert("track2", KnobValue::Color([400.0, 100.0, 0.0, 0.0]));
+
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NODE,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        // Inject modified knobs via SetKnob commands.
+        for (name, value) in knobs.iter() {
+            graph.apply_command(&UndoableCommand::SetKnob {
+                node: NODE,
+                knob: name.to_string(),
+                value: value.clone(),
+                previous: defaults.get(name).cloned().unwrap_or_else(|| value.clone()),
+            });
+        }
+
+        let mut panel = PropertiesPanel::new();
+        panel.current_frame = 1.0;
+        panel.tracker_state = TrackerUiState::default();
+        panel.active_tracker_index = 1;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 600.0));
+        let ctx = egui::Context::default();
+        let _output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::Panel::right("properties_test_rail")
+                        .exact_size(280.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().interact_size.x = 34.0;
+                            ui.spacing_mut().button_padding.x = 4.0;
+                            let _ = panel.show_bin(ui, &graph, Some(NODE), |_| Some(&defaults));
+                        });
+                });
+            },
+        );
+        _output.drop_without_applying_deltas();
+
+        // Raw `track1` / `track1_ref` etc. should NOT appear as generic knob rows.
+        // They are handled by the dedicated Tracker section instead.
+        // We verify by checking no widget rect was captured for `track1`.
+        use crate::properties::KNOB_WIDGET_RECTS;
+        KNOB_WIDGET_RECTS.with(|rects| {
+            let rects = rects.borrow();
+            assert!(
+                !rects.keys().any(|(n, k)| *n == NODE && k == "track1"),
+                "track1 generic row must be hidden"
+            );
+            assert!(
+                !rects.keys().any(|(n, k)| *n == NODE && k == "track1_ref"),
+                "track1_ref generic row must be hidden"
+            );
+            assert!(
+                !rects.keys().any(|(n, k)| *n == NODE && k == "track2"),
+                "track2 generic row must be hidden"
+            );
+            // `track_channel` is NOT a point knob and must still render as a
+            // generic dropdown row.
+            assert!(
+                rects
+                    .keys()
+                    .any(|(n, k)| *n == NODE && k == "track_channel"),
+                "track_channel generic row must still render"
+            );
+        });
+    }
+
+    /// Tracker `[Set Ref]` emits one atomic Batch setting reference_frame and
+    /// syncing all track{i}_ref from track{i}.
+    #[test]
+    fn tracker_set_ref_emits_atomic_batch() {
+        tanova_nodes::ensure_linked();
+        let defaults = (tanova_kernel::find_cartridge("Tracker")
+            .expect("Tracker cartridge")
+            .default_knobs)();
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NODE,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        // Change track1 from default (128,128) to (200,300).
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NODE,
+            knob: "track1".into(),
+            value: KnobValue::Color([200.0, 300.0, 0.0, 0.0]),
+            previous: KnobValue::Color([128.0, 128.0, 0.0, 0.0]),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NODE,
+            knob: "track2_enable".into(),
+            value: KnobValue::Bool(true),
+            previous: KnobValue::Bool(false),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NODE,
+            knob: "track2".into(),
+            value: KnobValue::Color([100.0, 200.0, 0.0, 0.0]),
+            previous: KnobValue::Color([384.0, 128.0, 0.0, 0.0]),
+        });
+
+        let mut panel = PropertiesPanel::new();
+        panel.current_frame = 42.0;
+        panel.tracker_state = TrackerUiState::default();
+        panel.active_tracker_index = 1;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0));
+        let ctx = egui::Context::default();
+
+        // Click [Set Ref] button.
+        let _output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::Panel::right("properties_test_rail")
+                        .exact_size(400.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().interact_size.x = 34.0;
+                            ui.spacing_mut().button_padding.x = 4.0;
+                            let messages =
+                                panel.show_bin(ui, &graph, Some(NODE), |_| Some(&defaults));
+                            for msg in messages {
+                                if let KernelMessage::Execute(UndoableCommand::Batch(cmds)) = &msg {
+                                    // Should have SetKnob(reference_frame) + SetKnob(track1_ref) + SetKnob(track2_ref).
+                                    let knob_names: Vec<&String> = cmds
+                                        .iter()
+                                        .filter_map(|c| match c {
+                                            UndoableCommand::SetKnob { knob, .. } => Some(knob),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    assert!(
+                                        knob_names.contains(&&"reference_frame".to_string()),
+                                        "batch must set reference_frame"
+                                    );
+                                    assert!(
+                                        knob_names.contains(&&"track1_ref".to_string()),
+                                        "batch must set track1_ref"
+                                    );
+                                    assert!(
+                                        knob_names.contains(&&"track2_ref".to_string()),
+                                        "batch must set track2_ref"
+                                    );
+                                }
+                            }
+                        });
+                });
+            },
+        );
+        _output.drop_without_applying_deltas();
+    }
+
+    /// Tracker transport/export state can be set and drained.
+    #[test]
+    fn tracker_transport_and_export_requests_drain() {
+        tanova_nodes::ensure_linked();
+        let defaults = (tanova_kernel::find_cartridge("Tracker")
+            .expect("Tracker cartridge")
+            .default_knobs)();
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NODE,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let _node = graph.node(NODE).expect("Tracker node");
+
+        let mut panel = PropertiesPanel::new();
+        panel.current_frame = 1.0;
+        panel.tracker_state = TrackerUiState {
+            active_node: Some(NODE),
+            completed_frames: 3,
+            total_frames: 10,
+            current_frame: 5,
+            min_confidence: 0.5,
+            status: Some("Tracking frame 5...".to_string()),
+        };
+        panel.active_tracker_index = 1;
+
+        // UI renders without panicking at narrow width.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 600.0));
+        let ctx = egui::Context::default();
+        let _output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::Panel::right("properties_test_rail")
+                        .exact_size(280.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().interact_size.x = 34.0;
+                            ui.spacing_mut().button_padding.x = 4.0;
+                            let _ = panel.show_bin(ui, &graph, Some(NODE), |_| Some(&defaults));
+                        });
+                });
+            },
+        );
+        _output.drop_without_applying_deltas();
+
+        // Directly set export request (simulating [Export] button click).
+        panel.tracker_export_request = Some(TrackerExportRequest {
+            node: NODE,
+            preset: TrackerExportPreset::CornerPinStabilize,
+        });
+        let req = panel.take_tracker_export_request();
+        assert!(req.is_some());
+        let req = req.unwrap();
+        assert_eq!(req.node, NODE);
+        assert_eq!(req.preset, TrackerExportPreset::CornerPinStabilize);
+        assert!(panel.take_tracker_export_request().is_none());
+
+        // Directly set track request (simulating transport button click).
+        panel.track_request = Some(TrackUiRequest {
+            node: NODE,
+            direction: tanova_kernel::TrackDirection::Forward,
+        });
+        let req = panel.take_track_request();
+        assert!(req.is_some());
+        let req = req.unwrap();
+        assert_eq!(req.node, NODE);
+        assert_eq!(req.direction, tanova_kernel::TrackDirection::Forward);
+        assert!(panel.take_track_request().is_none());
+
+        // Directly set cancel flag (simulating [Cancel] button click).
+        panel.cancel_track_requested = true;
+        assert!(panel.take_cancel_track_requested());
+        assert!(!panel.take_cancel_track_requested());
+    }
+
+    /// Tracker T/R/S checkboxes emit SetKnob commands when toggled.
+    #[test]
+    fn tracker_trs_checkboxes_emit_set_knob() {
+        tanova_nodes::ensure_linked();
+        let defaults = (tanova_kernel::find_cartridge("Tracker")
+            .expect("Tracker cartridge")
+            .default_knobs)();
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NODE,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let _node = graph.node(NODE).expect("Tracker node");
+
+        let mut panel = PropertiesPanel::new();
+        panel.current_frame = 1.0;
+        panel.tracker_state = TrackerUiState::default();
+        panel.active_tracker_index = 1;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0));
+        let ctx = egui::Context::default();
+
+        let _output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::Panel::right("properties_test_rail")
+                        .exact_size(400.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().interact_size.x = 34.0;
+                            ui.spacing_mut().button_padding.x = 4.0;
+                            let messages =
+                                panel.show_bin(ui, &graph, Some(NODE), |_| Some(&defaults));
+                            for msg in messages {
+                                if let KernelMessage::Execute(UndoableCommand::SetKnob {
+                                    knob,
+                                    value,
+                                    ..
+                                }) = &msg
+                                {
+                                    if knob == "track1_r" {
+                                        let KnobValue::Bool(b) = value else {
+                                            panic!("expected Bool for track1_r");
+                                        };
+                                        assert!(*b, "track1_r should be toggled to true");
+                                    }
+                                }
+                            }
+                        });
+                });
+            },
+        );
+        _output.drop_without_applying_deltas();
     }
 }

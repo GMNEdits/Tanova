@@ -909,6 +909,11 @@ pub struct NodeCanvasState {
     double_clicked_node: Option<NodeId>,
     /// Set when `[Fit]` is clicked; applied after `canvas_rect` is allocated.
     pub fit_requested: bool,
+    /// Current timeline frame, synced from `TanovaApp::timeline.current`.
+    ///
+    /// Used to stamp `reference_frame` and other time-sensitive defaults on
+    /// newly spawned nodes (e.g. `Tracker`).
+    pub current_frame: f64,
 }
 
 impl Default for NodeCanvasState {
@@ -941,6 +946,7 @@ impl Default for NodeCanvasState {
             show_minimap: false,
             dragging_minimap: false,
             fit_requested: false,
+            current_frame: 1.0,
             pending_commands: Vec::new(),
             pending_clone_nodes: Vec::new(),
             double_clicked_node: None,
@@ -2172,6 +2178,7 @@ impl NodeCanvas {
                     kind,
                     position,
                     roto_workflow,
+                    state.current_frame,
                 ));
                 state.context_menu_open = false;
                 state.context_menu_pos = None;
@@ -2445,6 +2452,7 @@ impl NodeCanvas {
                     kind,
                     world_pos,
                     roto_workflow,
+                    state.current_frame,
                 ));
             }
         }
@@ -3157,6 +3165,7 @@ fn draw_tab_search(
             kind,
             search.world_pos,
             roto_workflow,
+            state.current_frame,
         ));
     }
     if close {
@@ -3324,6 +3333,7 @@ pub fn spawn_node_message(
     state: &mut NodeCanvasState,
     kind: &str,
     cursor_world: Pos2,
+    current_frame: f64,
 ) -> KernelMessage {
     spawn_node_message_with_workflow(
         mirror,
@@ -3331,6 +3341,7 @@ pub fn spawn_node_message(
         kind,
         cursor_world,
         RotoWorkflowMode::default(),
+        current_frame,
     )
 }
 
@@ -3341,6 +3352,7 @@ pub fn spawn_node_message_with_workflow(
     kind: &str,
     cursor_world: Pos2,
     roto_workflow: RotoWorkflowMode,
+    current_frame: f64,
 ) -> KernelMessage {
     let max_id = mirror
         .nodes()
@@ -3728,6 +3740,50 @@ pub fn spawn_node_message_with_workflow(
                             }
                         }
                     }
+                    if kind == "Tracker" {
+                        let (w, h) = infer_upstream_format(mirror, up_id)
+                            .or(mirror.project_format().map(|f| (f.width, f.height)))
+                            .unwrap_or((256, 256));
+                        let positions = [
+                            ([w as f32 * 0.5, h as f32 * 0.5], [128.0, 128.0]),
+                            ([w as f32 * 0.25, h as f32 * 0.25], [384.0, 128.0]),
+                            ([w as f32 * 0.75, h as f32 * 0.25], [384.0, 384.0]),
+                            ([w as f32 * 0.75, h as f32 * 0.75], [128.0, 384.0]),
+                        ];
+                        for (index, (pos, default_pos)) in positions.iter().enumerate() {
+                            let track = index + 1;
+                            let knob_name = format!("track{track}");
+                            let ref_name = format!("track{track}_ref");
+                            commands.push(UndoableCommand::SetKnob {
+                                node: new_id,
+                                knob: knob_name.clone(),
+                                value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                                previous: KnobValue::Color([
+                                    default_pos[0],
+                                    default_pos[1],
+                                    0.0,
+                                    0.0,
+                                ]),
+                            });
+                            commands.push(UndoableCommand::SetKnob {
+                                node: new_id,
+                                knob: ref_name,
+                                value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                                previous: KnobValue::Color([
+                                    default_pos[0],
+                                    default_pos[1],
+                                    0.0,
+                                    0.0,
+                                ]),
+                            });
+                        }
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: "reference_frame".to_string(),
+                            value: KnobValue::Float(current_frame),
+                            previous: KnobValue::Float(1.0),
+                        });
+                    }
 
                     // Push the downstream column down so the freshly spliced
                     // node never overlaps its neighbour. All moves ride in the
@@ -3839,6 +3895,40 @@ pub fn spawn_node_message_with_workflow(
                         }
                     }
                 }
+                if kind == "Tracker" {
+                    let (w, h) = infer_upstream_format(mirror, up_id)
+                        .or(mirror.project_format().map(|f| (f.width, f.height)))
+                        .unwrap_or((256, 256));
+                    let positions = [
+                        ([w as f32 * 0.5, h as f32 * 0.5], [128.0, 128.0]),
+                        ([w as f32 * 0.25, h as f32 * 0.25], [384.0, 128.0]),
+                        ([w as f32 * 0.75, h as f32 * 0.25], [384.0, 384.0]),
+                        ([w as f32 * 0.75, h as f32 * 0.75], [128.0, 384.0]),
+                    ];
+                    for (index, (pos, default_pos)) in positions.iter().enumerate() {
+                        let track = index + 1;
+                        let knob_name = format!("track{track}");
+                        let ref_name = format!("track{track}_ref");
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: knob_name.clone(),
+                            value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                            previous: KnobValue::Color([default_pos[0], default_pos[1], 0.0, 0.0]),
+                        });
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: ref_name,
+                            value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                            previous: KnobValue::Color([default_pos[0], default_pos[1], 0.0, 0.0]),
+                        });
+                    }
+                    commands.push(UndoableCommand::SetKnob {
+                        node: new_id,
+                        knob: "reference_frame".to_string(),
+                        value: KnobValue::Float(current_frame),
+                        previous: KnobValue::Float(1.0),
+                    });
+                }
                 return KernelMessage::Execute(UndoableCommand::Batch(commands));
             }
         }
@@ -3865,6 +3955,49 @@ pub fn spawn_node_message_with_workflow(
     state.primary_selected = Some(new_id);
 
     // Auto-center Transform on the project format when spawning standalone.
+    if kind == "Tracker" {
+        let (w, h) = mirror
+            .project_format()
+            .map(|f| (f.width, f.height))
+            .unwrap_or((256, 256));
+        let positions = [
+            ([w as f32 * 0.5, h as f32 * 0.5], [128.0, 128.0]),
+            ([w as f32 * 0.25, h as f32 * 0.25], [384.0, 128.0]),
+            ([w as f32 * 0.75, h as f32 * 0.25], [384.0, 384.0]),
+            ([w as f32 * 0.75, h as f32 * 0.75], [128.0, 384.0]),
+        ];
+        let mut commands = Vec::new();
+        commands.push(UndoableCommand::AddNode {
+            id: new_id,
+            kind: kind.to_string(),
+            x,
+            y,
+        });
+        for (index, (pos, default_pos)) in positions.iter().enumerate() {
+            let track = index + 1;
+            let knob_name = format!("track{track}");
+            let ref_name = format!("track{track}_ref");
+            commands.push(UndoableCommand::SetKnob {
+                node: new_id,
+                knob: knob_name.clone(),
+                value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                previous: KnobValue::Color([default_pos[0], default_pos[1], 0.0, 0.0]),
+            });
+            commands.push(UndoableCommand::SetKnob {
+                node: new_id,
+                knob: ref_name,
+                value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                previous: KnobValue::Color([default_pos[0], default_pos[1], 0.0, 0.0]),
+            });
+        }
+        commands.push(UndoableCommand::SetKnob {
+            node: new_id,
+            knob: "reference_frame".to_string(),
+            value: KnobValue::Float(current_frame),
+            previous: KnobValue::Float(1.0),
+        });
+        return KernelMessage::Execute(UndoableCommand::Batch(commands));
+    }
     if kind == "Transform" {
         if let Some((w, h)) = mirror.project_format().map(|f| (f.width, f.height)) {
             if w > 0 && h > 0 {
@@ -6434,7 +6567,7 @@ mod tests {
         let mut state = NodeCanvasState::default();
 
         // No selection: a processor spawns unconnected at the cursor.
-        match spawn_node_message(&graph, &mut state, "Grade", Pos2::new(300.0, 200.0)) {
+        match spawn_node_message(&graph, &mut state, "Grade", Pos2::new(300.0, 200.0), 1.0) {
             KernelMessage::Execute(UndoableCommand::AddNode { id, kind, x, y }) => {
                 assert_eq!(id, NodeId(2));
                 assert_eq!(kind, "Grade");
@@ -6451,7 +6584,7 @@ mod tests {
         });
 
         // A selected processor chains below it at y + 90 in one atomic batch.
-        match spawn_node_message(&graph, &mut state, "Blur", Pos2::new(0.0, 0.0)) {
+        match spawn_node_message(&graph, &mut state, "Blur", Pos2::new(0.0, 0.0), 1.0) {
             KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
                 assert_eq!(commands.len(), 2);
                 match &commands[0] {
@@ -6498,7 +6631,7 @@ mod tests {
         }
 
         // Sources never chain, even with a processor selected.
-        match spawn_node_message(&graph, &mut state, "Constant", Pos2::new(500.0, 500.0)) {
+        match spawn_node_message(&graph, &mut state, "Constant", Pos2::new(500.0, 500.0), 1.0) {
             KernelMessage::Execute(UndoableCommand::AddNode { id, kind, x, y }) => {
                 assert_eq!(id, NodeId(4));
                 assert_eq!(kind, "Constant");
@@ -6506,6 +6639,86 @@ mod tests {
             }
             other => panic!("expected an unconnected source AddNode, got {other:?}"),
         }
+    }
+
+    /// Spawning a `Tracker` with `current_frame = 42.0` stamps `reference_frame`
+    /// to 42.0 and places all four tracks at format-scaled interior sites.
+    #[test]
+    fn tracker_spawn_stamps_current_frame_and_track_defaults() {
+        use tanova_kernel::UndoableCommand;
+
+        let mut graph = GraphMirror::default();
+        graph.set_project_format(ProjectFormat::new(512, 512));
+        let mut state = NodeCanvasState {
+            current_frame: 42.0,
+            ..Default::default()
+        };
+
+        let KernelMessage::Execute(UndoableCommand::Batch(commands)) =
+            spawn_node_message(&graph, &mut state, "Tracker", Pos2::new(0.0, 0.0), 42.0)
+        else {
+            panic!("expected a Batch spawn message for Tracker");
+        };
+
+        // Collect knob-setting commands into a map for inspection.
+        let mut knobs: std::collections::BTreeMap<String, KnobValue> =
+            std::collections::BTreeMap::new();
+        for cmd in &commands {
+            if let UndoableCommand::SetKnob {
+                node, knob, value, ..
+            } = cmd
+            {
+                assert_eq!(*node, state.primary_selected.expect("primary selected"));
+                knobs.insert(knob.clone(), value.clone());
+            }
+        }
+
+        // reference_frame should be 42.0.
+        assert_eq!(
+            knobs.get("reference_frame"),
+            Some(&KnobValue::Float(42.0)),
+            "reference_frame must equal current_frame"
+        );
+
+        // track1 at format center (256, 256).
+        assert_eq!(
+            knobs.get("track1"),
+            Some(&KnobValue::Color([256.0, 256.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            knobs.get("track1_ref"),
+            Some(&KnobValue::Color([256.0, 256.0, 0.0, 0.0]))
+        );
+
+        // track2 at (w*0.25, h*0.25) = (128, 128).
+        assert_eq!(
+            knobs.get("track2"),
+            Some(&KnobValue::Color([128.0, 128.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            knobs.get("track2_ref"),
+            Some(&KnobValue::Color([128.0, 128.0, 0.0, 0.0]))
+        );
+
+        // track3 at (w*0.75, h*0.25) = (384, 128).
+        assert_eq!(
+            knobs.get("track3"),
+            Some(&KnobValue::Color([384.0, 128.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            knobs.get("track3_ref"),
+            Some(&KnobValue::Color([384.0, 128.0, 0.0, 0.0]))
+        );
+
+        // track4 at (w*0.75, h*0.75) = (384, 384).
+        assert_eq!(
+            knobs.get("track4"),
+            Some(&KnobValue::Color([384.0, 384.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            knobs.get("track4_ref"),
+            Some(&KnobValue::Color([384.0, 384.0, 0.0, 0.0]))
+        );
     }
 
     #[test]
@@ -9189,7 +9402,7 @@ mod tests {
         cursor: Pos2,
         mode: RotoWorkflowMode,
     ) -> Vec<UndoableCommand> {
-        let message = spawn_node_message_with_workflow(graph, state, kind, cursor, mode);
+        let message = spawn_node_message_with_workflow(graph, state, kind, cursor, mode, 1.0);
         match message {
             KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
                 for command in &commands {
@@ -9442,6 +9655,7 @@ mod tests {
             "Roto",
             Pos2::ZERO,
             RotoWorkflowMode::DirectMaskPin,
+            1.0,
         );
         let commands = match message {
             KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
@@ -9615,6 +9829,7 @@ mod tests {
             "Transform",
             Pos2::ZERO,
             RotoWorkflowMode::default(),
+            1.0,
         ) {
             KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
                 assert!(
@@ -9669,6 +9884,7 @@ mod tests {
             "Transform",
             Pos2::new(300.0, 200.0),
             RotoWorkflowMode::default(),
+            1.0,
         ) {
             KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
                 assert!(

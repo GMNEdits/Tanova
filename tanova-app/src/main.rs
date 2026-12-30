@@ -36,9 +36,10 @@ use tanova_ui::properties::{
 use tanova_ui::{
     AnimationKeymap, ChromaKeyPickAction, ChromaKeyPickState, CurveEditorPanel, DopeSheetPanel,
     GraphMirror, NodeCanvas, NodeCanvasState, PropertiesPanel, RenderDialogAction,
-    RenderDialogConfig, RenderDialogState, RotoWorkflowMode, ScopesPanel, StudioTheme, ViewerPanel,
-    ViewerWorkflow, WriteNodeOption, apply_theme_visuals, compute_smart_paste_offset,
-    is_backdrop_node, node_world_size, show_render_dialog, spawn_node_message_with_workflow,
+    RenderDialogConfig, RenderDialogState, RotoWorkflowMode, ScopesPanel, StudioTheme,
+    TrackerUiState, ViewerPanel, ViewerWorkflow, WriteNodeOption, apply_theme_visuals,
+    compute_smart_paste_offset, is_backdrop_node, node_world_size, show_render_dialog,
+    spawn_node_message_with_workflow,
 };
 
 /// Selected tab in the bottom-left pane.
@@ -1798,7 +1799,6 @@ impl TanovaApp {
     }
 
     /// Starts a background tracking job on `node`.
-    #[allow(dead_code)]
     pub fn start_tracker_job(
         &mut self,
         node: NodeId,
@@ -1828,7 +1828,6 @@ impl TanovaApp {
     }
 
     /// Requests cancellation of the active background tracking job.
-    #[allow(dead_code)]
     pub fn cancel_tracker_job(&mut self) {
         if self.active_track.is_some() {
             self.last_track_status = Some("Cancelling track".to_string());
@@ -1838,7 +1837,6 @@ impl TanovaApp {
 
     /// Bakes a `Tracker` node's enabled tracks into a new `Transform` or
     /// `CornerPin2D` node as one atomic undoable batch.
-    #[allow(dead_code)]
     pub fn export_tracker_node(
         &mut self,
         tracker_node: NodeId,
@@ -3073,6 +3071,7 @@ impl TanovaApp {
                         kind,
                         world_pos,
                         roto_workflow,
+                        self.timeline.current,
                     );
                     self.dispatch(vec![message]);
                 }
@@ -3543,6 +3542,7 @@ impl TanovaApp {
                 );
                 self.properties.theme = self.canvas.theme;
                 self.properties.current_frame = self.timeline.current;
+                self.canvas.current_frame = self.timeline.current;
                 let selected = self.canvas.primary_selected;
                 self.properties.active_shape_index = self.viewer.overlay.active_shape_index;
 
@@ -3587,6 +3587,27 @@ impl TanovaApp {
                             .map_or_else(KnobTable::new, |descriptor| (descriptor.default_knobs)());
                         entry.insert(defaults);
                     }
+                }
+
+                // Sync tracker state into the Properties panel before showing it.
+                if let Some(active) = &self.active_track {
+                    self.properties.tracker_state = TrackerUiState {
+                        active_node: Some(active.node),
+                        completed_frames: active.completed_frames,
+                        total_frames: active.total_frames,
+                        current_frame: active.current_frame,
+                        min_confidence: self.properties.tracker_state.min_confidence,
+                        status: self.last_track_status.clone(),
+                    };
+                } else {
+                    self.properties.tracker_state = TrackerUiState {
+                        active_node: None,
+                        completed_frames: 0,
+                        total_frames: 0,
+                        current_frame: self.timeline.current.round() as i64,
+                        min_confidence: self.properties.tracker_state.min_confidence,
+                        status: self.last_track_status.clone(),
+                    };
                 }
 
                 let messages = self.properties.show_bin(ui, &self.graph, selected, |kind| {
@@ -3656,6 +3677,56 @@ impl TanovaApp {
                             {
                                 self.exit_chromakey_pick();
                             }
+                        }
+                    }
+                }
+
+                // Drain tracker transport/export requests from the Properties panel.
+                if let Some(req) = self.properties.take_track_request() {
+                    let start_frame = self.timeline.current.round() as i64;
+                    let end_frame = match req.direction {
+                        tanova_kernel::TrackDirection::Forward => self.timeline.end,
+                        tanova_kernel::TrackDirection::Backward => self.timeline.start,
+                        tanova_kernel::TrackDirection::StepForward => start_frame + 1,
+                        tanova_kernel::TrackDirection::StepBackward => start_frame - 1,
+                    };
+                    let proxy_scale = self.viewer.proxy_scale.clamp(0.125, 1.0);
+                    if let Err(error) = self.start_tracker_job(
+                        req.node,
+                        req.direction,
+                        start_frame,
+                        end_frame,
+                        proxy_scale,
+                    ) {
+                        self.last_track_status = Some(error);
+                    }
+                }
+                if self.properties.take_cancel_track_requested() {
+                    self.cancel_tracker_job();
+                }
+                if let Some(req) = self.properties.take_tracker_export_request() {
+                    let kind = match req.preset {
+                        tanova_ui::TrackerExportPreset::TransformMatchMove => {
+                            tanova_nodes::TrackerExportKind::TransformMatchMove
+                        }
+                        tanova_ui::TrackerExportPreset::TransformStabilize => {
+                            tanova_nodes::TrackerExportKind::TransformStabilize
+                        }
+                        tanova_ui::TrackerExportPreset::CornerPinMatchMove => {
+                            tanova_nodes::TrackerExportKind::CornerPinMatchMove
+                        }
+                        tanova_ui::TrackerExportPreset::CornerPinStabilize => {
+                            tanova_nodes::TrackerExportKind::CornerPinStabilize
+                        }
+                    };
+                    match self.export_tracker_node(req.node, kind) {
+                        Ok(new_id) => {
+                            self.canvas.selected_nodes.clear();
+                            self.canvas.selected_nodes.insert(new_id);
+                            self.canvas.primary_selected = Some(new_id);
+                        }
+                        Err(error) => {
+                            self.last_track_status = Some(error);
                         }
                     }
                 }
@@ -10612,7 +10683,7 @@ mod tests {
         let mut canvas = NodeCanvasState::default();
         canvas.primary_selected = Some(checker);
         let KernelMessage::Execute(spawn) =
-            spawn_node_message(&mirror, &mut canvas, "CornerPin2D", egui::Pos2::ZERO)
+            spawn_node_message(&mirror, &mut canvas, "CornerPin2D", egui::Pos2::ZERO, 1.0)
         else {
             panic!("expected a CornerPin2D spawn batch");
         };
@@ -13691,6 +13762,7 @@ mod tests {
             &mut app.canvas,
             "BackdropNode",
             Pos2::new(0.0, 0.0),
+            1.0,
         );
         app.dispatch(vec![message]);
 

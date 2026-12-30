@@ -65,6 +65,28 @@ pub enum RotoDragTarget {
     NewPointTangent(usize),
 }
 
+/// Which part of a tracker's gizmo is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackerDragTarget {
+    /// Center handle of track `i`.
+    Center(usize),
+    /// Pattern corner `corner` of track `i`.
+    PatternCorner(usize, usize),
+    /// Search corner `corner` of track `i`.
+    SearchCorner(usize, usize),
+}
+
+/// Tracked per-track overlay info (module scope, not inside an impl block).
+struct TrackerTrack {
+    index: usize,
+    center: [f32; 2],
+    ref_pos: [f32; 2],
+    pattern: [f32; 2],
+    search: [f32; 2],
+    confidence: f32,
+    is_active: bool,
+}
+
 /// Screen-space hit radius for Roto tangent handles.
 const ROTO_TANGENT_HIT_RADIUS: f32 = 9.0;
 /// Screen-space hit radius for Roto vertex handles.
@@ -75,6 +97,28 @@ const ROTO_VERTEX_CLOSE_RADIUS: f32 = 14.0;
 const ROTO_DOUBLE_PRESS_SECS: f64 = 0.35;
 /// Maximum screen travel between the two presses of a closing double-click.
 const ROTO_DOUBLE_PRESS_SLOP: f32 = 6.0;
+/// Tracker track colors (T1..T4), in menu order.
+const TRACKER_COLORS: [Color32; 4] = [
+    Color32::from_rgb(255, 183, 77), // T1 amber
+    Color32::from_rgb(46, 204, 113), // T2 emerald
+    Color32::from_rgb(240, 98, 146), // T3 coral-orange
+    Color32::from_rgb(155, 89, 182), // T4 violet
+];
+
+/// Tracker UI constants.
+const TRACKER_HANDLE_RADIUS: f32 = 6.0;
+const TRACKER_HANDLE_HIT_RADIUS: f32 = 12.0;
+const TRACKER_CROSSHAIR_SIZE: f32 = 10.0;
+const TRACKER_BADGE_FONT_SIZE: f32 = 10.0;
+const TRACKER_MIN_KEYS_FOR_TRAIL: usize = 2;
+const TRACKER_MAX_TRAIL_POINTS: usize = 512;
+const TRACKER_SEARCH_MIN_PATTERN_GAP: f32 = 4.0;
+const TRACKER_SEARCH_MAX_EXTENT: f32 = 128.0;
+const TRACKER_LOUPE_SIZE: f32 = 120.0;
+const TRACKER_LOUPE_BORDER: f32 = 2.0;
+const TRACKER_LOUPE_PAD: f32 = 8.0;
+const TRACKER_REF_SYNC_EPSILON: f64 = 1e-3;
+
 /// Open spline color (Natron cyan-green).
 const ROTO_SPLINE_OPEN: Color32 = Color32::from_rgb(75, 220, 155);
 /// Closed spline color (Natron rose-magenta).
@@ -109,6 +153,9 @@ pub struct OverlayViewport {
     pub logical_height: f32,
     /// Playhead used to evaluate animated knobs and auto-key edits.
     pub current_frame: f64,
+    /// Viewer texture ID, used to draw the magnified pixel zoom loupe while
+    /// dragging a tracker center. `None` when no image has been uploaded yet.
+    pub texture_id: Option<egui::TextureId>,
 }
 
 impl OverlayViewport {
@@ -118,12 +165,14 @@ impl OverlayViewport {
         logical_width: f32,
         logical_height: f32,
         current_frame: f64,
+        texture_id: Option<egui::TextureId>,
     ) -> Self {
         Self {
             img_rect,
             logical_width: logical_width.max(1.0),
             logical_height: logical_height.max(1.0),
             current_frame,
+            texture_id,
         }
     }
 
@@ -227,6 +276,15 @@ pub struct OverlayState {
     /// the artist clicks a pixel, presses `Esc`, or selects a different node.
     pub chromakey_pick: Option<ChromaKeyPickState>,
     chromakey_exit_requested: bool,
+
+    /// In-flight tracker drag: `(node_id, drag_target)`.
+    pub tracker_drag: Option<(NodeId, TrackerDragTarget)>,
+    /// Live drag value in logical pixels (center position for `Center` drags).
+    pub tracker_drag_value: Option<[f32; 2]>,
+    /// Initial drag value at press time, used to compute deltas.
+    pub tracker_drag_initial: Option<[f32; 2]>,
+    /// Active track index for pattern/search editing (1-based, defaults to 1).
+    pub active_tracker_index: usize,
 }
 
 /// Eyedropper pick state for a ChromaKey node's `screen_color` knob.
@@ -253,6 +311,7 @@ impl OverlayState {
             || self.dragging_ramp.is_some()
             || self.roto_drag_target.is_some()
             || self.chromakey_pick.is_some()
+            || self.tracker_drag.is_some()
     }
 
     /// Returns the ChromaKey node currently being eyedropper-picked, if any.
@@ -267,6 +326,7 @@ impl OverlayState {
         self.reset_corner();
         self.reset_ramp();
         self.reset_roto();
+        self.reset_tracker();
     }
 
     pub fn take_chromakey_exit_request(&mut self) -> bool {
@@ -300,6 +360,13 @@ impl OverlayState {
         self.active_shape_index = 0;
         self.clear_roto_gesture();
         self.roto_node_id = None;
+    }
+
+    /// Drops only the tracker interaction drag.
+    pub fn reset_tracker(&mut self) {
+        self.tracker_drag = None;
+        self.tracker_drag_value = None;
+        self.tracker_drag_initial = None;
     }
 
     pub fn sync_roto_node(&mut self, node: Option<NodeId>) {
@@ -345,16 +412,19 @@ impl OverlayState {
             "Transform" => {
                 self.reset_corner();
                 self.reset_ramp();
+                self.reset_tracker();
                 self.show_transform(ui, painter, response, viewport, node)
             }
             "CornerPin2D" => {
                 self.reset_jack();
                 self.reset_ramp();
+                self.reset_tracker();
                 self.show_corner_pin(ui, painter, response, viewport, node)
             }
             "Ramp" => {
                 self.reset_jack();
                 self.reset_corner();
+                self.reset_tracker();
                 self.show_ramp(ui, painter, response, viewport, node)
             }
             "Roto" => {
@@ -363,7 +433,15 @@ impl OverlayState {
                 self.reset_jack();
                 self.reset_corner();
                 self.reset_ramp();
+                self.reset_tracker();
                 self.show_roto(ui, painter, response, viewport, node)
+            }
+            "Tracker" => {
+                self.sync_roto_node(None);
+                self.reset_jack();
+                self.reset_corner();
+                self.reset_ramp();
+                self.show_tracker(ui, painter, response, viewport, node)
             }
             _ => {
                 self.reset();
@@ -995,6 +1073,859 @@ impl OverlayState {
         );
 
         out
+    }
+
+    /// Handles input for, and paints, the selected `Tracker` node's overlay
+    /// gizmos: motion path trails, search/pattern boxes, center crosshairs and
+    /// per-track badges. Supports center drag (with live ref sync and auto-key
+    /// on release) and pattern/search corner resize drags, plus a magnified
+    /// pixel-zoom loupe while dragging a center over an uploaded texture.
+    fn show_tracker(
+        &mut self,
+        ui: &Ui,
+        painter: &egui::Painter,
+        response: &Response,
+        viewport: OverlayViewport,
+        node: &CanvasNode,
+    ) -> OverlayResponse {
+        let node_id = node.id;
+        let mut out = OverlayResponse::default();
+
+        let active = self.active_tracker_index.clamp(1, 4);
+        let current_frame = viewport.current_frame;
+
+        // Gather enabled tracks in index order.
+        let mut tracks: Vec<TrackerTrack> = Vec::with_capacity(4);
+        for i in 1..=4 {
+            let enable = node
+                .knobs
+                .get(&format!("track{i}_enable"))
+                .and_then(|v| match v {
+                    KnobValue::Bool(b) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(i == 1);
+            if !enable {
+                continue;
+            }
+            let center = self.tracker_center(node, i, current_frame);
+            let ref_pos = self.tracker_ref(node, i);
+            let pattern = self.tracker_pattern(node, i);
+            let search = self.tracker_search(node, i);
+            let confidence = node
+                .knobs
+                .get(&format!("track{i}_confidence"))
+                .and_then(|v| match v {
+                    KnobValue::Float(c) => Some(*c),
+                    _ => None,
+                })
+                .unwrap_or(1.0);
+            tracks.push(TrackerTrack {
+                index: i,
+                center,
+                ref_pos,
+                pattern,
+                search,
+                confidence: confidence as f32,
+                is_active: i == active,
+            });
+        }
+
+        // ---- Input: start drag on press ----
+        let pointer_pressed = ui.input(|input| input.pointer.primary_pressed());
+        let pointer_down = ui.input(|input| input.pointer.primary_down());
+        let pointer_released = ui.input(|input| input.pointer.primary_released());
+        let hover_pos = ui.input(|input| input.pointer.hover_pos());
+        let pointer_over = hover_pos.is_some_and(|p| response.rect.contains(p));
+
+        if pointer_pressed && pointer_over {
+            if let Some(press) = ui.input(|input| input.pointer.press_origin()) {
+                if let Some(target) = self.tracker_hit_test(node, press, viewport, &tracks) {
+                    let initial = match target {
+                        TrackerDragTarget::Center(i) => {
+                            tracks.iter().find(|t| t.index == i).map(|t| t.center)
+                        }
+                        TrackerDragTarget::PatternCorner(i, _) => {
+                            tracks.iter().find(|t| t.index == i).map(|t| t.center)
+                        }
+                        TrackerDragTarget::SearchCorner(i, _) => {
+                            tracks.iter().find(|t| t.index == i).map(|t| t.center)
+                        }
+                    };
+                    if let Some(initial) = initial {
+                        self.tracker_drag = Some((node_id, target));
+                        self.tracker_drag_initial = Some(initial);
+                        self.tracker_drag_value = Some(initial);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
+
+        // ---- Active drag: update live preview value ----
+        if let Some((drag_id, target)) = self.tracker_drag {
+            if drag_id == node_id && pointer_down {
+                if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+                    let world = viewport.screen_to_image(pointer);
+                    let changed = match target {
+                        TrackerDragTarget::Center(_i) => {
+                            if let Some(initial) = self.tracker_drag_initial {
+                                let delta = [world[0] - initial[0], world[1] - initial[1]];
+                                let new_center = [initial[0] + delta[0], initial[1] + delta[1]];
+                                let prev = self.tracker_drag_value.unwrap_or(initial);
+                                if (new_center[0] - prev[0]).abs() > 1e-4
+                                    || (new_center[1] - prev[1]).abs() > 1e-4
+                                {
+                                    self.tracker_drag_value = Some(new_center);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        TrackerDragTarget::PatternCorner(i, _) => {
+                            if let Some(track) = tracks.iter().find(|t| t.index == i) {
+                                let center = track.center;
+                                let new_pw = (world[0] - center[0]).abs().clamp(4.0, 64.0);
+                                let new_ph = (world[1] - center[1]).abs().clamp(4.0, 64.0);
+                                let prev = self.tracker_drag_value.unwrap_or(track.pattern);
+                                if (new_pw - prev[0]).abs() > 1e-4
+                                    || (new_ph - prev[1]).abs() > 1e-4
+                                {
+                                    self.tracker_drag_value = Some([new_pw, new_ph]);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        TrackerDragTarget::SearchCorner(i, _) => {
+                            if let Some(track) = tracks.iter().find(|t| t.index == i) {
+                                let center = track.center;
+                                let min_pw = track.pattern[0] + TRACKER_SEARCH_MIN_PATTERN_GAP;
+                                let min_ph = track.pattern[1] + TRACKER_SEARCH_MIN_PATTERN_GAP;
+                                let dx = (world[0] - center[0])
+                                    .abs()
+                                    .clamp(min_pw, TRACKER_SEARCH_MAX_EXTENT);
+                                let dy = (world[1] - center[1])
+                                    .abs()
+                                    .clamp(min_ph, TRACKER_SEARCH_MAX_EXTENT);
+                                let prev = self.tracker_drag_value.unwrap_or(track.search);
+                                if (dx - prev[0]).abs() > 1e-4 || (dy - prev[1]).abs() > 1e-4 {
+                                    self.tracker_drag_value = Some([dx, dy]);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if changed {
+                        ui.ctx().request_repaint();
+                    }
+                    out.consumed_pointer = true;
+                }
+            }
+        }
+
+        // ---- Commit on release ----
+        if pointer_released && self.tracker_drag.is_some_and(|(id, _)| id == node_id) {
+            if let Some((_, target)) = self.tracker_drag.take() {
+                let new_value = self.tracker_drag_value.take().unwrap_or([0.0, 0.0]);
+                self.tracker_drag_initial = None;
+
+                match target {
+                    TrackerDragTarget::Center(i) => {
+                        let knob_name = format!("track{i}");
+                        let previous = node
+                            .knobs
+                            .get(&knob_name)
+                            .cloned()
+                            .unwrap_or(KnobValue::Color([0.0; 4]));
+                        let prev_color = match &previous {
+                            KnobValue::Color(c) => *c,
+                            _ => [0.0; 4],
+                        };
+                        let value = KnobValue::Color([
+                            new_value[0],
+                            new_value[1],
+                            prev_color[2],
+                            prev_color[3],
+                        ]);
+                        let set_cmd = UndoableCommand::SetKnob {
+                            node: node_id,
+                            knob: knob_name,
+                            value: value.clone(),
+                            previous,
+                        };
+
+                        // Auto-key if the track already has animation curves.
+                        let has_curves = node
+                            .curves
+                            .get(&format!("track{i}"))
+                            .is_some_and(|curves| curves.iter().any(|c| !c.is_empty()));
+                        if has_curves {
+                            let previous_curves = node
+                                .curves
+                                .get(&format!("track{i}"))
+                                .cloned()
+                                .unwrap_or_default();
+                            let curves =
+                                set_curve_values(previous_curves.clone(), &value, current_frame);
+                            out.commands.push(UndoableCommand::Batch(vec![
+                                set_cmd,
+                                UndoableCommand::SetKnobCurve {
+                                    node: node_id,
+                                    name: format!("track{i}"),
+                                    curves,
+                                    previous: previous_curves,
+                                },
+                            ]));
+                        } else {
+                            out.commands.push(set_cmd);
+                        }
+
+                        // Smart ref sync: no animation curve AND at reference frame ->
+                        // also update track{i}_ref in the same batch.
+                        let has_any_curve = node
+                            .curves
+                            .get(&format!("track{i}"))
+                            .is_some_and(|curves| curves.iter().any(|c| !c.is_empty()));
+                        let ref_frame = node
+                            .knobs
+                            .get("reference_frame")
+                            .and_then(|v| match v {
+                                KnobValue::Float(f) => Some(*f),
+                                _ => None,
+                            })
+                            .unwrap_or(1.0);
+                        if !has_any_curve
+                            && (current_frame - ref_frame).abs() < TRACKER_REF_SYNC_EPSILON
+                        {
+                            let ref_knob = format!("track{i}_ref");
+                            let ref_previous = node
+                                .knobs
+                                .get(&ref_knob)
+                                .cloned()
+                                .unwrap_or(KnobValue::Color([0.0; 4]));
+                            let ref_prev_color = match &ref_previous {
+                                KnobValue::Color(c) => *c,
+                                _ => [0.0; 4],
+                            };
+                            let ref_value = KnobValue::Color([
+                                new_value[0],
+                                new_value[1],
+                                ref_prev_color[2],
+                                ref_prev_color[3],
+                            ]);
+                            let ref_cmd = UndoableCommand::SetKnob {
+                                node: node_id,
+                                knob: ref_knob,
+                                value: ref_value.clone(),
+                                previous: ref_previous,
+                            };
+                            if !out.commands.is_empty() {
+                                // Wrap existing commands + ref into a new outer batch.
+                                let existing = std::mem::take(&mut out.commands);
+                                out.commands.push(UndoableCommand::Batch(vec![
+                                    UndoableCommand::Batch(existing),
+                                    ref_cmd,
+                                ]));
+                            } else {
+                                out.commands.push(ref_cmd);
+                            }
+                        }
+                    }
+                    TrackerDragTarget::PatternCorner(i, _) => {
+                        let knob_name = format!("track{i}_pattern");
+                        let previous = node
+                            .knobs
+                            .get(&knob_name)
+                            .cloned()
+                            .unwrap_or(KnobValue::Color([0.0; 4]));
+                        let prev_color = match &previous {
+                            KnobValue::Color(c) => *c,
+                            _ => [0.0; 4],
+                        };
+                        let value = KnobValue::Color([
+                            new_value[0],
+                            new_value[1],
+                            prev_color[2],
+                            prev_color[3],
+                        ]);
+                        let mut commands = vec![UndoableCommand::SetKnob {
+                            node: node_id,
+                            knob: knob_name,
+                            value: value.clone(),
+                            previous,
+                        }];
+                        // Bump search if smaller than pattern + 4 on either axis.
+                        let search_name = format!("track{i}_search");
+                        let search_knob = node
+                            .knobs
+                            .get(&search_name)
+                            .cloned()
+                            .unwrap_or(KnobValue::Color([40.0, 40.0, 0.0, 0.0]));
+                        let search_color = match &search_knob {
+                            KnobValue::Color(c) => *c,
+                            _ => [40.0, 40.0, 0.0, 0.0],
+                        };
+                        let mut new_search = search_color;
+                        if new_search[0] < new_value[0] + TRACKER_SEARCH_MIN_PATTERN_GAP {
+                            new_search[0] = new_value[0] + TRACKER_SEARCH_MIN_PATTERN_GAP;
+                        }
+                        if new_search[1] < new_value[1] + TRACKER_SEARCH_MIN_PATTERN_GAP {
+                            new_search[1] = new_value[1] + TRACKER_SEARCH_MIN_PATTERN_GAP;
+                        }
+                        if (new_search[0] - search_color[0]).abs() > 1e-4
+                            || (new_search[1] - search_color[1]).abs() > 1e-4
+                        {
+                            commands.push(UndoableCommand::SetKnob {
+                                node: node_id,
+                                knob: search_name,
+                                value: KnobValue::Color([
+                                    new_search[0],
+                                    new_search[1],
+                                    search_color[2],
+                                    search_color[3],
+                                ]),
+                                previous: search_knob,
+                            });
+                        }
+                        if commands.len() == 1 {
+                            out.commands.push(commands.remove(0));
+                        } else {
+                            out.commands.push(UndoableCommand::Batch(commands));
+                        }
+                    }
+                    TrackerDragTarget::SearchCorner(i, _) => {
+                        let knob_name = format!("track{i}_search");
+                        let previous = node
+                            .knobs
+                            .get(&knob_name)
+                            .cloned()
+                            .unwrap_or(KnobValue::Color([40.0, 40.0, 0.0, 0.0]));
+                        let prev_color = match &previous {
+                            KnobValue::Color(c) => *c,
+                            _ => [40.0, 40.0, 0.0, 0.0],
+                        };
+                        let value = KnobValue::Color([
+                            new_value[0],
+                            new_value[1],
+                            prev_color[2],
+                            prev_color[3],
+                        ]);
+                        out.commands.push(UndoableCommand::SetKnob {
+                            node: node_id,
+                            knob: knob_name,
+                            value,
+                            previous,
+                        });
+                    }
+                }
+            }
+            self.tracker_drag_value = None;
+            self.tracker_drag_initial = None;
+        }
+
+        // ---- Render tracks ----
+        for track in &tracks {
+            let color = if track.is_active
+                || self
+                    .tracker_drag
+                    .is_some_and(|(_, target)| matches!(target, TrackerDragTarget::Center(idx) if idx == track.index))
+            {
+                TRACKER_COLORS[track.index - 1]
+            } else {
+                TRACKER_COLORS[track.index - 1].linear_multiply(0.6)
+            };
+
+            let screen_center = viewport.image_to_screen(track.center[0], track.center[1]);
+
+            // Motion path trail from curves.
+            self.draw_tracker_trail(painter, &viewport, node, track.index, color);
+
+            // Dots at keys.
+            self.draw_tracker_key_dots(painter, &viewport, node, track.index, color);
+
+            // Hollow ring at reference position.
+            let screen_ref = viewport.image_to_screen(track.ref_pos[0], track.ref_pos[1]);
+            painter.circle_stroke(
+                screen_ref,
+                TRACKER_HANDLE_RADIUS + 2.0,
+                Stroke::new(1.0, color),
+            );
+
+            // Outer dashed search box.
+            let search_screen = viewport.image_to_screen_rect(BBox::new(
+                (track.center[0] - track.search[0]) as i32,
+                (track.center[1] - track.search[1]) as i32,
+                (track.center[0] + track.search[0]) as i32,
+                (track.center[1] + track.search[1]) as i32,
+            ));
+            draw_dashed_rect(painter, search_screen, Stroke::new(1.0, color));
+
+            // 4 search resize squares.
+            self.draw_tracker_corner_squares(painter, search_screen, color, true);
+
+            // Inner solid pattern box.
+            let pattern_screen = viewport.image_to_screen_rect(BBox::new(
+                (track.center[0] - track.pattern[0]) as i32,
+                (track.center[1] - track.pattern[1]) as i32,
+                (track.center[0] + track.pattern[0]) as i32,
+                (track.center[1] + track.pattern[1]) as i32,
+            ));
+            painter.rect_stroke(
+                pattern_screen,
+                0.0,
+                Stroke::new(1.5, color),
+                StrokeKind::Inside,
+            );
+
+            // 4 pattern resize squares.
+            self.draw_tracker_corner_squares(painter, pattern_screen, color, false);
+
+            // Center crosshair.
+            let cross = TRACKER_CROSSHAIR_SIZE;
+            painter.line_segment(
+                [
+                    screen_center + Vec2::new(-cross, 0.0),
+                    screen_center + Vec2::new(cross, 0.0),
+                ],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [
+                    screen_center + Vec2::new(0.0, -cross),
+                    screen_center + Vec2::new(0.0, cross),
+                ],
+                Stroke::new(1.0, color),
+            );
+
+            // Center ring.
+            painter.circle_stroke(
+                screen_center,
+                TRACKER_HANDLE_RADIUS,
+                Stroke::new(1.5, color),
+            );
+            painter.circle_filled(screen_center, 2.0, color);
+
+            // T{i} badge.
+            let badge = format!("T{}", track.index);
+            let galley =
+                painter.layout_no_wrap(badge, FontId::proportional(TRACKER_BADGE_FONT_SIZE), color);
+            let badge_rect = Rect::from_min_size(
+                screen_center + Vec2::new(cross + 3.0, -cross),
+                galley.size(),
+            );
+            painter.rect_filled(badge_rect, 2.0, Color32::from_black_alpha(160));
+            painter.galley(badge_rect.min, galley, color);
+
+            // Confidence badge under T{i}.
+            let conf_txt = format!("{:.2}", track.confidence);
+            let conf_galley = painter.layout_no_wrap(
+                conf_txt,
+                FontId::proportional(9.0),
+                if track.confidence >= 0.5 {
+                    Color32::from_rgb(120, 220, 120)
+                } else {
+                    Color32::from_rgb(240, 120, 120)
+                },
+            );
+            let conf_rect = Rect::from_min_size(
+                screen_center + Vec2::new(cross + 3.0, cross + 1.0),
+                conf_galley.size(),
+            );
+            painter.rect_filled(conf_rect, 2.0, Color32::from_black_alpha(160));
+            painter.galley(conf_rect.min, conf_galley, Color32::WHITE);
+        }
+
+        // ---- Loupe while dragging center over a texture ----
+        if let Some((_, TrackerDragTarget::Center(i))) = self.tracker_drag
+            && let Some(tex_id) = viewport.texture_id
+            && let Some(center) = self.tracker_drag_value
+            && let Some(track) = tracks.iter().find(|t| t.index == i)
+        {
+            self.draw_tracker_loupe(
+                painter,
+                viewport,
+                tex_id,
+                i,
+                center,
+                track.pattern,
+                hover_pos,
+                response,
+            );
+        }
+
+        out
+    }
+
+    /// Evaluated center of track `i` at `current_frame`.
+    fn tracker_center(&self, node: &CanvasNode, track: usize, current_frame: f64) -> [f32; 2] {
+        let name = format!("track{track}");
+        let base = node
+            .knobs
+            .get(&name)
+            .cloned()
+            .unwrap_or(KnobValue::Color([0.0; 4]));
+        match effective_knob_value(node, &name, &base, current_frame) {
+            KnobValue::Color(c) => [c[0], c[1]],
+            _ => [0.0, 0.0],
+        }
+    }
+
+    /// Reference position of track `i` (static knob value, no frame eval).
+    fn tracker_ref(&self, node: &CanvasNode, track: usize) -> [f32; 2] {
+        let name = format!("track{track}_ref");
+        let base = node
+            .knobs
+            .get(&name)
+            .cloned()
+            .unwrap_or(KnobValue::Color([0.0; 4]));
+        match base {
+            KnobValue::Color(c) => [c[0], c[1]],
+            _ => [0.0, 0.0],
+        }
+    }
+
+    /// Pattern half-extents of track `i`.
+    fn tracker_pattern(&self, node: &CanvasNode, track: usize) -> [f32; 2] {
+        let name = format!("track{track}_pattern");
+        let base = node
+            .knobs
+            .get(&name)
+            .cloned()
+            .unwrap_or(KnobValue::Color([16.0, 16.0, 0.0, 0.0]));
+        match base {
+            KnobValue::Color(c) => [c[0], c[1]],
+            _ => [16.0, 16.0],
+        }
+    }
+
+    /// Search half-extents of track `i`.
+    fn tracker_search(&self, node: &CanvasNode, track: usize) -> [f32; 2] {
+        let name = format!("track{track}_search");
+        let base = node
+            .knobs
+            .get(&name)
+            .cloned()
+            .unwrap_or(KnobValue::Color([40.0, 40.0, 0.0, 0.0]));
+        match base {
+            KnobValue::Color(c) => [c[0], c[1]],
+            _ => [40.0, 40.0],
+        }
+    }
+
+    /// Hit-tests tracker gizmos with priority: Center > Pattern corners >
+    /// Search corners, active track first.
+    fn tracker_hit_test(
+        &self,
+        _node: &CanvasNode,
+        pointer: Pos2,
+        viewport: OverlayViewport,
+        tracks: &[TrackerTrack],
+    ) -> Option<TrackerDragTarget> {
+        // Sort: active track first, then ascending index.
+        let mut ordered: Vec<&TrackerTrack> = tracks.iter().collect();
+        ordered.sort_by(|a, b| {
+            b.is_active
+                .cmp(&a.is_active)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+
+        for track in ordered {
+            let screen_center = viewport.image_to_screen(track.center[0], track.center[1]);
+            if pointer.distance(screen_center) <= TRACKER_HANDLE_HIT_RADIUS {
+                return Some(TrackerDragTarget::Center(track.index));
+            }
+            // Pattern corners (TL, TR, BR, BL).
+            let pattern_corners = [
+                viewport.image_to_screen(
+                    track.center[0] - track.pattern[0],
+                    track.center[1] - track.pattern[1],
+                ),
+                viewport.image_to_screen(
+                    track.center[0] + track.pattern[0],
+                    track.center[1] - track.pattern[1],
+                ),
+                viewport.image_to_screen(
+                    track.center[0] + track.pattern[0],
+                    track.center[1] + track.pattern[1],
+                ),
+                viewport.image_to_screen(
+                    track.center[0] - track.pattern[0],
+                    track.center[1] + track.pattern[1],
+                ),
+            ];
+            for (corner, &corner_pos) in pattern_corners.iter().enumerate() {
+                if pointer.distance(corner_pos) <= TRACKER_HANDLE_HIT_RADIUS {
+                    return Some(TrackerDragTarget::PatternCorner(track.index, corner));
+                }
+            }
+            // Search corners (TL, TR, BR, BL).
+            let search_corners = [
+                viewport.image_to_screen(
+                    track.center[0] - track.search[0],
+                    track.center[1] - track.search[1],
+                ),
+                viewport.image_to_screen(
+                    track.center[0] + track.search[0],
+                    track.center[1] - track.search[1],
+                ),
+                viewport.image_to_screen(
+                    track.center[0] + track.search[0],
+                    track.center[1] + track.search[1],
+                ),
+                viewport.image_to_screen(
+                    track.center[0] - track.search[0],
+                    track.center[1] + track.search[1],
+                ),
+            ];
+            for (corner, &corner_pos) in search_corners.iter().enumerate() {
+                if pointer.distance(corner_pos) <= TRACKER_HANDLE_HIT_RADIUS {
+                    return Some(TrackerDragTarget::SearchCorner(track.index, corner));
+                }
+            }
+        }
+        None
+    }
+
+    /// Draws the motion path trail for one track from its animation curves.
+    fn draw_tracker_trail(
+        &self,
+        painter: &egui::Painter,
+        viewport: &OverlayViewport,
+        node: &CanvasNode,
+        track: usize,
+        color: Color32,
+    ) {
+        let name = format!("track{track}");
+        let Some(curves) = node.curves.get(&name) else {
+            return;
+        };
+        if curves.iter().all(|c| c.is_empty()) {
+            return;
+        }
+
+        // Collect sorted keyframe times across X and Y curves.
+        let mut times: Vec<f64> = Vec::new();
+        for curve in curves.iter().take(2) {
+            for key in &curve.keys {
+                if key.frame.is_finite() {
+                    times.push(key.frame);
+                }
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        times.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+
+        if times.len() < TRACKER_MIN_KEYS_FOR_TRAIL {
+            return;
+        }
+
+        // Stride down above the max trail points.
+        let stride = if times.len() > TRACKER_MAX_TRAIL_POINTS {
+            (times.len() as f64 / TRACKER_MAX_TRAIL_POINTS as f64).ceil() as usize
+        } else {
+            1
+        };
+
+        let mut prev_screen: Option<Pos2> = None;
+        for (_idx, &time) in times.iter().enumerate().step_by(stride.max(1)) {
+            let x = curves[0].evaluate(time) as f32;
+            let y = if curves.len() > 1 {
+                curves[1].evaluate(time) as f32
+            } else {
+                0.0
+            };
+            let screen = viewport.image_to_screen(x, y);
+            if let Some(prev) = prev_screen {
+                painter.line_segment([prev, screen], Stroke::new(1.0, color));
+            }
+            prev_screen = Some(screen);
+        }
+    }
+
+    /// Draws small dots at each keyframe on the track's motion path.
+    fn draw_tracker_key_dots(
+        &self,
+        painter: &egui::Painter,
+        viewport: &OverlayViewport,
+        node: &CanvasNode,
+        track: usize,
+        color: Color32,
+    ) {
+        let name = format!("track{track}");
+        let Some(curves) = node.curves.get(&name) else {
+            return;
+        };
+        let mut times: Vec<f64> = Vec::new();
+        for curve in curves.iter().take(2) {
+            for key in &curve.keys {
+                if key.frame.is_finite() {
+                    times.push(key.frame);
+                }
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        times.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+
+        for time in times {
+            let x = curves[0].evaluate(time) as f32;
+            let y = if curves.len() > 1 {
+                curves[1].evaluate(time) as f32
+            } else {
+                0.0
+            };
+            let screen = viewport.image_to_screen(x, y);
+            painter.circle_filled(screen, 2.0, color);
+            painter.circle_stroke(screen, 3.0, Stroke::new(1.0, Color32::WHITE));
+        }
+    }
+
+    /// Draws four resize squares at the corners of a screen rect.
+    fn draw_tracker_corner_squares(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        color: Color32,
+        is_search: bool,
+    ) {
+        let size = if is_search { 6.0 } else { 5.0 };
+        let corners = [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ];
+        for corner in corners {
+            let sq = Rect::from_center_size(corner, Vec2::splat(size));
+            painter.rect_filled(sq, 1.0, color);
+            painter.rect_stroke(
+                sq,
+                1.0,
+                Stroke::new(1.0, Color32::WHITE),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    /// Draws the magnified pixel-zoom loupe while dragging a tracker center.
+    #[allow(clippy::too_many_arguments)]
+    /// Computes the loupe UV crop rect for a tracker center.
+    ///
+    /// Viewer coordinates are Y-up (logical), texture coordinates are V-down.
+    /// Returns `u0 = ((cx - pw) / lw).clamp(0,1)`, `u1 = ((cx + pw) / lw).clamp(0,1)`,
+    /// `v0 = (1.0 - (cy + ph) / lh).clamp(0,1)`, `v1 = (1.0 - (cy - ph) / lh).clamp(0,1)`,
+    /// guaranteeing `u0 <= u1` and `v0 <= v1`.
+    fn tracker_loupe_uv_rect(
+        center: [f32; 2],
+        pattern: [f32; 2],
+        logical_w: f32,
+        logical_h: f32,
+    ) -> Rect {
+        let [cx, cy] = center;
+        let [pw, ph] = pattern;
+        let u0 = ((cx - pw) / logical_w).clamp(0.0, 1.0);
+        let u1 = ((cx + pw) / logical_w).clamp(0.0, 1.0);
+        let v0 = (1.0 - (cy + ph) / logical_h).clamp(0.0, 1.0);
+        let v1 = (1.0 - (cy - ph) / logical_h).clamp(0.0, 1.0);
+        Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tracker_loupe(
+        &self,
+        painter: &egui::Painter,
+        viewport: OverlayViewport,
+        tex_id: egui::TextureId,
+        track_index: usize,
+        center: [f32; 2],
+        pattern: [f32; 2],
+        hover_pos: Option<Pos2>,
+        response: &Response,
+    ) {
+        let loupe_size = TRACKER_LOUPE_SIZE;
+        let border = TRACKER_LOUPE_BORDER;
+        let pad = TRACKER_LOUPE_PAD;
+
+        // Loupe position: top-right of the viewer clip rect, or top-left if the
+        // pointer is near the top-right.
+        let pointer_x = hover_pos.map_or(0.0, |p| p.x);
+        let near_right = response.rect.right() - pointer_x < loupe_size + pad * 2.0;
+        let loupe_x = if near_right {
+            response.rect.left() + pad
+        } else {
+            response.rect.right() - loupe_size - pad
+        };
+        let loupe_y = response.rect.top() + pad;
+        let loupe_rect = Rect::from_min_size(Pos2::new(loupe_x, loupe_y), Vec2::splat(loupe_size));
+
+        // Loupe frame.
+        painter.rect_filled(loupe_rect, 2.0, Color32::from_black_alpha(200));
+        painter.rect_stroke(
+            loupe_rect,
+            2.0,
+            Stroke::new(border, TRACKER_COLORS[track_index - 1]),
+            StrokeKind::Inside,
+        );
+
+        // UV crop: [center - pattern_half .. center + pattern_half] in logical coords.
+        // Viewer Y-up -> texture V-down: v = 1.0 - y / logical_h.
+        let logical_w = viewport.logical_width;
+        let logical_h = viewport.logical_height;
+        let uv_rect = OverlayState::tracker_loupe_uv_rect(center, pattern, logical_w, logical_h);
+
+        // Draw magnified texture.
+        painter.image(tex_id, loupe_rect, uv_rect, Color32::WHITE);
+
+        // Crisp center crosshair (center maps to UV (0.5, 0.5) of the crop).
+        // Actually center maps to UV (0.5, 0.5) of the crop.
+        let center_pos = Pos2::new(
+            loupe_rect.left() + 0.5 * loupe_rect.width(),
+            loupe_rect.top() + 0.5 * loupe_rect.height(),
+        );
+        let cross = 8.0;
+        painter.line_segment(
+            [
+                center_pos + Vec2::new(-cross, 0.0),
+                center_pos + Vec2::new(cross, 0.0),
+            ],
+            Stroke::new(1.0, Color32::WHITE),
+        );
+        painter.line_segment(
+            [
+                center_pos + Vec2::new(0.0, -cross),
+                center_pos + Vec2::new(0.0, cross),
+            ],
+            Stroke::new(1.0, Color32::WHITE),
+        );
+        painter.circle_filled(center_pos, 2.0, Color32::WHITE);
+
+        // Dark footer: T{i} X: 123.45 Y: 678.90
+        let footer = format!("T{}  X: {:.2}  Y: {:.2}", track_index, center[0], center[1]);
+        let galley = painter.layout_no_wrap(footer, FontId::proportional(10.0), Color32::WHITE);
+        let footer_height = galley.size().y + 4.0;
+        let footer_rect = Rect::from_min_max(
+            Pos2::new(loupe_rect.left(), loupe_rect.bottom() - footer_height),
+            Pos2::new(loupe_rect.right(), loupe_rect.bottom()),
+        );
+        painter.rect_filled(footer_rect, 0.0, Color32::from_black_alpha(200));
+        painter.galley(
+            Pos2::new(
+                loupe_rect.left() + 4.0,
+                loupe_rect.bottom() - footer_height + 2.0,
+            ),
+            galley,
+            Color32::WHITE,
+        );
     }
 
     fn emit_roto_doc(
@@ -2526,6 +3457,7 @@ mod tests {
             256.0,
             256.0,
             1.0,
+            None,
         );
 
         // Curve midpoint on top edge: de Casteljau at t=0.5
@@ -2589,6 +3521,7 @@ mod tests {
             256.0,
             256.0,
             1.0,
+            None,
         );
 
         let v = viewport.image_to_screen(p.x, p.y);
@@ -2814,6 +3747,7 @@ mod tests {
             1000.0,
             1000.0,
             1.0,
+            None,
         );
         let points = [
             RotoPoint {
@@ -2912,6 +3846,7 @@ mod tests {
             1000.0,
             1000.0,
             1.0,
+            None,
         );
         // Empty canvas away from the three vertices and the open spline.
         let press = viewport.image_to_screen(200.0, 600.0);
@@ -2998,6 +3933,380 @@ mod tests {
             current.shapes[0].evaluate_at(1.0).len(),
             4,
             "closing must not add a duplicate control point"
+        );
+    }
+
+    /// Unkeyed Track 1 center drag at `reference_frame` emits one atomic batch
+    /// updating both `track1` and `track1_ref`.
+    #[test]
+    fn tracker_unkeyed_center_drag_at_ref_frame_syncs_track_and_ref() {
+        use tanova_kernel::UndoableCommand;
+
+        let node_id = NodeId(5);
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: node_id,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let _node = graph.node(node_id).expect("Tracker");
+
+        let mut state = OverlayState {
+            active_tracker_index: 1,
+            tracker_drag: Some((node_id, TrackerDragTarget::Center(1))),
+            tracker_drag_initial: Some([128.0, 128.0]),
+            tracker_drag_value: Some([140.0, 150.0]),
+            ..Default::default()
+        };
+        let viewport = OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(512.0, 512.0)),
+            512.0,
+            512.0,
+            1.0, // current_frame == reference_frame
+            None,
+        );
+
+        let ctx = egui::Context::default();
+        let pointer = viewport.image_to_screen(140.0, 150.0);
+        let mut outputs = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                time: Some(0.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0))),
+                events: vec![egui::Event::PointerButton {
+                    pos: pointer,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click());
+                    let mut out = state.show_and_handle(
+                        ui,
+                        &ctx.debug_painter(),
+                        &response,
+                        viewport,
+                        &graph,
+                        Some(node_id),
+                    );
+                    outputs.append(&mut out.commands);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        assert_eq!(outputs.len(), 1);
+        let UndoableCommand::Batch(outer) = &outputs[0] else {
+            panic!("expected a single Batch command, got {outputs:?}");
+        };
+
+        let mut found_track1 = false;
+        let mut found_track1_ref = false;
+        // outer is &Vec<UndoableCommand>; flatten one level of nesting.
+        for cmd in outer.iter() {
+            match cmd {
+                UndoableCommand::SetKnob { knob, value, .. } => {
+                    if knob == "track1" {
+                        found_track1 = true;
+                        let KnobValue::Color(c) = value else {
+                            panic!("expected Color value for track1");
+                        };
+                        assert!((c[0] - 140.0).abs() < 1e-4, "track1 x: {c:?}");
+                        assert!((c[1] - 150.0).abs() < 1e-4, "track1 y: {c:?}");
+                    } else if knob == "track1_ref" {
+                        found_track1_ref = true;
+                        let KnobValue::Color(rc) = value else {
+                            panic!("expected Color value for track1_ref");
+                        };
+                        assert!((rc[0] - 140.0).abs() < 1e-4, "track1_ref x: {rc:?}");
+                        assert!((rc[1] - 150.0).abs() < 1e-4, "track1_ref y: {rc:?}");
+                    }
+                }
+                UndoableCommand::Batch(batch) => {
+                    for inner in batch {
+                        if let UndoableCommand::SetKnob { knob, value, .. } = inner {
+                            if knob == "track1" {
+                                found_track1 = true;
+                                let KnobValue::Color(c) = value else {
+                                    panic!("expected Color value for track1");
+                                };
+                                assert!((c[0] - 140.0).abs() < 1e-4, "track1 x: {c:?}");
+                                assert!((c[1] - 150.0).abs() < 1e-4, "track1 y: {c:?}");
+                            } else if knob == "track1_ref" {
+                                found_track1_ref = true;
+                                let KnobValue::Color(rc) = value else {
+                                    panic!("expected Color value for track1_ref");
+                                };
+                                assert!((rc[0] - 140.0).abs() < 1e-4, "track1_ref x: {rc:?}");
+                                assert!((rc[1] - 150.0).abs() < 1e-4, "track1_ref y: {rc:?}");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(found_track1, "must find SetKnob(track1)");
+        assert!(found_track1_ref, "must find SetKnob(track1_ref)");
+    }
+
+    /// Animated Track 1 center drag at a non-reference frame auto-keys `track1`
+    /// via `SetKnobCurve` without mutating `track1_ref`.
+    #[test]
+    fn tracker_animated_center_drag_auto_keys_without_ref_sync() {
+        use tanova_kernel::{AnimationCurve, InterpMode, UndoableCommand};
+
+        let node_id = NodeId(6);
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: node_id,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 128.0, InterpMode::Linear);
+        curve.set_key(10.0, 200.0, InterpMode::Linear);
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: node_id,
+            name: "track1".into(),
+            curves: vec![curve.clone(), curve],
+            previous: Vec::new(),
+        });
+        let _node = graph.node(node_id).expect("Tracker");
+
+        let mut state = OverlayState {
+            active_tracker_index: 1,
+            tracker_drag: Some((node_id, TrackerDragTarget::Center(1))),
+            tracker_drag_initial: Some([128.0, 128.0]),
+            tracker_drag_value: Some([160.0, 180.0]),
+            ..Default::default()
+        };
+        let viewport = OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(512.0, 512.0)),
+            512.0,
+            512.0,
+            5.0, // current_frame != reference_frame
+            None,
+        );
+
+        let ctx = egui::Context::default();
+        let pointer = viewport.image_to_screen(160.0, 180.0);
+        let mut outputs = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                time: Some(0.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0))),
+                events: vec![egui::Event::PointerButton {
+                    pos: pointer,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click());
+                    let mut out = state.show_and_handle(
+                        ui,
+                        &ctx.debug_painter(),
+                        &response,
+                        viewport,
+                        &graph,
+                        Some(node_id),
+                    );
+                    outputs.append(&mut out.commands);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        assert_eq!(outputs.len(), 1);
+        let UndoableCommand::Batch(outer) = &outputs[0] else {
+            panic!("expected a single Batch command, got {outputs:?}");
+        };
+
+        let mut knob_names: Vec<String> = Vec::new();
+        // outer is &Vec<UndoableCommand>; flatten one level of nesting.
+        for cmd in outer.iter() {
+            match cmd {
+                UndoableCommand::SetKnob { knob, .. } => {
+                    knob_names.push(knob.clone());
+                }
+                UndoableCommand::Batch(batch) => {
+                    for inner in batch {
+                        if let UndoableCommand::SetKnob { knob, .. } = inner {
+                            knob_names.push(knob.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            knob_names.iter().any(|k| k == "track1"),
+            "must find SetKnob(track1), got {knob_names:?}"
+        );
+        assert!(
+            !knob_names.iter().any(|k| k == "track1_ref"),
+            "track1_ref must not be synced for animated track, got {knob_names:?}"
+        );
+    }
+
+    /// Pattern corner drag clamps extents to [4, 64] and bumps search to
+    /// pattern + 4 when search is smaller.
+    #[test]
+    fn tracker_pattern_corner_drag_clamps_and_bumps_search() {
+        use tanova_kernel::UndoableCommand;
+
+        let node_id = NodeId(7);
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: node_id,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let _node = graph.node(node_id).expect("Tracker");
+
+        let mut state = OverlayState {
+            active_tracker_index: 1,
+            tracker_drag: Some((node_id, TrackerDragTarget::PatternCorner(1, 1))),
+            tracker_drag_initial: Some([128.0, 128.0]),
+            tracker_drag_value: Some([60.0, 16.0]),
+            ..Default::default()
+        };
+        let viewport = OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(512.0, 512.0)),
+            512.0,
+            512.0,
+            1.0,
+            None,
+        );
+
+        let ctx = egui::Context::default();
+        let pointer = viewport.image_to_screen(188.0, 112.0);
+        let mut outputs = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                time: Some(0.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0))),
+                events: vec![egui::Event::PointerButton {
+                    pos: pointer,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click());
+                    let mut out = state.show_and_handle(
+                        ui,
+                        &ctx.debug_painter(),
+                        &response,
+                        viewport,
+                        &graph,
+                        Some(node_id),
+                    );
+                    outputs.append(&mut out.commands);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        assert_eq!(outputs.len(), 1);
+        let UndoableCommand::Batch(outer) = &outputs[0] else {
+            panic!("expected a single Batch command, got {outputs:?}");
+        };
+
+        let mut found_pattern = false;
+        let mut found_search = false;
+        // outer is &Vec<UndoableCommand>; flatten one level of nesting.
+        for cmd in outer.iter() {
+            match cmd {
+                UndoableCommand::SetKnob { knob, value, .. } => {
+                    if knob == "track1_pattern" {
+                        found_pattern = true;
+                        let KnobValue::Color(pc) = value else {
+                            panic!("expected Color value for track1_pattern");
+                        };
+                        assert!((pc[0] - 60.0).abs() < 1e-4, "pattern width: {pc:?}");
+                        assert!((pc[1] - 16.0).abs() < 1e-4, "pattern height: {pc:?}");
+                    } else if knob == "track1_search" {
+                        found_search = true;
+                        let KnobValue::Color(sc) = value else {
+                            panic!("expected Color value for track1_search");
+                        };
+                        assert!((sc[0] - 64.0).abs() < 1e-4, "search width bumped: {sc:?}");
+                    }
+                }
+                UndoableCommand::Batch(batch) => {
+                    for inner in batch {
+                        if let UndoableCommand::SetKnob { knob, value, .. } = inner {
+                            if knob == "track1_pattern" {
+                                found_pattern = true;
+                                let KnobValue::Color(pc) = value else {
+                                    panic!("expected Color value for track1_pattern");
+                                };
+                                assert!((pc[0] - 60.0).abs() < 1e-4, "pattern width: {pc:?}");
+                                assert!((pc[1] - 16.0).abs() < 1e-4, "pattern height: {pc:?}");
+                            } else if knob == "track1_search" {
+                                found_search = true;
+                                let KnobValue::Color(sc) = value else {
+                                    panic!("expected Color value for track1_search");
+                                };
+                                assert!((sc[0] - 64.0).abs() < 1e-4, "search width bumped: {sc:?}");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(found_pattern, "must find SetKnob(track1_pattern)");
+        assert!(found_search, "must find SetKnob(track1_search)");
+    }
+
+    /// Loupe UV maps a top-half logical center (`y = 0.75 * h`) into the top
+    /// half of UV space (`v < 0.5`), and guarantees `u0 <= u1`, `v0 <= v1`.
+    #[test]
+    fn tracker_loupe_uv_rect_maps_top_half_to_top_half_uv() {
+        let lw = 512.0;
+        let lh = 512.0;
+        let center = [256.0, 0.75 * lh]; // top-half in Y-up logical space
+        let pattern = [16.0, 16.0];
+        let uv = OverlayState::tracker_loupe_uv_rect(center, pattern, lw, lh);
+
+        // u0 <= u1 and v0 <= v1.
+        assert!(uv.min.x <= uv.max.x, "u0 <= u1");
+        assert!(uv.min.y <= uv.max.y, "v0 <= v1");
+
+        // Top-half logical center -> v < 0.5 (top half of V-down UV space).
+        assert!(
+            uv.max.y < 0.5,
+            "top-half logical center must map to top-half UV, got v1 = {}",
+            uv.max.y
+        );
+        assert!(
+            uv.min.y < 0.5,
+            "top-half logical center must map to top-half UV, got v0 = {}",
+            uv.min.y
+        );
+
+        // Bottom-half logical center (`y = 0.25 * h`) maps to v > 0.5.
+        let bottom = OverlayState::tracker_loupe_uv_rect([256.0, 0.25 * lh], pattern, lw, lh);
+        assert!(
+            bottom.min.y > 0.5,
+            "bottom-half logical center must map to bottom-half UV, got v0 = {}",
+            bottom.min.y
         );
     }
 }

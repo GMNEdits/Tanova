@@ -1171,6 +1171,7 @@ impl ViewerPanel {
             format.width() as f32,
             format.height() as f32,
             self.current_frame,
+            self.texture.as_ref().map(|t| t.id()),
         );
         if self.keyboard_shortcuts_blocked {
             self.wipe_dragging = false;
