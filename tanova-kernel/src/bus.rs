@@ -3506,6 +3506,7 @@ fn kernel_loop(
                     &mut shutdown,
                     &mut active_write,
                     &mut active_track,
+                    &mut playback,
                     write_cancel,
                     track_cancel,
                     message,
@@ -4088,6 +4089,7 @@ fn apply_kernel_message(
     shutdown: &mut bool,
     active_write: &mut Option<ActiveWriteJob>,
     active_track: &mut Option<ActiveTrackJob>,
+    playback: &mut PlaybackRamCache,
     write_cancel: &WriteCancellation,
     track_cancel: &WriteCancellation,
     message: KernelMessage,
@@ -4121,9 +4123,10 @@ fn apply_kernel_message(
             }
             if committed {
                 *graph_revision = graph_revision.wrapping_add(1);
-                // Invalidate the cached Viewer frame so the next render cannot
-                // return the old transform after a cancel commit, mirroring the
+                // Invalidate the playback cache so the Viewer cannot reuse
+                // packets rendered with the prior transform, mirroring the
                 // normal tracking-finish invalidation.
+                playback.invalidate(events);
                 let mut frame = FrameNotification::cleared(None, epoch.current());
                 frame.graph_revision = *graph_revision;
                 let _ = frames.send(frame);

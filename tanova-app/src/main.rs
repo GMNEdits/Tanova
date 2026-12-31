@@ -3691,7 +3691,23 @@ impl TanovaApp {
                         tanova_kernel::TrackDirection::StepForward => start_frame + 1,
                         tanova_kernel::TrackDirection::StepBackward => start_frame - 1,
                     };
-                    let proxy_scale = self.viewer.proxy_scale.clamp(0.125, 1.0);
+                    let mut proxy_scale = self.viewer.proxy_scale.clamp(0.125, 1.0);
+                    // Raise the proxy scale if needed so the selected pattern
+                    // half-size stays at or above 4 proxy pixels. At 1:4 proxy
+                    // an 8-pixel half-size shrinks to 2 proxy pixels, which the
+                    // matcher clamps to 4 (16 logical pixels) — larger than
+                    // intended and prone to matching neighboring content.
+                    if let Some(node) = self.graph.node(req.node) {
+                        if let Some(KnobValue::Color(pattern)) = node.knobs.get("track1_pattern") {
+                            let min_half = pattern[0].min(pattern[1]).abs();
+                            if min_half > 0.0 {
+                                let needed = (4.0 / min_half).clamp(0.125, 1.0);
+                                if needed > proxy_scale {
+                                    proxy_scale = needed;
+                                }
+                            }
+                        }
+                    }
                     if let Err(error) = self.start_tracker_job(
                         req.node,
                         req.direction,

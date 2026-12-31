@@ -3055,17 +3055,35 @@ impl PropertiesPanel {
                 // Use a local combo state since TrackerExportPreset isn't egui-native.
                 let preset_names: Vec<&str> =
                     TrackerExportPreset::ALL.iter().map(|p| p.label()).collect();
+                let preset_tooltips: Vec<&str> = vec![
+                    "Bakes match-move into a Transform node. Result clips to the input format bounds.",
+                    "Bakes stabilize into a Transform node. Result clips to the input format bounds.",
+                    "Bakes match-move into a CornerPin2D node. Preserves full frame bounds.",
+                    "Bakes stabilize into a CornerPin2D node. Preserves full frame bounds.",
+                ];
                 let mut preset_idx = preset as usize;
                 let _combo = egui::ComboBox::from_id_salt((node_id.0, "tracker_export_preset"))
                     .selected_text(preset_names[preset_idx.min(3)])
                     .show_ui(ui, |ui| {
                         for (idx, name) in preset_names.iter().enumerate() {
-                            if ui.selectable_value(&mut preset_idx, idx, *name).changed() {
+                            if ui
+                                .selectable_value(&mut preset_idx, idx, *name)
+                                .on_hover_text(preset_tooltips[idx])
+                                .changed()
+                            {
                                 preset = TrackerExportPreset::ALL[idx];
                             }
                         }
                     });
-                if ui.button("[Export]").clicked() {
+                if ui
+                    .button("[Export]")
+                    .on_hover_text(
+                        "Bakes the Tracker's solved tracks into a new Transform or CornerPin2D node. \
+                         Transform exports clip to the input format bounds; CornerPin2D exports \
+                         preserve the full frame.",
+                    )
+                    .clicked()
+                {
                     self.tracker_export_request = Some(TrackerExportRequest {
                         node: node_id,
                         preset,

@@ -402,7 +402,16 @@ impl TrackerExportKind {
 
 fn tracker_export_frames(dag: &Dag, tracker_node: NodeId, enabled: &[usize]) -> Vec<f64> {
     let mut frames: Vec<f64> = Vec::new();
-    if let Some(node) = dag.node(tracker_node) {
+    // For cloned Trackers, animation curves live on the clone root. Resolve
+    // the root so exported frames include the inherited keyframes, while
+    // knobs continue to be resolved with the selected Tracker's ID so its
+    // expression overrides apply.
+    let source_node = dag
+        .resolve_clone_root(tracker_node)
+        .ok()
+        .and_then(|root_id| dag.node(root_id))
+        .or_else(|| dag.node(tracker_node));
+    if let Some(node) = source_node {
         for &track in enabled {
             // Include both current (trackN) and reference (trackN_ref) curve
             // keys so that animating only the reference position still
@@ -496,11 +505,21 @@ pub fn build_tracker_export_batch(
     let Some(snapshot) = dag.snapshot_node(tracker_node) else {
         return Err(NodeError::UnknownNode(tracker_node.0));
     };
+    // For cloned Trackers, track enable flags live on the clone root. Resolve
+    // the root so enabled tracks are read correctly, while knob resolution
+    // continues to use the selected Tracker's ID for expression overrides.
+    let enable_source = dag
+        .resolve_clone_root(tracker_node)
+        .ok()
+        .and_then(|root_id| dag.node(root_id))
+        .or_else(|| dag.node(tracker_node));
     let mut enabled = Vec::new();
     for index in 0..4 {
         let track = index + 1;
-        if bool_knob(&node.knobs, &format!("track{track}_enable"), index == 0) {
-            enabled.push(track);
+        if let Some(source) = &enable_source {
+            if bool_knob(&source.knobs, &format!("track{track}_enable"), index == 0) {
+                enabled.push(track);
+            }
         }
     }
     let frames = tracker_export_frames(dag, tracker_node, &enabled);

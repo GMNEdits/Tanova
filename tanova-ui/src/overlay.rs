@@ -283,6 +283,10 @@ pub struct OverlayState {
     pub tracker_drag_value: Option<[f32; 2]>,
     /// Initial drag value at press time, used to compute deltas.
     pub tracker_drag_initial: Option<[f32; 2]>,
+    /// Pointer-to-center offset captured at press time, used to preserve the
+    /// grab offset so the center doesn't jump when the pointer isn't exactly
+    /// on the handle.
+    pub tracker_drag_grab_offset: Option<[f32; 2]>,
     /// Active track index for pattern/search editing (1-based, defaults to 1).
     pub active_tracker_index: usize,
 }
@@ -367,6 +371,7 @@ impl OverlayState {
         self.tracker_drag = None;
         self.tracker_drag_value = None;
         self.tracker_drag_initial = None;
+        self.tracker_drag_grab_offset = None;
     }
 
     pub fn sync_roto_node(&mut self, node: Option<NodeId>) {
@@ -1153,8 +1158,12 @@ impl OverlayState {
                         }
                     };
                     if let Some(initial) = initial {
+                        let press_image = viewport.screen_to_image(press);
+                        let grab_offset =
+                            [press_image[0] - initial[0], press_image[1] - initial[1]];
                         self.tracker_drag = Some((node_id, target));
                         self.tracker_drag_initial = Some(initial);
+                        self.tracker_drag_grab_offset = Some(grab_offset);
                         self.tracker_drag_value = Some(initial);
                         ui.ctx().request_repaint();
                     }
@@ -1170,14 +1179,17 @@ impl OverlayState {
                     let changed = match target {
                         TrackerDragTarget::Center(_i) => {
                             if let Some(initial) = self.tracker_drag_initial {
-                                let delta = [world[0] - initial[0], world[1] - initial[1]];
-                                let new_center = [initial[0] + delta[0], initial[1] + delta[1]];
-                                let prev = self.tracker_drag_value.unwrap_or(initial);
-                                if (new_center[0] - prev[0]).abs() > 1e-4
-                                    || (new_center[1] - prev[1]).abs() > 1e-4
-                                {
-                                    self.tracker_drag_value = Some(new_center);
-                                    true
+                                if let Some(offset) = self.tracker_drag_grab_offset {
+                                    let new_center = [world[0] - offset[0], world[1] - offset[1]];
+                                    let prev = self.tracker_drag_value.unwrap_or(initial);
+                                    if (new_center[0] - prev[0]).abs() > 1e-4
+                                        || (new_center[1] - prev[1]).abs() > 1e-4
+                                    {
+                                        self.tracker_drag_value = Some(new_center);
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 } else {
                                     false
                                 }
@@ -1470,6 +1482,7 @@ impl OverlayState {
             }
             self.tracker_drag_value = None;
             self.tracker_drag_initial = None;
+            self.tracker_drag_grab_offset = None;
         }
 
         // ---- Render tracks ----
