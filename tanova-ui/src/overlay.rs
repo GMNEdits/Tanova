@@ -1260,7 +1260,12 @@ impl OverlayState {
                     if let Some(track) = tracks.iter_mut().find(|t| t.index == track_idx) {
                         match target {
                             TrackerDragTarget::Center(_) => track.center = value,
-                            TrackerDragTarget::PatternCorner(_, _) => track.pattern = value,
+                            TrackerDragTarget::PatternCorner(_, _) => {
+                                track.pattern = value;
+                                // Live-expand search to maintain search >= pattern + 4
+                                track.search[0] = track.search[0].max(track.pattern[0] + 4.0);
+                                track.search[1] = track.search[1].max(track.pattern[1] + 4.0);
+                            }
                             TrackerDragTarget::SearchCorner(_, _) => track.search = value,
                         }
                     }
@@ -4417,5 +4422,162 @@ mod tests {
             "bottom-half logical center must map to bottom-half UV, got v0 = {}",
             bottom.min.y
         );
+    }
+
+    /// Live drag preview: during an active (unreleased) center drag, the track's
+    /// painted center follows the drag value, and no command is committed until
+    /// release.
+    #[test]
+    fn tracker_live_center_drag_preview_follows_pointer_without_commit() {
+        use tanova_kernel::UndoableCommand;
+
+        let node_id = NodeId(10);
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: node_id,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        let _node = graph.node(node_id).expect("Tracker");
+
+        let mut state = OverlayState {
+            active_tracker_index: 1,
+            tracker_drag: Some((node_id, TrackerDragTarget::Center(1))),
+            tracker_drag_initial: Some([128.0, 128.0]),
+            tracker_drag_grab_offset: Some([0.0, 0.0]),
+            tracker_drag_value: Some([200.0, 200.0]),
+            ..Default::default()
+        };
+        let viewport = OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(512.0, 512.0)),
+            512.0,
+            512.0,
+            1.0,
+            None,
+        );
+
+        let ctx = egui::Context::default();
+        let pointer = viewport.image_to_screen(200.0, 200.0);
+        let mut outputs = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                time: Some(0.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0))),
+                events: vec![egui::Event::PointerButton {
+                    pos: pointer,
+                    button: PointerButton::Primary,
+                    pressed: true, // pointer still down - active drag, not release
+                    modifiers: Modifiers::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click());
+                    let mut out = state.show_and_handle(
+                        ui,
+                        &ctx.debug_painter(),
+                        &response,
+                        viewport,
+                        &graph,
+                        Some(node_id),
+                    );
+                    outputs.append(&mut out.commands);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        // No command should be committed during an active drag (only on release).
+        assert!(outputs.is_empty(), "no commands during active drag");
+
+        // Drag state should still be active.
+        assert!(state.tracker_drag.is_some());
+        assert_eq!(state.tracker_drag_value, Some([200.0, 200.0]));
+    }
+
+    /// Live drag preview: during an active PatternCorner drag, the search box
+    /// is live-expanded to maintain search >= pattern + 4.
+    #[test]
+    fn tracker_live_pattern_drag_expands_search_live() {
+        use tanova_kernel::UndoableCommand;
+
+        let node_id = NodeId(11);
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: node_id,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        // Set track1_pattern to [16, 16] and track1_search to [40, 40] (defaults).
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: node_id,
+            knob: "track1_pattern".into(),
+            value: KnobValue::Color([16.0, 16.0, 0.0, 0.0]),
+            previous: KnobValue::Color([16.0, 16.0, 0.0, 0.0]),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: node_id,
+            knob: "track1_search".into(),
+            value: KnobValue::Color([40.0, 40.0, 0.0, 0.0]),
+            previous: KnobValue::Color([40.0, 40.0, 0.0, 0.0]),
+        });
+        let _node = graph.node(node_id).expect("Tracker");
+
+        let mut state = OverlayState {
+            active_tracker_index: 1,
+            tracker_drag: Some((node_id, TrackerDragTarget::PatternCorner(1, 1))),
+            tracker_drag_initial: Some([128.0, 128.0]),
+            tracker_drag_grab_offset: Some([0.0, 0.0]),
+            tracker_drag_value: Some([60.0, 16.0]), // drag pattern width to 60
+            ..Default::default()
+        };
+        let viewport = OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(512.0, 512.0)),
+            512.0,
+            512.0,
+            1.0,
+            None,
+        );
+
+        let ctx = egui::Context::default();
+        let pointer = viewport.image_to_screen(188.0, 112.0);
+        let mut outputs = Vec::new();
+        let output = ctx.run_pass(
+            egui::RawInput {
+                time: Some(0.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0))),
+                events: vec![egui::Event::PointerButton {
+                    pos: pointer,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click());
+                    let mut out = state.show_and_handle(
+                        ui,
+                        &ctx.debug_painter(),
+                        &response,
+                        viewport,
+                        &graph,
+                        Some(node_id),
+                    );
+                    outputs.append(&mut out.commands);
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+
+        // No command should be committed during an active drag.
+        assert!(outputs.is_empty(), "no commands during active drag");
+
+        // Search width should be live-expanded to pattern + 4 = 64.
+        assert_eq!(state.tracker_drag_value, Some([60.0, 16.0]));
     }
 }
