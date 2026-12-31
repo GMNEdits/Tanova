@@ -1306,12 +1306,17 @@ impl TanovaApp {
                 node,
                 frames_tracked,
             } => {
-                if self
-                    .active_track
-                    .as_ref()
-                    .is_none_or(|active| active.node == *node)
-                {
-                    self.active_track = None;
+                if let Some(active) = self.active_track.take() {
+                    if active.node == *node && *frames_tracked > 0 {
+                        // Advance the playhead to the last tracked frame so the
+                        // Viewer updates immediately and subsequent step-tracking
+                        // continues from the landed position.
+                        let landed_frame = active.current_frame as f64;
+                        let start = self.timeline.start.min(self.timeline.end) as f64;
+                        let end = self.timeline.start.max(self.timeline.end) as f64;
+                        self.timeline.current = landed_frame.clamp(start, end);
+                        self.dispatch(vec![KernelMessage::SetTime(self.timeline.current)]);
+                    }
                 }
                 self.last_track_status = Some(format!("Tracked {frames_tracked} frame(s)"));
             }
@@ -1319,12 +1324,16 @@ impl TanovaApp {
                 node,
                 frames_tracked,
             } => {
-                if self
-                    .active_track
-                    .as_ref()
-                    .is_none_or(|active| active.node == *node)
-                {
-                    self.active_track = None;
+                if let Some(active) = self.active_track.take() {
+                    if active.node == *node && *frames_tracked > 0 {
+                        // Advance the playhead to the last tracked frame so the
+                        // Viewer updates immediately after cancellation.
+                        let landed_frame = active.current_frame as f64;
+                        let start = self.timeline.start.min(self.timeline.end) as f64;
+                        let end = self.timeline.start.max(self.timeline.end) as f64;
+                        self.timeline.current = landed_frame.clamp(start, end);
+                        self.dispatch(vec![KernelMessage::SetTime(self.timeline.current)]);
+                    }
                 }
                 self.last_track_status = Some(format!(
                     "Tracking cancelled ({frames_tracked} frame(s) tracked)"
@@ -3698,10 +3707,31 @@ impl TanovaApp {
                     // matcher clamps to 4 (16 logical pixels) — larger than
                     // intended and prone to matching neighboring content.
                     if let Some(node) = self.graph.node(req.node) {
-                        if let Some(KnobValue::Color(pattern)) = node.knobs.get("track1_pattern") {
-                            let min_half = pattern[0].min(pattern[1]).abs();
-                            if min_half > 0.0 {
-                                let needed = (4.0 / min_half).clamp(0.125, 1.0);
+                        // Calculate proxy requirement from the smallest pattern
+                        // half-size across all enabled tracks, not just track 1.
+                        let mut min_half: Option<f32> = None;
+                        for i in 1..=4 {
+                            let enable = node
+                                .knobs
+                                .get(&format!("track{i}_enable"))
+                                .and_then(|v| match v {
+                                    KnobValue::Bool(b) => Some(*b),
+                                    _ => None,
+                                })
+                                .unwrap_or(i == 1);
+                            if !enable {
+                                continue;
+                            }
+                            if let Some(KnobValue::Color(pattern)) =
+                                node.knobs.get(&format!("track{i}_pattern"))
+                            {
+                                let half = pattern[0].min(pattern[1]).abs();
+                                min_half = Some(min_half.map_or(half, |m| m.min(half)));
+                            }
+                        }
+                        if let Some(half) = min_half {
+                            if half > 0.0 {
+                                let needed = (4.0 / half).clamp(0.125, 1.0);
                                 if needed > proxy_scale {
                                     proxy_scale = needed;
                                 }
@@ -3720,6 +3750,11 @@ impl TanovaApp {
                 }
                 if self.properties.take_cancel_track_requested() {
                     self.cancel_tracker_job();
+                }
+                // Drain `[Set Ref]` / track request status feedback so it shows
+                // immediately beneath the Tracker Transport controls.
+                if let Some(status) = self.properties.take_tracker_status_update() {
+                    self.last_track_status = Some(status);
                 }
                 if let Some(req) = self.properties.take_tracker_export_request() {
                     let kind = match req.preset {

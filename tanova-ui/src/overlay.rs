@@ -446,7 +446,7 @@ impl OverlayState {
                 self.reset_jack();
                 self.reset_corner();
                 self.reset_ramp();
-                self.show_tracker(ui, painter, response, viewport, node)
+                self.show_tracker(ui, painter, response, viewport, graph, node)
             }
             _ => {
                 self.reset();
@@ -1091,9 +1091,22 @@ impl OverlayState {
         painter: &egui::Painter,
         response: &Response,
         viewport: OverlayViewport,
+        graph: &GraphMirror,
         node: &CanvasNode,
     ) -> OverlayResponse {
         let node_id = node.id;
+        // Resolve clone root so that a cloned Tracker uses the root's curves
+        // and knobs, ensuring commits target the correct node and undo restores
+        // the original animation state.
+        let _edit_target = graph
+            .resolve_clone_root(node_id)
+            .and_then(|id| graph.node(id))
+            .map_or(node_id, |root| root.id);
+        let curve_source = graph
+            .resolve_clone_root(node_id)
+            .and_then(|id| graph.node(id))
+            .unwrap_or(node);
+
         let mut out = OverlayResponse::default();
 
         let active = self.active_tracker_index.clamp(1, 4);
@@ -1102,22 +1115,19 @@ impl OverlayState {
         // Gather enabled tracks in index order.
         let mut tracks: Vec<TrackerTrack> = Vec::with_capacity(4);
         for i in 1..=4 {
-            let enable = node
+            let enable = curve_source
                 .knobs
                 .get(&format!("track{i}_enable"))
-                .and_then(|v| match v {
-                    KnobValue::Bool(b) => Some(*b),
-                    _ => None,
-                })
-                .unwrap_or(i == 1);
+                .map(|v| matches!(v, KnobValue::Bool(b) if *b))
+                .unwrap_or(true);
             if !enable {
                 continue;
             }
-            let center = self.tracker_center(node, i, current_frame);
-            let ref_pos = self.tracker_ref(node, i);
-            let pattern = self.tracker_pattern(node, i);
-            let search = self.tracker_search(node, i);
-            let confidence = node
+            let center = self.tracker_center(curve_source, i, current_frame);
+            let ref_pos = self.tracker_ref(curve_source, i);
+            let pattern = self.tracker_pattern(curve_source, i);
+            let search = self.tracker_search(curve_source, i);
+            let confidence = curve_source
                 .knobs
                 .get(&format!("track{i}_confidence"))
                 .and_then(|v| match v {
@@ -1150,11 +1160,25 @@ impl OverlayState {
                         TrackerDragTarget::Center(i) => {
                             tracks.iter().find(|t| t.index == i).map(|t| t.center)
                         }
-                        TrackerDragTarget::PatternCorner(i, _) => {
-                            tracks.iter().find(|t| t.index == i).map(|t| t.center)
+                        TrackerDragTarget::PatternCorner(i, corner) => {
+                            tracks.iter().find(|t| t.index == i).map(|t| {
+                                let sign_x = if corner % 2 == 0 { -1.0 } else { 1.0 };
+                                let sign_y = if corner < 2 { -1.0 } else { 1.0 };
+                                [
+                                    t.center[0] + sign_x * t.pattern[0],
+                                    t.center[1] + sign_y * t.pattern[1],
+                                ]
+                            })
                         }
-                        TrackerDragTarget::SearchCorner(i, _) => {
-                            tracks.iter().find(|t| t.index == i).map(|t| t.center)
+                        TrackerDragTarget::SearchCorner(i, corner) => {
+                            tracks.iter().find(|t| t.index == i).map(|t| {
+                                let sign_x = if corner % 2 == 0 { -1.0 } else { 1.0 };
+                                let sign_y = if corner < 2 { -1.0 } else { 1.0 };
+                                [
+                                    t.center[0] + sign_x * t.search[0],
+                                    t.center[1] + sign_y * t.search[1],
+                                ]
+                            })
                         }
                     };
                     if let Some(initial) = initial {
@@ -1197,11 +1221,18 @@ impl OverlayState {
                                 false
                             }
                         }
-                        TrackerDragTarget::PatternCorner(i, _) => {
+                        TrackerDragTarget::PatternCorner(i, _corner) => {
                             if let Some(track) = tracks.iter().find(|t| t.index == i) {
                                 let center = track.center;
-                                let new_pw = (world[0] - center[0]).abs().clamp(4.0, 64.0);
-                                let new_ph = (world[1] - center[1]).abs().clamp(4.0, 64.0);
+                                // Apply grab offset: new corner = cursor - offset from press
+                                let new_corner = if let Some(offset) = self.tracker_drag_grab_offset
+                                {
+                                    [world[0] - offset[0], world[1] - offset[1]]
+                                } else {
+                                    world
+                                };
+                                let new_pw = (new_corner[0] - center[0]).abs().clamp(4.0, 64.0);
+                                let new_ph = (new_corner[1] - center[1]).abs().clamp(4.0, 64.0);
                                 let prev = self.tracker_drag_value.unwrap_or(track.pattern);
                                 if (new_pw - prev[0]).abs() > 1e-4
                                     || (new_ph - prev[1]).abs() > 1e-4
@@ -1215,15 +1246,22 @@ impl OverlayState {
                                 false
                             }
                         }
-                        TrackerDragTarget::SearchCorner(i, _) => {
+                        TrackerDragTarget::SearchCorner(i, _corner) => {
                             if let Some(track) = tracks.iter().find(|t| t.index == i) {
                                 let center = track.center;
+                                // Apply grab offset: new corner = cursor - offset from press
+                                let new_corner = if let Some(offset) = self.tracker_drag_grab_offset
+                                {
+                                    [world[0] - offset[0], world[1] - offset[1]]
+                                } else {
+                                    world
+                                };
                                 let min_pw = track.pattern[0] + TRACKER_SEARCH_MIN_PATTERN_GAP;
                                 let min_ph = track.pattern[1] + TRACKER_SEARCH_MIN_PATTERN_GAP;
-                                let dx = (world[0] - center[0])
+                                let dx = (new_corner[0] - center[0])
                                     .abs()
                                     .clamp(min_pw, TRACKER_SEARCH_MAX_EXTENT);
-                                let dy = (world[1] - center[1])
+                                let dy = (new_corner[1] - center[1])
                                     .abs()
                                     .clamp(min_ph, TRACKER_SEARCH_MAX_EXTENT);
                                 let prev = self.tracker_drag_value.unwrap_or(track.search);
@@ -1485,6 +1523,15 @@ impl OverlayState {
                     }
                 }
             }
+            self.tracker_drag_value = None;
+            self.tracker_drag_initial = None;
+            self.tracker_drag_grab_offset = None;
+        }
+
+        // Clear any unfinished drag when the primary button is no longer down
+        // (e.g. if the release event was missed).
+        if !pointer_down && self.tracker_drag.is_some() {
+            self.tracker_drag = None;
             self.tracker_drag_value = None;
             self.tracker_drag_initial = None;
             self.tracker_drag_grab_offset = None;
@@ -1850,31 +1897,47 @@ impl OverlayState {
             _ => [0.0, 0.0],
         };
 
-        let mut times: Vec<f64> = Vec::new();
-        for curve in curves.iter().take(2) {
-            for key in &curve.keys {
-                if key.frame.is_finite() {
-                    times.push(key.frame);
+        // Draw X-axis dots from X curve keys. For each X key, evaluate Y from
+        // the Y curve (or base value if no Y curve). This avoids evaluating
+        // both curves at every merged key time.
+        if !curves[0].is_empty() {
+            for key in &curves[0].keys {
+                if !key.frame.is_finite() {
+                    continue;
                 }
+                let x = curves[0].evaluate(key.frame) as f32;
+                let y = if curves.len() > 1 && !curves[1].is_empty() {
+                    curves[1].evaluate(key.frame) as f32
+                } else {
+                    base_xy[1]
+                };
+                let screen = viewport.image_to_screen(x, y);
+                painter.circle_filled(screen, 2.0, color);
+                painter.circle_stroke(screen, 3.0, Stroke::new(1.0, Color32::WHITE));
             }
         }
-        times.sort_by(|a, b| a.total_cmp(b));
-        times.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
 
-        for time in times {
-            let x = if !curves[0].is_empty() {
-                curves[0].evaluate(time) as f32
-            } else {
-                base_xy[0]
-            };
-            let y = if curves.len() > 1 && !curves[1].is_empty() {
-                curves[1].evaluate(time) as f32
-            } else {
-                base_xy[1]
-            };
-            let screen = viewport.image_to_screen(x, y);
-            painter.circle_filled(screen, 2.0, color);
-            painter.circle_stroke(screen, 3.0, Stroke::new(1.0, Color32::WHITE));
+        // Draw Y-axis dots from Y curve keys. Skip keys whose frame already
+        // has an X key (those dots were already drawn above).
+        if curves.len() > 1 && !curves[1].is_empty() {
+            for key in &curves[1].keys {
+                if !key.frame.is_finite() {
+                    continue;
+                }
+                // Skip if an X key already exists at this frame (dot drawn above).
+                if curves[0]
+                    .keys
+                    .iter()
+                    .any(|k| (k.frame - key.frame).abs() <= 1e-6)
+                {
+                    continue;
+                }
+                let x = curves[0].evaluate(key.frame) as f32;
+                let y = curves[1].evaluate(key.frame) as f32;
+                let screen = viewport.image_to_screen(x, y);
+                painter.circle_filled(screen, 2.0, color);
+                painter.circle_stroke(screen, 3.0, Stroke::new(1.0, Color32::WHITE));
+            }
         }
     }
 

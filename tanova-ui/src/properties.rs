@@ -106,21 +106,18 @@ fn is_xy_knob(kind: &str, name: &str) -> bool {
         )
 }
 
-/// Returns `true` for the per-track current/ref knobs `track1`..`track4` and
-/// `track1_ref`..`track4_ref` that the dedicated Tracker inspector owns.
-/// Excludes `track_channel`, `track1_t`, `track1_r`, `track1_s`,
-/// `track1_pattern`, `track1_search`, `track1_confidence`, etc.
+/// Returns `true` for every per-track knob `track1..track4` and all of their
+/// sub-knobs (`track{i}`, `track{i}_ref`, `track{i}_enable`, `track{i}_t`,
+/// `track{i}_r`, `track{i}_s`, `track{i}_pattern`, `track{i}_search`,
+/// `track{i}_confidence`) that the dedicated Tracker inspector owns.
+///
+/// Excludes `track_channel`, `transform`, `reference_frame`, `filter`,
+/// `pattern_mode`, and `min_confidence`, which remain visible as generic
+/// dropdown/range rows.
 fn is_tracker_point_knob(name: &str) -> bool {
     matches!(
-        name,
-        "track1"
-            | "track2"
-            | "track3"
-            | "track4"
-            | "track1_ref"
-            | "track2_ref"
-            | "track3_ref"
-            | "track4_ref"
+        name.as_bytes(),
+        [b't', b'r', b'a', b'c', b'k', b'1'..=b'4', ..]
     )
 }
 
@@ -635,6 +632,10 @@ pub struct PropertiesPanel {
     cancel_track_requested: bool,
     /// Drainable request to export/bake a Tracker node.
     tracker_export_request: Option<TrackerExportRequest>,
+    /// Persisted export preset selection shown in the ComboBox.
+    tracker_export_preset: TrackerExportPreset,
+    /// Drainable status feedback from `[Set Ref]` / track request interactions.
+    tracker_status_update: Option<String>,
 
     /// Multi-node bin: most recently focused card at index `0`.
     pub open_nodes: Vec<NodeId>,
@@ -682,6 +683,8 @@ impl PropertiesPanel {
             track_request: None,
             cancel_track_requested: false,
             tracker_export_request: None,
+            tracker_export_preset: TrackerExportPreset::default(),
+            tracker_status_update: None,
             open_nodes: Vec::new(),
             pinned_nodes: HashSet::new(),
             collapsed_nodes: HashSet::new(),
@@ -760,6 +763,11 @@ impl PropertiesPanel {
     /// Consumes and returns a pending request to export/bake a Tracker node.
     pub fn take_tracker_export_request(&mut self) -> Option<TrackerExportRequest> {
         self.tracker_export_request.take()
+    }
+
+    /// Drainable status feedback from `[Set Ref]` / track request interactions.
+    pub fn take_tracker_status_update(&mut self) -> Option<String> {
+        self.tracker_status_update.take()
     }
 
     /// `true` when Focus mode is active: single active card + pinned cards
@@ -1262,7 +1270,10 @@ impl PropertiesPanel {
         let show_tab_strip = self.ux.knob_layout == PropertiesKnobLayout::ControlsSettingsTabs && {
             let mut counts = [0, 0];
             for (name, _) in node.knobs.iter() {
-                if name != "name" && !(node.kind == "Roto" && name == "roto_data") {
+                if name != "name"
+                    && !(node.kind == "Roto" && name == "roto_data")
+                    && !(node.kind == "Tracker" && is_tracker_point_knob(name))
+                {
                     counts[usize::from(is_settings_knob(&node.kind, name))] += 1;
                 }
             }
@@ -1434,62 +1445,162 @@ impl PropertiesPanel {
                 if is_active_job && ui.button("[Cancel]").clicked() {
                     self.cancel_track_requested = true;
                 }
-                if ui.button("[Set Ref]").clicked() {
-                    // Build one atomic Batch: set reference_frame + sync all
-                    // track{i}_ref from current evaluated track{i}.
-                    let mut commands = Vec::new();
-                    let ref_previous = node
+                if ui
+                    .button("[Set Ref]")
+                    .on_hover_text(
+                        "Set reference_frame to the current frame and lock all track \
+                         positions as zero-motion anchors",
+                    )
+                    .clicked()
+                {
+                    // Idempotent guard: if reference_frame already equals current
+                    // frame and every enabled track{i}_ref already matches the
+                    // current evaluated track{i}, skip the batch.
+                    let ref_knob = node
                         .knobs
                         .get("reference_frame")
                         .cloned()
                         .unwrap_or(KnobValue::Float(1.0));
-                    commands.push(UndoableCommand::SetKnob {
-                        node: edit_target,
-                        knob: "reference_frame".to_string(),
-                        value: KnobValue::Float(self.current_frame),
-                        previous: ref_previous,
-                    });
-                    for i in 1..=4 {
-                        let enable = node
-                            .knobs
-                            .get(&format!("track{i}_enable"))
-                            .and_then(|v| match v {
-                                KnobValue::Bool(b) => Some(*b),
-                                _ => None,
-                            })
-                            .unwrap_or(i == 1);
-                        if !enable {
-                            continue;
-                        }
-                        let cur_name = format!("track{i}");
-                        let cur = node
-                            .knobs
-                            .get(&cur_name)
-                            .cloned()
-                            .unwrap_or(KnobValue::Color([0.0; 4]));
-                        let cur_color = match &cur {
-                            KnobValue::Color(c) => *c,
-                            _ => [0.0; 4],
-                        };
-                        let ref_name = format!("track{i}_ref");
+                    let ref_val = match &ref_knob {
+                        KnobValue::Float(f) => *f,
+                        _ => 1.0,
+                    };
+                    let already_synced = (ref_val - self.current_frame).abs() < 1e-4
+                        && (1..=4).all(|i| {
+                            let enable = node
+                                .knobs
+                                .get(&format!("track{i}_enable"))
+                                .and_then(|v| match v {
+                                    KnobValue::Bool(b) => Some(*b),
+                                    _ => None,
+                                })
+                                .unwrap_or(i == 1);
+                            if !enable {
+                                return true;
+                            }
+                            let cur_name = format!("track{i}");
+                            let cur = node
+                                .knobs
+                                .get(&cur_name)
+                                .cloned()
+                                .unwrap_or(KnobValue::Color([0.0; 4]));
+                            let cur_color = match &cur {
+                                KnobValue::Color(c) => *c,
+                                _ => [0.0; 4],
+                            };
+                            let ref_name = format!("track{i}_ref");
+                            let ref_knob = node
+                                .knobs
+                                .get(&ref_name)
+                                .cloned()
+                                .unwrap_or(KnobValue::Color([0.0; 4]));
+                            let ref_color = match &ref_knob {
+                                KnobValue::Color(c) => *c,
+                                _ => [0.0; 4],
+                            };
+                            (cur_color[0] - ref_color[0]).abs() < 1e-4
+                                && (cur_color[1] - ref_color[1]).abs() < 1e-4
+                        })
+                        && (1..=4).all(|i| {
+                            let enable = node
+                                .knobs
+                                .get(&format!("track{i}_enable"))
+                                .and_then(|v| match v {
+                                    KnobValue::Bool(b) => Some(*b),
+                                    _ => None,
+                                })
+                                .unwrap_or(i == 1);
+                            enable || {
+                                let cur_name = format!("track{i}");
+                                let cur = node
+                                    .knobs
+                                    .get(&cur_name)
+                                    .cloned()
+                                    .unwrap_or(KnobValue::Color([0.0; 4]));
+                                let cur_color = match &cur {
+                                    KnobValue::Color(c) => *c,
+                                    _ => [0.0; 4],
+                                };
+                                let ref_name = format!("track{i}_ref");
+                                let ref_knob = node
+                                    .knobs
+                                    .get(&ref_name)
+                                    .cloned()
+                                    .unwrap_or(KnobValue::Color([0.0; 4]));
+                                let ref_color = match &ref_knob {
+                                    KnobValue::Color(c) => *c,
+                                    _ => [0.0; 4],
+                                };
+                                (cur_color[0] - ref_color[0]).abs() < 1e-4
+                                    && (cur_color[1] - ref_color[1]).abs() < 1e-4
+                            }
+                        });
+                    if already_synced {
+                        self.tracker_status_update = Some(format!(
+                            "Reference already at frame {}",
+                            self.current_frame.round() as i64
+                        ));
+                    } else {
+                        // Build one atomic Batch: set reference_frame + sync all
+                        // track{i}_ref from current evaluated track{i}.
+                        let mut commands = Vec::new();
                         let ref_previous = node
                             .knobs
-                            .get(&ref_name)
+                            .get("reference_frame")
                             .cloned()
-                            .unwrap_or(KnobValue::Color([0.0; 4]));
+                            .unwrap_or(KnobValue::Float(1.0));
                         commands.push(UndoableCommand::SetKnob {
                             node: edit_target,
-                            knob: ref_name,
-                            value: KnobValue::Color([
-                                cur_color[0],
-                                cur_color[1],
-                                cur_color[2],
-                                cur_color[3],
-                            ]),
+                            knob: "reference_frame".to_string(),
+                            value: KnobValue::Float(self.current_frame),
                             previous: ref_previous,
                         });
+                        for i in 1..=4 {
+                            let enable = node
+                                .knobs
+                                .get(&format!("track{i}_enable"))
+                                .and_then(|v| match v {
+                                    KnobValue::Bool(b) => Some(*b),
+                                    _ => None,
+                                })
+                                .unwrap_or(i == 1);
+                            if !enable {
+                                continue;
+                            }
+                            let cur_name = format!("track{i}");
+                            let cur = node
+                                .knobs
+                                .get(&cur_name)
+                                .cloned()
+                                .unwrap_or(KnobValue::Color([0.0; 4]));
+                            let cur_color = match &cur {
+                                KnobValue::Color(c) => *c,
+                                _ => [0.0; 4],
+                            };
+                            let ref_name = format!("track{i}_ref");
+                            let ref_previous = node
+                                .knobs
+                                .get(&ref_name)
+                                .cloned()
+                                .unwrap_or(KnobValue::Color([0.0; 4]));
+                            commands.push(UndoableCommand::SetKnob {
+                                node: edit_target,
+                                knob: ref_name,
+                                value: KnobValue::Color([
+                                    cur_color[0],
+                                    cur_color[1],
+                                    cur_color[2],
+                                    cur_color[3],
+                                ]),
+                                previous: ref_previous,
+                            });
+                        }
+                        messages.push(KernelMessage::Execute(UndoableCommand::Batch(commands)));
+                        self.tracker_status_update = Some(format!(
+                            "Reference set to frame {}",
+                            self.current_frame.round() as i64
+                        ));
                     }
-                    messages.push(KernelMessage::Execute(UndoableCommand::Batch(commands)));
                 }
             });
 
@@ -1934,7 +2045,7 @@ impl PropertiesPanel {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.label("Export");
-                let mut preset = TrackerExportPreset::default();
+                let mut preset = self.tracker_export_preset;
                 // Use a local combo state since TrackerExportPreset isn't egui-native.
                 let preset_names: Vec<&str> =
                     TrackerExportPreset::ALL.iter().map(|p| p.label()).collect();
@@ -1959,6 +2070,7 @@ impl PropertiesPanel {
                             }
                         }
                     });
+                self.tracker_export_preset = preset;
                 if ui
                     .button("[Export]")
                     .on_hover_text(
