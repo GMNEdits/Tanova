@@ -178,16 +178,16 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 
 # Phase 14 (v0.8.8): Compositor UX Parity & Viewer Accuracy
 
-**Complete (Milestones 53-56).**
+**Complete (Milestones 53-57).**
 
 - [x] **Milestone 53 (Complete):** Compositor UX Parity & Viewer Accuracy — inline auto-splicing, `Grade` master slider + R/G/B/A vector split toggle + `channels`, opaque `[RGB]` default Viewer vs `[RGBA]` checkerboard. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 53.
 - [x] **Milestone 54 (Complete):** Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles - interactive Dope Sheet tab for numeric and Roto keys, safe Roto key deletion, weighted Curve Editor Bezier handles with `u`/`v` TCL round-trip, and live `PreviewKnob` retiming. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 54.
 - [x] **Milestone 55 (Complete):** Batched GPU Tile Dispatches, `TileStorage::GpuResident` & Expanded ROI / Smart `Fit` - batched `Grade`, `Merge2`, `Blur`, `Glow`, and bilinear `Transform` dispatch, zero-readback `GpuResident` chaining, expanded `ViewportRoi` culling with Smart `Fit`, progressive partial-ROI Viewer uploads, pre-paint pan/zoom, and parallel 4K `ColorCorrect` / `CheckerBoard2`. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 55.
 - [x] **Milestone 56 (Complete):** GPU `Defocus` (`DEFOCUS_WGSL`), GPU Higher-Order Spatial Filters & Cooperative Mid-Encode EXR Cancel - batched elliptical disk GPU defocus with TDR-safe chunking and CPU parity, all-filter GPU resampling for `Transform` and `CornerPin2D`, and cooperative mid-encode EXR/still cancellation with fallible exporter reads and typed cancel/error diagnostics. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 56.
+- [x] **Milestone 57 (Complete):** 2D Patch Tracker (`Tracker` Node) - pure-Rust ZNCC 2D patch tracking with integral-image search, two-level pyramid, and parabolic subpixel refinement, similarity and four-point homography solvers, the 45th built-in `Tracker` cartridge with four tracks and `none`/`stabilize`/`match_move`/`corner_pin_match`/`corner_pin_stabilize` modes, a background tracking worker with single-undo nested `Batch` commits and cancel-prefix commits, atomic export baking to `Transform`/`CornerPin2D`, interactive Viewer gizmos/trails/zoom loupe, dedicated Properties transport/track table/export preset, and clone-root/proxy/playhead/cache fixes. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 57.
 
-**Planned (Milestones 57-58).**
+**Planned (Milestone 58).**
 
-- [ ] **Milestone 57:** 2D Patch Tracker (`Tracker` Node).
 - [ ] **Milestone 58:** Basic `RotoPaint` & `v0.8.8` Cross-Platform Release.
 
 # Phase 14–16 Pre-v1.0 Roadmap Pointer
@@ -195,5 +195,5 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 The remaining pre-`v1.0.0` work is tracked in `V1_BUCKET.md` §12 ("Rolling Pre-`v1.0.0` Phase Map"):
 
 - **Phase 14 (`v0.9.0` — Daily FX Depth, Live Expressions & Animation Tools):** `Grain`/`Noise`, `HueCorrect`/`HueShift`, `STMap`, `Text`, basic `RotoPaint`, live per-frame TCL expressions (`=`), Node Cloning (`Alt+K`), Dope Sheet tab, Viewer Scopes, `Group`/Gizmo sub-graphs, and weighted cubic Bezier handles + Roto curve visibility.
-- **Phase 15 (`v0.9.5` — GPU Residency, Extensibility & Ecosystem):** batched GPU tile dispatches + `TileStorage::GpuResident` + `DEFOCUS_WGSL` + GPU higher-order filters, `Merge2` `also_merge`, parallel DAG branch evaluation, expanded ROI culling / smart `Fit`, Extensible Node Data Model, optional 2D Tracker / knob linking, optional external `.ocio`, and out-of-process sandboxed OpenFX (`.ofx`) discovery probe + thin C-ABI host.
+- **Phase 15 (`v0.9.5` - GPU Residency, Extensibility & Ecosystem):** batched GPU tile dispatches + `TileStorage::GpuResident` + `DEFOCUS_WGSL` + GPU higher-order filters, `Merge2` `also_merge`, parallel DAG branch evaluation, expanded ROI culling / smart `Fit`, Extensible Node Data Model, 2D `Tracker` shipped in Milestone 57 (planar/extended tracking and expression knob linking remain optional future work), optional external `.ocio`, and out-of-process sandboxed OpenFX (`.ofx`) discovery probe + thin C-ABI host.
 - **Phase 16 (`v1.0.0` — Release Hardening & Polish):** optional review-video bridge (`.mp4`/`.mov`/ProRes), full CLI/headless parity audit, Windows code signing, cross-platform disk preflight + cooperative mid-encode cancel, `perf_parity` debug-runtime fix, final `.tnv`/`.nk` round-trip and 4K/8K stress sign-off, and the `v1.0.0` launch.
