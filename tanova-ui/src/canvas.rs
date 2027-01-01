@@ -8766,6 +8766,8 @@ mod tests {
                 "Ramp",
                 "Crop",
                 "CornerPin2D",
+                "Roto",
+                "RotoPaint",
                 "Noise",
                 "Text",
             ] {
@@ -8783,7 +8785,14 @@ mod tests {
                 let h = height as f32;
                 if matches!(
                     kind,
-                    "Constant" | "CheckerBoard2" | "Reformat" | "Ramp" | "Noise" | "Text"
+                    "Constant"
+                        | "CheckerBoard2"
+                        | "Reformat"
+                        | "Ramp"
+                        | "Roto"
+                        | "RotoPaint"
+                        | "Noise"
+                        | "Text"
                 ) {
                     let knobs = &graph.node(id).unwrap().knobs;
                     assert_eq!(
@@ -9525,7 +9534,52 @@ mod tests {
         assert!(CONTEXT_MENU_KINDS.contains(&"RotoPaint"));
         assert!(spawnable_kinds(ViewerWorkflow::Nuke).contains(&"RotoPaint"));
         assert!(spawnable_kinds(ViewerWorkflow::Fusion).contains(&"RotoPaint"));
+        assert!(
+            matching_kinds(ViewerWorkflow::Nuke, "rotopaint").contains(&"RotoPaint"),
+            "Tab quick search must find RotoPaint"
+        );
+        assert!(
+            matching_kinds(ViewerWorkflow::Fusion, "paint").contains(&"RotoPaint"),
+            "Tab quick search abbreviations must find RotoPaint"
+        );
         assert_eq!(node_category("RotoPaint"), NodeCategory::Transform);
+    }
+
+    #[test]
+    fn roto_paint_standalone_spawn_inherits_project_format() {
+        tanova_nodes::ensure_linked();
+        let mut graph = GraphMirror::default();
+        graph.set_project_format(ProjectFormat::new(2048, 1556));
+        let mut state = NodeCanvasState::default();
+        let message = spawn_node_message_with_workflow(
+            &graph,
+            &mut state,
+            "RotoPaint",
+            Pos2::new(120.0, 80.0),
+            RotoWorkflowMode::default(),
+            1.0,
+        );
+        let commands = match message {
+            KernelMessage::Execute(UndoableCommand::Batch(commands)) => commands,
+            KernelMessage::Execute(command) => vec![command],
+            other => panic!("unexpected spawn message: {other:?}"),
+        };
+        for command in &commands {
+            graph.apply_command(command);
+        }
+        let id = state.primary_selected.expect("spawned RotoPaint selected");
+        let node = graph.node(id).expect("spawned RotoPaint node");
+        assert_eq!(node.kind, "RotoPaint");
+        assert_eq!(
+            node.knobs.get("format_width"),
+            Some(&KnobValue::Int(2048)),
+            "standalone RotoPaint must inherit project width like Roto"
+        );
+        assert_eq!(
+            node.knobs.get("format_height"),
+            Some(&KnobValue::Int(1556)),
+            "standalone RotoPaint must inherit project height like Roto"
+        );
     }
 
     #[test]

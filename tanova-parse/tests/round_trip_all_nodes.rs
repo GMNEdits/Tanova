@@ -4,7 +4,7 @@
 //! survive graph export/re-import, and preserve animation curves (including
 //! multi-channel knobs and broken tangents).
 
-use tanova_kernel::{Dag, KnobValue};
+use tanova_kernel::{Dag, KnobValue, NodeId};
 use tanova_parse::load_nk_into_dag;
 
 /// Every kind in `CONTEXT_MENU_KINDS`, in menu order.
@@ -632,4 +632,100 @@ Merge2 {
         restored.knobs.get("also_merge"),
         Some(&KnobValue::Text("all".into()))
     );
+}
+
+/// `RotoPaint` must round-trip with its optional single upstream input and
+/// with both `bg`/`bg2` inputs wired, preserving knob values and port indices.
+#[test]
+fn roto_paint_one_and_two_input_scripts_round_trip() {
+    use tanova_kernel::{Edge, PortId};
+
+    tanova_nodes::ensure_linked();
+    let paint_data =
+        "p1|1:b:1:s5:0.25,0.5,0.75,1:24:0.5:1:0.25:0,0:4,4;2:c:1:a:0,0,0,0:16:1:0.8:0.5:-8,2:12,12";
+
+    for input_count in [1usize, 2] {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").expect("first Constant");
+        dag.add_node(NodeId(2), "Constant")
+            .expect("second Constant");
+        dag.add_node(NodeId(3), "RotoPaint").expect("RotoPaint");
+        dag.set_knob(NodeId(3), "paint_data", KnobValue::Text(paint_data.into()))
+            .expect("paint_data");
+        dag.set_knob(NodeId(3), "tool", KnobValue::Text("clone".into()))
+            .expect("tool");
+        dag.set_knob(
+            NodeId(3),
+            "clone_offset",
+            KnobValue::Color([-8.0, 2.0, 0.0, 0.0]),
+        )
+        .expect("clone_offset");
+        dag.set_knob(NodeId(3), "lifetime", KnobValue::Text("range".into()))
+            .expect("lifetime");
+        dag.set_knob(NodeId(3), "lifetime_start", KnobValue::Int(3))
+            .expect("lifetime_start");
+        dag.set_knob(NodeId(3), "lifetime_end", KnobValue::Int(7))
+            .expect("lifetime_end");
+        dag.set_knob(NodeId(3), "brush_size", KnobValue::Float(48.0))
+            .expect("brush_size");
+        dag.set_knob(NodeId(3), "format_width", KnobValue::Int(1280))
+            .expect("format_width");
+        dag.set_knob(NodeId(3), "format_height", KnobValue::Int(720))
+            .expect("format_height");
+        dag.connect_edge(Edge::new(NodeId(1), PortId(0), NodeId(3), PortId(0)))
+            .expect("bg edge");
+        if input_count == 2 {
+            dag.connect_edge(Edge::new(NodeId(2), PortId(0), NodeId(3), PortId(1)))
+                .expect("bg2 edge");
+        }
+
+        let exported = dag.export_to_tcl();
+        assert!(
+            exported.contains("RotoPaint {"),
+            "export must keep the RotoPaint node: {exported}"
+        );
+        let mut round = Dag::new();
+        let parsed = load_nk_into_dag(&exported, &mut round).expect("export must reparse");
+        assert_eq!(parsed.nodes.len(), 3, "two inputs={input_count}");
+
+        let restored_id = parsed
+            .nodes
+            .iter()
+            .find(|node| node.class == "RotoPaint")
+            .expect("restored RotoPaint")
+            .id;
+        let original = dag.node(NodeId(3)).expect("original RotoPaint");
+        let restored = round.node(restored_id).expect("restored RotoPaint");
+        assert_eq!(restored.kind, "RotoPaint");
+        assert_eq!(restored.knobs, original.knobs);
+
+        let restored_edges: Vec<_> = round
+            .edges()
+            .filter(|edge| edge.to_node == restored_id)
+            .collect();
+        assert_eq!(
+            restored_edges.len(),
+            input_count,
+            "input_count={input_count} edges={restored_edges:?}"
+        );
+        let constant_ids: Vec<NodeId> = parsed
+            .nodes
+            .iter()
+            .filter(|node| node.class == "Constant")
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(constant_ids.len(), 2, "both upstream Constants restore");
+        let bg = restored_edges
+            .iter()
+            .find(|edge| edge.to_port == PortId(0))
+            .expect("bg input");
+        assert_eq!(bg.from_node, constant_ids[0]);
+        if input_count == 2 {
+            let bg2 = restored_edges
+                .iter()
+                .find(|edge| edge.to_port == PortId(1))
+                .expect("bg2 input");
+            assert_eq!(bg2.from_node, constant_ids[1]);
+        }
+    }
 }

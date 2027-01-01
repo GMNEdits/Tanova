@@ -11,8 +11,8 @@ use egui::{
 };
 use tanova_kernel::{KnobValue, NodeId, UndoableCommand};
 use tanova_render::{
-    BBox, Mat3x3, Raster2D, RotoDocument, RotoKeyframe, RotoPoint, RotoShape, RotoShapeOp,
-    flatten_roto_shape,
+    BBox, Mat3x3, PaintDocument, PaintLifetimeMode, PaintStroke, PaintTool, Raster2D, RotoDocument,
+    RotoKeyframe, RotoPoint, RotoShape, RotoShapeOp, StrokeLifetime, flatten_roto_shape,
 };
 
 use crate::canvas::{CanvasNode, GraphMirror, consume_exact_key};
@@ -118,6 +118,15 @@ const TRACKER_LOUPE_SIZE: f32 = 120.0;
 const TRACKER_LOUPE_BORDER: f32 = 2.0;
 const TRACKER_LOUPE_PAD: f32 = 8.0;
 const TRACKER_REF_SYNC_EPSILON: f64 = 1e-3;
+
+/// RotoPaint overlay reticle colors.
+const PAINT_BRUSH_COLOR: Color32 = Color32::from_rgb(80, 225, 255);
+const PAINT_CLONE_COLOR: Color32 = Color32::from_rgb(255, 190, 80);
+const PAINT_REVEAL_COLOR: Color32 = Color32::from_rgb(70, 225, 140);
+const PAINT_ERASER_COLOR: Color32 = Color32::from_rgb(255, 105, 130);
+const PAINT_CLONE_SOURCE_RADIUS: f32 = 8.0;
+const PAINT_CLONE_CROSSHAIR: f32 = 9.0;
+const PAINT_CLONE_TETHER_ALPHA: u8 = 120;
 
 /// Open spline color (Natron cyan-green).
 const ROTO_SPLINE_OPEN: Color32 = Color32::from_rgb(75, 220, 155);
@@ -242,6 +251,15 @@ enum RotoHit {
     Empty,
 }
 
+/// Clone-offset change staged at press time so it can be committed together
+/// with the stroke in one undoable `Batch` on release.
+#[derive(Debug, Clone)]
+struct PendingCloneOffset {
+    new_offset: [f32; 2],
+    previous: KnobValue,
+    changed: bool,
+}
+
 /// Persistent drag state shared by every Viewer overlay.
 #[derive(Debug, Default)]
 pub struct OverlayState {
@@ -289,6 +307,14 @@ pub struct OverlayState {
     pub tracker_drag_grab_offset: Option<[f32; 2]>,
     /// Active track index for pattern/search editing (1-based, defaults to 1).
     pub active_tracker_index: usize,
+
+    /// The RotoPaint node currently owning transient paint state.
+    pub paint_node_id: Option<NodeId>,
+    /// In-progress logical-pixel paint polyline while the pointer is down.
+    pub paint_active_stroke: Option<Vec<[f32; 2]>>,
+    /// Optional world-space clone source point picked via `Ctrl+Click`.
+    pub paint_clone_anchor: Option<[f32; 2]>,
+    paint_pending_clone_offset: Option<PendingCloneOffset>,
 }
 
 /// Eyedropper pick state for a ChromaKey node's `screen_color` knob.
@@ -316,6 +342,7 @@ impl OverlayState {
             || self.roto_drag_target.is_some()
             || self.chromakey_pick.is_some()
             || self.tracker_drag.is_some()
+            || self.paint_active_stroke.is_some()
     }
 
     /// Returns the ChromaKey node currently being eyedropper-picked, if any.
@@ -331,6 +358,7 @@ impl OverlayState {
         self.reset_ramp();
         self.reset_roto();
         self.reset_tracker();
+        self.reset_paint();
     }
 
     pub fn take_chromakey_exit_request(&mut self) -> bool {
@@ -339,6 +367,7 @@ impl OverlayState {
 
     /// Drops every in-flight drag.
     pub fn reset(&mut self) {
+        self.reset_paint();
         *self = Self::default();
     }
 
@@ -372,6 +401,22 @@ impl OverlayState {
         self.tracker_drag_value = None;
         self.tracker_drag_initial = None;
         self.tracker_drag_grab_offset = None;
+    }
+
+    /// Drops transient paint drag, clone anchor, and pending clone update.
+    pub fn reset_paint(&mut self) {
+        self.paint_node_id = None;
+        self.paint_active_stroke = None;
+        self.paint_clone_anchor = None;
+        self.paint_pending_clone_offset = None;
+    }
+
+    /// Resets paint state when the selected paint node changes.
+    pub fn sync_paint_node(&mut self, node: Option<NodeId>) {
+        if self.paint_node_id != node {
+            self.reset_paint();
+            self.paint_node_id = node;
+        }
     }
 
     pub fn sync_roto_node(&mut self, node: Option<NodeId>) {
@@ -418,18 +463,21 @@ impl OverlayState {
                 self.reset_corner();
                 self.reset_ramp();
                 self.reset_tracker();
+                self.reset_paint();
                 self.show_transform(ui, painter, response, viewport, node)
             }
             "CornerPin2D" => {
                 self.reset_jack();
                 self.reset_ramp();
                 self.reset_tracker();
+                self.reset_paint();
                 self.show_corner_pin(ui, painter, response, viewport, node)
             }
             "Ramp" => {
                 self.reset_jack();
                 self.reset_corner();
                 self.reset_tracker();
+                self.reset_paint();
                 self.show_ramp(ui, painter, response, viewport, node)
             }
             "Roto" => {
@@ -439,6 +487,7 @@ impl OverlayState {
                 self.reset_corner();
                 self.reset_ramp();
                 self.reset_tracker();
+                self.reset_paint();
                 self.show_roto(ui, painter, response, viewport, node)
             }
             "Tracker" => {
@@ -446,7 +495,17 @@ impl OverlayState {
                 self.reset_jack();
                 self.reset_corner();
                 self.reset_ramp();
+                self.reset_paint();
                 self.show_tracker(ui, painter, response, viewport, graph, node)
+            }
+            "RotoPaint" => {
+                self.sync_roto_node(None);
+                self.reset_jack();
+                self.reset_corner();
+                self.reset_ramp();
+                self.reset_tracker();
+                self.sync_paint_node(Some(node.id));
+                self.show_roto_paint(ui, painter, response, viewport, graph, node)
             }
             _ => {
                 self.reset();
@@ -1076,6 +1135,322 @@ impl OverlayState {
         roto_paint(
             self, painter, &viewport, &points, closed, hover_pos, response, ctrl_held,
         );
+
+        out
+    }
+
+    /// Handles input for, and paints, the selected `RotoPaint` node's brush
+    /// cursor, clone source reticle, and live stroke preview.
+    fn show_roto_paint(
+        &mut self,
+        ui: &Ui,
+        painter: &egui::Painter,
+        response: &Response,
+        viewport: OverlayViewport,
+        graph: &GraphMirror,
+        node: &CanvasNode,
+    ) -> OverlayResponse {
+        let edit_target = graph
+            .resolve_clone_root(node.id)
+            .and_then(|id| graph.node(id))
+            .map_or(node.id, |root| root.id);
+        let source = graph
+            .resolve_clone_root(node.id)
+            .and_then(|id| graph.node(id))
+            .unwrap_or(node);
+
+        let frame_f = viewport.current_frame;
+        let frame = frame_f.round() as i64;
+        let tool_name = paint_text_knob(source, "tool", "brush", frame_f);
+        let tool = PaintTool::from_name(&tool_name).unwrap_or_default();
+        let brush_color = {
+            let raw = paint_color_knob(source, "brush_color", [1.0; 4], frame_f);
+            [
+                if raw[0].is_finite() { raw[0] } else { 0.0 },
+                if raw[1].is_finite() { raw[1] } else { 0.0 },
+                if raw[2].is_finite() { raw[2] } else { 0.0 },
+                if raw[3].is_finite() { raw[3] } else { 0.0 },
+            ]
+        };
+        let brush_size = clamp_paint(
+            paint_float_knob(source, "brush_size", 24.0, frame_f) as f32,
+            24.0,
+            1.0,
+            512.0,
+        );
+        let brush_hardness = clamp_paint(
+            paint_float_knob(source, "brush_hardness", 0.5, frame_f) as f32,
+            0.5,
+            0.0,
+            1.0,
+        );
+        let brush_opacity = clamp_paint(
+            paint_float_knob(source, "brush_opacity", 1.0, frame_f) as f32,
+            1.0,
+            0.0,
+            1.0,
+        );
+        let brush_spacing = clamp_paint(
+            paint_float_knob(source, "brush_spacing", 0.25, frame_f) as f32,
+            0.25,
+            0.05,
+            2.0,
+        );
+        let clone_raw = paint_color_knob(source, "clone_offset", [0.0; 4], frame_f);
+        let clone_offset = [
+            if clone_raw[0].is_finite() {
+                clone_raw[0]
+            } else {
+                0.0
+            },
+            if clone_raw[1].is_finite() {
+                clone_raw[1]
+            } else {
+                0.0
+            },
+        ];
+        let clone_previous = source
+            .knobs
+            .get("clone_offset")
+            .cloned()
+            .unwrap_or(KnobValue::Color([0.0; 4]));
+        let clone_previous_color = match &clone_previous {
+            KnobValue::Color(color) => *color,
+            _ => [0.0; 4],
+        };
+        let lifetime_name = paint_text_knob(source, "lifetime", "single", frame_f);
+        let lifetime_mode = PaintLifetimeMode::from_name(&lifetime_name).unwrap_or_default();
+        let lifetime_start = paint_int_knob(source, "lifetime_start", 1, frame_f);
+        let lifetime_end = paint_int_knob(source, "lifetime_end", 100, frame_f);
+        let paint_data_knob = source
+            .knobs
+            .get("paint_data")
+            .cloned()
+            .unwrap_or_else(|| KnobValue::Text(String::new()));
+        let paint_data_text =
+            match effective_knob_value(source, "paint_data", &paint_data_knob, frame_f) {
+                KnobValue::Text(text) => text,
+                _ => String::new(),
+            };
+
+        let mut out = OverlayResponse::default();
+        let pointer_pressed = ui.input(|input| input.pointer.primary_pressed());
+        let pointer_down = ui.input(|input| input.pointer.primary_down());
+        let pointer_released = ui.input(|input| input.pointer.primary_released());
+        let ctrl_held = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+        let hover_pos = ui.input(|input| input.pointer.hover_pos());
+        let interact_pos = ui.input(|input| input.pointer.interact_pos());
+        let press_origin = ui.input(|input| input.pointer.press_origin());
+
+        // ---- Press: Ctrl+Click clone source picker or begin a stroke ----
+        if pointer_pressed
+            && let Some(press) = press_origin.or(hover_pos)
+            && response.rect.contains(press)
+        {
+            let logical = viewport.screen_to_image(press);
+            out.consumed_pointer = true;
+            if tool == PaintTool::Clone && ctrl_held {
+                self.paint_clone_anchor = Some(logical);
+                self.paint_active_stroke = None;
+                self.paint_pending_clone_offset = None;
+            } else {
+                if tool == PaintTool::Clone
+                    && let Some(source_point) = self.paint_clone_anchor.take()
+                {
+                    let new_offset = [source_point[0] - logical[0], source_point[1] - logical[1]];
+                    let changed = (new_offset[0] - clone_offset[0]).abs() > 1e-6
+                        || (new_offset[1] - clone_offset[1]).abs() > 1e-6;
+                    self.paint_pending_clone_offset = Some(PendingCloneOffset {
+                        new_offset,
+                        previous: clone_previous.clone(),
+                        changed,
+                    });
+                } else {
+                    self.paint_pending_clone_offset = None;
+                }
+                self.paint_active_stroke = Some(vec![logical]);
+                ui.ctx().request_repaint();
+            }
+        }
+
+        // ---- Drag: append spaced logical points while painting ----
+        if let Some(points) = self.paint_active_stroke.as_mut() {
+            if (pointer_down || pointer_released)
+                && let Some(pos) = interact_pos.or(hover_pos)
+            {
+                let logical = viewport.screen_to_image(pos);
+                let threshold = (brush_size * brush_spacing * 0.35).clamp(0.5, 4.0);
+                let should_push = if let Some(last) = points.last() {
+                    let dx = logical[0] - last[0];
+                    let dy = logical[1] - last[1];
+                    (dx * dx + dy * dy).sqrt() >= threshold
+                } else {
+                    true
+                };
+                if should_push {
+                    points.push(logical);
+                    ui.ctx().request_repaint();
+                }
+            }
+            out.consumed_pointer = true;
+        }
+
+        // ---- Release (or missed-release guard): commit one atomic stroke ----
+        if self.paint_active_stroke.is_some() && (pointer_released || !pointer_down) {
+            if let Some(points) = self.paint_active_stroke.take() {
+                let pending = self.paint_pending_clone_offset.take();
+                let stroke_offset = pending
+                    .as_ref()
+                    .map_or(clone_offset, |pending| pending.new_offset);
+                let mut next_doc = PaintDocument::decode(&paint_data_text);
+                let lifetime = match lifetime_mode {
+                    PaintLifetimeMode::SingleFrame => StrokeLifetime::SingleFrame(frame),
+                    PaintLifetimeMode::AllFrames => StrokeLifetime::AllFrames,
+                    PaintLifetimeMode::FrameRange => StrokeLifetime::FrameRange {
+                        start: lifetime_start,
+                        end: lifetime_end,
+                    },
+                };
+                let stroke = PaintStroke {
+                    id: next_doc.next_stroke_id(),
+                    tool,
+                    visible: true,
+                    lifetime,
+                    points,
+                    color: brush_color,
+                    size: brush_size,
+                    hardness: brush_hardness,
+                    opacity: brush_opacity,
+                    spacing: brush_spacing,
+                    clone_offset: stroke_offset,
+                };
+                next_doc.strokes.push(stroke);
+                let paint_command = UndoableCommand::SetKnob {
+                    node: edit_target,
+                    knob: "paint_data".to_string(),
+                    value: KnobValue::Text(next_doc.encode()),
+                    previous: paint_data_knob.clone(),
+                };
+                if let Some(pending) = pending
+                    && pending.changed
+                {
+                    let clone_command = UndoableCommand::SetKnob {
+                        node: edit_target,
+                        knob: "clone_offset".to_string(),
+                        value: KnobValue::Color([
+                            pending.new_offset[0],
+                            pending.new_offset[1],
+                            clone_previous_color[2],
+                            clone_previous_color[3],
+                        ]),
+                        previous: pending.previous,
+                    };
+                    out.commands
+                        .push(UndoableCommand::Batch(vec![clone_command, paint_command]));
+                } else {
+                    out.commands.push(paint_command);
+                }
+            } else {
+                self.paint_pending_clone_offset = None;
+            }
+            out.consumed_pointer = true;
+        }
+
+        // ---- Live stroke preview, brush cursor, and clone source reticle ----
+        let scale_x = (viewport.img_rect.width() / viewport.logical_width.max(1e-6)).max(1e-4);
+        let effective_clone_offset = self
+            .paint_pending_clone_offset
+            .as_ref()
+            .map_or(clone_offset, |pending| pending.new_offset);
+        let active_last_screen = self
+            .paint_active_stroke
+            .as_ref()
+            .and_then(|points| points.last())
+            .copied()
+            .map(|point| viewport.image_to_screen(point[0], point[1]));
+        let cursor_screen = if self.paint_active_stroke.is_some() {
+            interact_pos.or(hover_pos).or(active_last_screen)
+        } else {
+            hover_pos.filter(|pos| response.rect.contains(*pos))
+        };
+
+        if let Some(points) = self.paint_active_stroke.as_ref() {
+            let diameter = (brush_size * scale_x).max(1.0);
+            let radius = diameter * 0.5;
+            let color = paint_tool_color(tool);
+            for pair in points.windows(2) {
+                let a = viewport.image_to_screen(pair[0][0], pair[0][1]);
+                let b = viewport.image_to_screen(pair[1][0], pair[1][1]);
+                painter.line_segment([a, b], Stroke::new(diameter, color));
+            }
+            for point in points {
+                painter.circle_filled(viewport.image_to_screen(point[0], point[1]), radius, color);
+            }
+        }
+
+        if let Some(cursor_screen) = cursor_screen {
+            let cursor_logical = viewport.screen_to_image(cursor_screen);
+            let outer_radius = (brush_size * 0.5 * scale_x).max(1.0);
+            let color = paint_tool_color(tool);
+            painter.circle_stroke(cursor_screen, outer_radius, Stroke::new(1.5, color));
+            if brush_hardness > 0.01 {
+                let hardness_color =
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150);
+                draw_dashed_circle(
+                    painter,
+                    cursor_screen,
+                    (outer_radius * brush_hardness).max(0.5),
+                    Stroke::new(1.0, hardness_color),
+                );
+            }
+            if tool == PaintTool::Clone {
+                let source_logical = self.paint_clone_anchor.unwrap_or([
+                    cursor_logical[0] + effective_clone_offset[0],
+                    cursor_logical[1] + effective_clone_offset[1],
+                ]);
+                let source_screen = viewport.image_to_screen(source_logical[0], source_logical[1]);
+                let tether = Color32::from_rgba_unmultiplied(
+                    color.r(),
+                    color.g(),
+                    color.b(),
+                    PAINT_CLONE_TETHER_ALPHA,
+                );
+                painter.extend(egui::Shape::dashed_line(
+                    &[cursor_screen, source_screen],
+                    Stroke::new(1.0, tether),
+                    5.0,
+                    4.0,
+                ));
+                draw_dashed_circle(
+                    painter,
+                    source_screen,
+                    PAINT_CLONE_SOURCE_RADIUS,
+                    Stroke::new(1.5, color),
+                );
+                let cross = PAINT_CLONE_CROSSHAIR;
+                painter.line_segment(
+                    [
+                        source_screen - Vec2::new(cross, 0.0),
+                        source_screen + Vec2::new(cross, 0.0),
+                    ],
+                    Stroke::new(1.0, color),
+                );
+                painter.line_segment(
+                    [
+                        source_screen - Vec2::new(0.0, cross),
+                        source_screen + Vec2::new(0.0, cross),
+                    ],
+                    Stroke::new(1.0, color),
+                );
+                painter.text(
+                    source_screen + Vec2::new(cross + 2.0, -cross),
+                    Align2::LEFT_BOTTOM,
+                    "SRC",
+                    FontId::proportional(10.0),
+                    color,
+                );
+            }
+        }
 
         out
     }
@@ -3220,6 +3595,87 @@ pub(crate) fn draw_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stro
     painter.extend(egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0));
 }
 
+/// Draws a dashed circle outline for the paint hardness and clone-source rings.
+fn draw_dashed_circle(painter: &egui::Painter, center: Pos2, radius: f32, stroke: Stroke) {
+    if !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    const SEGMENTS: usize = 32;
+    let mut points = Vec::with_capacity(SEGMENTS + 1);
+    for index in 0..=SEGMENTS {
+        let angle = std::f32::consts::TAU * index as f32 / SEGMENTS as f32;
+        points.push(center + Vec2::new(angle.cos() * radius, angle.sin() * radius));
+    }
+    painter.extend(egui::Shape::dashed_line(&points, stroke, 4.0, 3.0));
+}
+
+fn paint_tool_color(tool: PaintTool) -> Color32 {
+    match tool {
+        PaintTool::Brush => PAINT_BRUSH_COLOR,
+        PaintTool::Clone => PAINT_CLONE_COLOR,
+        PaintTool::Reveal => PAINT_REVEAL_COLOR,
+        PaintTool::Eraser => PAINT_ERASER_COLOR,
+    }
+}
+
+fn clamp_paint(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn paint_text_knob(node: &CanvasNode, name: &str, default: &str, frame: f64) -> String {
+    let base = node
+        .knobs
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| KnobValue::Text(default.to_string()));
+    match effective_knob_value(node, name, &base, frame) {
+        KnobValue::Text(text) => text,
+        _ => default.to_string(),
+    }
+}
+
+fn paint_float_knob(node: &CanvasNode, name: &str, default: f64, frame: f64) -> f64 {
+    let base = node
+        .knobs
+        .get(name)
+        .cloned()
+        .unwrap_or(KnobValue::Float(default));
+    match effective_knob_value(node, name, &base, frame) {
+        KnobValue::Float(value) => value,
+        KnobValue::Int(value) => value as f64,
+        _ => default,
+    }
+}
+
+fn paint_int_knob(node: &CanvasNode, name: &str, default: i64, frame: f64) -> i64 {
+    let base = node
+        .knobs
+        .get(name)
+        .cloned()
+        .unwrap_or(KnobValue::Int(default));
+    match effective_knob_value(node, name, &base, frame) {
+        KnobValue::Int(value) => value,
+        KnobValue::Float(value) => value.round() as i64,
+        _ => default,
+    }
+}
+
+fn paint_color_knob(node: &CanvasNode, name: &str, default: [f32; 4], frame: f64) -> [f32; 4] {
+    let base = node
+        .knobs
+        .get(name)
+        .cloned()
+        .unwrap_or(KnobValue::Color(default));
+    match effective_knob_value(node, name, &base, frame) {
+        KnobValue::Color(color) => color,
+        _ => default,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4558,6 +5014,431 @@ mod tests {
         // Drag state should still be active.
         assert!(state.tracker_drag.is_some());
         assert_eq!(state.tracker_drag_value, Some([200.0, 200.0]));
+    }
+
+    /// Runs one egui pass through `OverlayState::show_and_handle` for a
+    /// `RotoPaint` node and returns its response plus emitted commands.
+    fn paint_overlay_pass(
+        ctx: &egui::Context,
+        state: &mut OverlayState,
+        graph: &GraphMirror,
+        node_id: NodeId,
+        viewport: OverlayViewport,
+        modifiers: Modifiers,
+        events: Vec<egui::Event>,
+    ) -> OverlayResponse {
+        let mut captured: Option<OverlayResponse> = None;
+        let mut events = events;
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        let output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click());
+                    captured = Some(state.show_and_handle(
+                        ui,
+                        &ctx.debug_painter(),
+                        &response,
+                        viewport,
+                        graph,
+                        Some(node_id),
+                    ));
+                });
+            },
+        );
+        output.drop_without_applying_deltas();
+        captured.unwrap_or_default()
+    }
+
+    fn paint_viewport(frame: f64) -> OverlayViewport {
+        OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0)),
+            1000.0,
+            1000.0,
+            frame,
+            None,
+        )
+    }
+
+    fn paint_pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn add_roto_paint_node(graph: &mut GraphMirror, id: NodeId) {
+        graph.apply_command(&UndoableCommand::AddNode {
+            id,
+            kind: "RotoPaint".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+    }
+
+    #[test]
+    fn roto_paint_freehand_drag_emits_one_knob_on_release() {
+        let node_id = NodeId(40);
+        let mut graph = GraphMirror::default();
+        add_roto_paint_node(&mut graph, node_id);
+        let viewport = paint_viewport(10.0);
+        let ctx = egui::Context::default();
+        let mut state = OverlayState::default();
+
+        let p0 = viewport.image_to_screen(100.0, 100.0);
+        let p1 = viewport.image_to_screen(140.0, 120.0);
+        let p2 = viewport.image_to_screen(200.0, 140.0);
+
+        let press = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![
+                egui::Event::PointerMoved(p0),
+                paint_pointer_button(p0, true),
+            ],
+        );
+        assert!(press.commands.is_empty());
+        assert!(press.consumed_pointer);
+        assert!(state.paint_active_stroke.is_some());
+
+        for (step, pos) in [p1, p2].into_iter().enumerate() {
+            let out = paint_overlay_pass(
+                &ctx,
+                &mut state,
+                &graph,
+                node_id,
+                viewport,
+                Modifiers::default(),
+                vec![egui::Event::PointerMoved(pos)],
+            );
+            assert!(
+                out.commands.is_empty(),
+                "mid-drag frame {step} must not emit commands"
+            );
+        }
+        let points = state.paint_active_stroke.as_ref().expect("active stroke");
+        assert!(
+            points.len() >= 3,
+            "expected multiple points, got {points:?}"
+        );
+
+        let release = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![
+                egui::Event::PointerMoved(p2),
+                paint_pointer_button(p2, false),
+            ],
+        );
+        assert!(state.paint_active_stroke.is_none());
+        assert_eq!(release.commands.len(), 1, "release emits one command");
+        let UndoableCommand::SetKnob {
+            node,
+            knob,
+            value,
+            previous,
+        } = &release.commands[0]
+        else {
+            panic!("expected SetKnob, got {:?}", release.commands[0]);
+        };
+        assert_eq!(*node, node_id);
+        assert_eq!(knob, "paint_data");
+        assert_eq!(*previous, KnobValue::Text(String::new()));
+        let KnobValue::Text(encoded) = value else {
+            panic!("expected paint_data text");
+        };
+        let doc = PaintDocument::decode(encoded);
+        assert_eq!(doc.strokes.len(), 1);
+        let stroke = &doc.strokes[0];
+        assert_eq!(stroke.id, 1);
+        assert_eq!(stroke.tool, PaintTool::Brush);
+        assert!(stroke.visible);
+        assert_eq!(stroke.lifetime, StrokeLifetime::SingleFrame(10));
+        assert!(stroke.points.len() >= 3);
+        assert!((stroke.points[0][0] - 100.0).abs() < 1e-3);
+        assert!((stroke.points[0][1] - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn roto_paint_clone_ctrl_click_sets_offset_and_commits_batch() {
+        let node_id = NodeId(41);
+        let mut graph = GraphMirror::default();
+        add_roto_paint_node(&mut graph, node_id);
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: node_id,
+            knob: "tool".into(),
+            value: KnobValue::Text("clone".into()),
+            previous: KnobValue::Text("brush".into()),
+        });
+        let viewport = paint_viewport(1.0);
+        let ctx = egui::Context::default();
+        let mut state = OverlayState::default();
+        let src = viewport.image_to_screen(300.0, 320.0);
+        let dest = viewport.image_to_screen(200.0, 210.0);
+        let drag = viewport.image_to_screen(230.0, 230.0);
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let pick = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            ctrl,
+            vec![
+                egui::Event::PointerMoved(src),
+                paint_pointer_button(src, true),
+            ],
+        );
+        assert!(pick.consumed_pointer);
+        assert!(pick.commands.is_empty());
+        let anchor = state.paint_clone_anchor.expect("clone anchor recorded");
+        assert!((anchor[0] - 300.0).abs() < 1e-3);
+        assert!((anchor[1] - 320.0).abs() < 1e-3);
+        let _ = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![paint_pointer_button(src, false)],
+        );
+
+        let _press = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![
+                egui::Event::PointerMoved(dest),
+                paint_pointer_button(dest, true),
+            ],
+        );
+        assert!(state.paint_clone_anchor.is_none());
+        let _drag = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![egui::Event::PointerMoved(drag)],
+        );
+        let release = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![
+                egui::Event::PointerMoved(drag),
+                paint_pointer_button(drag, false),
+            ],
+        );
+        assert_eq!(release.commands.len(), 1, "expected one atomic Batch");
+        let UndoableCommand::Batch(inner) = &release.commands[0] else {
+            panic!("expected Batch, got {:?}", release.commands[0]);
+        };
+        assert_eq!(inner.len(), 2, "clone offset plus paint_data");
+        let mut saw_offset = false;
+        let mut saw_paint = false;
+        for command in inner {
+            let UndoableCommand::SetKnob {
+                node, knob, value, ..
+            } = command
+            else {
+                panic!("expected SetKnob inside Batch");
+            };
+            assert_eq!(*node, node_id);
+            if knob == "clone_offset" {
+                let KnobValue::Color(color) = value else {
+                    panic!("clone_offset must be Color");
+                };
+                assert!((color[0] - 100.0).abs() < 1e-3, "dx: {}", color[0]);
+                assert!((color[1] - 110.0).abs() < 1e-3, "dy: {}", color[1]);
+                saw_offset = true;
+            } else if knob == "paint_data" {
+                let KnobValue::Text(encoded) = value else {
+                    panic!("paint_data must be Text");
+                };
+                let doc = PaintDocument::decode(encoded);
+                assert_eq!(doc.strokes.len(), 1);
+                let stroke = &doc.strokes[0];
+                assert_eq!(stroke.tool, PaintTool::Clone);
+                assert!((stroke.clone_offset[0] - 100.0).abs() < 1e-3);
+                assert!((stroke.clone_offset[1] - 110.0).abs() < 1e-3);
+                assert!((stroke.points[0][0] - 200.0).abs() < 1e-3);
+                assert!((stroke.points[0][1] - 210.0).abs() < 1e-3);
+                saw_paint = true;
+            } else {
+                panic!("unexpected knob {knob}");
+            }
+        }
+        assert!(
+            saw_offset && saw_paint,
+            "batch missing clone_offset/paint_data"
+        );
+    }
+
+    #[test]
+    fn roto_paint_clone_root_preserves_existing_strokes() {
+        let root_id = NodeId(42);
+        let clone_id = NodeId(43);
+        let mut graph = GraphMirror::default();
+        add_roto_paint_node(&mut graph, root_id);
+        add_roto_paint_node(&mut graph, clone_id);
+        graph.apply_command(&UndoableCommand::SetCloneSource {
+            node: clone_id,
+            source: Some(root_id),
+            previous: None,
+        });
+        let existing = PaintDocument {
+            strokes: vec![PaintStroke {
+                id: 7,
+                tool: PaintTool::Reveal,
+                visible: true,
+                lifetime: StrokeLifetime::AllFrames,
+                points: vec![[20.0, 30.0], [60.0, 70.0]],
+                color: [0.2, 0.3, 0.4, 1.0],
+                size: 12.0,
+                hardness: 0.8,
+                opacity: 0.9,
+                spacing: 0.2,
+                clone_offset: [0.0, 0.0],
+            }],
+        };
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: root_id,
+            knob: "paint_data".into(),
+            value: KnobValue::Text(existing.encode()),
+            previous: KnobValue::Text(String::new()),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: root_id,
+            knob: "tool".into(),
+            value: KnobValue::Text("eraser".into()),
+            previous: KnobValue::Text("brush".into()),
+        });
+
+        let viewport = paint_viewport(1.0);
+        let ctx = egui::Context::default();
+        let mut state = OverlayState::default();
+        let p0 = viewport.image_to_screen(400.0, 400.0);
+        let p1 = viewport.image_to_screen(460.0, 430.0);
+
+        let _press = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            clone_id,
+            viewport,
+            Modifiers::default(),
+            vec![
+                egui::Event::PointerMoved(p0),
+                paint_pointer_button(p0, true),
+            ],
+        );
+        let _drag = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            clone_id,
+            viewport,
+            Modifiers::default(),
+            vec![egui::Event::PointerMoved(p1)],
+        );
+        let release = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            clone_id,
+            viewport,
+            Modifiers::default(),
+            vec![
+                egui::Event::PointerMoved(p1),
+                paint_pointer_button(p1, false),
+            ],
+        );
+        assert_eq!(release.commands.len(), 1);
+        let UndoableCommand::SetKnob {
+            node,
+            knob,
+            value,
+            previous,
+        } = &release.commands[0]
+        else {
+            panic!("expected SetKnob");
+        };
+        assert_eq!(*node, root_id, "must commit to clone root");
+        assert_eq!(knob, "paint_data");
+        let KnobValue::Text(prev) = previous else {
+            panic!("expected previous text");
+        };
+        assert_eq!(PaintDocument::decode(prev), existing);
+        let KnobValue::Text(encoded) = value else {
+            panic!("expected paint_data text");
+        };
+        let doc = PaintDocument::decode(encoded);
+        assert_eq!(doc.strokes.len(), 2, "existing stroke must be preserved");
+        assert_eq!(doc.strokes[0], existing.strokes[0]);
+        assert_eq!(doc.strokes[1].id, 8, "next id continues after existing 7");
+        assert_eq!(doc.strokes[1].tool, PaintTool::Eraser);
+    }
+
+    #[test]
+    fn roto_paint_missed_release_clears_and_finalizes_stroke() {
+        let node_id = NodeId(44);
+        let mut graph = GraphMirror::default();
+        add_roto_paint_node(&mut graph, node_id);
+        let viewport = paint_viewport(1.0);
+        let ctx = egui::Context::default();
+        let mut state = OverlayState {
+            paint_node_id: Some(node_id),
+            paint_active_stroke: Some(vec![[50.0, 60.0], [90.0, 110.0]]),
+            ..Default::default()
+        };
+        let out = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            Vec::new(),
+        );
+        assert!(state.paint_active_stroke.is_none());
+        assert_eq!(out.commands.len(), 1);
+        let UndoableCommand::SetKnob { knob, value, .. } = &out.commands[0] else {
+            panic!("expected SetKnob on missed release");
+        };
+        assert_eq!(knob, "paint_data");
+        let KnobValue::Text(encoded) = value else {
+            panic!("expected text");
+        };
+        let doc = PaintDocument::decode(encoded);
+        assert_eq!(doc.strokes.len(), 1);
+        assert_eq!(doc.strokes[0].points, vec![[50.0, 60.0], [90.0, 110.0]]);
     }
 
     /// Live drag preview: during an active PatternCorner drag, the search box

@@ -14,7 +14,9 @@ use tanova_kernel::{
 
 use crate::canvas::{CanvasNode, GraphMirror, corner_pin_format_knobs, infer_upstream_format};
 use crate::theme::{StudioTheme, node_category, palette};
-use tanova_render::{GradeChannels, RotoDocument};
+use tanova_render::{
+    GradeChannels, PaintDocument, PaintLifetimeMode, PaintTool, RotoDocument, StrokeLifetime,
+};
 
 pub fn knob_matches_default(current: &KnobValue, default: &KnobValue) -> bool {
     match (current, default) {
@@ -29,7 +31,10 @@ pub fn knob_matches_default(current: &KnobValue, default: &KnobValue) -> bool {
 fn resettable_knob(kind: &str, name: &str) -> bool {
     !matches!(
         (kind, name),
-        (_, "name") | ("Roto", "roto_data") | ("BackdropNode", "label" | "bdwidth" | "bdheight")
+        (_, "name")
+            | ("Roto", "roto_data")
+            | ("RotoPaint", "paint_data")
+            | ("BackdropNode", "label" | "bdwidth" | "bdheight")
     )
 }
 
@@ -119,6 +124,312 @@ fn is_tracker_point_knob(name: &str) -> bool {
         name.as_bytes(),
         [b't', b'r', b'a', b'c', b'k', b'1'..=b'4', ..]
     )
+}
+
+/// Knobs owned by the dedicated top `RotoPaint` inspector and therefore
+/// skipped by the generic knob grid.
+fn is_roto_paint_owned_knob(name: &str) -> bool {
+    matches!(
+        name,
+        "tool" | "lifetime" | "lifetime_start" | "lifetime_end" | "clone_offset"
+    )
+}
+
+#[cfg(test)]
+fn record_paint_rect(node_id: NodeId, key: String, rect: egui::Rect) {
+    KNOB_WIDGET_RECTS.with(|rects| {
+        rects.borrow_mut().insert((node_id, key), rect);
+    });
+}
+
+fn paint_tool_display(tool: PaintTool) -> &'static str {
+    match tool {
+        PaintTool::Brush => "Brush",
+        PaintTool::Clone => "Clone",
+        PaintTool::Reveal => "Reveal",
+        PaintTool::Eraser => "Eraser",
+    }
+}
+
+fn paint_lifetime_display(mode: PaintLifetimeMode) -> &'static str {
+    match mode {
+        PaintLifetimeMode::SingleFrame => "Single Frame",
+        PaintLifetimeMode::AllFrames => "All Frames",
+        PaintLifetimeMode::FrameRange => "Frame Range",
+    }
+}
+
+fn stroke_lifetime_label(lifetime: StrokeLifetime) -> String {
+    match lifetime {
+        StrokeLifetime::SingleFrame(frame) => format!("F{frame}"),
+        StrokeLifetime::AllFrames => "All".to_string(),
+        StrokeLifetime::FrameRange { start, end } => format!("{start}..{end}"),
+    }
+}
+
+fn paint_knob_base(node: &CanvasNode, name: &str, default: KnobValue, frame: f64) -> KnobValue {
+    let base = node.knobs.get(name).cloned().unwrap_or(default);
+    effective_knob_value(node, name, &base, frame)
+}
+
+/// Renders the dedicated top `RotoPaint` inspector: tool pills, clone offset,
+/// stroke lifetime authoring, and the scrollable stroke manager. Brush
+/// attributes remain in the generic knob grid below.
+fn render_roto_paint_card(
+    ui: &mut Ui,
+    node: &CanvasNode,
+    edit_target: NodeId,
+    frame: f64,
+    messages: &mut Vec<KernelMessage>,
+) {
+    let tool_effective = paint_knob_base(node, "tool", KnobValue::Text("brush".into()), frame);
+    let tool = match &tool_effective {
+        KnobValue::Text(name) => PaintTool::from_name(name).unwrap_or_default(),
+        _ => PaintTool::Brush,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Tool");
+        for candidate in PaintTool::ALL {
+            let active = candidate == tool;
+            let response = ui.selectable_label(active, paint_tool_display(candidate));
+            #[cfg(test)]
+            record_paint_rect(
+                node.id,
+                format!("tool.{}", candidate.as_str()),
+                response.rect,
+            );
+            if response.clicked() && !active {
+                messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                    node: edit_target,
+                    knob: "tool".into(),
+                    value: KnobValue::Text(candidate.as_str().into()),
+                    previous: tool_effective.clone(),
+                }));
+            }
+        }
+    });
+
+    if tool == PaintTool::Clone {
+        let clone_effective =
+            paint_knob_base(node, "clone_offset", KnobValue::Color([0.0; 4]), frame);
+        let previous_clone = clone_effective.clone();
+        let mut offset = match &clone_effective {
+            KnobValue::Color(color) => *color,
+            _ => [0.0; 4],
+        };
+        let original_offset = offset;
+        let mut edited = false;
+        let mut reset_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Clone");
+            ui.label("Offset X");
+            let x = ui.add(DragValue::new(&mut offset[0]).speed(1.0));
+            #[cfg(test)]
+            record_paint_rect(node.id, "clone_offset.X".into(), x.rect);
+            edited |= x.changed();
+            ui.label("Offset Y");
+            let y = ui.add(DragValue::new(&mut offset[1]).speed(1.0));
+            #[cfg(test)]
+            record_paint_rect(node.id, "clone_offset.Y".into(), y.rect);
+            edited |= y.changed();
+            let reset_enabled = original_offset[0] != 0.0 || original_offset[1] != 0.0;
+            let reset = ui.add_enabled(reset_enabled, egui::Button::new("[Reset]").small());
+            #[cfg(test)]
+            record_paint_rect(node.id, "clone_offset.reset".into(), reset.rect);
+            if reset.clicked() {
+                offset[0] = 0.0;
+                offset[1] = 0.0;
+                reset_clicked = true;
+            }
+        });
+        if reset_clicked || (edited && offset != original_offset) {
+            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: edit_target,
+                knob: "clone_offset".into(),
+                value: KnobValue::Color(offset),
+                previous: previous_clone,
+            }));
+        }
+        ui.label(
+            RichText::new("Ctrl+Click in Viewer to pick clone source")
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+    }
+
+    let lifetime_effective =
+        paint_knob_base(node, "lifetime", KnobValue::Text("single".into()), frame);
+    let lifetime_mode = match &lifetime_effective {
+        KnobValue::Text(name) => PaintLifetimeMode::from_name(name).unwrap_or_default(),
+        _ => PaintLifetimeMode::SingleFrame,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Lifetime");
+        let mut selected = lifetime_mode;
+        let mut picked = false;
+        let combo_response = ComboBox::from_id_salt((node.id.0, "roto_paint_lifetime"))
+            .width(110.0)
+            .selected_text(paint_lifetime_display(lifetime_mode))
+            .show_ui(ui, |ui| {
+                for mode in PaintLifetimeMode::ALL {
+                    if ui
+                        .selectable_value(&mut selected, mode, paint_lifetime_display(mode))
+                        .changed()
+                    {
+                        picked = true;
+                    }
+                }
+            })
+            .response;
+        #[cfg(test)]
+        record_paint_rect(node.id, "lifetime.combo".into(), combo_response.rect);
+        #[cfg(not(test))]
+        let _ = combo_response;
+        if picked && selected != lifetime_mode {
+            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: edit_target,
+                knob: "lifetime".into(),
+                value: KnobValue::Text(selected.as_str().into()),
+                previous: lifetime_effective.clone(),
+            }));
+        }
+    });
+    if lifetime_mode == PaintLifetimeMode::FrameRange {
+        let start_effective = paint_knob_base(node, "lifetime_start", KnobValue::Int(1), frame);
+        let end_effective = paint_knob_base(node, "lifetime_end", KnobValue::Int(100), frame);
+        let mut start = match &start_effective {
+            KnobValue::Int(value) => *value,
+            _ => 1,
+        };
+        let mut end = match &end_effective {
+            KnobValue::Int(value) => *value,
+            _ => 100,
+        };
+        let mut changed_start = None;
+        let mut changed_end = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Start");
+            let start_resp = ui.add(
+                DragValue::new(&mut start)
+                    .speed(1.0)
+                    .range(-100_000..=100_000),
+            );
+            #[cfg(test)]
+            record_paint_rect(node.id, "lifetime_start".into(), start_resp.rect);
+            if start_resp.changed() {
+                changed_start = Some(KnobValue::Int(start));
+            }
+            ui.label("End");
+            let end_resp = ui.add(
+                DragValue::new(&mut end)
+                    .speed(1.0)
+                    .range(-100_000..=100_000),
+            );
+            #[cfg(test)]
+            record_paint_rect(node.id, "lifetime_end".into(), end_resp.rect);
+            if end_resp.changed() {
+                changed_end = Some(KnobValue::Int(end));
+            }
+        });
+        if let Some(value) = changed_start {
+            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: edit_target,
+                knob: "lifetime_start".into(),
+                value,
+                previous: start_effective,
+            }));
+        }
+        if let Some(value) = changed_end {
+            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: edit_target,
+                knob: "lifetime_end".into(),
+                value,
+                previous: end_effective,
+            }));
+        }
+    }
+
+    let paint_effective =
+        paint_knob_base(node, "paint_data", KnobValue::Text(String::new()), frame);
+    let paint_text = match &paint_effective {
+        KnobValue::Text(text) => text.clone(),
+        _ => String::new(),
+    };
+    let doc = PaintDocument::decode(&paint_text);
+    let frame_i64 = frame.round() as i64;
+    let total = doc.strokes.len();
+    let active_count = doc.active_strokes_at(frame_i64).count();
+    let mut pending_doc: Option<PaintDocument> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Strokes ({total})"));
+        ui.label(format!("Active: {active_count}"));
+        let undo = ui.add_enabled(total > 0, egui::Button::new("[Undo Last]").small());
+        #[cfg(test)]
+        record_paint_rect(node.id, "strokes.undo".into(), undo.rect);
+        if undo.clicked() {
+            let mut next = doc.clone();
+            next.strokes.pop();
+            pending_doc = Some(next);
+        }
+        let clear = ui.add_enabled(total > 0, egui::Button::new("[Clear All]").small());
+        #[cfg(test)]
+        record_paint_rect(node.id, "strokes.clear".into(), clear.rect);
+        if clear.clicked() {
+            pending_doc = Some(PaintDocument::default());
+        }
+    });
+    if total > 0 {
+        egui::ScrollArea::vertical()
+            .id_salt((node.id.0, "roto_paint_strokes"))
+            .max_height(140.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (index, stroke) in doc.strokes.iter().enumerate() {
+                    let active = stroke.lifetime.is_active_at(frame_i64);
+                    let mut visible = stroke.visible;
+                    ui.horizontal_wrapped(|ui| {
+                        let vis = ui.checkbox(&mut visible, "");
+                        #[cfg(test)]
+                        record_paint_rect(node.id, format!("strokes.visible.{index}"), vis.rect);
+                        if vis.changed() {
+                            let mut next = doc.clone();
+                            next.strokes[index].visible = visible;
+                            pending_doc = Some(next);
+                        }
+                        let label = format!(
+                            "#{} {} \u{00B7} {}",
+                            index + 1,
+                            paint_tool_display(stroke.tool),
+                            stroke_lifetime_label(stroke.lifetime)
+                        );
+                        let mut text = RichText::new(label);
+                        if !active {
+                            text = text.color(ui.visuals().weak_text_color());
+                        }
+                        ui.label(text);
+                        let delete = ui.small_button("[X]");
+                        #[cfg(test)]
+                        record_paint_rect(node.id, format!("strokes.delete.{index}"), delete.rect);
+                        if delete.clicked() {
+                            let mut next = doc.clone();
+                            next.strokes.remove(index);
+                            pending_doc = Some(next);
+                        }
+                    });
+                }
+            });
+    }
+    if let Some(next) = pending_doc {
+        let encoded = next.encode();
+        if encoded != paint_text {
+            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: edit_target,
+                knob: "paint_data".into(),
+                value: KnobValue::Text(encoded),
+                previous: paint_effective,
+            }));
+        }
+    }
 }
 
 fn is_grade_color_knob(kind: &str, name: &str) -> bool {
@@ -1272,6 +1583,7 @@ impl PropertiesPanel {
             for (name, _) in node.knobs.iter() {
                 if name != "name"
                     && !(node.kind == "Roto" && name == "roto_data")
+                    && !(node.kind == "RotoPaint" && name == "paint_data")
                     && !(node.kind == "Tracker" && is_tracker_point_knob(name))
                 {
                     counts[usize::from(is_settings_knob(&node.kind, name))] += 1;
@@ -2088,6 +2400,12 @@ impl PropertiesPanel {
             });
         }
 
+        // --- RotoPaint dedicated top inspector ------------------------------
+        if node.kind == "RotoPaint" {
+            render_roto_paint_card(ui, node, edit_target, self.current_frame, &mut messages);
+            ui.separator();
+        }
+
         let mut draw_knobs = |ui: &mut Ui| {
             let card_width = ui.available_width();
             let label_width = (card_width * 0.43).clamp(96.0, 146.0);
@@ -2098,6 +2416,8 @@ impl PropertiesPanel {
                     // interactive Viewer shape controls, not a text field.
                     if name == "name"
                         || (node.kind == "Roto" && name == "roto_data")
+                        || (node.kind == "RotoPaint"
+                            && (name == "paint_data" || is_roto_paint_owned_knob(name)))
                         || (node.kind == "Tracker" && is_tracker_point_knob(name))
                     {
                         continue;
@@ -2383,6 +2703,10 @@ impl PropertiesPanel {
                                     ui.add(editor.range(1..=16))
                                 } else if node.kind == "Noise" && name == "octaves" {
                                     ui.add(editor.range(1..=10))
+                                } else if node.kind == "RotoPaint"
+                                    && matches!(name, "format_width" | "format_height")
+                                {
+                                    ui.add(editor.range(1..=8192))
                                 } else {
                                     ui.add(editor)
                                 };
@@ -3653,6 +3977,11 @@ fn float_knob_range(kind: &str, name: &str) -> Option<(f64, f64, f64)> {
         ("CornerPin2D", "filter") => Some((0.0, 1.0, 0.01)),
         ("Roto", "opacity") => Some((0.0, 1.0, 0.01)),
         ("Roto", "feather") => Some((0.0, 64.0, 0.1)),
+        ("RotoPaint", "brush_size") => Some((1.0, 512.0, 0.5)),
+        ("RotoPaint", "brush_hardness") => Some((0.0, 1.0, 0.01)),
+        ("RotoPaint", "brush_opacity") => Some((0.0, 1.0, 0.01)),
+        ("RotoPaint", "brush_spacing") => Some((0.05, 2.0, 0.01)),
+        ("RotoPaint", "mix") => Some((0.0, 1.0, 0.01)),
         ("Text", "size") => Some((4.0, 512.0, 0.5)),
         ("Text", "box_padding") => Some((0.0, 256.0, 0.5)),
         ("Text", "pos_x") => Some((-2.0, 3.0, 0.005)),
@@ -3731,6 +4060,8 @@ fn choice_options(kind: &str, name: &str) -> Option<&'static [&'static str]> {
         "ramp_type" if kind == "Ramp" => Some(RAMP_MODES),
         "output" if kind == "Roto" => Some(ROTO_OUTPUT_MODES),
         "combine" if kind == "Roto" => Some(ROTO_COMBINE_MODES),
+        "tool" if kind == "RotoPaint" => Some(&["brush", "clone", "reveal", "eraser"]),
+        "lifetime" if kind == "RotoPaint" => Some(&["single", "all", "range"]),
         "type" if kind == "Noise" => Some(NOISE_TYPES),
         "output" if kind == "Noise" => Some(NOISE_OUTPUTS),
         "preset" if kind == "Grain" => Some(GRAIN_PRESETS),
@@ -6604,5 +6935,552 @@ mod tests {
             },
         );
         _output.drop_without_applying_deltas();
+    }
+    fn roto_paint_test_graph(
+        tool: &str,
+        lifetime: &str,
+        clone_offset: [f32; 4],
+        strokes: &[tanova_render::PaintStroke],
+    ) -> (Dag, GraphMirror) {
+        tanova_nodes::ensure_linked();
+        let mut dag = Dag::new();
+        dag.add_node(NODE, "RotoPaint").expect("RotoPaint");
+        let doc = PaintDocument {
+            strokes: strokes.to_vec(),
+        };
+        for (name, value) in [
+            ("paint_data", KnobValue::Text(doc.encode())),
+            ("tool", KnobValue::Text(tool.into())),
+            ("clone_offset", KnobValue::Color(clone_offset)),
+            ("lifetime", KnobValue::Text(lifetime.into())),
+            ("lifetime_start", KnobValue::Int(1)),
+            ("lifetime_end", KnobValue::Int(50)),
+        ] {
+            dag.set_knob(NODE, name, value).expect("RotoPaint knob");
+        }
+        let graph = GraphMirror::from_dag(&dag, None, None);
+        (dag, graph)
+    }
+
+    fn show_roto_paint_panel(
+        ctx: &egui::Context,
+        panel: &mut PropertiesPanel,
+        graph: &GraphMirror,
+        width: f32,
+        events: Vec<Event>,
+    ) -> Vec<KernelMessage> {
+        let mut messages = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1000.0));
+        ctx.run_pass(
+            egui::RawInput {
+                events,
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            messages = panel.show_bin(ui, graph, Some(NODE), |_| None);
+                        });
+                });
+            },
+        )
+        .drop_without_applying_deltas();
+        messages
+    }
+
+    fn click_roto_paint_control(
+        ctx: &egui::Context,
+        panel: &mut PropertiesPanel,
+        graph: &GraphMirror,
+        width: f32,
+        key: &str,
+    ) -> Vec<KernelMessage> {
+        let _ = show_roto_paint_panel(ctx, panel, graph, width, vec![]);
+        let center = knob_rect(key).center();
+        let _ = show_roto_paint_panel(ctx, panel, graph, width, vec![Event::PointerMoved(center)]);
+        let mut messages = show_roto_paint_panel(
+            ctx,
+            panel,
+            graph,
+            width,
+            vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        messages.extend(show_roto_paint_panel(
+            ctx,
+            panel,
+            graph,
+            width,
+            vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ));
+        messages
+    }
+
+    fn decode_roto_paint(graph: &GraphMirror) -> PaintDocument {
+        let Some(KnobValue::Text(text)) = graph
+            .node(NODE)
+            .and_then(|node| node.knobs.get("paint_data"))
+        else {
+            panic!("missing RotoPaint paint_data");
+        };
+        PaintDocument::decode(text)
+    }
+
+    #[test]
+    fn roto_paint_properties_hide_raw_and_owned_knobs() {
+        let (_dag, graph) = roto_paint_test_graph("brush", "single", [0.0; 4], &[]);
+        assert!(!resettable_knob("RotoPaint", "paint_data"));
+        assert!(resettable_knob("RotoPaint", "tool"));
+        assert_eq!(
+            float_knob_range("RotoPaint", "brush_size"),
+            Some((1.0, 512.0, 0.5))
+        );
+        assert_eq!(
+            float_knob_range("RotoPaint", "brush_hardness"),
+            Some((0.0, 1.0, 0.01))
+        );
+        assert_eq!(
+            float_knob_range("RotoPaint", "brush_opacity"),
+            Some((0.0, 1.0, 0.01))
+        );
+        assert_eq!(
+            float_knob_range("RotoPaint", "brush_spacing"),
+            Some((0.05, 2.0, 0.01))
+        );
+        assert_eq!(float_knob_range("RotoPaint", "mix"), Some((0.0, 1.0, 0.01)));
+        assert_eq!(
+            choice_options("RotoPaint", "tool"),
+            Some(["brush", "clone", "reveal", "eraser"].as_slice())
+        );
+        assert_eq!(
+            choice_options("RotoPaint", "lifetime"),
+            Some(["single", "all", "range"].as_slice())
+        );
+
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel::default();
+        let labels = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        for hidden in [
+            "paint_data",
+            "tool",
+            "lifetime",
+            "lifetime_start",
+            "lifetime_end",
+            "clone_offset",
+        ] {
+            assert!(
+                labels.iter().all(|(text, _, _)| text != hidden),
+                "{hidden} must not render in the generic grid: {labels:?}"
+            );
+            assert!(
+                !KNOB_WIDGET_RECTS
+                    .with(|rects| { rects.borrow().contains_key(&(NODE, hidden.to_string())) }),
+                "{hidden} must be owned by the dedicated card"
+            );
+        }
+        for kept in [
+            "brush_color",
+            "brush_size",
+            "brush_hardness",
+            "brush_opacity",
+            "brush_spacing",
+            "mix",
+            "format_width",
+            "format_height",
+        ] {
+            assert!(
+                labels.iter().any(|(text, _, _)| text == kept),
+                "{kept} must stay visible in the generic grid"
+            );
+            assert!(
+                KNOB_WIDGET_RECTS
+                    .with(|rects| { rects.borrow().contains_key(&(NODE, kept.to_string())) }),
+                "{kept} widget rect missing"
+            );
+        }
+    }
+
+    #[test]
+    fn roto_paint_properties_tool_toggle_and_clone_row() {
+        let (mut dag, mut graph) = roto_paint_test_graph("brush", "single", [0.0; 4], &[]);
+        let mut undo = UndoStack::new();
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            current_frame: 1.0,
+            ..Default::default()
+        };
+        let before = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        assert!(before.iter().all(|(text, _, _)| text != "Offset X"));
+        assert!(
+            before
+                .iter()
+                .all(|(text, _, _)| text != "Ctrl+Click in Viewer to pick clone source")
+        );
+
+        let messages = click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "tool.clone");
+        assert_eq!(
+            messages.len(),
+            1,
+            "tool toggle emits one SetKnob: {messages:?}"
+        );
+        let KernelMessage::Execute(UndoableCommand::SetKnob {
+            node,
+            knob,
+            value,
+            previous,
+        }) = &messages[0]
+        else {
+            panic!("expected SetKnob, got {:?}", messages[0]);
+        };
+        assert_eq!(*node, NODE);
+        assert_eq!(knob, "tool");
+        assert_eq!(*value, KnobValue::Text("clone".into()));
+        assert_eq!(*previous, KnobValue::Text("brush".into()));
+        feed(messages, &mut graph, &mut dag, &mut undo);
+
+        let after = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        for expected in [
+            "Offset X",
+            "Offset Y",
+            "[Reset]",
+            "Ctrl+Click in Viewer to pick clone source",
+        ] {
+            assert!(
+                after.iter().any(|(text, _, _)| text == expected),
+                "missing clone row label {expected}: {after:?}"
+            );
+        }
+        for key in ["clone_offset.X", "clone_offset.Y", "clone_offset.reset"] {
+            let _ = knob_rect(key);
+        }
+
+        // Reset clone offset emits one SetKnob and zeroes the stored offset.
+        let prev_offset = graph
+            .node(NODE)
+            .and_then(|node| node.knobs.get("clone_offset"))
+            .cloned()
+            .expect("clone_offset");
+        feed(
+            vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: NODE,
+                knob: "clone_offset".into(),
+                value: KnobValue::Color([120.0, -80.0, 0.0, 0.0]),
+                previous: prev_offset,
+            })],
+            &mut graph,
+            &mut dag,
+            &mut undo,
+        );
+        let _ = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        let messages =
+            click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "clone_offset.reset");
+        assert_eq!(
+            messages.len(),
+            1,
+            "reset offset emits one SetKnob: {messages:?}"
+        );
+        let KernelMessage::Execute(UndoableCommand::SetKnob { knob, value, .. }) = &messages[0]
+        else {
+            panic!("expected SetKnob");
+        };
+        assert_eq!(knob, "clone_offset");
+        assert_eq!(
+            *value,
+            KnobValue::Color([0.0, 0.0, 0.0, 0.0]),
+            "reset must clear X and Y"
+        );
+        feed(messages, &mut graph, &mut dag, &mut undo);
+
+        // Back to Brush hides the clone row.
+        let messages = click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "tool.brush");
+        assert_eq!(messages.len(), 1);
+        feed(messages, &mut graph, &mut dag, &mut undo);
+        let brush_again = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        assert!(brush_again.iter().all(|(text, _, _)| text != "Offset X"));
+
+        // Lifetime frame range exposes Start/End controls.
+        let prev_lifetime = graph
+            .node(NODE)
+            .and_then(|node| node.knobs.get("lifetime"))
+            .cloned()
+            .expect("lifetime");
+        feed(
+            vec![KernelMessage::Execute(UndoableCommand::SetKnob {
+                node: NODE,
+                knob: "lifetime".into(),
+                value: KnobValue::Text("range".into()),
+                previous: prev_lifetime,
+            })],
+            &mut graph,
+            &mut dag,
+            &mut undo,
+        );
+        let range_labels = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        for expected in ["Frame Range", "Start", "End"] {
+            assert!(
+                range_labels.iter().any(|(text, _, _)| text == expected),
+                "missing lifetime range label {expected}: {range_labels:?}"
+            );
+        }
+        let _ = knob_rect("lifetime_start");
+        let _ = knob_rect("lifetime_end");
+    }
+
+    #[test]
+    fn roto_paint_properties_stroke_manager_visibility_delete_clear() {
+        use tanova_render::{PaintStroke, StrokeLifetime};
+
+        let strokes = vec![
+            PaintStroke {
+                id: 1,
+                tool: PaintTool::Brush,
+                visible: true,
+                lifetime: StrokeLifetime::SingleFrame(5),
+                points: vec![[10.0, 10.0], [20.0, 20.0]],
+                ..PaintStroke::default()
+            },
+            PaintStroke {
+                id: 2,
+                tool: PaintTool::Clone,
+                visible: true,
+                lifetime: StrokeLifetime::AllFrames,
+                points: vec![[30.0, 30.0], [40.0, 40.0]],
+                ..PaintStroke::default()
+            },
+            PaintStroke {
+                id: 3,
+                tool: PaintTool::Reveal,
+                visible: true,
+                lifetime: StrokeLifetime::FrameRange { start: 1, end: 50 },
+                points: vec![[50.0, 50.0], [60.0, 60.0]],
+                ..PaintStroke::default()
+            },
+        ];
+        let (mut dag, mut graph) = roto_paint_test_graph("brush", "all", [0.0; 4], &strokes);
+        let original = decode_roto_paint(&graph);
+        let mut undo = UndoStack::new();
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            current_frame: 10.0,
+            ..Default::default()
+        };
+        let labels = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        for expected in [
+            "Strokes (3)",
+            "Active: 2",
+            "[Undo Last]",
+            "[Clear All]",
+            "#1 Brush \u{00B7} F5",
+            "#2 Clone \u{00B7} All",
+            "#3 Reveal \u{00B7} 1..50",
+        ] {
+            assert!(
+                labels.iter().any(|(text, _, _)| text == expected),
+                "missing stroke manager label {expected}: {labels:?}"
+            );
+        }
+
+        // Visibility toggle: one undoable SetKnob(paint_data).
+        let messages =
+            click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "strokes.visible.0");
+        assert_eq!(
+            messages.len(),
+            1,
+            "visibility emits one SetKnob: {messages:?}"
+        );
+        let KernelMessage::Execute(UndoableCommand::SetKnob { knob, previous, .. }) = &messages[0]
+        else {
+            panic!("expected SetKnob, got {:?}", messages[0]);
+        };
+        assert_eq!(knob, "paint_data");
+        assert_eq!(
+            *previous,
+            KnobValue::Text(original.encode()),
+            "previous must hold the pre-edit document"
+        );
+        feed(messages, &mut graph, &mut dag, &mut undo);
+        let hidden = decode_roto_paint(&graph);
+        assert!(!hidden.strokes[0].visible);
+        assert!(hidden.strokes[1].visible && hidden.strokes[2].visible);
+        undo_once(&mut undo, &mut dag, &mut graph);
+        assert_eq!(decode_roto_paint(&graph), original);
+        redo_once(&mut undo, &mut dag, &mut graph);
+        assert!(!decode_roto_paint(&graph).strokes[0].visible);
+
+        // Individual delete removes only the clicked row.
+        let messages =
+            click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "strokes.delete.1");
+        assert_eq!(messages.len(), 1, "delete emits one SetKnob: {messages:?}");
+        feed(messages, &mut graph, &mut dag, &mut undo);
+        let after_delete = decode_roto_paint(&graph);
+        assert_eq!(
+            after_delete
+                .strokes
+                .iter()
+                .map(|stroke| stroke.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+
+        // Undo Last drops only the final stroke in one undoable command.
+        let messages = click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "strokes.undo");
+        assert_eq!(
+            messages.len(),
+            1,
+            "undo last emits one SetKnob: {messages:?}"
+        );
+        let KernelMessage::Execute(UndoableCommand::SetKnob { knob, .. }) = &messages[0] else {
+            panic!("expected SetKnob, got {:?}", messages[0]);
+        };
+        assert_eq!(knob, "paint_data");
+        feed(messages, &mut graph, &mut dag, &mut undo);
+        assert_eq!(
+            decode_roto_paint(&graph)
+                .strokes
+                .iter()
+                .map(|stroke| stroke.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+
+        // Clear All empties the document in one command.
+        let messages = click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "strokes.clear");
+        assert_eq!(
+            messages.len(),
+            1,
+            "clear all emits one SetKnob: {messages:?}"
+        );
+        feed(messages, &mut graph, &mut dag, &mut undo);
+        assert!(decode_roto_paint(&graph).strokes.is_empty());
+        let cleared = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
+        assert!(
+            cleared.iter().any(|(text, _, _)| text == "Strokes (0)"),
+            "header must refresh after clear: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn roto_paint_properties_280px_has_zero_horizontal_clipping() {
+        use tanova_render::{PaintStroke, StrokeLifetime};
+
+        let strokes = vec![
+            PaintStroke {
+                id: 1,
+                tool: PaintTool::Brush,
+                visible: true,
+                lifetime: StrokeLifetime::SingleFrame(5),
+                points: vec![[10.0, 10.0]],
+                ..PaintStroke::default()
+            },
+            PaintStroke {
+                id: 2,
+                tool: PaintTool::Clone,
+                visible: true,
+                lifetime: StrokeLifetime::AllFrames,
+                points: vec![[30.0, 30.0]],
+                ..PaintStroke::default()
+            },
+            PaintStroke {
+                id: 3,
+                tool: PaintTool::Eraser,
+                visible: true,
+                lifetime: StrokeLifetime::FrameRange { start: 1, end: 50 },
+                points: vec![[50.0, 50.0]],
+                ..PaintStroke::default()
+            },
+        ];
+        let (_dag, graph) =
+            roto_paint_test_graph("clone", "range", [120.0, -80.0, 0.0, 0.0], &strokes);
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            current_frame: 10.0,
+            ..Default::default()
+        };
+        let width = 280.0;
+        let labels = properties_frame(&ctx, width, &mut panel, &graph, vec![]);
+        for expected in [
+            "Tool",
+            "Brush",
+            "Clone",
+            "Reveal",
+            "Eraser",
+            "Offset X",
+            "Offset Y",
+            "[Reset]",
+            "Ctrl+Click in Viewer to pick clone source",
+            "Lifetime",
+            "Frame Range",
+            "Start",
+            "End",
+            "Strokes (3)",
+            "Active: 2",
+            "[Undo Last]",
+            "[Clear All]",
+            "#1 Brush \u{00B7} F5",
+            "#2 Clone \u{00B7} All",
+            "#3 Eraser \u{00B7} 1..50",
+            "brush_color",
+            "brush_size",
+            "brush_hardness",
+            "brush_opacity",
+            "brush_spacing",
+            "mix",
+            "format_width",
+            "format_height",
+        ] {
+            let Some((_, rect, clip)) = labels.iter().find(|(text, _, _)| text == expected) else {
+                panic!("missing expected label {expected} at {width}px: {labels:?}");
+            };
+            assert!(
+                rect.right() <= width + 0.5 && rect.right() <= clip.right() + 0.5,
+                "{expected} clips at {width}px: rect={rect:?} clip={clip:?}"
+            );
+        }
+        for key in [
+            "tool.brush",
+            "tool.clone",
+            "tool.reveal",
+            "tool.eraser",
+            "clone_offset.X",
+            "clone_offset.Y",
+            "clone_offset.reset",
+            "lifetime.combo",
+            "lifetime_start",
+            "lifetime_end",
+            "strokes.undo",
+            "strokes.clear",
+            "strokes.visible.0",
+            "strokes.visible.1",
+            "strokes.visible.2",
+            "strokes.delete.0",
+            "strokes.delete.1",
+            "strokes.delete.2",
+            "brush_color",
+            "brush_size",
+            "brush_hardness",
+            "brush_opacity",
+            "brush_spacing",
+            "mix",
+            "format_width",
+            "format_height",
+        ] {
+            let rect = knob_rect(key);
+            assert!(
+                rect.left() >= -0.5 && rect.right() <= width + 0.5,
+                "{key} overflows {width}px: {rect:?}"
+            );
+        }
     }
 }
