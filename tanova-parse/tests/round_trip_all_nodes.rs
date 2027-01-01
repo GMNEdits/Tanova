@@ -1,4 +1,4 @@
-//! Full 44-node `.nk`/`.tnv` round-trip suite.
+//! Full 45-node `.nk`/`.tnv` round-trip suite.
 //!
 //! Every cartridge in `CONTEXT_MENU_KINDS` must parse with non-default knobs,
 //! survive graph export/re-import, and preserve animation curves (including
@@ -39,6 +39,7 @@ const ALL_KINDS: &[&str] = &[
     "Mirror",
     "Ramp",
     "Roto",
+    "RotoPaint",
     "CornerPin2D",
     "Tracker",
     "Defocus",
@@ -103,6 +104,9 @@ fn non_default_knob(kind: &str) -> &'static str {
         "Mirror" => "flip true",
         "Ramp" => r#"ramp_type "radial""#,
         "Roto" => "feather 4",
+        "RotoPaint" => {
+            "paint_data \"p1|1:b:1:s5:0.25,0.5,0.75,1:24:0.5:1:0.25:0,0:4,4;2:c:1:r3,7:0,0,0,0:16:1:0.8:0.5:-8,2:12,12\"\n mix 0.75"
+        }
         "CornerPin2D" => "invert true",
         "Tracker" => {
             "transform \"match_move\"\n track1_enable true\n track2_enable true\n track2_ref {200 180 0 0}\n track2 {212.5 176.25 0 0}\n track2_r true\n track2_s true\n track2_confidence 0.875"
@@ -130,7 +134,7 @@ fn non_default_knob(kind: &str) -> &'static str {
 fn input_count(kind: &str) -> usize {
     if matches!(kind, "Merge2" | "Copy" | "STMap") {
         3
-    } else if matches!(kind, "Erode" | "Keyer" | "EdgeBlur") {
+    } else if matches!(kind, "Erode" | "Keyer" | "EdgeBlur" | "RotoPaint") {
         2
     } else if GENERATORS.contains(&kind) {
         0
@@ -139,7 +143,7 @@ fn input_count(kind: &str) -> usize {
     }
 }
 
-/// Builds a `.nk` script with all 44 kinds wired in sequence, each carrying a
+/// Builds a `.nk` script with all 45 kinds wired in sequence, each carrying a
 /// non-default knob. Generators get `inputs 0`; everything else pulls the
 /// shared Constant as its input.
 fn build_all_kinds_script() -> String {
@@ -181,7 +185,7 @@ fn all_43_context_menu_kinds_parse_with_non_default_knobs() {
     tanova_nodes::ensure_linked();
     let script = build_all_kinds_script();
     let mut dag = Dag::new();
-    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 44 kinds must load");
+    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 45 kinds must load");
 
     let exported = dag.export_to_tcl();
     let mut round = Dag::new();
@@ -229,6 +233,7 @@ fn all_43_context_menu_kinds_parse_with_non_default_knobs() {
                 | "STMap"
                 | "Text"
                 | "Tracker"
+                | "RotoPaint"
         ) {
             assert_eq!(restored.knobs, original.knobs, "{kind} knob table");
         }

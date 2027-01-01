@@ -72,6 +72,7 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "Mirror",
     "Ramp",
     "Roto",
+    "RotoPaint",
     "CornerPin2D",
     "Tracker",
     "Defocus",
@@ -4424,7 +4425,7 @@ fn input_port_count(kind: &str) -> usize {
         "Merge2" | "Copy" | "STMap" => 3,
         "Grade" | "ColorCorrect" | "Invert" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp"
         | "Saturation" | "Glow" | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur"
-        | "Noise" | "Grain" | "HueShift" | "Text" => 2,
+        | "Noise" | "Grain" | "HueShift" | "Text" | "RotoPaint" => 2,
         _ => 1,
     }
 }
@@ -5069,6 +5070,13 @@ pub fn input_port_label(kind: &str, input_count: usize, port_index: usize) -> &'
             0 => "src",
             1 => "uv",
             2 => "M",
+            _ => "",
+        };
+    }
+    if kind == "RotoPaint" {
+        return match port_index {
+            0 => "bg",
+            1 => "bg2",
             _ => "",
         };
     }
@@ -9504,6 +9512,20 @@ mod tests {
             assert_eq!(input_port_label(kind, 2, 1), "M");
             assert_eq!(mask_port_for_kind(kind), Some(PortId(1)));
         }
+    }
+
+    #[test]
+    fn roto_paint_exposes_bg_and_bg2_ports_without_a_mask_port() {
+        assert_eq!(input_port_count("RotoPaint"), 2);
+        assert_eq!(input_port_side("RotoPaint", 2, 0), PortSide::Top);
+        assert_eq!(input_port_side("RotoPaint", 2, 1), PortSide::Right);
+        assert_eq!(input_port_label("RotoPaint", 2, 0), "bg");
+        assert_eq!(input_port_label("RotoPaint", 2, 1), "bg2");
+        assert_eq!(mask_port_for_kind("RotoPaint"), None);
+        assert!(CONTEXT_MENU_KINDS.contains(&"RotoPaint"));
+        assert!(spawnable_kinds(ViewerWorkflow::Nuke).contains(&"RotoPaint"));
+        assert!(spawnable_kinds(ViewerWorkflow::Fusion).contains(&"RotoPaint"));
+        assert_eq!(node_category("RotoPaint"), NodeCategory::Transform);
     }
 
     #[test]

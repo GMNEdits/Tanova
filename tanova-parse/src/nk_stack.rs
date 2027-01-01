@@ -896,7 +896,7 @@ fn knob_as_positive_u32(value: Option<&KnobValue>) -> Option<u32> {
 fn default_input_count(class: &str) -> usize {
     if GENERATORS.contains(&class) {
         0
-    } else if matches!(class, "Merge2" | "Merge" | "Copy" | "STMap") {
+    } else if matches!(class, "Merge2" | "Merge" | "Copy" | "STMap" | "RotoPaint") {
         2
     } else {
         1

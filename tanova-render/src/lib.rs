@@ -13,6 +13,7 @@ pub mod coords;
 pub mod matrix;
 pub mod matte_ops;
 pub mod ops;
+pub mod paint;
 pub mod pool;
 pub mod roto;
 pub mod scopes;
@@ -38,6 +39,10 @@ pub use ops::{
     grade_raster, is_rgba_channel, mask_value, merge_pixel, merge_raster, perspective_warp_raster,
     perspective_warp_raster_with_gpu, rgba_at, transform_gathered_rgba,
     transform_gathered_rgba_with_filter, transform_gathered_tile,
+};
+pub use paint::{
+    PaintDocument, PaintLifetimeMode, PaintStroke, PaintTool, StrokeLifetime,
+    rasterize_paint_document,
 };
 pub use roto::{
     ROTO_WORLD_LIMIT, RotoDocument, RotoKeyframe, RotoPoint, RotoRenderParams, RotoShape,
