@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tanova_kernel::{MemoryGovernor, NodeError};
+use tanova_kernel::{MemoryGovernor, MemoryPermit, NodeError};
 
 use crate::coords::{BBox, TILE_PIXELS, TILE_SIZE, TileCoord, world_to_tile};
-use crate::tile::{Channel, ChannelPlane, Raster2D, TileBuffer};
+use crate::tile::{Channel, ChannelPlane, Raster2D, TILE_BYTES, TileBuffer};
 
 /// Maximum number of dabs emitted for one stroke.
 const MAX_DABS_PER_STROKE: usize = 20_000;
@@ -418,8 +418,24 @@ fn parse_point(input: &str) -> Option<[f32; 2]> {
     Some([parse_finite(x)?, parse_finite(y)?])
 }
 
+struct StrokeMask {
+    values: Vec<f32>,
+    _permit: Option<MemoryPermit>,
+}
+
+fn reserve_governor(
+    governor: Option<&MemoryGovernor>,
+    bytes: usize,
+) -> Result<Option<MemoryPermit>, NodeError> {
+    match governor {
+        Some(governor) => Ok(Some(governor.request_permit(bytes)?)),
+        None => Ok(None),
+    }
+}
+
 struct WorkingTile {
     channels: [Vec<f32>; 4],
+    _permit: Option<MemoryPermit>,
 }
 
 fn read_working_pixel(
@@ -526,15 +542,16 @@ fn push_dabs(points: &[[f32; 2]], spacing: f32, dabs: &mut Vec<[f32; 2]>) {
 }
 
 fn stamp_dab(
-    masks: &mut HashMap<TileCoord, Vec<f32>>,
+    masks: &mut HashMap<TileCoord, StrokeMask>,
     cx: f32,
     cy: f32,
     radius: f32,
     inner: f32,
     clip: BBox,
-) {
+    governor: Option<&MemoryGovernor>,
+) -> Result<(), NodeError> {
     if !radius.is_finite() || radius <= 0.0 {
-        return;
+        return Ok(());
     }
     let radius_sq = radius * radius;
     let inner_sq = inner * inner;
@@ -546,7 +563,7 @@ fn stamp_dab(
     )
     .intersection(&clip);
     if dab_bbox.is_empty() {
-        return;
+        return Ok(());
     }
     let side = TILE_SIZE as usize;
     for tile in dab_bbox.tile_coords() {
@@ -555,9 +572,18 @@ fn stamp_dab(
         if region.is_empty() {
             continue;
         }
-        let mask = masks
-            .entry(tile)
-            .or_insert_with(|| vec![0.0f32; TILE_PIXELS]);
+        let mask = match masks.entry(tile) {
+            std::collections::hash_map::Entry::Occupied(entry) => &mut entry.into_mut().values,
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let permit = reserve_governor(governor, TILE_BYTES)?;
+                &mut entry
+                    .insert(StrokeMask {
+                        values: vec![0.0f32; TILE_PIXELS],
+                        _permit: permit,
+                    })
+                    .values
+            }
+        };
         for wy in region.min_y..region.max_y {
             let dy = wy as f32 - cy;
             let row = (wy - tile_bounds.min_y) as usize * side;
@@ -587,6 +613,7 @@ fn stamp_dab(
             }
         }
     }
+    Ok(())
 }
 
 /// Rasterizes `doc` at `frame` over `base` and returns the painted raster.
@@ -690,9 +717,9 @@ pub fn rasterize_paint_document(
             continue;
         }
 
-        let mut masks: HashMap<TileCoord, Vec<f32>> = HashMap::new();
+        let mut masks: HashMap<TileCoord, StrokeMask> = HashMap::new();
         for [cx, cy] in dabs {
-            stamp_dab(&mut masks, cx, cy, radius, inner, stroke_bounds);
+            stamp_dab(&mut masks, cx, cy, radius, inner, stroke_bounds, governor)?;
         }
         if masks.is_empty() {
             continue;
@@ -701,11 +728,12 @@ pub fn rasterize_paint_document(
         let mut updates: HashMap<TileCoord, WorkingTile> = HashMap::new();
         let side = TILE_SIZE as usize;
         for (&tile, mask) in &masks {
-            if !mask.iter().any(|weight| *weight > 0.0) {
+            if !mask.values.iter().any(|weight| *weight > 0.0) {
                 continue;
             }
             let tile_bounds = tile.to_bbox();
             let pre_tile = working.get(&tile);
+            let working_permit = reserve_governor(governor, 4 * TILE_BYTES)?;
             let mut out_channels: [Vec<f32>; 4] =
                 std::array::from_fn(|_| vec![0.0f32; TILE_PIXELS]);
             for ly in 0..TILE_SIZE {
@@ -722,7 +750,7 @@ pub fn rasterize_paint_document(
                         ],
                         None => base.try_sample_rgba(wx, wy)?,
                     };
-                    let mask_value = mask.get(index).copied().unwrap_or(0.0);
+                    let mask_value = mask.values.get(index).copied().unwrap_or(0.0);
                     let weight = (mask_value * opacity).clamp(0.0, 1.0);
                     let out = if weight <= 0.0 {
                         dst
@@ -779,6 +807,7 @@ pub fn rasterize_paint_document(
                 tile,
                 WorkingTile {
                     channels: out_channels,
+                    _permit: working_permit,
                 },
             );
         }
@@ -809,34 +838,40 @@ pub fn rasterize_paint_document(
         Channel::RgbaAlpha,
     ];
     let side = TILE_SIZE as usize;
-    for (&tile, working_tile) in &working {
+    for (tile, working_tile) in working {
+        let WorkingTile {
+            mut channels,
+            _permit: working_permit,
+        } = working_tile;
         let tile_bounds = tile.to_bbox();
-        let mut channel_data: [Vec<f32>; 4] =
-            std::array::from_fn(|_| Vec::with_capacity(TILE_PIXELS));
         for ly in 0..TILE_SIZE {
             let wy = tile_bounds.min_y.saturating_add(ly as i32);
             for lx in 0..TILE_SIZE {
                 let wx = tile_bounds.min_x.saturating_add(lx as i32);
                 let index = ly as usize * side + lx as usize;
                 let mut pixel = [
-                    working_tile.channels[0][index],
-                    working_tile.channels[1][index],
-                    working_tile.channels[2][index],
-                    working_tile.channels[3][index],
+                    channels[0][index],
+                    channels[1][index],
+                    channels[2][index],
+                    channels[3][index],
                 ];
                 if mix < 1.0 {
                     let original = base.try_sample_rgba(wx, wy)?;
+                    let mix_f64 = f64::from(mix);
                     for channel in 0..4 {
+                        let blended = f64::from(original[channel])
+                            + (f64::from(pixel[channel]) - f64::from(original[channel])) * mix_f64;
                         pixel[channel] =
-                            original[channel] + (pixel[channel] - original[channel]) * mix;
+                            blended.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
                     }
                 }
                 for channel in 0..4 {
-                    channel_data[channel].push(pixel[channel]);
+                    channels[channel][index] = pixel[channel];
                 }
             }
         }
-        for (channel, data) in rgba_channels.iter().cloned().zip(channel_data) {
+        drop(working_permit);
+        for (channel, data) in rgba_channels.iter().cloned().zip(channels) {
             let buffer = TileBuffer::from_vec_or_uniform(data, governor)?;
             output
                 .channels
@@ -1450,5 +1485,73 @@ mod tests {
         };
         let result = rasterize_paint_document(&base, None, &doc, 1, 1.0, 1.0, None);
         assert!(result.is_err(), "unreadable tile must propagate Err");
+    }
+
+    #[test]
+    fn final_mix_blend_is_overflow_safe_for_opposite_sign_extremes() {
+        // base = f32::MAX red, brush = -f32::MAX red, mix = 0.5.
+        // f32 subtraction would overflow to -inf; f64 blend must stay finite.
+        let base = base_raster(1, 1, [f32::MAX, 0.0, 0.0, 1.0]);
+        let stroke = PaintStroke {
+            id: 1,
+            tool: PaintTool::Brush,
+            visible: true,
+            lifetime: StrokeLifetime::AllFrames,
+            points: vec![[0.0, 0.0]],
+            color: [-f32::MAX, 0.0, 0.0, 1.0],
+            opacity: 1.0,
+            size: 16.0,
+            hardness: 1.0,
+            spacing: 0.25,
+            clone_offset: [0.0, 0.0],
+        };
+        let doc = PaintDocument {
+            strokes: vec![stroke],
+        };
+        let result =
+            rasterize_paint_document(&base, None, &doc, 1, 1.0, 0.5, None).expect("must succeed");
+        let red = result
+            .try_sample(&Channel::RgbaRed, 0, 0)
+            .expect("sample red");
+        assert!(red.is_finite(), "mix result must be finite, got {}", red);
+        assert!(
+            (red - 0.0).abs() < 1e-3,
+            "mix of f32::MAX and -f32::MAX at 0.5 must be ~0, got {}",
+            red
+        );
+    }
+
+    #[test]
+    fn rasterize_paint_document_reserves_governor_permits_for_stroke_buffers() {
+        let base = base_raster(1024, 1024, [0.0, 0.0, 0.0, 0.0]);
+        let stroke = PaintStroke {
+            id: 1,
+            tool: PaintTool::Brush,
+            visible: true,
+            lifetime: StrokeLifetime::AllFrames,
+            points: vec![[256.0, 256.0]],
+            color: [1.0, 1.0, 1.0, 1.0],
+            opacity: 1.0,
+            size: 512.0,
+            hardness: 0.5,
+            spacing: 0.25,
+            clone_offset: [0.0, 0.0],
+        };
+        let doc = PaintDocument {
+            strokes: vec![stroke],
+        };
+        // A 512px dab crosses four 256px mask tiles; two permits overflow the
+        // hard cap before the mask Vecs are allocated.
+        let governor = MemoryGovernor::new(2 * TILE_BYTES);
+        let result = rasterize_paint_document(&base, None, &doc, 1, 1.0, 1.0, Some(&governor));
+        assert!(
+            matches!(result, Err(NodeError::MemoryExceeded { .. })),
+            "oversized stroke must fail with MemoryExceeded: {result:?}"
+        );
+        assert_eq!(
+            governor.allocated_bytes(),
+            0,
+            "all paint reservations must be released on failure"
+        );
     }
 }

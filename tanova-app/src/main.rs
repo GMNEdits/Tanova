@@ -2182,6 +2182,7 @@ impl TanovaApp {
         dag.set_project_format(Some(self.base_project_format));
         self.timeline = TimelineState::default();
         self.reset_playback_clock();
+        self.active_track = None;
         self.graph.clear();
         self.group_sources.clear();
         self.graph.set_project_format(self.base_project_format);
@@ -2239,6 +2240,7 @@ impl TanovaApp {
             .map_err(|e| format!("kernel send failed: {e}"))?;
 
         self.clear_render_dialog();
+        self.active_track = None;
         self.graph = graph;
         self.group_sources = group_sources;
         self.reset_script_view(viewer_target);
@@ -6567,6 +6569,7 @@ impl TanovaApp {
                     ViewerWorkflow::Fusion => None,
                 };
                 self.group_sources = collect_group_sources(&dag);
+                self.active_track = None;
                 self.graph = GraphMirror::from_dag(&dag, viewer_target, dag.project_format());
                 self.reset_script_view(viewer_target);
                 let clamped_frame = parsed
@@ -19822,6 +19825,43 @@ Constant {
                 .node(tracker)
                 .is_some_and(|node| node.curves.contains_key("track1")),
             "single undo must remove only the exported node and keep tracking curves"
+        );
+        app.kernel.shutdown();
+    }
+
+    #[test]
+    fn stale_tracking_cancellation_is_ignored_after_new_script() {
+        let (_gpu_lock, gpu) = test_gpu();
+        tanova_nodes::ensure_linked();
+        let mut app = TanovaApp::new(KernelHandle::spawn().expect("kernel"), gpu);
+        let old_node = NodeId(7);
+        app.active_track = Some(ActiveTrackState {
+            node: old_node,
+            direction: TrackDirection::Forward,
+            start_frame: 1,
+            end_frame: 80,
+            completed_frames: 80,
+            total_frames: 80,
+            current_frame: 80,
+            current_track: 1,
+            last_position: [0.0, 0.0],
+            last_confidence: 0.0,
+            low_confidence: false,
+        });
+        app.execute_new_script();
+        assert_eq!(app.timeline.current, 1.0);
+        assert!(
+            app.active_track.is_none(),
+            "script replacement must invalidate the previous tracking job"
+        );
+
+        app.fold_event(KernelEvent::TrackCancelled {
+            node: old_node,
+            frames_tracked: 80,
+        });
+        assert_eq!(
+            app.timeline.current, 1.0,
+            "stale cancellation must not advance the new script playhead"
         );
         app.kernel.shutdown();
     }

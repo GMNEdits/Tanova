@@ -1218,6 +1218,11 @@ impl OverlayState {
             KnobValue::Color(color) => *color,
             _ => [0.0; 4],
         };
+        let clone_previous_curves = source
+            .curves
+            .get("clone_offset")
+            .cloned()
+            .unwrap_or_default();
         let lifetime_name = paint_text_knob(source, "lifetime", "single", frame_f);
         let lifetime_mode = PaintLifetimeMode::from_name(&lifetime_name).unwrap_or_default();
         let lifetime_start = paint_int_knob(source, "lifetime_start", 1, frame_f);
@@ -1334,21 +1339,42 @@ impl OverlayState {
                 if let Some(pending) = pending
                     && pending.changed
                 {
+                    let clone_value = KnobValue::Color([
+                        pending.new_offset[0],
+                        pending.new_offset[1],
+                        clone_previous_color[2],
+                        clone_previous_color[3],
+                    ]);
                     let clone_command = UndoableCommand::SetKnob {
                         node: edit_target,
                         knob: "clone_offset".to_string(),
-                        value: KnobValue::Color([
-                            pending.new_offset[0],
-                            pending.new_offset[1],
-                            clone_previous_color[2],
-                            clone_previous_color[3],
-                        ]),
+                        value: clone_value.clone(),
                         previous: pending.previous,
                     };
+                    let mut commands = vec![clone_command];
+                    let animated = clone_previous_curves.iter().any(|curve| !curve.is_empty());
+                    if animated {
+                        commands.push(UndoableCommand::SetKnobCurve {
+                            node: edit_target,
+                            name: "clone_offset".to_string(),
+                            curves: set_curve_values(
+                                clone_previous_curves.clone(),
+                                &clone_value,
+                                frame_f,
+                            ),
+                            previous: clone_previous_curves.clone(),
+                        });
+                    }
+                    commands.push(paint_command);
                     out.commands
-                        .push(UndoableCommand::Batch(vec![clone_command, paint_command]));
+                        .push(UndoableCommand::Batch(vec![UndoableCommand::Batch(
+                            commands,
+                        )]));
                 } else {
-                    out.commands.push(paint_command);
+                    out.commands
+                        .push(UndoableCommand::Batch(vec![UndoableCommand::Batch(vec![
+                            paint_command,
+                        ])]));
                 }
             } else {
                 self.paint_pending_clone_offset = None;
@@ -1537,7 +1563,11 @@ impl OverlayState {
                         }
                         TrackerDragTarget::PatternCorner(i, corner) => {
                             tracks.iter().find(|t| t.index == i).map(|t| {
-                                let sign_x = if corner % 2 == 0 { -1.0 } else { 1.0 };
+                                let sign_x = if corner == 1 || corner == 2 {
+                                    1.0
+                                } else {
+                                    -1.0
+                                };
                                 let sign_y = if corner < 2 { -1.0 } else { 1.0 };
                                 [
                                     t.center[0] + sign_x * t.pattern[0],
@@ -1547,7 +1577,11 @@ impl OverlayState {
                         }
                         TrackerDragTarget::SearchCorner(i, corner) => {
                             tracks.iter().find(|t| t.index == i).map(|t| {
-                                let sign_x = if corner % 2 == 0 { -1.0 } else { 1.0 };
+                                let sign_x = if corner == 1 || corner == 2 {
+                                    1.0
+                                } else {
+                                    -1.0
+                                };
                                 let sign_y = if corner < 2 { -1.0 } else { 1.0 };
                                 [
                                     t.center[0] + sign_x * t.search[0],
@@ -2247,21 +2281,12 @@ impl OverlayState {
         }
     }
 
-    /// Draws small dots at each keyframe on the track's motion path.
-    fn draw_tracker_key_dots(
-        &self,
-        painter: &egui::Painter,
-        viewport: &OverlayViewport,
-        node: &CanvasNode,
-        track: usize,
-        color: Color32,
-    ) {
+    /// Logical image-space positions for every track keyframe marker.
+    fn tracker_key_dot_positions(node: &CanvasNode, track: usize) -> Vec<[f32; 2]> {
         let name = format!("track{track}");
         let Some(curves) = node.curves.get(&name) else {
-            return;
+            return Vec::new();
         };
-
-        // Base value for axes that have no animation curve.
         let base = node
             .knobs
             .get(&name)
@@ -2271,48 +2296,63 @@ impl OverlayState {
             KnobValue::Color(c) => [c[0], c[1]],
             _ => [0.0, 0.0],
         };
+        let x_curve = curves.first();
+        let y_curve = curves.get(1);
+        let mut dots = Vec::new();
 
-        // Draw X-axis dots from X curve keys. For each X key, evaluate Y from
-        // the Y curve (or base value if no Y curve). This avoids evaluating
-        // both curves at every merged key time.
-        if !curves[0].is_empty() {
-            for key in &curves[0].keys {
+        // X-axis dots, with Y evaluated from the Y curve or the base value.
+        if let Some(x_curve) = x_curve.filter(|curve| !curve.is_empty()) {
+            for key in &x_curve.keys {
                 if !key.frame.is_finite() {
                     continue;
                 }
-                let x = curves[0].evaluate(key.frame) as f32;
-                let y = if curves.len() > 1 && !curves[1].is_empty() {
-                    curves[1].evaluate(key.frame) as f32
-                } else {
-                    base_xy[1]
+                let x = x_curve.evaluate(key.frame) as f32;
+                let y = match y_curve.filter(|curve| !curve.is_empty()) {
+                    Some(curve) => curve.evaluate(key.frame) as f32,
+                    None => base_xy[1],
                 };
-                let screen = viewport.image_to_screen(x, y);
-                painter.circle_filled(screen, 2.0, color);
-                painter.circle_stroke(screen, 3.0, Stroke::new(1.0, Color32::WHITE));
+                dots.push([x, y]);
             }
         }
 
-        // Draw Y-axis dots from Y curve keys. Skip keys whose frame already
-        // has an X key (those dots were already drawn above).
-        if curves.len() > 1 && !curves[1].is_empty() {
-            for key in &curves[1].keys {
+        // Y-axis dots, skipping frames that already have an X key.
+        if let Some(y_curve) = y_curve.filter(|curve| !curve.is_empty()) {
+            for key in &y_curve.keys {
                 if !key.frame.is_finite() {
                     continue;
                 }
-                // Skip if an X key already exists at this frame (dot drawn above).
-                if curves[0]
-                    .keys
-                    .iter()
-                    .any(|k| (k.frame - key.frame).abs() <= 1e-6)
-                {
+                if x_curve.is_some_and(|curve| {
+                    curve
+                        .keys
+                        .iter()
+                        .any(|k| (k.frame - key.frame).abs() <= 1e-6)
+                }) {
                     continue;
                 }
-                let x = curves[0].evaluate(key.frame) as f32;
-                let y = curves[1].evaluate(key.frame) as f32;
-                let screen = viewport.image_to_screen(x, y);
-                painter.circle_filled(screen, 2.0, color);
-                painter.circle_stroke(screen, 3.0, Stroke::new(1.0, Color32::WHITE));
+                let x = match x_curve.filter(|curve| !curve.is_empty()) {
+                    Some(curve) => curve.evaluate(key.frame) as f32,
+                    None => base_xy[0],
+                };
+                let y = y_curve.evaluate(key.frame) as f32;
+                dots.push([x, y]);
             }
+        }
+        dots
+    }
+
+    /// Draws small dots at each keyframe on the track's motion path.
+    fn draw_tracker_key_dots(
+        &self,
+        painter: &egui::Painter,
+        viewport: &OverlayViewport,
+        node: &CanvasNode,
+        track: usize,
+        color: Color32,
+    ) {
+        for [x, y] in Self::tracker_key_dot_positions(node, track) {
+            let screen = viewport.image_to_screen(x, y);
+            painter.circle_filled(screen, 2.0, color);
+            painter.circle_stroke(screen, 3.0, Stroke::new(1.0, Color32::WHITE));
         }
     }
 
@@ -5082,6 +5122,26 @@ mod tests {
         });
     }
 
+    fn expect_isolated_set_knob(command: &UndoableCommand) -> &UndoableCommand {
+        let UndoableCommand::Batch(outer) = command else {
+            panic!("expected isolated batch, got {command:?}");
+        };
+        assert_eq!(
+            outer.len(),
+            1,
+            "outer batch must stay isolated: {command:?}"
+        );
+        let UndoableCommand::Batch(inner) = &outer[0] else {
+            panic!("expected nested batch, got {command:?}");
+        };
+        assert_eq!(
+            inner.len(),
+            1,
+            "inner batch must hold one command: {command:?}"
+        );
+        &inner[0]
+    }
+
     #[test]
     fn roto_paint_freehand_drag_emits_one_knob_on_release() {
         let node_id = NodeId(40);
@@ -5151,7 +5211,7 @@ mod tests {
             knob,
             value,
             previous,
-        } = &release.commands[0]
+        } = expect_isolated_set_knob(&release.commands[0])
         else {
             panic!("expected SetKnob, got {:?}", release.commands[0]);
         };
@@ -5257,8 +5317,12 @@ mod tests {
             ],
         );
         assert_eq!(release.commands.len(), 1, "expected one atomic Batch");
-        let UndoableCommand::Batch(inner) = &release.commands[0] else {
+        let UndoableCommand::Batch(outer) = &release.commands[0] else {
             panic!("expected Batch, got {:?}", release.commands[0]);
+        };
+        assert_eq!(outer.len(), 1, "outer batch must stay isolated");
+        let UndoableCommand::Batch(inner) = &outer[0] else {
+            panic!("expected nested Batch, got {:?}", outer[0]);
         };
         assert_eq!(inner.len(), 2, "clone offset plus paint_data");
         let mut saw_offset = false;
@@ -5386,7 +5450,7 @@ mod tests {
             knob,
             value,
             previous,
-        } = &release.commands[0]
+        } = expect_isolated_set_knob(&release.commands[0])
         else {
             panic!("expected SetKnob");
         };
@@ -5429,7 +5493,9 @@ mod tests {
         );
         assert!(state.paint_active_stroke.is_none());
         assert_eq!(out.commands.len(), 1);
-        let UndoableCommand::SetKnob { knob, value, .. } = &out.commands[0] else {
+        let UndoableCommand::SetKnob { knob, value, .. } =
+            expect_isolated_set_knob(&out.commands[0])
+        else {
             panic!("expected SetKnob on missed release");
         };
         assert_eq!(knob, "paint_data");
@@ -5523,5 +5589,300 @@ mod tests {
 
         // Search width should be live-expanded to pattern + 4 = 64.
         assert_eq!(state.tracker_drag_value, Some([60.0, 16.0]));
+    }
+
+    #[test]
+    fn roto_paint_clone_ctrl_click_updates_animated_offset_curves() {
+        use tanova_kernel::{AnimationCurve, InterpMode, UndoableCommand};
+
+        let node_id = NodeId(45);
+        let mut graph = GraphMirror::default();
+        add_roto_paint_node(&mut graph, node_id);
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: node_id,
+            knob: "tool".into(),
+            value: KnobValue::Text("clone".into()),
+            previous: KnobValue::Text("brush".into()),
+        });
+        let mut x_curve = AnimationCurve::new();
+        x_curve.set_key(1.0, 0.0, InterpMode::Linear);
+        x_curve.set_key(10.0, 18.0, InterpMode::Linear);
+        let mut y_curve = AnimationCurve::new();
+        y_curve.set_key(1.0, 0.0, InterpMode::Linear);
+        y_curve.set_key(10.0, 18.0, InterpMode::Linear);
+        let previous_curves = vec![x_curve.clone(), y_curve.clone()];
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: node_id,
+            name: "clone_offset".into(),
+            curves: previous_curves.clone(),
+            previous: Vec::new(),
+        });
+
+        let viewport = paint_viewport(5.0);
+        let ctx = egui::Context::default();
+        let mut state = OverlayState::default();
+        let src = viewport.image_to_screen(300.0, 320.0);
+        let dest = viewport.image_to_screen(200.0, 210.0);
+        let drag = viewport.image_to_screen(230.0, 230.0);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let pick = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            ctrl,
+            vec![
+                egui::Event::PointerMoved(src),
+                paint_pointer_button(src, true),
+            ],
+        );
+        assert!(pick.commands.is_empty());
+        let _ = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![paint_pointer_button(src, false)],
+        );
+        let _ = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![
+                egui::Event::PointerMoved(dest),
+                paint_pointer_button(dest, true),
+            ],
+        );
+        let _ = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![egui::Event::PointerMoved(drag)],
+        );
+        let release = paint_overlay_pass(
+            &ctx,
+            &mut state,
+            &graph,
+            node_id,
+            viewport,
+            Modifiers::default(),
+            vec![
+                egui::Event::PointerMoved(drag),
+                paint_pointer_button(drag, false),
+            ],
+        );
+        assert_eq!(release.commands.len(), 1);
+        let UndoableCommand::Batch(outer) = &release.commands[0] else {
+            panic!("expected isolated Batch, got {:?}", release.commands[0]);
+        };
+        assert_eq!(outer.len(), 1, "outer batch must stay isolated");
+        let UndoableCommand::Batch(inner) = &outer[0] else {
+            panic!("expected nested Batch, got {:?}", outer[0]);
+        };
+        assert_eq!(inner.len(), 3, "clone knob, clone curve, paint data");
+
+        let mut saw_curves = false;
+        for command in inner {
+            match command {
+                UndoableCommand::SetKnobCurve {
+                    node,
+                    name,
+                    curves,
+                    previous,
+                } => {
+                    assert_eq!(*node, node_id);
+                    assert_eq!(name, "clone_offset");
+                    assert_eq!(*previous, previous_curves);
+                    let x_key = curves[0]
+                        .keys
+                        .iter()
+                        .find(|key| (key.frame - 5.0).abs() <= 1e-6)
+                        .unwrap_or_else(|| panic!("missing X key at frame 5: {curves:?}"));
+                    let y_key = curves[1]
+                        .keys
+                        .iter()
+                        .find(|key| (key.frame - 5.0).abs() <= 1e-6)
+                        .unwrap_or_else(|| panic!("missing Y key at frame 5: {curves:?}"));
+                    assert!((x_key.value - 100.0).abs() < 1e-4);
+                    assert!((y_key.value - 110.0).abs() < 1e-4);
+                    saw_curves = true;
+                }
+                UndoableCommand::SetKnob { knob, value, .. } if knob == "clone_offset" => {
+                    let KnobValue::Color(color) = value else {
+                        panic!("clone_offset must be Color");
+                    };
+                    assert!((color[0] - 100.0).abs() < 1e-3);
+                    assert!((color[1] - 110.0).abs() < 1e-3);
+                }
+                UndoableCommand::SetKnob { knob, .. } if knob == "paint_data" => {}
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
+        assert!(saw_curves, "animated clone_offset must update its curves");
+    }
+
+    #[test]
+    fn tracker_corner_drags_use_hit_test_horizontal_signs() {
+        use tanova_kernel::UndoableCommand;
+
+        let node_id = NodeId(46);
+        let center = [128.0_f32, 128.0_f32];
+        let corner_sign_x = [-1.0_f32, 1.0, 1.0, -1.0];
+        let viewport = OverlayViewport::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(512.0, 512.0)),
+            512.0,
+            512.0,
+            1.0,
+            None,
+        );
+
+        for (is_search, extent, knob_name) in [
+            (false, 16.0_f32, "track1_pattern"),
+            (true, 40.0_f32, "track1_search"),
+        ] {
+            for (corner, sign_x) in corner_sign_x.into_iter().enumerate() {
+                let mut graph = GraphMirror::default();
+                graph.apply_command(&UndoableCommand::AddNode {
+                    id: node_id,
+                    kind: "Tracker".into(),
+                    x: 0.0,
+                    y: 0.0,
+                });
+                let mut state = OverlayState {
+                    active_tracker_index: 1,
+                    ..Default::default()
+                };
+                let ctx = egui::Context::default();
+                let sign_y = if corner < 2 { -1.0_f32 } else { 1.0 };
+                let press = viewport
+                    .image_to_screen(center[0] + sign_x * extent, center[1] + sign_y * extent);
+                let moved = viewport.image_to_screen(
+                    center[0] + sign_x * (extent + 4.0),
+                    center[1] + sign_y * extent,
+                );
+                let press_out = paint_overlay_pass(
+                    &ctx,
+                    &mut state,
+                    &graph,
+                    node_id,
+                    viewport,
+                    Modifiers::default(),
+                    vec![
+                        egui::Event::PointerMoved(press),
+                        paint_pointer_button(press, true),
+                    ],
+                );
+                assert!(press_out.commands.is_empty());
+                let expected = if is_search {
+                    TrackerDragTarget::SearchCorner(1, corner)
+                } else {
+                    TrackerDragTarget::PatternCorner(1, corner)
+                };
+                assert_eq!(
+                    state.tracker_drag,
+                    Some((node_id, expected)),
+                    "{knob_name} corner {corner} hit test"
+                );
+                let drag_out = paint_overlay_pass(
+                    &ctx,
+                    &mut state,
+                    &graph,
+                    node_id,
+                    viewport,
+                    Modifiers::default(),
+                    vec![egui::Event::PointerMoved(moved)],
+                );
+                assert!(drag_out.commands.is_empty());
+                let release_out = paint_overlay_pass(
+                    &ctx,
+                    &mut state,
+                    &graph,
+                    node_id,
+                    viewport,
+                    Modifiers::default(),
+                    vec![
+                        egui::Event::PointerMoved(moved),
+                        paint_pointer_button(moved, false),
+                    ],
+                );
+                assert_eq!(release_out.commands.len(), 1);
+                let mut found = false;
+                let mut stack = vec![&release_out.commands[0]];
+                while let Some(command) = stack.pop() {
+                    match command {
+                        UndoableCommand::SetKnob { knob, value, .. } if knob == knob_name => {
+                            let KnobValue::Color(color) = value else {
+                                panic!("{knob_name} must be Color");
+                            };
+                            assert!(
+                                (color[0] - (extent + 4.0)).abs() < 1e-3,
+                                "{knob_name} corner {corner} width: {color:?}"
+                            );
+                            assert!(
+                                (color[1] - extent).abs() < 1e-3,
+                                "{knob_name} corner {corner} height: {color:?}"
+                            );
+                            found = true;
+                        }
+                        UndoableCommand::Batch(commands) => stack.extend(commands.iter()),
+                        _ => {}
+                    }
+                }
+                assert!(found, "{knob_name} corner {corner} must emit SetKnob");
+            }
+        }
+    }
+
+    #[test]
+    fn tracker_key_dot_positions_use_base_x_for_y_only_curve() {
+        use tanova_kernel::{AnimationCurve, InterpMode, UndoableCommand};
+
+        let node_id = NodeId(47);
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: node_id,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: node_id,
+            knob: "track1".into(),
+            value: KnobValue::Color([128.0, 96.0, 0.0, 0.0]),
+            previous: KnobValue::Color([128.0, 128.0, 0.0, 0.0]),
+        });
+        let mut y_curve = AnimationCurve::new();
+        y_curve.set_key(5.0, 60.0, InterpMode::Linear);
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: node_id,
+            name: "track1".into(),
+            curves: vec![AnimationCurve::new(), y_curve],
+            previous: Vec::new(),
+        });
+        let node = graph.node(node_id).expect("Tracker");
+        let dots = OverlayState::tracker_key_dot_positions(node, 1);
+        assert_eq!(dots.len(), 1, "Y-only key must draw one dot: {dots:?}");
+        assert!(
+            (dots[0][0] - 128.0).abs() < 1e-4,
+            "Y-only dot must use base X, got {}",
+            dots[0][0]
+        );
+        assert!(
+            (dots[0][1] - 60.0).abs() < 1e-4,
+            "Y-only dot must evaluate Y curve, got {}",
+            dots[0][1]
+        );
     }
 }

@@ -41,6 +41,7 @@ pub const TANOVA_SCHEMA_VERSION: u32 = 2;
 pub enum ProjectFeature {
     GradeChannels,
     WeightedBezier,
+    RotoPaint,
 }
 
 impl ProjectFeature {
@@ -49,6 +50,7 @@ impl ProjectFeature {
         match self {
             ProjectFeature::GradeChannels => "grade_channels",
             ProjectFeature::WeightedBezier => "weighted_bezier",
+            ProjectFeature::RotoPaint => "roto_paint",
         }
     }
 
@@ -57,6 +59,7 @@ impl ProjectFeature {
         match token {
             "grade_channels" => Some(ProjectFeature::GradeChannels),
             "weighted_bezier" => Some(ProjectFeature::WeightedBezier),
+            "roto_paint" => Some(ProjectFeature::RotoPaint),
             _ => None,
         }
     }
@@ -738,6 +741,9 @@ impl Dag {
                     features.push(ProjectFeature::GradeChannels);
                 }
             }
+            if node.kind == "RotoPaint" && !features.contains(&ProjectFeature::RotoPaint) {
+                features.push(ProjectFeature::RotoPaint);
+            }
             for curves in node.curves.values() {
                 for curve in curves {
                     for key in &curve.keys {
@@ -1005,7 +1011,15 @@ impl Dag {
         } else {
             node.inherits_unset_extent = matches!(
                 kind.as_str(),
-                "Constant" | "CheckerBoard2" | "Ramp" | "Reformat" | "Crop" | "Noise" | "Text"
+                "Constant"
+                    | "CheckerBoard2"
+                    | "Ramp"
+                    | "Reformat"
+                    | "Crop"
+                    | "Noise"
+                    | "Text"
+                    | "Roto"
+                    | "RotoPaint"
             );
         }
         self.insert_node(node)
@@ -5062,6 +5076,63 @@ mod tests {
             edges,
             vec![Edge::new(NodeId(3), PortId(0), NodeId(2), PortId(0))],
             "live wire into destination must stay untouched with no duplicate edge"
+        );
+    }
+
+    #[test]
+    fn required_project_features_emits_roto_paint_token() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").expect("constant");
+        assert!(
+            dag.required_project_features().is_empty(),
+            "plain graph must have no features"
+        );
+
+        dag.add_node(NodeId(2), "RotoPaint").expect("roto paint");
+        let features = dag.required_project_features();
+        assert!(
+            features.contains(&ProjectFeature::RotoPaint),
+            "RotoPaint node must emit the roto_paint feature: {features:?}"
+        );
+        assert!(!features.contains(&ProjectFeature::GradeChannels));
+        assert!(!features.contains(&ProjectFeature::WeightedBezier));
+    }
+
+    #[test]
+    fn roto_paint_inherits_unset_extent_without_project_format() {
+        let mut dag = Dag::new();
+        // No project format is set.
+        assert!(dag.project_format().is_none());
+
+        dag.add_node(NodeId(1), "RotoPaint").expect("roto paint");
+        let node = dag.node(NodeId(1)).expect("roto paint node");
+        assert!(
+            node.inherits_unset_extent,
+            "RotoPaint must defer extent inheritance when no project format is set"
+        );
+
+        // Explicitly authored extents must not be deferred.
+        dag.set_knob(NodeId(1), "format_width", KnobValue::Int(640))
+            .expect("format_width");
+        let node = dag.node(NodeId(1)).expect("roto paint node");
+        assert!(
+            !node.inherits_unset_extent,
+            "authored format_width must cancel extent inheritance"
+        );
+    }
+
+    #[test]
+    fn roto_paint_export_emits_schema_2_feature_manifest() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "RotoPaint").expect("roto paint");
+        let tcl = dag.export_to_tcl();
+        assert!(
+            tcl.contains("# tanova_schema 2"),
+            "RotoPaint project must use schema 2: {tcl}"
+        );
+        assert!(
+            tcl.contains("# tanova_features roto_paint"),
+            "export must list the roto_paint feature: {tcl}"
         );
     }
 }

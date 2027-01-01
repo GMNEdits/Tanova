@@ -1823,6 +1823,73 @@ push $N1
     }
 
     #[test]
+    fn roto_paint_feature_token_round_trips() {
+        use tanova_kernel::{Dag, KnobValue, NodeId};
+
+        let body = "\
+set N1 [stack 0]
+RotoPaint {
+ inputs 0
+ name RotoPaint1
+ paint_data \"\"
+}
+push $N1
+";
+
+        // A schema-1 script without features stays schema 1.
+        let parsed = parse_nk_script(&format!("version 15.0 v5\n{body}"))
+            .expect("script without feature header must load");
+        assert_eq!(parsed.schema_version, None);
+        assert!(parsed.required_features.is_empty());
+
+        // A script that declares the roto_paint feature loads and populates
+        // required_features with ProjectFeature::RotoPaint.
+        let parsed = parse_nk_script(&format!(
+            "version 15.0 v5\n# tanova_schema 2\n# tanova_features roto_paint\n{body}"
+        ))
+        .expect("script with roto_paint feature must load");
+        assert_eq!(parsed.schema_version, Some(2));
+        assert_eq!(
+            parsed.required_features,
+            vec![tanova_kernel::dag::ProjectFeature::RotoPaint],
+            "roto_paint feature token must parse: {:?}",
+            parsed.required_features
+        );
+
+        // Export/re-import round-trips the feature manifest.
+        let feature_script =
+            format!("version 15.0 v5\n# tanova_schema 2\n# tanova_features roto_paint\n{body}");
+        let mut dag = Dag::new();
+        load_nk_into_dag(&feature_script, &mut dag).expect("script must load into dag");
+        let exported = dag.export_to_tcl();
+        assert!(
+            exported.contains("# tanova_schema 2"),
+            "export with RotoPaint must use schema 2: {exported}"
+        );
+        assert!(
+            exported.contains("# tanova_features roto_paint"),
+            "export must list roto_paint feature: {exported}"
+        );
+
+        let mut round = Dag::new();
+        let reloaded = load_nk_into_dag(&exported, &mut round).expect("export must reparse");
+        assert_eq!(
+            reloaded.required_features,
+            vec![tanova_kernel::dag::ProjectFeature::RotoPaint],
+            "feature must survive round-trip: {:?}",
+            reloaded.required_features
+        );
+
+        let roto_node = round.node(NodeId(1)).expect("roto paint node");
+        assert_eq!(roto_node.kind, "RotoPaint");
+        assert_eq!(
+            roto_node.knobs.get("paint_data"),
+            Some(&KnobValue::Text(String::new())),
+            "paint_data knob must round-trip"
+        );
+    }
+
+    #[test]
     fn direct_mask_pin_tnv_round_trips_and_renders_without_workflow_state() {
         use tanova_kernel::{
             Dag, Edge, EvalContext, KnobValue, MemoryGovernor, NodeId, PortId, RenderEpoch, Time,

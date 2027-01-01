@@ -126,6 +126,23 @@ fn is_tracker_point_knob(name: &str) -> bool {
     )
 }
 
+/// Returns `true` when a Tracker point/step knob should be hidden from the
+/// generic grid. Animated pattern/search size rows stay available because the
+/// dedicated extent fields only edit the base value, not its curves.
+fn tracker_point_knob_hidden(node: &CanvasNode, name: &str) -> bool {
+    if !is_tracker_point_knob(name) {
+        return false;
+    }
+    let is_extent = name.ends_with("_pattern") || name.ends_with("_search");
+    if !is_extent {
+        return true;
+    }
+    !node
+        .curves
+        .get(name)
+        .is_some_and(|curves| curves.iter().any(|curve| !curve.is_empty()))
+}
+
 /// Knobs owned by the dedicated top `RotoPaint` inspector and therefore
 /// skipped by the generic knob grid.
 fn is_roto_paint_owned_knob(name: &str) -> bool {
@@ -218,7 +235,6 @@ fn render_roto_paint_card(
             _ => [0.0; 4],
         };
         let original_offset = offset;
-        let mut edited = false;
         let mut reset_clicked = false;
         ui.horizontal_wrapped(|ui| {
             ui.label("Clone");
@@ -226,12 +242,44 @@ fn render_roto_paint_card(
             let x = ui.add(DragValue::new(&mut offset[0]).speed(1.0));
             #[cfg(test)]
             record_paint_rect(node.id, "clone_offset.X".into(), x.rect);
-            edited |= x.changed();
+            let mut x_value = original_offset;
+            x_value[0] = offset[0];
+            process_numeric_edit(
+                ui.ctx(),
+                node,
+                edit_target,
+                frame,
+                NumericEditEvent {
+                    control: "clone_offset.X",
+                    knob: "clone_offset",
+                    effective_before: previous_clone.clone(),
+                    new_value: KnobValue::Color(x_value),
+                    changed: x.changed(),
+                    finished: numeric_edit_finished(&x),
+                },
+                messages,
+            );
             ui.label("Offset Y");
             let y = ui.add(DragValue::new(&mut offset[1]).speed(1.0));
             #[cfg(test)]
             record_paint_rect(node.id, "clone_offset.Y".into(), y.rect);
-            edited |= y.changed();
+            let mut y_value = original_offset;
+            y_value[1] = offset[1];
+            process_numeric_edit(
+                ui.ctx(),
+                node,
+                edit_target,
+                frame,
+                NumericEditEvent {
+                    control: "clone_offset.Y",
+                    knob: "clone_offset",
+                    effective_before: previous_clone.clone(),
+                    new_value: KnobValue::Color(y_value),
+                    changed: y.changed(),
+                    finished: numeric_edit_finished(&y),
+                },
+                messages,
+            );
             let reset_enabled = original_offset[0] != 0.0 || original_offset[1] != 0.0;
             let reset = ui.add_enabled(reset_enabled, egui::Button::new("[Reset]").small());
             #[cfg(test)]
@@ -242,13 +290,17 @@ fn render_roto_paint_card(
                 reset_clicked = true;
             }
         });
-        if reset_clicked || (edited && offset != original_offset) {
-            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                node: edit_target,
-                knob: "clone_offset".into(),
-                value: KnobValue::Color(offset),
-                previous: previous_clone,
-            }));
+        if reset_clicked {
+            let reset_value = [0.0, 0.0, original_offset[2], original_offset[3]];
+            push_color_knob_edit(
+                node,
+                edit_target,
+                "clone_offset",
+                previous_clone,
+                KnobValue::Color(reset_value),
+                frame,
+                messages,
+            );
         }
         ui.label(
             RichText::new("Ctrl+Click in Viewer to pick clone source")
@@ -305,8 +357,6 @@ fn render_roto_paint_card(
             KnobValue::Int(value) => *value,
             _ => 100,
         };
-        let mut changed_start = None;
-        let mut changed_end = None;
         ui.horizontal_wrapped(|ui| {
             ui.label("Start");
             let start_resp = ui.add(
@@ -316,9 +366,21 @@ fn render_roto_paint_card(
             );
             #[cfg(test)]
             record_paint_rect(node.id, "lifetime_start".into(), start_resp.rect);
-            if start_resp.changed() {
-                changed_start = Some(KnobValue::Int(start));
-            }
+            process_numeric_edit(
+                ui.ctx(),
+                node,
+                edit_target,
+                frame,
+                NumericEditEvent {
+                    control: "lifetime_start",
+                    knob: "lifetime_start",
+                    effective_before: start_effective,
+                    new_value: KnobValue::Int(start),
+                    changed: start_resp.changed(),
+                    finished: numeric_edit_finished(&start_resp),
+                },
+                messages,
+            );
             ui.label("End");
             let end_resp = ui.add(
                 DragValue::new(&mut end)
@@ -327,26 +389,22 @@ fn render_roto_paint_card(
             );
             #[cfg(test)]
             record_paint_rect(node.id, "lifetime_end".into(), end_resp.rect);
-            if end_resp.changed() {
-                changed_end = Some(KnobValue::Int(end));
-            }
+            process_numeric_edit(
+                ui.ctx(),
+                node,
+                edit_target,
+                frame,
+                NumericEditEvent {
+                    control: "lifetime_end",
+                    knob: "lifetime_end",
+                    effective_before: end_effective,
+                    new_value: KnobValue::Int(end),
+                    changed: end_resp.changed(),
+                    finished: numeric_edit_finished(&end_resp),
+                },
+                messages,
+            );
         });
-        if let Some(value) = changed_start {
-            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                node: edit_target,
-                knob: "lifetime_start".into(),
-                value,
-                previous: start_effective,
-            }));
-        }
-        if let Some(value) = changed_end {
-            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                node: edit_target,
-                knob: "lifetime_end".into(),
-                value,
-                previous: end_effective,
-            }));
-        }
     }
 
     let paint_effective =
@@ -422,12 +480,14 @@ fn render_roto_paint_card(
     if let Some(next) = pending_doc {
         let encoded = next.encode();
         if encoded != paint_text {
-            messages.push(KernelMessage::Execute(UndoableCommand::SetKnob {
-                node: edit_target,
-                knob: "paint_data".into(),
-                value: KnobValue::Text(encoded),
-                previous: paint_effective,
-            }));
+            messages.push(KernelMessage::Execute(isolated_batch(vec![
+                UndoableCommand::SetKnob {
+                    node: edit_target,
+                    knob: "paint_data".into(),
+                    value: KnobValue::Text(encoded),
+                    previous: paint_effective,
+                },
+            ])));
         }
     }
 }
@@ -676,6 +736,214 @@ struct ActiveKnobEdit {
 /// `egui` memory key for the live [`ActiveKnobEdit`].
 fn active_knob_edit_id() -> egui::Id {
     egui::Id::unique("tanova_active_knob_edit")
+}
+
+/// One preview/commit session for a dedicated numeric control such as the
+/// RotoPaint clone offset or lifetime bounds.
+#[derive(Clone, Debug)]
+struct PendingNumericEdit {
+    node: NodeId,
+    knob: String,
+    initial_value: KnobValue,
+    initial_curves: Vec<AnimationCurve>,
+    animated: bool,
+    initial_effective: KnobValue,
+    latest_value: KnobValue,
+    latest_curves: Vec<AnimationCurve>,
+    previewed: bool,
+}
+
+impl PendingNumericEdit {
+    fn new(
+        node: NodeId,
+        knob: String,
+        initial_value: KnobValue,
+        initial_curves: Vec<AnimationCurve>,
+        initial_effective: KnobValue,
+    ) -> Self {
+        let animated = initial_curves.iter().any(|curve| !curve.is_empty());
+        Self {
+            node,
+            knob,
+            latest_value: initial_value.clone(),
+            initial_value,
+            initial_curves: initial_curves.clone(),
+            animated,
+            initial_effective,
+            latest_curves: initial_curves,
+            previewed: false,
+        }
+    }
+
+    fn set_value(&mut self, value: KnobValue, frame: f64) {
+        self.latest_value = value.clone();
+        if self.animated {
+            self.latest_curves = set_curve_values(self.initial_curves.clone(), &value, frame);
+        }
+    }
+
+    fn changed_from_initial(&self) -> bool {
+        knob_value_differs(&self.latest_value, &self.initial_effective)
+    }
+
+    fn preview_messages(&self, target: NodeId) -> Vec<KernelMessage> {
+        let mut messages = vec![KernelMessage::PreviewKnob {
+            node: target,
+            knob: self.knob.clone(),
+            value: self.latest_value.clone(),
+        }];
+        if self.animated {
+            messages.push(KernelMessage::PreviewKnobCurve {
+                node: target,
+                name: self.knob.clone(),
+                curves: self.latest_curves.clone(),
+            });
+        }
+        messages
+    }
+
+    fn restore_messages(&self, target: NodeId) -> Vec<KernelMessage> {
+        let mut messages = vec![KernelMessage::PreviewKnob {
+            node: target,
+            knob: self.knob.clone(),
+            value: self.initial_value.clone(),
+        }];
+        if self.animated {
+            messages.push(KernelMessage::PreviewKnobCurve {
+                node: target,
+                name: self.knob.clone(),
+                curves: self.initial_curves.clone(),
+            });
+        }
+        messages
+    }
+
+    fn commit_command(&self, target: NodeId) -> UndoableCommand {
+        let mut commands = vec![UndoableCommand::SetKnob {
+            node: target,
+            knob: self.knob.clone(),
+            value: self.latest_value.clone(),
+            previous: self.initial_value.clone(),
+        }];
+        if self.animated {
+            commands.push(UndoableCommand::SetKnobCurve {
+                node: target,
+                name: self.knob.clone(),
+                curves: self.latest_curves.clone(),
+                previous: self.initial_curves.clone(),
+            });
+        }
+        isolated_batch(commands)
+    }
+}
+
+fn dedicated_numeric_edit_id(node: NodeId, control: &str) -> egui::Id {
+    egui::Id::unique(("tanova_dedicated_numeric_edit", node, control))
+}
+
+/// Wraps commands in two nested batches so the undo stack treats the whole
+/// action as an isolated entry that cannot coalesce with a neighbor.
+fn isolated_batch(commands: Vec<UndoableCommand>) -> UndoableCommand {
+    UndoableCommand::Batch(vec![UndoableCommand::Batch(commands)])
+}
+
+struct NumericEditEvent {
+    control: &'static str,
+    knob: &'static str,
+    effective_before: KnobValue,
+    new_value: KnobValue,
+    changed: bool,
+    finished: bool,
+}
+
+fn numeric_edit_finished(response: &egui::Response) -> bool {
+    response.drag_stopped()
+        || response.lost_focus()
+        || !(response.has_focus() || response.dragged())
+}
+
+fn process_numeric_edit(
+    ctx: &egui::Context,
+    node: &CanvasNode,
+    edit_target: NodeId,
+    frame: f64,
+    event: NumericEditEvent,
+    messages: &mut Vec<KernelMessage>,
+) {
+    let id = dedicated_numeric_edit_id(node.id, event.control);
+    let mut session = ctx.data(|data| data.get_temp::<PendingNumericEdit>(id));
+    if event.changed {
+        let existing = session
+            .take()
+            .filter(|session| session.node == node.id && session.knob == event.knob);
+        let mut next = existing.unwrap_or_else(|| {
+            let initial_value = node
+                .knobs
+                .get(event.knob)
+                .cloned()
+                .unwrap_or_else(|| event.effective_before.clone());
+            let initial_curves = node.curves.get(event.knob).cloned().unwrap_or_default();
+            PendingNumericEdit::new(
+                node.id,
+                event.knob.to_string(),
+                initial_value,
+                initial_curves,
+                event.effective_before.clone(),
+            )
+        });
+        next.set_value(event.new_value.clone(), frame);
+        session = Some(next);
+    }
+    if event.finished {
+        if let Some(next) = session {
+            if next.changed_from_initial() {
+                messages.push(KernelMessage::Execute(next.commit_command(edit_target)));
+            } else if next.previewed {
+                messages.extend(next.restore_messages(edit_target));
+            }
+            ctx.data_mut(|data| data.remove::<PendingNumericEdit>(id));
+        }
+    } else if let Some(mut next) = session {
+        if event.changed {
+            messages.extend(next.preview_messages(edit_target));
+            next.previewed = true;
+        }
+        ctx.data_mut(|data| data.insert_temp(id, next));
+    }
+}
+
+fn push_color_knob_edit(
+    node: &CanvasNode,
+    edit_target: NodeId,
+    knob_name: &str,
+    previous: KnobValue,
+    value: KnobValue,
+    frame: f64,
+    messages: &mut Vec<KernelMessage>,
+) {
+    let previous_curves = node.curves.get(knob_name).cloned().unwrap_or_default();
+    let animated = previous_curves.iter().any(|curve| !curve.is_empty());
+    let mut commands = vec![UndoableCommand::SetKnob {
+        node: edit_target,
+        knob: knob_name.to_string(),
+        value: value.clone(),
+        previous,
+    }];
+    if animated {
+        let curves = set_curve_values(previous_curves.clone(), &value, frame);
+        commands.push(UndoableCommand::SetKnobCurve {
+            node: edit_target,
+            name: knob_name.to_string(),
+            curves,
+            previous: previous_curves,
+        });
+    }
+    let command = if commands.len() > 1 {
+        isolated_batch(commands)
+    } else {
+        commands.remove(0)
+    };
+    messages.push(KernelMessage::Execute(command));
 }
 
 #[cfg(test)]
@@ -1584,7 +1852,7 @@ impl PropertiesPanel {
                 if name != "name"
                     && !(node.kind == "Roto" && name == "roto_data")
                     && !(node.kind == "RotoPaint" && name == "paint_data")
-                    && !(node.kind == "Tracker" && is_tracker_point_knob(name))
+                    && !(node.kind == "Tracker" && tracker_point_knob_hidden(node, name))
                 {
                     counts[usize::from(is_settings_knob(&node.kind, name))] += 1;
                 }
@@ -2418,7 +2686,7 @@ impl PropertiesPanel {
                         || (node.kind == "Roto" && name == "roto_data")
                         || (node.kind == "RotoPaint"
                             && (name == "paint_data" || is_roto_paint_owned_knob(name)))
-                        || (node.kind == "Tracker" && is_tracker_point_knob(name))
+                        || (node.kind == "Tracker" && tracker_point_knob_hidden(node, name))
                     {
                         continue;
                     }
@@ -5640,6 +5908,35 @@ mod tests {
         mirror.apply_event(&KernelEvent::Redone(command));
     }
 
+    fn expect_isolated_set_knob(message: &KernelMessage) -> (&str, &KnobValue, &KnobValue) {
+        let KernelMessage::Execute(UndoableCommand::Batch(outer)) = message else {
+            panic!("expected isolated batch, got {message:?}");
+        };
+        assert_eq!(
+            outer.len(),
+            1,
+            "outer batch must stay isolated: {message:?}"
+        );
+        let UndoableCommand::Batch(inner) = &outer[0] else {
+            panic!("expected nested batch, got {message:?}");
+        };
+        assert_eq!(
+            inner.len(),
+            1,
+            "inner batch must hold one command: {message:?}"
+        );
+        let UndoableCommand::SetKnob {
+            knob,
+            value,
+            previous,
+            ..
+        } = &inner[0]
+        else {
+            panic!("expected SetKnob inside isolated batch, got {message:?}");
+        };
+        (knob, value, previous)
+    }
+
     fn gain(mirror: &GraphMirror) -> f64 {
         match mirror
             .node(NODE)
@@ -7292,7 +7589,7 @@ mod tests {
             );
         }
 
-        // Visibility toggle: one undoable SetKnob(paint_data).
+        // Visibility toggle: one undoable SetKnob(paint_data) in an isolated batch.
         let messages =
             click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "strokes.visible.0");
         assert_eq!(
@@ -7300,10 +7597,7 @@ mod tests {
             1,
             "visibility emits one SetKnob: {messages:?}"
         );
-        let KernelMessage::Execute(UndoableCommand::SetKnob { knob, previous, .. }) = &messages[0]
-        else {
-            panic!("expected SetKnob, got {:?}", messages[0]);
-        };
+        let (knob, _, previous) = expect_isolated_set_knob(&messages[0]);
         assert_eq!(knob, "paint_data");
         assert_eq!(
             *previous,
@@ -7323,6 +7617,8 @@ mod tests {
         let messages =
             click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "strokes.delete.1");
         assert_eq!(messages.len(), 1, "delete emits one SetKnob: {messages:?}");
+        let (knob, _, _) = expect_isolated_set_knob(&messages[0]);
+        assert_eq!(knob, "paint_data");
         feed(messages, &mut graph, &mut dag, &mut undo);
         let after_delete = decode_roto_paint(&graph);
         assert_eq!(
@@ -7333,6 +7629,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 3]
         );
+        // Undo reverses only the deletion; the earlier visibility edit stays.
+        undo_once(&mut undo, &mut dag, &mut graph);
+        let undone_delete = decode_roto_paint(&graph);
+        assert_eq!(
+            undone_delete
+                .strokes
+                .iter()
+                .map(|stroke| stroke.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(!undone_delete.strokes[0].visible);
+        redo_once(&mut undo, &mut dag, &mut graph);
 
         // Undo Last drops only the final stroke in one undoable command.
         let messages = click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "strokes.undo");
@@ -7341,9 +7650,7 @@ mod tests {
             1,
             "undo last emits one SetKnob: {messages:?}"
         );
-        let KernelMessage::Execute(UndoableCommand::SetKnob { knob, .. }) = &messages[0] else {
-            panic!("expected SetKnob, got {:?}", messages[0]);
-        };
+        let (knob, _, _) = expect_isolated_set_knob(&messages[0]);
         assert_eq!(knob, "paint_data");
         feed(messages, &mut graph, &mut dag, &mut undo);
         assert_eq!(
@@ -7362,6 +7669,8 @@ mod tests {
             1,
             "clear all emits one SetKnob: {messages:?}"
         );
+        let (knob, _, _) = expect_isolated_set_knob(&messages[0]);
+        assert_eq!(knob, "paint_data");
         feed(messages, &mut graph, &mut dag, &mut undo);
         assert!(decode_roto_paint(&graph).strokes.is_empty());
         let cleared = properties_frame(&ctx, 480.0, &mut panel, &graph, vec![]);
@@ -7482,5 +7791,367 @@ mod tests {
                 "{key} overflows {width}px: {rect:?}"
             );
         }
+    }
+
+    fn apply_previews(messages: &[KernelMessage], graph: &mut GraphMirror) -> usize {
+        let mut previews = 0;
+        for message in messages {
+            match message {
+                KernelMessage::PreviewKnob { node, knob, value } => {
+                    graph.apply_command(&UndoableCommand::SetKnob {
+                        node: *node,
+                        knob: knob.clone(),
+                        value: value.clone(),
+                        previous: value.clone(),
+                    });
+                    previews += 1;
+                }
+                KernelMessage::PreviewKnobCurve { node, name, curves } => {
+                    graph.apply_command(&UndoableCommand::SetKnobCurve {
+                        node: *node,
+                        name: name.clone(),
+                        curves: curves.clone(),
+                        previous: Vec::new(),
+                    });
+                    previews += 1;
+                }
+                _ => {}
+            }
+        }
+        previews
+    }
+
+    fn drag_roto_paint_numeric(
+        ctx: &egui::Context,
+        panel: &mut PropertiesPanel,
+        graph: &mut GraphMirror,
+        key: &str,
+    ) -> (Vec<KernelMessage>, usize) {
+        let _ = show_roto_paint_panel(ctx, panel, graph, 480.0, vec![]);
+        let rect = knob_rect(key);
+        let start = rect.center();
+        let _ = show_roto_paint_panel(ctx, panel, graph, 480.0, vec![Event::PointerMoved(start)]);
+        let press = show_roto_paint_panel(
+            ctx,
+            panel,
+            graph,
+            480.0,
+            vec![Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            press
+                .iter()
+                .all(|message| !matches!(message, KernelMessage::Execute(_))),
+            "{key} press must not commit: {press:?}"
+        );
+        let mut previews = apply_previews(&press, graph);
+        let mut last = start;
+        for step in [8.0_f32, 16.0, 24.0] {
+            last = Pos2::new(start.x + step, start.y);
+            let messages =
+                show_roto_paint_panel(ctx, panel, graph, 480.0, vec![Event::PointerMoved(last)]);
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| !matches!(message, KernelMessage::Execute(_))),
+                "{key} intermediate drag must preview, not commit: {messages:?}"
+            );
+            previews += apply_previews(&messages, graph);
+        }
+        let release = show_roto_paint_panel(
+            ctx,
+            panel,
+            graph,
+            480.0,
+            vec![Event::PointerButton {
+                pos: last,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        (release, previews)
+    }
+
+    #[test]
+    fn roto_paint_numeric_controls_preview_and_commit_once() {
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            current_frame: 1.0,
+            ..Default::default()
+        };
+
+        let (mut dag, mut graph) =
+            roto_paint_test_graph("clone", "single", [10.0, 20.0, 0.0, 0.0], &[]);
+        let mut undo = UndoStack::new();
+        let (messages, previews) =
+            drag_roto_paint_numeric(&ctx, &mut panel, &mut graph, "clone_offset.X");
+        assert!(
+            previews >= 1,
+            "clone offset drag must preview intermediate values"
+        );
+        assert_eq!(
+            messages.len(),
+            1,
+            "release must emit one commit: {messages:?}"
+        );
+        let (knob, value, previous) = expect_isolated_set_knob(&messages[0]);
+        assert_eq!(knob, "clone_offset");
+        assert_eq!(*previous, KnobValue::Color([10.0, 20.0, 0.0, 0.0]));
+        let KnobValue::Color(color) = value else {
+            panic!("clone_offset must be Color");
+        };
+        assert!(color[0] > 15.0, "drag must move offset X: {color:?}");
+        assert!(
+            (color[1] - 20.0).abs() < 1e-4,
+            "offset Y must stay: {color:?}"
+        );
+        feed(messages, &mut graph, &mut dag, &mut undo);
+        undo_once(&mut undo, &mut dag, &mut graph);
+        assert_eq!(
+            graph
+                .node(NODE)
+                .and_then(|node| node.knobs.get("clone_offset"))
+                .cloned(),
+            Some(KnobValue::Color([10.0, 20.0, 0.0, 0.0])),
+            "one undo must restore the pre-drag offset"
+        );
+        assert!(!undo.can_undo(), "drag must leave exactly one undo entry");
+
+        let (mut dag, mut graph) = roto_paint_test_graph("brush", "range", [0.0; 4], &[]);
+        let mut undo = UndoStack::new();
+        let (messages, previews) =
+            drag_roto_paint_numeric(&ctx, &mut panel, &mut graph, "lifetime_start");
+        assert!(
+            previews >= 1,
+            "lifetime drag must preview intermediate values"
+        );
+        assert_eq!(
+            messages.len(),
+            1,
+            "release must emit one commit: {messages:?}"
+        );
+        let (knob, value, previous) = expect_isolated_set_knob(&messages[0]);
+        assert_eq!(knob, "lifetime_start");
+        assert_eq!(*previous, KnobValue::Int(1));
+        assert!(
+            matches!(value, KnobValue::Int(start) if *start > 5),
+            "drag must move lifetime_start: {value:?}"
+        );
+        feed(messages, &mut graph, &mut dag, &mut undo);
+        undo_once(&mut undo, &mut dag, &mut graph);
+        assert_eq!(
+            graph
+                .node(NODE)
+                .and_then(|node| node.knobs.get("lifetime_start"))
+                .cloned(),
+            Some(KnobValue::Int(1)),
+            "one undo must restore the pre-drag start frame"
+        );
+        assert!(!undo.can_undo(), "drag must leave exactly one undo entry");
+    }
+
+    #[test]
+    fn roto_paint_animated_numeric_controls_update_current_frame_curves() {
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            current_frame: 5.0,
+            ..Default::default()
+        };
+        let (mut dag, mut graph) = roto_paint_test_graph("brush", "range", [0.0; 4], &[]);
+        let mut start_curve = AnimationCurve::new();
+        start_curve.set_key(1.0, 1.0, InterpMode::Linear);
+        start_curve.set_key(10.0, 20.0, InterpMode::Linear);
+        let initial_curves = vec![start_curve];
+        let setup = UndoableCommand::SetKnobCurve {
+            node: NODE,
+            name: "lifetime_start".into(),
+            curves: initial_curves.clone(),
+            previous: Vec::new(),
+        };
+        dag.apply_command(setup.clone())
+            .expect("DAG accepts animated lifetime_start");
+        graph.apply_command(&setup);
+        let mut undo = UndoStack::new();
+        let (messages, previews) =
+            drag_roto_paint_numeric(&ctx, &mut panel, &mut graph, "lifetime_start");
+        assert!(previews >= 2, "animated drag must preview knob and curves");
+        assert_eq!(
+            messages.len(),
+            1,
+            "release must emit one commit: {messages:?}"
+        );
+        let KernelMessage::Execute(UndoableCommand::Batch(outer)) = &messages[0] else {
+            panic!("expected isolated batch, got {:?}", messages[0]);
+        };
+        assert_eq!(outer.len(), 1, "outer batch must stay isolated");
+        let UndoableCommand::Batch(inner) = &outer[0] else {
+            panic!("expected nested batch, got {:?}", outer[0]);
+        };
+        assert_eq!(inner.len(), 2, "knob plus curve update");
+        let mut new_value = None;
+        let mut saw_curve = false;
+        for command in inner {
+            match command {
+                UndoableCommand::SetKnob {
+                    knob,
+                    value,
+                    previous,
+                    ..
+                } if knob == "lifetime_start" => {
+                    assert_eq!(*previous, KnobValue::Int(1));
+                    new_value = Some(value.clone());
+                }
+                UndoableCommand::SetKnobCurve {
+                    name,
+                    curves,
+                    previous,
+                    ..
+                } if name == "lifetime_start" => {
+                    assert_eq!(*previous, initial_curves);
+                    let frame_key = curves[0]
+                        .keys
+                        .iter()
+                        .find(|key| (key.frame - 5.0).abs() <= 1e-6)
+                        .unwrap_or_else(|| panic!("missing frame 5 key: {curves:?}"));
+                    let KnobValue::Int(expected) = new_value.clone().unwrap_or(KnobValue::Int(0))
+                    else {
+                        panic!("expected Int value");
+                    };
+                    assert_eq!(frame_key.value.round() as i64, expected);
+                    assert!(
+                        curves[0]
+                            .keys
+                            .iter()
+                            .any(|key| (key.frame - 10.0).abs() <= 1e-6
+                                && (key.value - 20.0).abs() < 1e-6),
+                        "existing keys must be preserved: {curves:?}"
+                    );
+                    saw_curve = true;
+                }
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
+        assert!(saw_curve, "animated control must emit SetKnobCurve");
+        feed(messages, &mut graph, &mut dag, &mut undo);
+        undo_once(&mut undo, &mut dag, &mut graph);
+        assert_eq!(
+            graph
+                .node(NODE)
+                .and_then(|node| node.curves.get("lifetime_start"))
+                .cloned(),
+            Some(initial_curves),
+            "one undo must restore the original curves"
+        );
+        assert!(!undo.can_undo(), "drag must leave exactly one undo entry");
+    }
+
+    #[test]
+    fn roto_paint_animated_clone_offset_reset_updates_current_frame_curve() {
+        let ctx = egui::Context::default();
+        let mut panel = PropertiesPanel {
+            current_frame: 5.0,
+            ..Default::default()
+        };
+        let (mut dag, mut graph) = roto_paint_test_graph("clone", "single", [0.0; 4], &[]);
+        let mut x_curve = AnimationCurve::new();
+        x_curve.set_key(1.0, 0.0, InterpMode::Linear);
+        x_curve.set_key(10.0, 40.0, InterpMode::Linear);
+        let mut y_curve = AnimationCurve::new();
+        y_curve.set_key(1.0, 0.0, InterpMode::Linear);
+        y_curve.set_key(10.0, 60.0, InterpMode::Linear);
+        let initial_curves = vec![x_curve, y_curve];
+        let setup = UndoableCommand::SetKnobCurve {
+            node: NODE,
+            name: "clone_offset".into(),
+            curves: initial_curves.clone(),
+            previous: Vec::new(),
+        };
+        dag.apply_command(setup.clone())
+            .expect("DAG accepts animated clone_offset");
+        graph.apply_command(&setup);
+
+        let messages =
+            click_roto_paint_control(&ctx, &mut panel, &graph, 480.0, "clone_offset.reset");
+        assert_eq!(messages.len(), 1, "reset emits one commit: {messages:?}");
+        let KernelMessage::Execute(UndoableCommand::Batch(outer)) = &messages[0] else {
+            panic!("expected Batch, got {:?}", messages[0]);
+        };
+        assert_eq!(outer.len(), 1);
+        let UndoableCommand::Batch(inner) = &outer[0] else {
+            panic!("expected nested batch");
+        };
+        assert_eq!(inner.len(), 2, "knob plus curve update");
+        let mut saw_knob = false;
+        let mut saw_curve = false;
+        for command in inner {
+            match command {
+                UndoableCommand::SetKnob { knob, value, .. } if knob == "clone_offset" => {
+                    assert_eq!(*value, KnobValue::Color([0.0; 4]));
+                    saw_knob = true;
+                }
+                UndoableCommand::SetKnobCurve {
+                    name,
+                    curves,
+                    previous,
+                    ..
+                } if name == "clone_offset" => {
+                    assert_eq!(*previous, initial_curves);
+                    for curve in curves.iter().take(2) {
+                        let frame_key = curve
+                            .keys
+                            .iter()
+                            .find(|key| (key.frame - 5.0).abs() <= 1e-6)
+                            .unwrap_or_else(|| panic!("missing frame 5 key"));
+                        assert!(frame_key.value.abs() < 1e-6);
+                    }
+                    saw_curve = true;
+                }
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
+        assert!(saw_knob && saw_curve);
+    }
+
+    #[test]
+    fn tracker_animated_pattern_keeps_generic_row_available() {
+        let ctx = egui::Context::default();
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NODE,
+            kind: "Tracker".into(),
+            x: 0.0,
+            y: 0.0,
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NODE,
+            knob: "track1_pattern".into(),
+            value: KnobValue::Color([16.0, 16.0, 0.0, 0.0]),
+            previous: KnobValue::Color([16.0, 16.0, 0.0, 0.0]),
+        });
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 16.0, InterpMode::Linear);
+        curve.set_key(10.0, 24.0, InterpMode::Linear);
+        graph.apply_command(&UndoableCommand::SetKnobCurve {
+            node: NODE,
+            name: "track1_pattern".into(),
+            curves: vec![curve, AnimationCurve::new()],
+            previous: Vec::new(),
+        });
+        let _ = run_panel(&ctx, &graph, vec![]);
+        let has_row = KNOB_WIDGET_RECTS.with(|rects| {
+            rects
+                .borrow()
+                .contains_key(&(NODE, "track1_pattern".to_string()))
+        });
+        assert!(
+            has_row,
+            "animated track1_pattern must keep its generic row available"
+        );
     }
 }
