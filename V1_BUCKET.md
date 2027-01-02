@@ -427,7 +427,7 @@ Earlier buckets were architecture-first. These are the tools and workspace contr
 - [x] **`STMap`** — 2-input UV warp for lens undistort/redistort workflows (Milestone 50).
 - [x] **`Text`** (review slates & frame burn-in) with smooth `ab_glyph` TrueType/OpenType vector typography, `sans`/`serif`/`mono`/`bitmap` font presets, project-relative `font_file` and in-app font browser, bounded 16-entry font cache, and crisp 5x7 bitmap fallback (Milestone 51).
 - [x] **`StickyNote` / `NoOp`** (script annotation & rig controllers) with wire-free note cards, 6-color palette, `note_font_size` (9..=36), zero-copy `NoOp` passthrough, and lossless `.tnv`/`.nk` escaping.
-- [ ] **Basic `RotoPaint`** — clone / paint strokes for wire, tracking-marker, and rig removal.
+- [x] **Basic `RotoPaint`** - clone / paint strokes for wire, tracking-marker, and rig removal. Shipped the 46th built-in `RotoPaint` cartridge (Milestone 58) with pure-Rust CPU tile-aware/governor-capped rasterization, `Brush`/`Clone`/`Reveal`/`Eraser` tools, single-frame/all-frames/frame-range lifetimes, and Viewer overlay plus Properties stroke management. Stylus pressure/tilt, smear/blur/dodge/burn brushes, animated stroke transforms, onion-skinning, per-stroke blend modes, stroke reordering/groups, and WGSL compute-shader rasterization are not included.
 
 ### F3 — Daily Workspace, Pipeline & Viewer Controls
 

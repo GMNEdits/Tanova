@@ -178,17 +178,14 @@ Release polish adds FPS-paced playback, clickable reference curves, undoable bac
 
 # Phase 14 (v0.8.8): Compositor UX Parity & Viewer Accuracy
 
-**Complete (Milestones 53-57).**
+**Complete (Milestones 53-58).**
 
 - [x] **Milestone 53 (Complete):** Compositor UX Parity & Viewer Accuracy — inline auto-splicing, `Grade` master slider + R/G/B/A vector split toggle + `channels`, opaque `[RGB]` default Viewer vs `[RGBA]` checkerboard. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 53.
 - [x] **Milestone 54 (Complete):** Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles - interactive Dope Sheet tab for numeric and Roto keys, safe Roto key deletion, weighted Curve Editor Bezier handles with `u`/`v` TCL round-trip, and live `PreviewKnob` retiming. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 54.
 - [x] **Milestone 55 (Complete):** Batched GPU Tile Dispatches, `TileStorage::GpuResident` & Expanded ROI / Smart `Fit` - batched `Grade`, `Merge2`, `Blur`, `Glow`, and bilinear `Transform` dispatch, zero-readback `GpuResident` chaining, expanded `ViewportRoi` culling with Smart `Fit`, progressive partial-ROI Viewer uploads, pre-paint pan/zoom, and parallel 4K `ColorCorrect` / `CheckerBoard2`. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 55.
 - [x] **Milestone 56 (Complete):** GPU `Defocus` (`DEFOCUS_WGSL`), GPU Higher-Order Spatial Filters & Cooperative Mid-Encode EXR Cancel - batched elliptical disk GPU defocus with TDR-safe chunking and CPU parity, all-filter GPU resampling for `Transform` and `CornerPin2D`, and cooperative mid-encode EXR/still cancellation with fallible exporter reads and typed cancel/error diagnostics. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 56.
 - [x] **Milestone 57 (Complete):** 2D Patch Tracker (`Tracker` Node) - pure-Rust ZNCC 2D patch tracking with integral-image search, two-level pyramid, and parabolic subpixel refinement, similarity and four-point homography solvers, the 45th built-in `Tracker` cartridge with four tracks and `none`/`stabilize`/`match_move`/`corner_pin_match`/`corner_pin_stabilize` modes, a background tracking worker with single-undo nested `Batch` commits and cancel-prefix commits, atomic export baking to `Transform`/`CornerPin2D`, interactive Viewer gizmos/trails/zoom loupe, dedicated Properties transport/track table/export preset, and clone-root/proxy/playhead/cache fixes. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 57.
-
-**Planned (Milestone 58).**
-
-- [ ] **Milestone 58:** Basic `RotoPaint` & `v0.8.8` Cross-Platform Release.
+- [x] **Milestone 58 (Complete):** Basic `RotoPaint` & `v0.8.8` Release Preparation - pure-Rust CPU dab-based `RotoPaint` (46th built-in cartridge) with `Brush`/`Clone`/`Reveal`/`Eraser` tools, single-frame/all-frames/frame-range lifetimes, Viewer overlay and Properties stroke manager, schema-2 `roto_paint` feature protection, review hardening, and thin-LTO release profile optimization for `v0.8.8`. See `CHANGELOG.md` and `V1_BUCKET.md` Milestone 58.
 
 # Phase 14–16 Pre-v1.0 Roadmap Pointer
 

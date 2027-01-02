@@ -1,13 +1,13 @@
 <img alt="Tanova" src="assets/icons/tanova-logo-dark.svg#gh-dark-mode-only" width="320">
 <img alt="Tanova" src="assets/icons/tanova-logo-light.svg#gh-light-mode-only" width="320">
 
-**v0.8.7 · Node-based compositing in Rust**
+**v0.8.8 - Node-based compositing in Rust**
 
 Tanova is a lightweight, open-source, node-based 2D VFX compositor built in Rust, made for Windows and Linux. It runs on everyday laptops—not just high-end studio workstations—so solo artists, freelancers, and hobbyists can build compositing graphs, preview them live, and render to disk without a heavy studio stack. Everything is built in plain Rust with no bundled Python, Qt, or browser engine, so the binary stays small and startup stays fast.
 
-Tanova is in active pre-1.0 development (`v0.8.7`). Pre-built installers and portable bundles are available for Windows and Linux on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest), or you can build it once with Rust from source.
+Tanova is in active pre-1.0 development (`v0.8.8`). Pre-built installers and portable bundles are available for Windows and Linux on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest), or you can build it once with Rust from source.
 
-[Highlights](#highlights) · [Available nodes](#available-nodes-43) · [Download & install](#download--install-v087) · [Build from source](#build-from-source) · [Command-line render & benchmark](#command-line-render--benchmark) · [Current limitations](#current-limitations-v087) · [License](#license--trademark-notice) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
+[Highlights](#highlights) | [Available nodes](#available-nodes-43) | [Download & install](#download--install-v088) | [Build from source](#build-from-source) | [Command-line render & benchmark](#command-line-render--benchmark) | [Current limitations](#current-limitations-v088) | [License](#license--trademark-notice) | [Architecture](ARCHITECTURE.md) | [Roadmap](ROADMAP.md) | [Changelog](CHANGELOG.md)
 
 ## Highlights
 
@@ -83,21 +83,21 @@ For deep technical rules, see [`ARCHITECTURE.md`](ARCHITECTURE.md). For the roll
 - **Stability and performance.** A byte-budgeted EXR frame cache with cooperative eviction, 4K multi-part and overscan fidelity, `PlaybackRamCache` budgeting, Windows disk-space preflight, and faster render paths.
 - **Desktop packaging.** A native title-bar app icon, Linux dock matching via `app_id` / `StartupWMClass`, and verified pure-Rust Windows PE `.ico` embedding for the executable and shortcuts.
 
-## Download & Install (v0.8.7)
+## Download & Install (v0.8.8)
 
 Pre-built packages are available on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest):
 
 **Windows**
-- `tanova-v0.8.7-windows-x86_64-setup.exe` — Guided installer (Start Menu/Desktop shortcuts, `.tnv` file association, uninstaller).
-- `tanova-v0.8.7-windows-x86_64.zip` — Portable archive (extract and run `tanova-app.exe` or `tanova-cli.exe`).
+- `tanova-v0.8.8-windows-x86_64-setup.exe` - Guided installer (Start Menu/Desktop shortcuts, `.tnv` file association, uninstaller).
+- `tanova-v0.8.8-windows-x86_64.zip` - Portable archive (extract and run `tanova-app.exe` or `tanova-cli.exe`).
 
 **Linux**
-- `tanova-v0.8.7-linux-x86_64.AppImage` — Single-file portable app:
+- `tanova-v0.8.8-linux-x86_64.AppImage` - Single-file portable app:
   ```bash
-  chmod +x tanova-v0.8.7-linux-x86_64.AppImage
-  ./tanova-v0.8.7-linux-x86_64.AppImage
+  chmod +x tanova-v0.8.8-linux-x86_64.AppImage
+  ./tanova-v0.8.8-linux-x86_64.AppImage
   ```
-- `tanova-v0.8.7-linux-x86_64.tar.gz` — Portable tarball including `install.sh` / `uninstall.sh`, `.desktop` entry, and `.tnv` MIME registration.
+- `tanova-v0.8.8-linux-x86_64.tar.gz` - Portable tarball including `install.sh` / `uninstall.sh`, `.desktop` entry, and `.tnv` MIME registration.
 
 **Verification**
 - `SHA256SUMS.txt` is published with every release. Verify with `sha256sum -c SHA256SUMS.txt` on Linux or `Get-FileHash -Algorithm SHA256` on Windows.
@@ -178,7 +178,7 @@ Pre-built packages are the easiest way to run Tanova, but you can also build fro
   RUST_TEST_THREADS=1 cargo test --workspace
   ```
 
-## Current Limitations (v0.8.7)
+## Current Limitations (v0.8.8)
 
 - **Unsigned Windows binaries:** Windows SmartScreen may show an unknown-publisher warning on first launch (click "More info → Run anyway").
 - **Image sequences & stills only (OpenEXR, PNG, JPEG, TIFF):** No MP4, MOV, or ProRes video import/export yet.
