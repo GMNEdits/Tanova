@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.8] - 2027-01-02
+
+**Compositor UX Parity, Dope Sheet, Batched GPU Rendering, 2D Patch Tracker, and Basic RotoPaint**
+
 ### Milestone 58 - Basic `RotoPaint` & `v0.8.8` Release Preparation
 
 Pure-Rust dab-based `RotoPaint`, the 46th built-in cartridge, interactive Viewer and Properties authoring, schema-2 `roto_paint` project feature protection, review hardening, and `v0.8.8` release profile optimization.

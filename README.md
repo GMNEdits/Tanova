@@ -7,10 +7,14 @@ Tanova is a lightweight, open-source, node-based 2D VFX compositor built in Rust
 
 Tanova is in active pre-1.0 development (`v0.8.8`). Pre-built installers and portable bundles are available for Windows and Linux on the [Releases page](https://github.com/GMNEdits/Tanova/releases/latest), or you can build it once with Rust from source.
 
-[Highlights](#highlights) | [Available nodes](#available-nodes-43) | [Download & install](#download--install-v088) | [Build from source](#build-from-source) | [Command-line render & benchmark](#command-line-render--benchmark) | [Current limitations](#current-limitations-v088) | [License](#license--trademark-notice) | [Architecture](ARCHITECTURE.md) | [Roadmap](ROADMAP.md) | [Changelog](CHANGELOG.md)
+[Highlights](#highlights) | [Available nodes](#available-nodes-46) | [Download & install](#download--install-v088) | [Build from source](#build-from-source) | [Command-line render & benchmark](#command-line-render--benchmark) | [Current limitations](#current-limitations-v088) | [License](#license--trademark-notice) | [Architecture](ARCHITECTURE.md) | [Roadmap](ROADMAP.md) | [Changelog](CHANGELOG.md)
 
 ## Highlights
 
+- **Dope Sheet & weighted Bezier handles:** Edit numeric and animated `Roto` shape keys together in the Dope Sheet tab with sliding, range stretching, copy/paste, and safe Roto key deletion, and shape numeric curves with weighted cubic Bezier `u`/`v` handles, `Ease`, `Reverse`, and multi-node `All` view in the Curve Editor.
+- **Batched GPU rendering & ROI:** Batched `Grade`, `Merge2`, `Blur`, `Glow`, and `Transform` GPU dispatches, zero-readback `TileStorage::GpuResident` chaining for `Grade` and `Merge2`, GPU `Defocus` (`DEFOCUS_WGSL`) plus all-filter GPU `Transform`/`CornerPin2D` resampling, expanded `ViewportRoi` culling with Smart `Fit`, and progressive partial-ROI Viewer uploads.
+- **2D Patch Tracker:** Track up to four points with pure-Rust ZNCC matching, similarity and four-point homography motion solving, a background tracking worker with single-undo commits, interactive Viewer gizmos with a pixel zoom loupe, and atomic export baking to `Transform` or `CornerPin2D`.
+- **Basic `RotoPaint`:** Paint, clone, reveal, and erase freehand strokes directly in the Viewer with `Brush`, `Clone`, `Reveal`, and `Eraser` tools, single-frame/all-frames/frame-range lifetimes, a dedicated Properties stroke manager, and schema-2 project feature protection.
 - **Familiar node workflow:** Spawn nodes with single keys (`R`, `W`, `C`, `G`, `B`, `T`, `M`, `O`, `K`, `.`, `Z`), categorized `+ Add Node` / right-click menus, or `Tab` search; view two points at once with `1`/`2` comparison slots and A/B Wipe (`W`), bypass nodes with `D`, frame a selection with `F`, rename with `N`, auto-align with `L`, swap inputs with `Shift+X`, wrap a selection in a `BackdropNode` with `Shift+B`, and drop a node onto an existing wire to splice it in. Open Project Settings with `S`.
 - **Dual viewers, Viewer Scopes & studio themes:** Toggle `1V` / `2V` independent Viewer panes, switch between `Viewer Node` mode and wire-free `Direct Target` mode, and choose from three themes: `Classic`, `Slate`, or `Midnight`. Open the zero-idle-cost `Scopes` dock for live Histogram, Waveform, RGB Parade, and Vectorscope traces, and select non-RGBA AOV layers (`depth.Z` and custom pass groups) directly from the Viewer toolbar.
 - **Roto, Keying & Daily FX:** Draw and edit Bezier masks in the Viewer with `Roto`, including multiple shapes, subtractive holes, configurable workflow presets, feather, and shutter-sampled motion blur. Pull green/blue screens with `ChromaKey` and `Keyer`, refine mattes with `Erode` and `EdgeBlur`, and build daily FX with `Noise`, `Grain`, `HueShift`, `STMap`, and smooth `ab_glyph` vector `Text` typography (`sans`/`serif`/`mono`/`bitmap` presets plus an in-app font browser).
@@ -20,19 +24,20 @@ Tanova is in active pre-1.0 development (`v0.8.8`). Pre-built installers and por
 - **Projects, image I/O & live export:** Native `.tnv` projects with versioned atomic saves, Save / Save As overwrite protection, transactional open, and idle background auto-save plus confirmed autosave recovery. A Recent Projects list and portable project-relative media paths keep graphs intact when folders move. Direct `.nk` script import keeps unsupported nodes intact as safe pass-throughs. Read and write multi-channel 32-bit float OpenEXR sequences, including half-float output with `ZIP`/`PIZ`/`DWAA` compression controls, plus `PNG`, `JPEG`, and `TIFF` stills. An interactive Write render dialog shows live progress, ETA, cancel, and resume.
 - **Headless CLI & cross-platform desktop apps:** `tanova-cli` for headless rendering and the built-in `1920x1080` speed benchmark, `--version` flags on both `tanova-app` and `tanova-cli`, `.tnv` file-open support, and native Windows/Linux release packages.
 
-## Available Nodes (43)
+## Available Nodes (46)
 
 | Category | Nodes |
 |---|---|
 | I/O & Generators | `Read`, `Write`, `Constant`, `CheckerBoard2`, `Ramp`, `Noise`, `Text` |
 | Color & Alpha | `Grade`, `ColorCorrect`, `HueShift`, `Saturation`, `Clamp`, `Invert`, `Premult`, `Unpremult`, `Copy`, `Shuffle`, `Colorspace`, `CubeLUT` |
 | Merge & Routing | `Merge2`, `Switch`, `Dot`, `Viewer` |
-| Spatial & Transform | `Transform`, `CornerPin2D`, `STMap`, `Crop`, `Reformat`, `Mirror` |
+| Spatial & Transform | `Transform`, `CornerPin2D`, `Tracker`, `STMap`, `Crop`, `Reformat`, `Mirror` |
 | Filters & Effects | `Blur`, `Defocus`, `Glow`, `Erode`, `EdgeBlur`, `Grain` |
 | Time & Organization | `TimeOffset`, `FrameHold`, `BackdropNode`, `StickyNote`, `NoOp` |
-| Keying & Masking | `Roto`, `ChromaKey`, `Keyer` |
+| Keying & Masking | `Roto`, `RotoPaint`, `ChromaKey`, `Keyer` |
+| Utility | `Dummy` |
 
-Tanova registers 44 cartridges, including 43 artist-facing nodes and the internal `Dummy` cartridge.
+Tanova registers 46 cartridges, including 45 artist-facing nodes and the internal `Dummy` cartridge.
 
 Single-key spawn shortcuts: `R` Read, `W` Write, `C` Constant, `G` Grade, `B` Blur, `T` Transform, `M` Merge2, `O` Roto, `K` ChromaKey, `.` Dot, `Z` BackdropNode (also `Shift+B` to wrap a selection).
 
@@ -50,7 +55,7 @@ Tanova is an 8-crate workspace:
 |---|---|
 | `tanova-kernel/` | Node graph, undo/redo, live TCL expressions, cache, memory cap, and crash isolation |
 | `tanova-render/` | Tiled 32-bit image math, GPU compute shaders (`wgpu`), multi-threading, Viewer Scopes engine, display transforms, and pure-Rust ColorSpace / `.cube` LUT engine |
-| `tanova-nodes/` | 44 registered cartridges, including 43 artist-facing nodes |
+| `tanova-nodes/` | 46 registered cartridges, including 45 artist-facing nodes and the internal `Dummy` cartridge |
 | `tanova-io/` | OpenEXR image sequence and PNG/JPEG/TIFF still reading/writing and background disk cache |
 | `tanova-parse/` | `.tnv` and `.nk` script parser, expressions, and animation curves |
 | `tanova-ui/` | Node Graph, Dual Viewers, Scopes, Curve Editor, Properties panel, and themes (`egui`) |
@@ -183,7 +188,10 @@ Pre-built packages are the easiest way to run Tanova, but you can also build fro
 - **Unsigned Windows binaries:** Windows SmartScreen may show an unknown-publisher warning on first launch (click "More info → Run anyway").
 - **Image sequences & stills only (OpenEXR, PNG, JPEG, TIFF):** No MP4, MOV, or ProRes video import/export yet.
 - **No OpenColorIO (`.ocio`) or OpenFX (`.ofx`) plugins yet:** Built-in pure-Rust ColorSpace transforms and `.cube` 1D/3D LUTs are included; optional `.ocio` and sandboxed `.ofx` support are planned before `v1.0`.
-- **Curve Editor:** Numeric curves have slope-driven Hermite tangents. Roto shape keys are edited in the Viewer and Properties. A dedicated Dope Sheet is planned.
+- **Curve Editor & Dope Sheet:** Numeric curves support weighted cubic Bezier handles, and the Dope Sheet edits numeric and animated `Roto` shape keys. Editing remains limited to the built-in curve controls and keyframe operations.
+- **2D Patch Tracker:** CPU ZNCC tracking supports four tracks and single-channel matching with `Transform`/`CornerPin2D` export; planar tracking, occlusion recovery, and a GPU tracker shader are not included.
+- **Basic `RotoPaint`:** Freehand `Brush`/`Clone`/`Reveal`/`Eraser` strokes rasterize on the CPU in sequential list order; stylus pressure, per-stroke blend modes, stroke reordering/groups, and a WGSL compute shader are not included.
+- **Schema 2 projects:** Projects using `RotoPaint` or other schema-2 features require a newer reader and are rejected by older schema-1 builds instead of silently dropping data.
 - **Partial `.nk` compatibility:** Unsupported proprietary nodes are preserved safely as pass-through nodes. Live per-frame TCL expressions (`[frame]`, `[value ...]`) are now supported, while `Group` sub-graphs and Python scripting are not yet active.
 
 ## License & Trademark Notice
