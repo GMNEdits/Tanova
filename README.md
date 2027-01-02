@@ -54,17 +54,25 @@ Tanova is an 8-crate workspace:
 | Crate | Purpose |
 |---|---|
 | `tanova-kernel/` | Node graph, undo/redo, live TCL expressions, cache, memory cap, and crash isolation |
-| `tanova-render/` | Tiled 32-bit image math, GPU compute shaders (`wgpu`), multi-threading, Viewer Scopes engine, display transforms, and pure-Rust ColorSpace / `.cube` LUT engine |
+| `tanova-render/` | Tiled 32-bit image math, GPU compute shaders (`wgpu`), multi-threading, Viewer Scopes engine, 2D tracking and paint, display transforms, and pure-Rust ColorSpace / `.cube` LUT engine |
 | `tanova-nodes/` | 46 registered cartridges, including 45 artist-facing nodes and the internal `Dummy` cartridge |
 | `tanova-io/` | OpenEXR image sequence and PNG/JPEG/TIFF still reading/writing and background disk cache |
 | `tanova-parse/` | `.tnv` and `.nk` script parser, expressions, and animation curves |
-| `tanova-ui/` | Node Graph, Dual Viewers, Scopes, Curve Editor, Properties panel, and themes (`egui`) |
+| `tanova-ui/` | Node Graph, Dual Viewers, Scopes, Curve Editor, Dope Sheet, Properties panel, and themes (`egui`) |
 | `tanova-app/` | Main desktop application |
 | `tanova-cli/` | Headless command-line renderer and 1080p speed benchmark |
 
 For deep technical rules, see [`ARCHITECTURE.md`](ARCHITECTURE.md). For the rolling feature plan, see [`V1_BUCKET.md`](V1_BUCKET.md) and [`ROADMAP.md`](ROADMAP.md). For release notes, see [`CHANGELOG.md`](CHANGELOG.md).
 
-## What's New in v0.8.7
+## What's New in v0.8.8
+
+**v0.8.8 milestone highlights**
+
+- **Compositor UX parity & Viewer accuracy (M53):** Added inline wire auto-splicing on node spawn, a `Grade` master slider with R/G/B/A vector split toggle and `channels` mode, and an opaque `[RGB]` default Viewer versus `[RGBA]` checkerboard.
+- **Dope Sheet & weighted Bezier handles (M54):** Added the interactive Dope Sheet tab for numeric and animated `Roto` keys (sliding, range stretching, copy/paste, and safe Roto key deletion), plus weighted cubic Bezier `u`/`v` handles in the Curve Editor.
+- **Batched GPU acceleration, GPU Defocus & ROI (M55-M56):** Batched `Grade`/`Merge2`/`Blur`/`Glow`/`Transform` GPU dispatches, zero-readback `TileStorage::GpuResident` chaining, GPU `Defocus` (`DEFOCUS_WGSL`), all-filter GPU `Transform`/`CornerPin2D` resampling, expanded `ViewportRoi` culling with Smart `Fit`, progressive partial-ROI Viewer uploads, and cooperative mid-encode EXR cancellation.
+- **2D Patch Tracker (M57):** Added a 4-point pure-Rust ZNCC `Tracker` node with similarity and homography solvers, a cooperative background tracking worker with single-undo commits, interactive Viewer gizmos and pixel zoom loupe, and one-click `Transform`/`CornerPin2D` export baking.
+- **Basic `RotoPaint` & thin-LTO release builds (M58):** Added freehand `Brush`, `Clone`, `Reveal`, and `Eraser` painting directly in the Viewer with `Ctrl+Click` clone source picking, per-frame/all-frames/frame-range lifetimes, a dedicated Properties stroke manager, schema-2 feature protection, and thin-LTO release builds (`lto = "thin"`, `codegen-units = 1`).
 
 **v0.8.7 milestone highlights**
 
