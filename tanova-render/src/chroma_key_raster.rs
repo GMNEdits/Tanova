@@ -11,7 +11,7 @@ use tanova_kernel::{MemoryGovernor, NodeError, ProxyScale};
 
 use crate::coords::{BBox, EdgeMode, TILE_PIXELS, TILE_SIZE, TileCoord, TileRange};
 use crate::pool::parallel_map_ordered;
-use crate::tile::{Channel, ChannelPlane, Raster2D, TileBuffer, extract_padded_tile};
+use crate::tile::{Channel, ChannelPlane, Raster2D, TileBuffer, try_extract_padded_tile};
 
 /// Output view of the chroma keyer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,16 +257,16 @@ enum Samples<'a> {
 }
 
 impl<'a> Samples<'a> {
-    fn new(tile: Option<&'a Arc<TileBuffer>>, default: f32) -> Self {
+    fn new(tile: Option<&'a Arc<TileBuffer>>, default: f32) -> Result<Self, NodeError> {
         match tile {
             Some(tile) => {
-                if let Some(data) = tile.as_dense_slice() {
-                    Self::Dense(data)
+                if let Some(data) = tile.try_as_dense_slice()? {
+                    Ok(Self::Dense(data))
                 } else {
-                    Self::Uniform(tile.is_uniform().unwrap_or(default))
+                    Ok(Self::Uniform(tile.is_uniform().unwrap_or(default)))
                 }
             }
-            None => Self::Uniform(default),
+            None => Ok(Self::Uniform(default)),
         }
     }
 
@@ -296,12 +296,13 @@ impl<'a> Plate<'a> {
         }
     }
 
-    fn tile(&self, tile: TileCoord) -> [Samples<'a>; 4] {
-        std::array::from_fn(|i| {
-            let plane = self.channels[i];
+    fn tile(&self, tile: TileCoord) -> Result<[Samples<'a>; 4], NodeError> {
+        let mut out = [Samples::Uniform(0.0); 4];
+        for (i, plane) in self.channels.iter().enumerate() {
             let default = if i == 3 && plane.is_none() { 1.0 } else { 0.0 };
-            Samples::new(plane.and_then(|plane| plane.get(&tile)), default)
-        })
+            out[i] = Samples::new(plane.and_then(|plane| plane.get(&tile)), default)?;
+        }
+        Ok(out)
     }
 }
 
@@ -343,11 +344,11 @@ struct Mattes<'a> {
 }
 
 impl Mattes<'_> {
-    fn tile(&self, tile: TileCoord) -> (Samples<'_>, Samples<'_>) {
-        (
-            Samples::new(self.raw.get(&tile), 0.0),
-            Samples::new(self.refined.get(&tile), 0.0),
-        )
+    fn tile(&self, tile: TileCoord) -> Result<(Samples<'_>, Samples<'_>), NodeError> {
+        Ok((
+            Samples::new(self.raw.get(&tile), 0.0)?,
+            Samples::new(self.refined.get(&tile), 0.0)?,
+        ))
     }
 }
 
@@ -358,35 +359,35 @@ enum MaskTile<'a> {
 }
 
 impl<'a> MaskTile<'a> {
-    fn new(mask: Option<&'a Raster2D>, tile: TileCoord, bounds: BBox) -> Self {
+    fn new(mask: Option<&'a Raster2D>, tile: TileCoord, bounds: BBox) -> Result<Self, NodeError> {
         let Some(mask) = mask else {
-            return Self::Absent;
+            return Ok(Self::Absent);
         };
         let overlap = bounds.intersection(&mask.bbox);
         if overlap.is_empty() {
-            return Self::Uniform(0.0);
+            return Ok(Self::Uniform(0.0));
         }
         if overlap == bounds {
             let plane = mask.channel(&Channel::RgbaAlpha);
             let sample = Samples::new(
                 plane.and_then(|p| p.get(&tile)),
                 if plane.is_none() { 1.0 } else { 0.0 },
-            );
+            )?;
             if let Some(value) = sample.uniform() {
-                return Self::Uniform(finite(value).clamp(0.0, 1.0));
+                return Ok(Self::Uniform(finite(value).clamp(0.0, 1.0)));
             }
         }
-        Self::Sample(mask)
+        Ok(Self::Sample(mask))
     }
 
-    fn at(&self, x: i32, y: i32) -> Option<f32> {
+    fn at(&self, x: i32, y: i32) -> Result<Option<f32>, NodeError> {
         match self {
-            Self::Absent => None,
-            Self::Uniform(value) => Some(*value),
+            Self::Absent => Ok(None),
+            Self::Uniform(value) => Ok(Some(*value)),
             Self::Sample(mask) if mask.bbox.contains(x, y) => {
-                Some(finite(mask.sample_rgba(x, y)[3]).clamp(0.0, 1.0))
+                Ok(Some(finite(mask.try_sample_rgba(x, y)?[3]).clamp(0.0, 1.0)))
             }
-            Self::Sample(_) => Some(0.0),
+            Self::Sample(_) => Ok(Some(0.0)),
         }
     }
 }
@@ -402,32 +403,38 @@ struct Output<'a> {
 
 impl Output<'_> {
     fn tile(&self, tile: TileCoord) -> Result<[TileBuffer; 4], NodeError> {
-        let input = self.plate.tile(tile);
+        let input = self.plate.tile(tile)?;
         let bounds = self.bbox.intersection(&tile.to_bbox());
-        let mask = MaskTile::new(self.mask, tile, bounds);
-        let mattes = self.mattes.as_ref().map(|mattes| mattes.tile(tile));
-        let at = |i, x, y| {
+        let mask = MaskTile::new(self.mask, tile, bounds)?;
+        let mattes = self
+            .mattes
+            .as_ref()
+            .map(|mattes| mattes.tile(tile))
+            .transpose()?;
+        let at = |i, x, y| -> Result<[f32; 4], NodeError> {
             let rgba = pixel(input, i);
             let (raw, matte) = mattes.map_or_else(
-                || {
+                || -> Result<(f32, f32), NodeError> {
                     let raw = self.keyer.coverage(rgba);
-                    (raw, raw)
+                    Ok((raw, raw))
                 },
-                |(raw, matte)| (raw.at(i), matte.at(i)),
-            );
-            self.keyer.output(rgba, raw, matte, mask.at(x, y))
+                |(raw, matte)| Ok((raw.at(i), matte.at(i))),
+            )?;
+            let mask_value = mask.at(x, y)?;
+            Ok(self.keyer.output(rgba, raw, matte, mask_value))
         };
         if input.iter().all(|channel| channel.uniform().is_some())
             && mattes
+                .as_ref()
                 .is_none_or(|(raw, matte)| raw.uniform().is_some() && matte.uniform().is_some())
             && !matches!(mask, MaskTile::Sample(_))
         {
-            return Ok(at(0, bounds.min_x, bounds.min_y).map(TileBuffer::new_uniform));
+            return Ok(at(0, bounds.min_x, bounds.min_y)?.map(TileBuffer::new_uniform));
         }
 
         let (ox, oy) = tile.origin_world();
         let first_index = (bounds.min_y - oy) as usize * SIDE + (bounds.min_x - ox) as usize;
-        let [r, g, b, a] = at(first_index, bounds.min_x, bounds.min_y);
+        let [r, g, b, a] = at(first_index, bounds.min_x, bounds.min_y)?;
         let mut red = vec![r; TILE_PIXELS];
         let mut green = vec![g; TILE_PIXELS];
         let mut blue = vec![b; TILE_PIXELS];
@@ -436,7 +443,7 @@ impl Output<'_> {
             let row = (y - oy) as usize * SIDE;
             for x in bounds.min_x..bounds.max_x {
                 let i = row + (x - ox) as usize;
-                [red[i], green[i], blue[i], alpha[i]] = at(i, x, y);
+                [red[i], green[i], blue[i], alpha[i]] = at(i, x, y)?;
             }
         }
         Ok([
@@ -522,7 +529,7 @@ fn morph_tile(
     if let Some(value) = uniform_apron(plane, tile, bbox, hi) {
         return Ok(TileBuffer::new_uniform(value));
     }
-    let padded = extract_padded_tile(plane, tile, hi as u32, bbox, EdgeMode::ClampToEdge);
+    let padded = try_extract_padded_tile(plane, tile, hi as u32, bbox, EdgeMode::ClampToEdge)?;
     if let Some(value) = uniform(&padded) {
         return Ok(TileBuffer::new_uniform(value));
     }
@@ -560,7 +567,7 @@ fn soften_tile(
     if let Some(value) = uniform_apron(plane, tile, bbox, radius) {
         return Ok(TileBuffer::new_uniform(value));
     }
-    let padded = extract_padded_tile(plane, tile, radius as u32, bbox, EdgeMode::ClampToEdge);
+    let padded = try_extract_padded_tile(plane, tile, radius as u32, bbox, EdgeMode::ClampToEdge)?;
     if let Some(value) = uniform(&padded) {
         return Ok(TileBuffer::new_uniform(value));
     }
@@ -625,7 +632,7 @@ pub fn rasterize_chroma_key(
 
     let raw = if dilate.abs() >= 1e-3 || softness > 0.1 {
         Some(map_plane(&tiles, |tile| {
-            raw_tile(plate.tile(tile), &keyer, governor)
+            raw_tile(plate.tile(tile)?, &keyer, governor)
         })?)
     } else {
         None
@@ -678,6 +685,7 @@ pub fn rasterize_chroma_key(
 mod tests {
     use super::*;
     use crate::Format;
+    use crate::tile::GpuResidentRgba;
 
     const SCREEN: [f32; 3] = [0.05, 0.70, 0.15];
     const GREEN: [f32; 4] = [SCREEN[0], SCREEN[1], SCREEN[2], 1.0];
@@ -1223,6 +1231,101 @@ mod tests {
         assert!(
             keyed_hdr[1] <= keyed_hdr[0].max(keyed_hdr[2]) + 0.02,
             "HDR foreground picked up a screen halo: {keyed_hdr:?}"
+        );
+    }
+
+    #[test]
+    fn chromakey_gpu_resident_readback_failure_propagates() {
+        // A GPU-resident tile whose backing buffer is too small for a full
+        // tile readback makes `readback_planes` return `None`, which must
+        // propagate as `NodeError` instead of silently degrading to zeros.
+        // Headless/CI machines may not expose a GPU adapter; skip in that case.
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .ok();
+        let Some(adapter) = adapter else {
+            eprintln!("no GPU adapter available; skipping GPU-resident readback test");
+            return;
+        };
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("test-gpu-resident-device"),
+                ..Default::default()
+            })) {
+                Ok((device, queue)) => (device, queue),
+                Err(_) => {
+                    eprintln!("no GPU device available; skipping GPU-resident readback test");
+                    return;
+                }
+            };
+
+        // Buffer smaller than TILE_BYTES * 4: readback_planes returns None.
+        let small_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("small-gpu-resident-buffer"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let rgba = Arc::new(
+            GpuResidentRgba::new(
+                Arc::new(small_buffer),
+                Arc::new(device),
+                Arc::new(queue),
+                None,
+            )
+            .expect("small gpu-resident tile constructs"),
+        );
+
+        // Plate with a GPU-resident alpha tile: plate readback must fail.
+        let mut plate = raster(BBox::new(0, 0, 256, 256), [0.0; 4]);
+        let mut alpha = ChannelPlane::new();
+        alpha.insert(
+            TileCoord::new(0, 0),
+            Arc::new(
+                TileBuffer::from_gpu_resident(Arc::clone(&rgba), 3, None)
+                    .expect("from gpu resident"),
+            ),
+        );
+        plate.insert_channel(Channel::RgbaAlpha, alpha);
+
+        let result = rasterize_chroma_key(&plate, None, &ChromaKeyParams::default(), None);
+        assert!(
+            result.is_err(),
+            "chroma key should fail on GPU-resident plate readback"
+        );
+
+        // Mask with a GPU-resident alpha tile and dilate > 0: matte apron
+        // readback must fail. The plate is a readable CPU plate (rebuilt above
+        // without GPU-resident planes) so any failure comes from the mask
+        // apron readback, not the plate readback.
+        let mut mask = raster(BBox::new(0, 0, 256, 256), [1.0; 4]);
+        let mut mask_alpha = ChannelPlane::new();
+        mask_alpha.insert(
+            TileCoord::new(0, 0),
+            Arc::new(
+                TileBuffer::from_gpu_resident(Arc::clone(&rgba), 3, None)
+                    .expect("from gpu resident"),
+            ),
+        );
+        mask.insert_channel(Channel::RgbaAlpha, mask_alpha);
+        let params = ChromaKeyParams {
+            dilate: 1.0,
+            ..ChromaKeyParams::default()
+        };
+        let readable_plate = raster(BBox::new(0, 0, 256, 256), [0.1, 0.7, 0.1, 1.0]);
+        assert!(
+            rasterize_chroma_key(&readable_plate, None, &params, None).is_ok(),
+            "readable plate should key without a mask"
+        );
+        let result = rasterize_chroma_key(&readable_plate, Some(&mask), &params, None);
+        assert!(
+            result.is_err(),
+            "chroma key should fail on GPU-resident mask apron readback"
         );
     }
 }

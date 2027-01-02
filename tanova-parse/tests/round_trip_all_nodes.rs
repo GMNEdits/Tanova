@@ -1,10 +1,10 @@
-//! Full 43-node `.nk`/`.tnv` round-trip suite.
+//! Full 45-node `.nk`/`.tnv` round-trip suite.
 //!
 //! Every cartridge in `CONTEXT_MENU_KINDS` must parse with non-default knobs,
 //! survive graph export/re-import, and preserve animation curves (including
 //! multi-channel knobs and broken tangents).
 
-use tanova_kernel::{Dag, KnobValue};
+use tanova_kernel::{Dag, KnobValue, NodeId};
 use tanova_parse::load_nk_into_dag;
 
 /// Every kind in `CONTEXT_MENU_KINDS`, in menu order.
@@ -39,7 +39,9 @@ const ALL_KINDS: &[&str] = &[
     "Mirror",
     "Ramp",
     "Roto",
+    "RotoPaint",
     "CornerPin2D",
+    "Tracker",
     "Defocus",
     "Glow",
     "ChromaKey",
@@ -102,7 +104,13 @@ fn non_default_knob(kind: &str) -> &'static str {
         "Mirror" => "flip true",
         "Ramp" => r#"ramp_type "radial""#,
         "Roto" => "feather 4",
+        "RotoPaint" => {
+            "paint_data \"p1|1:b:1:s5:0.25,0.5,0.75,1:24:0.5:1:0.25:0,0:4,4;2:c:1:r3,7:0,0,0,0:16:1:0.8:0.5:-8,2:12,12\"\n mix 0.75"
+        }
         "CornerPin2D" => "invert true",
+        "Tracker" => {
+            "transform \"match_move\"\n track1_enable true\n track2_enable true\n track2_ref {200 180 0 0}\n track2 {212.5 176.25 0 0}\n track2_r true\n track2_s true\n track2_confidence 0.875"
+        }
         "Defocus" => "defocus 8",
         "Glow" => "tolerance 0.25",
         "ChromaKey" => "screen_gain 1.5",
@@ -126,7 +134,7 @@ fn non_default_knob(kind: &str) -> &'static str {
 fn input_count(kind: &str) -> usize {
     if matches!(kind, "Merge2" | "Copy" | "STMap") {
         3
-    } else if matches!(kind, "Erode" | "Keyer" | "EdgeBlur") {
+    } else if matches!(kind, "Erode" | "Keyer" | "EdgeBlur" | "RotoPaint") {
         2
     } else if GENERATORS.contains(&kind) {
         0
@@ -135,7 +143,7 @@ fn input_count(kind: &str) -> usize {
     }
 }
 
-/// Builds a `.nk` script with all 43 kinds wired in sequence, each carrying a
+/// Builds a `.nk` script with all 45 kinds wired in sequence, each carrying a
 /// non-default knob. Generators get `inputs 0`; everything else pulls the
 /// shared Constant as its input.
 fn build_all_kinds_script() -> String {
@@ -177,7 +185,7 @@ fn all_43_context_menu_kinds_parse_with_non_default_knobs() {
     tanova_nodes::ensure_linked();
     let script = build_all_kinds_script();
     let mut dag = Dag::new();
-    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 43 kinds must load");
+    let parsed = load_nk_into_dag(&script, &mut dag).expect("all 45 kinds must load");
 
     let exported = dag.export_to_tcl();
     let mut round = Dag::new();
@@ -224,6 +232,8 @@ fn all_43_context_menu_kinds_parse_with_non_default_knobs() {
                 | "HueShift"
                 | "STMap"
                 | "Text"
+                | "Tracker"
+                | "RotoPaint"
         ) {
             assert_eq!(restored.knobs, original.knobs, "{kind} knob table");
         }
@@ -493,6 +503,83 @@ set N2 [stack 0]
 }
 
 #[test]
+fn tracker_animated_track_curve_round_trips() {
+    tanova_nodes::ensure_linked();
+    let script = r#"
+Constant {
+ inputs 0
+ name Constant1
+ color {1 0 0 1}
+}
+set N1 [stack 0]
+push $N1
+Tracker {
+ inputs 1
+ name Tracker1
+ transform "match_move"
+ reference_frame {curve x1 1 x10 10}
+ track1_enable true
+ track1 {{curve x1 128 x10 160} {curve x1 128 x10 116} {curve x1 0 x10 0} {curve x1 0 x10 0}}
+ track1_ref {128 128 0 0}
+ track1_r true
+ track1_s true
+ track1_confidence 0.9
+}
+set N2 [stack 0]
+"#;
+    let mut dag = Dag::new();
+    let parsed = load_nk_into_dag(script, &mut dag).expect("Tracker animation script must load");
+    let tracker = parsed.names["Tracker1"];
+    let node = dag.node(tracker).expect("Tracker node");
+    let track_curves = node.curves.get("track1").expect("track1 curves");
+    assert_eq!(track_curves.len(), 4, "four track1 channels");
+    assert_eq!(track_curves[0].len(), 2, "x track channel has two keys");
+    assert_eq!(track_curves[1].len(), 2, "y track channel has two keys");
+    let reference_curves = node
+        .curves
+        .get("reference_frame")
+        .expect("reference_frame curve");
+    assert_eq!(reference_curves.len(), 1);
+    assert_eq!(reference_curves[0].len(), 2);
+
+    let evaluated = node.evaluated_knobs_at(10.0);
+    assert_eq!(
+        evaluated.get("track1"),
+        Some(&KnobValue::Color([160.0, 116.0, 0.0, 0.0]))
+    );
+    assert_eq!(
+        evaluated.get("reference_frame"),
+        Some(&KnobValue::Float(10.0))
+    );
+
+    let exported = dag.export_to_tcl();
+    assert!(exported.contains("Tracker {"), "exported:\n{exported}");
+    assert!(
+        exported.contains("track1 { {curve x1 128 x10 160}"),
+        "exported:\n{exported}"
+    );
+    let mut round = Dag::new();
+    let reparsed = load_nk_into_dag(&exported, &mut round).expect("export must reparse");
+    let restored = round
+        .node(reparsed.names["Tracker1"])
+        .expect("restored Tracker");
+    assert_eq!(
+        restored.curves.get("track1"),
+        node.curves.get("track1"),
+        "track curve round-trips exactly"
+    );
+    assert_eq!(
+        restored.curves.get("reference_frame"),
+        node.curves.get("reference_frame"),
+        "reference frame curve round-trips exactly"
+    );
+    assert_eq!(
+        restored.knobs, node.knobs,
+        "tracker knobs round-trip exactly"
+    );
+}
+
+#[test]
 fn merge2_also_merge_round_trips_non_default_text() {
     tanova_nodes::ensure_linked();
     let script = r#"
@@ -545,4 +632,100 @@ Merge2 {
         restored.knobs.get("also_merge"),
         Some(&KnobValue::Text("all".into()))
     );
+}
+
+/// `RotoPaint` must round-trip with its optional single upstream input and
+/// with both `bg`/`bg2` inputs wired, preserving knob values and port indices.
+#[test]
+fn roto_paint_one_and_two_input_scripts_round_trip() {
+    use tanova_kernel::{Edge, PortId};
+
+    tanova_nodes::ensure_linked();
+    let paint_data =
+        "p1|1:b:1:s5:0.25,0.5,0.75,1:24:0.5:1:0.25:0,0:4,4;2:c:1:a:0,0,0,0:16:1:0.8:0.5:-8,2:12,12";
+
+    for input_count in [1usize, 2] {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").expect("first Constant");
+        dag.add_node(NodeId(2), "Constant")
+            .expect("second Constant");
+        dag.add_node(NodeId(3), "RotoPaint").expect("RotoPaint");
+        dag.set_knob(NodeId(3), "paint_data", KnobValue::Text(paint_data.into()))
+            .expect("paint_data");
+        dag.set_knob(NodeId(3), "tool", KnobValue::Text("clone".into()))
+            .expect("tool");
+        dag.set_knob(
+            NodeId(3),
+            "clone_offset",
+            KnobValue::Color([-8.0, 2.0, 0.0, 0.0]),
+        )
+        .expect("clone_offset");
+        dag.set_knob(NodeId(3), "lifetime", KnobValue::Text("range".into()))
+            .expect("lifetime");
+        dag.set_knob(NodeId(3), "lifetime_start", KnobValue::Int(3))
+            .expect("lifetime_start");
+        dag.set_knob(NodeId(3), "lifetime_end", KnobValue::Int(7))
+            .expect("lifetime_end");
+        dag.set_knob(NodeId(3), "brush_size", KnobValue::Float(48.0))
+            .expect("brush_size");
+        dag.set_knob(NodeId(3), "format_width", KnobValue::Int(1280))
+            .expect("format_width");
+        dag.set_knob(NodeId(3), "format_height", KnobValue::Int(720))
+            .expect("format_height");
+        dag.connect_edge(Edge::new(NodeId(1), PortId(0), NodeId(3), PortId(0)))
+            .expect("bg edge");
+        if input_count == 2 {
+            dag.connect_edge(Edge::new(NodeId(2), PortId(0), NodeId(3), PortId(1)))
+                .expect("bg2 edge");
+        }
+
+        let exported = dag.export_to_tcl();
+        assert!(
+            exported.contains("RotoPaint {"),
+            "export must keep the RotoPaint node: {exported}"
+        );
+        let mut round = Dag::new();
+        let parsed = load_nk_into_dag(&exported, &mut round).expect("export must reparse");
+        assert_eq!(parsed.nodes.len(), 3, "two inputs={input_count}");
+
+        let restored_id = parsed
+            .nodes
+            .iter()
+            .find(|node| node.class == "RotoPaint")
+            .expect("restored RotoPaint")
+            .id;
+        let original = dag.node(NodeId(3)).expect("original RotoPaint");
+        let restored = round.node(restored_id).expect("restored RotoPaint");
+        assert_eq!(restored.kind, "RotoPaint");
+        assert_eq!(restored.knobs, original.knobs);
+
+        let restored_edges: Vec<_> = round
+            .edges()
+            .filter(|edge| edge.to_node == restored_id)
+            .collect();
+        assert_eq!(
+            restored_edges.len(),
+            input_count,
+            "input_count={input_count} edges={restored_edges:?}"
+        );
+        let constant_ids: Vec<NodeId> = parsed
+            .nodes
+            .iter()
+            .filter(|node| node.class == "Constant")
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(constant_ids.len(), 2, "both upstream Constants restore");
+        let bg = restored_edges
+            .iter()
+            .find(|edge| edge.to_port == PortId(0))
+            .expect("bg input");
+        assert_eq!(bg.from_node, constant_ids[0]);
+        if input_count == 2 {
+            let bg2 = restored_edges
+                .iter()
+                .find(|edge| edge.to_port == PortId(1))
+                .expect("bg2 input");
+            assert_eq!(bg2.from_node, constant_ids[1]);
+        }
+    }
 }

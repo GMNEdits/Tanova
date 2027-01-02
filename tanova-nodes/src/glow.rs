@@ -6,10 +6,10 @@ use crate::util::{bool_knob, float_knob, format_float, raster_input};
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
+use tanova_render::tile::try_extract_padded_tile;
 use tanova_render::{
     BBox, BlurParams, Channel, ChannelPlane, EvalContextGpu, Raster2D, TILE_PIXELS, TILE_SIZE,
-    TileBuffer, TileCoord, blur_padded_rgba_serial, extract_padded_tile, is_rgba_channel,
-    parallel_map_ordered,
+    TileBuffer, TileCoord, blur_padded_rgba_serial, is_rgba_channel, parallel_map_ordered,
 };
 
 const RGB: [Channel; 3] = [Channel::RgbaRed, Channel::RgbaGreen, Channel::RgbaBlue];
@@ -79,11 +79,16 @@ impl GlowOp {
         let mut planes: [ChannelPlane; 3] = std::array::from_fn(|_| ChannelPlane::new());
         let sources = RGB.map(|channel| input.channel(&channel));
         let tiles = input.bbox.tile_coords();
-        let results = parallel_map_ordered(&tiles, |&tile| {
+        let capacity = ctx
+            .gpu()
+            .map(|engine| engine.batch_tile_capacity().max(1))
+            .unwrap_or(8)
+            .max(1);
+        let extract_tile = |&tile: &TileCoord| -> Result<[Option<TileBuffer>; 3], NodeError> {
             let (ox, oy) = tile.origin_world();
             let region = tile.to_bbox().intersection(&input.bbox);
             let stride = TILE_SIZE as usize;
-            let mut buffers = [None, None, None];
+            let mut buffers: [Option<TileBuffer>; 3] = [None, None, None];
             for (result, plane) in buffers.iter_mut().zip(sources) {
                 let Some(source) = plane.and_then(|plane| plane.get(&tile)) else {
                     // Missing RGB is black and is thresholded like explicit zero.
@@ -91,8 +96,8 @@ impl GlowOp {
                     *result = (value > 0.0).then(|| TileBuffer::new_uniform(value));
                     continue;
                 };
-                let Some(src) = source.as_dense_slice() else {
-                    let value = (source.get(0, 0) - self.tolerance).max(0.0);
+                let Some(src) = source.try_as_dense_slice()? else {
+                    let value = (source.try_get(0, 0)? - self.tolerance).max(0.0);
                     *result = (value > 0.0).then(|| TileBuffer::new_uniform(value));
                     continue;
                 };
@@ -113,11 +118,14 @@ impl GlowOp {
                 }
             }
             Ok(buffers)
-        })?;
-        for (tile, buffers) in tiles.into_iter().zip(results) {
-            for (plane, buffer) in planes.iter_mut().zip(buffers) {
-                if let Some(buffer) = buffer {
-                    plane.insert(tile, Arc::new(buffer));
+        };
+        for chunk in tiles.chunks(capacity) {
+            let results = parallel_map_ordered(chunk, extract_tile)?;
+            for (tile, buffers) in chunk.iter().copied().zip(results) {
+                for (plane, buffer) in planes.iter_mut().zip(buffers) {
+                    if let Some(buffer) = buffer {
+                        plane.insert(tile, Arc::new(buffer));
+                    }
                 }
             }
         }
@@ -151,6 +159,7 @@ impl GlowOp {
 
 enum BloomTile {
     Uniform([f32; 3]),
+    GpuPending(Vec<[f32; 4]>),
     Gpu(Vec<f32>),
     Cpu(Vec<[f32; 4]>),
 }
@@ -170,15 +179,29 @@ impl BloomTile {
             return Ok(Self::Uniform([r, g, b]));
         }
 
-        let [red, green, blue] = RGB.map(|channel| {
-            extract_padded_tile(
-                &highlights.channels[&channel],
+        let [red, green, blue] = [
+            try_extract_padded_tile(
+                &highlights.channels[&Channel::RgbaRed],
                 tile,
                 radius,
                 highlights.bbox,
                 highlights.edge_mode,
-            )
-        });
+            )?,
+            try_extract_padded_tile(
+                &highlights.channels[&Channel::RgbaGreen],
+                tile,
+                radius,
+                highlights.bbox,
+                highlights.edge_mode,
+            )?,
+            try_extract_padded_tile(
+                &highlights.channels[&Channel::RgbaBlue],
+                tile,
+                radius,
+                highlights.bbox,
+                highlights.edge_mode,
+            )?,
+        ];
         let uniform = [&red, &green, &blue].map(|values| {
             let first = values[0];
             values.iter().all(|&value| value == first).then_some(first)
@@ -195,13 +218,11 @@ impl BloomTile {
         let padded: Vec<_> = padded.collect();
         if radius == 0 {
             Ok(Self::Cpu(padded))
+        } else if ctx.gpu().is_some() {
+            Ok(Self::GpuPending(padded))
         } else {
             let params = BlurParams::new(radius, sigma, TILE_SIZE + 2 * radius, false);
-            if let Some(engine) = ctx.gpu() {
-                engine.blur_tile(&padded, &params).map(Self::Gpu)
-            } else {
-                Ok(Self::Cpu(blur_padded_rgba_serial(&padded, &params)))
-            }
+            Ok(Self::Cpu(blur_padded_rgba_serial(&padded, &params)))
         }
     }
 
@@ -216,6 +237,7 @@ impl BloomTile {
                 let i = index * 4;
                 [pixels[i], pixels[i + 1], pixels[i + 2]]
             }
+            Self::GpuPending(_) => [0.0; 3],
         }
     }
 }
@@ -224,12 +246,15 @@ fn tile_samples(
     plane: Option<&ChannelPlane>,
     tile: TileCoord,
     missing_plane: f32,
-) -> (Option<&[f32]>, f32) {
+) -> Result<(Option<&[f32]>, f32), NodeError> {
     match plane {
-        None => (None, missing_plane),
+        None => Ok((None, missing_plane)),
         Some(plane) => match plane.get(&tile) {
-            None => (None, 0.0),
-            Some(buffer) => (buffer.as_dense_slice(), buffer.is_uniform().unwrap_or(0.0)),
+            None => Ok((None, 0.0)),
+            Some(buffer) => {
+                let dense = buffer.try_as_dense_slice()?;
+                Ok((dense, buffer.is_uniform().unwrap_or(0.0)))
+            }
         },
     }
 }
@@ -294,88 +319,131 @@ impl NodeTrait for GlowNode {
 
         let roi = crate::blur::effective_roi(ctx, input.format.to_bbox());
         let tiles = tanova_render::tile_coords_for_roi(bbox, roi);
-        let bloom = |&tile: &TileCoord| BloomTile::new(&highlights, tile, radius, sigma, ctx);
-        let blooms = if ctx.gpu().is_none() {
-            parallel_map_ordered(&tiles, bloom)?
-        } else {
-            tiles.iter().map(bloom).collect::<Result<Vec<_>, _>>()?
-        };
+        let chunk_capacity = ctx
+            .gpu()
+            .map(|engine| engine.batch_tile_capacity().max(1))
+            .unwrap_or(8)
+            .max(1);
         let mask_plane = mask.and_then(|mask| {
             mask.channel(&Channel::RgbaAlpha)
                 .or_else(|| mask.channel(&Channel::RgbaRed))
         });
         let base_planes = RGBA.map(|channel| input.channel(&channel));
-        let jobs: Vec<_> = tiles.into_iter().zip(&blooms).collect();
-        let results = parallel_map_ordered(&jobs, |&(tile, glow)| {
-            let region = tile.to_bbox().intersection(&bbox);
-            let overlap = region.intersection(&input.bbox);
-            let base = std::array::from_fn::<_, 4, _>(|c| {
-                tile_samples(base_planes[c], tile, if c == 3 { 1.0 } else { 0.0 })
-            });
-            let mask_samples = tile_samples(mask_plane, tile, 1.0);
-            let mask_bounds = mask.map(|mask| mask.bbox);
-            let uniform_mask = match mask_bounds {
-                Some(bounds) if region.intersection(&bounds).is_empty() => Some(0.0),
-                Some(bounds) if region.intersection(&bounds) != region => None,
-                _ => mask_samples.0.is_none().then_some(mask_samples.1),
-            };
-            let uniform_base = if overlap.is_empty() {
-                Some([0.0; 4])
-            } else if overlap == region && base.iter().all(|samples| samples.0.is_none()) {
-                Some(base.map(|samples| samples.1))
+        let mask_bounds = mask.map(|mask| mask.bbox);
+        for chunk in tiles.chunks(chunk_capacity) {
+            let bloom = |&tile: &TileCoord| BloomTile::new(&highlights, tile, radius, sigma, ctx);
+            let mut blooms = if chunk.len() >= 2 {
+                parallel_map_ordered(chunk, bloom)?
             } else {
-                None
+                chunk.iter().map(bloom).collect::<Result<Vec<_>, _>>()?
             };
-            if let (Some(base), BloomTile::Uniform(glow), Some(mask)) =
-                (uniform_base, glow, uniform_mask)
+            if radius > 0
+                && let Some(engine) = ctx.gpu()
             {
-                return Ok(op.composite(base, *glow, mask).map(TileBuffer::new_uniform));
-            }
-
-            let (ox, oy) = tile.origin_world();
-            let mut first = None;
-            let mut uniform = [true; 4];
-            let mut values: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; TILE_PIXELS]);
-            for y in region.min_y..region.max_y {
-                for x in region.min_x..region.max_x {
-                    let index = (y - oy) as usize * TILE_SIZE as usize + (x - ox) as usize;
-                    let base = if overlap.contains(x, y) {
-                        base.map(|(dense, uniform)| dense.map_or(uniform, |slice| slice[index]))
-                    } else {
-                        [0.0; 4]
-                    };
-                    let mask = if mask_bounds.is_none_or(|bounds| bounds.contains(x, y)) {
-                        mask_samples.0.map_or(mask_samples.1, |slice| slice[index])
-                    } else {
-                        0.0
-                    };
-                    let rgba = op.composite(base, glow.sample(index), mask);
-                    let first = first.get_or_insert(rgba);
-                    for (c, value) in rgba.into_iter().enumerate() {
-                        values[c][index] = value;
-                        uniform[c] &= value.to_bits() == first[c].to_bits();
+                let params = BlurParams::new(radius, sigma, TILE_SIZE + 2 * radius, false);
+                let pending_indices: Vec<usize> = blooms
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, tile)| {
+                        matches!(tile, BloomTile::GpuPending(_)).then_some(idx)
+                    })
+                    .collect();
+                if !pending_indices.is_empty() {
+                    let padded_refs: Vec<&[[f32; 4]]> = pending_indices
+                        .iter()
+                        .filter_map(|&idx| match &blooms[idx] {
+                            BloomTile::GpuPending(padded) => Some(padded.as_slice()),
+                            _ => None,
+                        })
+                        .collect();
+                    let gpu_outputs = engine.blur_tiles(&padded_refs, &params)?;
+                    if gpu_outputs.len() != pending_indices.len() {
+                        return Err(NodeError::Other(format!(
+                            "glow blur batch returned {} tile results for {} tiles",
+                            gpu_outputs.len(),
+                            pending_indices.len()
+                        )));
+                    }
+                    for (idx, pixels) in pending_indices.into_iter().zip(gpu_outputs) {
+                        blooms[idx] = BloomTile::Gpu(pixels);
                     }
                 }
             }
-            let first = first
-                .ok_or_else(|| NodeError::ExecutionFailed("nonempty output tile".to_string()))?;
-            let [r, g, b, a] = values;
-            let buffer = |c: usize, values| {
-                if uniform[c] {
-                    Ok(TileBuffer::new_uniform(first[c]))
+            let jobs: Vec<_> = chunk.iter().copied().zip(&blooms).collect();
+            let results = parallel_map_ordered(&jobs, |&(tile, glow)| {
+                let region = tile.to_bbox().intersection(&bbox);
+                let overlap = region.intersection(&input.bbox);
+                let base = [
+                    tile_samples(base_planes[0], tile, 0.0)?,
+                    tile_samples(base_planes[1], tile, 0.0)?,
+                    tile_samples(base_planes[2], tile, 0.0)?,
+                    tile_samples(base_planes[3], tile, 1.0)?,
+                ];
+                let mask_samples = tile_samples(mask_plane, tile, 1.0)?;
+                let uniform_mask = match mask_bounds {
+                    Some(bounds) if region.intersection(&bounds).is_empty() => Some(0.0),
+                    Some(bounds) if region.intersection(&bounds) != region => None,
+                    _ => mask_samples.0.is_none().then_some(mask_samples.1),
+                };
+                let uniform_base = if overlap.is_empty() {
+                    Some([0.0; 4])
+                } else if overlap == region && base.iter().all(|samples| samples.0.is_none()) {
+                    Some(base.map(|samples| samples.1))
                 } else {
-                    TileBuffer::from_vec(values, ctx.governor())
+                    None
+                };
+                if let (Some(base), BloomTile::Uniform(glow), Some(mask)) =
+                    (uniform_base, glow, uniform_mask)
+                {
+                    return Ok(op.composite(base, *glow, mask).map(TileBuffer::new_uniform));
                 }
-            };
-            Ok([buffer(0, r)?, buffer(1, g)?, buffer(2, b)?, buffer(3, a)?])
-        })?;
-        for ((tile, _), buffers) in jobs.into_iter().zip(results) {
-            for (channel, buffer) in RGBA.into_iter().zip(buffers) {
-                output
-                    .channels
-                    .entry(channel)
-                    .or_default()
-                    .insert(tile, Arc::new(buffer));
+
+                let (ox, oy) = tile.origin_world();
+                let mut first = None;
+                let mut uniform = [true; 4];
+                let mut values: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; TILE_PIXELS]);
+                for y in region.min_y..region.max_y {
+                    for x in region.min_x..region.max_x {
+                        let index = (y - oy) as usize * TILE_SIZE as usize + (x - ox) as usize;
+                        let base = if overlap.contains(x, y) {
+                            base.map(|(dense, uniform)| dense.map_or(uniform, |slice| slice[index]))
+                        } else {
+                            [0.0; 4]
+                        };
+                        let mask = if mask_bounds.is_none_or(|bounds| bounds.contains(x, y)) {
+                            mask_samples.0.map_or(mask_samples.1, |slice| slice[index])
+                        } else {
+                            0.0
+                        };
+                        let rgba = op.composite(base, glow.sample(index), mask);
+                        let first = first.get_or_insert(rgba);
+                        for (c, value) in rgba.into_iter().enumerate() {
+                            values[c][index] = value;
+                            uniform[c] &= value.to_bits() == first[c].to_bits();
+                        }
+                    }
+                }
+                let first = first.ok_or_else(|| {
+                    NodeError::ExecutionFailed("nonempty output tile".to_string())
+                })?;
+                let [r, g, b, a] = values;
+                let buffer = |c: usize, values| {
+                    if uniform[c] {
+                        Ok(TileBuffer::new_uniform(first[c]))
+                    } else {
+                        TileBuffer::from_vec(values, ctx.governor())
+                    }
+                };
+                Ok([buffer(0, r)?, buffer(1, g)?, buffer(2, b)?, buffer(3, a)?])
+            })?;
+            for ((tile, _), buffers) in jobs.into_iter().zip(results) {
+                for (channel, buffer) in RGBA.into_iter().zip(buffers) {
+                    output
+                        .channels
+                        .entry(channel)
+                        .or_default()
+                        .insert(tile, Arc::new(buffer));
+                }
             }
         }
         packet.insert(output);

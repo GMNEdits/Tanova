@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{DefocusOp, Raster2D, defocus_raster_with_roi};
+use tanova_render::{DefocusOp, EvalContextGpu, Raster2D, defocus_raster_with_roi_and_gpu};
 
 use crate::util::{float_knob, format_float, raster_input};
 
@@ -92,7 +92,7 @@ impl NodeTrait for DefocusNode {
 
         let governor = ctx.governor();
         let roi = crate::blur::effective_roi(ctx, input.format.to_bbox());
-        let output = defocus_raster_with_roi(input, mask, &op, roi, governor)?;
+        let output = defocus_raster_with_roi_and_gpu(input, mask, &op, roi, governor, ctx.gpu())?;
 
         Ok(crate::util::raster_packet(output))
     }
@@ -244,6 +244,7 @@ mod tests {
             min_y: 0,
             max_x: 128,
             max_y: 128,
+            format_height: 256,
         });
         let clipped = dag
             .evaluate_pull(target, &roi, &full_governor, &epoch, epoch.current())
@@ -267,6 +268,7 @@ mod tests {
             min_y: 128,
             max_x: 128,
             max_y: 256,
+            format_height: 256,
         });
         let bottom = dag
             .evaluate_pull(target, &roi, &full_governor, &epoch, epoch.current())
@@ -304,6 +306,7 @@ mod tests {
                 min_y: 0,
                 max_x: 128,
                 max_y: 128,
+                format_height: 256,
             });
             let visible = dag
                 .evaluate_pull(target, &roi, &governor, &epoch, epoch.current())

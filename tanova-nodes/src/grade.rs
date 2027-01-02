@@ -9,9 +9,11 @@ use std::sync::Arc;
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{EvalContextGpu, GradeOp, grade_raster};
+use tanova_render::{EvalContextGpu, GradeChannels, GradeOp, grade_raster};
 
-use crate::util::{bool_knob, color_knob, float_knob, format_color, format_float, raster_input};
+use crate::util::{
+    bool_knob, color_knob, float_knob, format_color, format_float, raster_input, text_knob,
+};
 
 /// Default black point.
 pub const DEFAULT_BLACKPOINT: [f32; 4] = [0.0; 4];
@@ -30,7 +32,7 @@ pub const DEFAULT_GAMMA: [f32; 4] = [1.0; 4];
 
 /// Default knob values for a fresh [`GradeNode`].
 pub fn default_knobs() -> KnobTable {
-    let mut knobs = KnobTable::with_capacity(11);
+    let mut knobs = KnobTable::with_capacity(12);
     knobs.insert("blackpoint", KnobValue::Color(DEFAULT_BLACKPOINT));
     knobs.insert("whitepoint", KnobValue::Color(DEFAULT_WHITEPOINT));
     knobs.insert("lift", KnobValue::Color(DEFAULT_LIFT));
@@ -38,6 +40,7 @@ pub fn default_knobs() -> KnobTable {
     knobs.insert("multiply", KnobValue::Color(DEFAULT_MULTIPLY));
     knobs.insert("offset", KnobValue::Color(DEFAULT_OFFSET));
     knobs.insert("gamma", KnobValue::Color(DEFAULT_GAMMA));
+    knobs.insert("channels", KnobValue::Text("rgb".to_string()));
     knobs.insert("unpremult", KnobValue::Bool(false));
     knobs.insert("black_clamp", KnobValue::Bool(true));
     knobs.insert("white_clamp", KnobValue::Bool(false));
@@ -78,6 +81,7 @@ impl GradeNode {
 
 /// Builds the render operation from a knob table.
 pub fn grade_op(knobs: &KnobTable) -> GradeOp {
+    let channels_name = text_knob(knobs, "channels", "rgb");
     GradeOp {
         blackpoint: color_knob(knobs, "blackpoint", DEFAULT_BLACKPOINT),
         whitepoint: color_knob(knobs, "whitepoint", DEFAULT_WHITEPOINT),
@@ -86,6 +90,7 @@ pub fn grade_op(knobs: &KnobTable) -> GradeOp {
         multiply: color_knob(knobs, "multiply", DEFAULT_MULTIPLY),
         offset: color_knob(knobs, "offset", DEFAULT_OFFSET),
         gamma: color_knob(knobs, "gamma", DEFAULT_GAMMA),
+        channels: GradeChannels::from_name(&channels_name).unwrap_or_default(),
         unpremult: bool_knob(knobs, "unpremult", false),
         black_clamp: bool_knob(knobs, "black_clamp", true),
         white_clamp: bool_knob(knobs, "white_clamp", false),
@@ -109,7 +114,7 @@ impl NodeTrait for GradeNode {
         let knobs = &self.knobs;
         let op = grade_op(knobs);
         format!(
-            "Grade {{\n blackpoint {{{}}}\n whitepoint {{{}}}\n lift {{{}}}\n gain {{{}}}\n multiply {{{}}}\n offset {{{}}}\n gamma {{{}}}\n unpremult {}\n black_clamp {}\n white_clamp {}\n mix {}\n}}",
+            "Grade {{\n blackpoint {{{}}}\n whitepoint {{{}}}\n lift {{{}}}\n gain {{{}}}\n multiply {{{}}}\n offset {{{}}}\n gamma {{{}}}\n channels \"{}\"\n unpremult {}\n black_clamp {}\n white_clamp {}\n mix {}\n}}",
             format_color(op.blackpoint),
             format_color(op.whitepoint),
             format_color(op.lift),
@@ -117,6 +122,7 @@ impl NodeTrait for GradeNode {
             format_color(op.multiply),
             format_color(op.offset),
             format_color(op.gamma),
+            op.channels.as_str(),
             op.unpremult,
             op.black_clamp,
             op.white_clamp,
@@ -197,6 +203,7 @@ mod tests {
             "multiply",
             "offset",
             "gamma",
+            "channels",
             "unpremult",
             "black_clamp",
             "white_clamp",

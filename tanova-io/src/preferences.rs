@@ -54,6 +54,11 @@ preference_enum!(RotoWorkflowPreset {
     MergeBranch => "merge_branch",
     DirectMaskPin => "direct_mask_pin",
 });
+preference_enum!(AnimationKeymapPreset {
+    FollowTheme => "follow_theme",
+    Standard => "standard",
+    Spline => "spline",
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedPropertiesLayout {
@@ -75,6 +80,7 @@ pub struct WorkspacePreferences {
     pub fusion_flat_chrome: bool,
     pub hide_empty_viewer_cards: bool,
     pub roto_workflow: RotoWorkflowPreset,
+    pub animation_keymap: AnimationKeymapPreset,
 }
 
 impl Default for WorkspacePreferences {
@@ -88,6 +94,7 @@ impl Default for WorkspacePreferences {
             fusion_flat_chrome: false,
             hide_empty_viewer_cards: true,
             roto_workflow: RotoWorkflowPreset::FollowTheme,
+            animation_keymap: AnimationKeymapPreset::FollowTheme,
         }
     }
 }
@@ -100,6 +107,19 @@ impl WorkspacePreferences {
                     RotoWorkflowPreset::DirectMaskPin
                 } else {
                     RotoWorkflowPreset::MergeBranch
+                }
+            }
+            explicit => explicit,
+        }
+    }
+
+    pub fn resolve_animation_keymap(&self, is_midnight_theme: bool) -> AnimationKeymapPreset {
+        match self.animation_keymap {
+            AnimationKeymapPreset::FollowTheme => {
+                if is_midnight_theme {
+                    AnimationKeymapPreset::Spline
+                } else {
+                    AnimationKeymapPreset::Standard
                 }
             }
             explicit => explicit,
@@ -138,6 +158,7 @@ impl WorkspacePreferences {
 
     pub fn apply_preset(&mut self, preset: PropertiesStylePreset) {
         let roto_workflow = self.roto_workflow;
+        let animation_keymap = self.animation_keymap;
         match preset {
             PropertiesStylePreset::Stack => *self = Self::preset_values(false),
             PropertiesStylePreset::Focus => *self = Self::preset_values(true),
@@ -145,6 +166,7 @@ impl WorkspacePreferences {
         }
         self.style_preset = preset;
         self.roto_workflow = roto_workflow;
+        self.animation_keymap = animation_keymap;
     }
 
     pub fn customize_from(&mut self, is_midnight_theme: bool) {
@@ -158,6 +180,7 @@ impl WorkspacePreferences {
             fusion_flat_chrome: layout.fusion_flat_chrome,
             hide_empty_viewer_cards: layout.hide_empty_viewer_cards,
             roto_workflow: self.roto_workflow,
+            animation_keymap: self.animation_keymap,
         };
     }
 
@@ -203,6 +226,10 @@ impl WorkspacePreferences {
                     prefs.roto_workflow =
                         RotoWorkflowPreset::parse(value).unwrap_or(prefs.roto_workflow);
                 }
+                "animation_keymap" => {
+                    prefs.animation_keymap =
+                        AnimationKeymapPreset::parse(value).unwrap_or(prefs.animation_keymap);
+                }
                 _ => {}
             }
         }
@@ -211,7 +238,7 @@ impl WorkspacePreferences {
 
     pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
         let contents = format!(
-            "# tanova_preferences 1\nstyle_preset={}\ndock_position={}\ncard_mode={}\nmax_open_cards={}\nknob_layout={}\nfusion_flat_chrome={}\nhide_empty_viewer_cards={}\nroto_workflow={}\n",
+            "# tanova_preferences 1\nstyle_preset={}\ndock_position={}\ncard_mode={}\nmax_open_cards={}\nknob_layout={}\nfusion_flat_chrome={}\nhide_empty_viewer_cards={}\nroto_workflow={}\nanimation_keymap={}\n",
             self.style_preset.as_str(),
             self.dock_position.as_str(),
             self.card_mode.as_str(),
@@ -220,6 +247,7 @@ impl WorkspacePreferences {
             self.fusion_flat_chrome,
             self.hide_empty_viewer_cards,
             self.roto_workflow.as_str(),
+            self.animation_keymap.as_str(),
         );
         tanova_kernel::bus::atomic_write_string(path, &contents)
     }
@@ -395,6 +423,71 @@ mod tests {
         assert_eq!(
             prefs.resolve_roto_workflow(true),
             RotoWorkflowPreset::DirectMaskPin
+        );
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn animation_keymap_preset_resolves_persists_and_survives_apply_preset_and_legacy_files()
+    -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tanova-animation-keymap-preferences-{}",
+            std::process::id()
+        ));
+        let path = dir.join("workspace_preferences.txt");
+        let mut prefs = WorkspacePreferences::default();
+        assert_eq!(prefs.animation_keymap, AnimationKeymapPreset::FollowTheme);
+        assert_eq!(
+            prefs.resolve_animation_keymap(false),
+            AnimationKeymapPreset::Standard
+        );
+        assert_eq!(
+            prefs.resolve_animation_keymap(true),
+            AnimationKeymapPreset::Spline
+        );
+
+        prefs.animation_keymap = AnimationKeymapPreset::Spline;
+        prefs.apply_preset(PropertiesStylePreset::Stack);
+        assert_eq!(prefs.animation_keymap, AnimationKeymapPreset::Spline);
+        prefs.apply_preset(PropertiesStylePreset::Focus);
+        assert_eq!(prefs.animation_keymap, AnimationKeymapPreset::Spline);
+        prefs.customize_from(true);
+        assert_eq!(prefs.animation_keymap, AnimationKeymapPreset::Spline);
+        assert_eq!(prefs.style_preset, PropertiesStylePreset::Custom);
+
+        prefs.save_to_file(&path)?;
+        let contents = std::fs::read_to_string(&path)?;
+        assert!(contents.contains("animation_keymap=spline\n"));
+        assert_eq!(WorkspacePreferences::load_from_file(&path), prefs);
+
+        prefs.animation_keymap = AnimationKeymapPreset::Standard;
+        prefs.save_to_file(&path)?;
+        assert!(std::fs::read_to_string(&path)?.contains("animation_keymap=standard\n"));
+        assert_eq!(
+            WorkspacePreferences::load_from_file(&path).animation_keymap,
+            AnimationKeymapPreset::Standard
+        );
+
+        std::fs::write(&path, "style_preset=stack\n")?;
+        assert_eq!(
+            WorkspacePreferences::load_from_file(&path).animation_keymap,
+            AnimationKeymapPreset::FollowTheme
+        );
+        std::fs::write(&path, "animation_keymap=unknown_mode\n")?;
+        assert_eq!(
+            WorkspacePreferences::load_from_file(&path).animation_keymap,
+            AnimationKeymapPreset::FollowTheme
+        );
+        std::fs::write(&path, "animation_keymap=follow_theme\n")?;
+        let prefs = WorkspacePreferences::load_from_file(&path);
+        assert_eq!(prefs.animation_keymap, AnimationKeymapPreset::FollowTheme);
+        assert_eq!(
+            prefs.resolve_animation_keymap(false),
+            AnimationKeymapPreset::Standard
+        );
+        assert_eq!(
+            prefs.resolve_animation_keymap(true),
+            AnimationKeymapPreset::Spline
         );
         std::fs::remove_dir_all(dir)
     }

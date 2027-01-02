@@ -8,10 +8,11 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tanova_io::{
     ExrCompression, ExrDatatype, ExrWriteOptions, MediaFormat, resolve_sequence_path,
-    write_image_to_path_with_exr_options,
+    write_image_to_path_with_options_and_cancel,
 };
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
@@ -120,20 +121,38 @@ pub fn export_packet_with_write_knobs(
     knobs: &KnobTable,
     frame: f64,
 ) -> Result<PathBuf, NodeError> {
-    export_packet_to_path(packet, knobs, resolve_write_output_path(knobs, frame))
+    export_packet_to_path(packet, knobs, resolve_write_output_path(knobs, frame), None)
 }
 
 /// Exports a single frame with media paths relative to the active project.
+///
+/// Honors any [`tanova_kernel::types::WriteCancelFlag`] stored in `ctx`.
 pub fn export_packet_with_write_knobs_in_context(
     packet: &Packet,
     knobs: &KnobTable,
     ctx: &EvalContext,
     frame: f64,
 ) -> Result<PathBuf, NodeError> {
+    let cancel = ctx
+        .get::<tanova_kernel::types::WriteCancelFlag>()
+        .map(|flag| flag.0.as_ref());
+    export_packet_with_write_knobs_in_context_and_cancel(packet, knobs, ctx, frame, cancel)
+}
+
+/// Exports a single frame with media paths relative to the active project and
+/// explicit cooperative cancellation.
+pub fn export_packet_with_write_knobs_in_context_and_cancel(
+    packet: &Packet,
+    knobs: &KnobTable,
+    ctx: &EvalContext,
+    frame: f64,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, NodeError> {
     export_packet_to_path(
         packet,
         knobs,
         resolve_write_output_path_in_context(knobs, ctx, frame),
+        cancel,
     )
 }
 
@@ -141,7 +160,11 @@ fn export_packet_to_path(
     packet: &Packet,
     knobs: &KnobTable,
     resolved_path: PathBuf,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, NodeError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(NodeError::Cancelled);
+    }
     let raster = packet
         .get::<Raster2D>()
         .ok_or_else(|| NodeError::ExecutionFailed("Write input has no Raster2D image".into()))?;
@@ -183,9 +206,18 @@ fn export_packet_to_path(
             1.0,
             None,
         )?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(NodeError::Cancelled);
+        }
         &encoded
     };
-    write_image_to_path_with_exr_options(&resolved_path, raster, &channels, options)?;
+    write_image_to_path_with_options_and_cancel(
+        &resolved_path,
+        raster,
+        &channels,
+        options,
+        cancel,
+    )?;
     Ok(resolved_path)
 }
 
@@ -574,5 +606,35 @@ mod tests {
             node.serialize_to_tcl(),
             "Write {\n file \"render.%04d.exr\"\n channels \"rgba\"\n first 1\n last 1\n}"
         );
+    }
+
+    #[test]
+    fn export_packet_honors_write_cancel_flag_in_context() {
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tanova-write-cancel-{}-{serial}",
+            std::process::id()
+        ));
+        let mut knobs = default_knobs();
+        knobs.insert("file", KnobValue::Text("out.%04d.exr".into()));
+        let mut ctx = EvalContext::new();
+        ctx.insert(tanova_kernel::ProjectDir(dir.clone()));
+        ctx.insert(tanova_kernel::types::WriteCancelFlag(Arc::new(
+            AtomicBool::new(true),
+        )));
+        let raster = Raster2D::new(
+            tanova_render::Format::new("test", 8, 8, 1.0),
+            tanova_render::BBox::new(0, 0, 8, 8),
+            tanova_render::EdgeMode::BlackOutside,
+        );
+        let mut packet = tanova_kernel::Packet::new();
+        packet.insert(raster);
+        let err = export_packet_with_write_knobs_in_context(&packet, &knobs, &ctx, 1.0)
+            .expect_err("cancelled write must abort");
+        assert_eq!(err, NodeError::Cancelled);
+        assert!(!dir.exists());
     }
 }

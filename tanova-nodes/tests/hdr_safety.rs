@@ -57,10 +57,12 @@ fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
         "Premult",
         "Reformat",
         "Roto",
+        "RotoPaint",
         "Saturation",
         "Shuffle",
         "Switch",
         "TimeOffset",
+        "Tracker",
         "Unpremult",
         "Viewer",
         "Write",
@@ -82,6 +84,19 @@ fn hdr_stress_pixels_stay_finite_across_input_cartridges() {
             }
             "ColorCorrect" => {
                 knobs.insert("gamma", KnobValue::Float(0.01));
+            }
+            "Tracker" => {
+                knobs.insert("transform", KnobValue::Text("match_move".into()));
+                knobs.insert("track1_ref", KnobValue::Color([0.0, 0.0, 0.0, 0.0]));
+                knobs.insert("track1", KnobValue::Color([1.5, 0.5, 0.0, 0.0]));
+            }
+            "RotoPaint" => {
+                knobs.insert(
+                    "paint_data",
+                    KnobValue::Text(
+                        "p1|1:b:1:a:1.5,0.5,-2.5,0.25:1.5:1:0.75:0.25:0,0:1.5,0.5".into(),
+                    ),
+                );
             }
             _ => {}
         }

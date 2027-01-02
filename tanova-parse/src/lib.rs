@@ -11,6 +11,7 @@ pub mod nk_stack;
 pub use curve::{AnimationCurve, InterpMode, Keyframe, parse_nuke_curve};
 pub use expr_tcl::{TclEvalEnv, eval_tcl_expr, expand_tcl_string};
 pub use nk_stack::{ParsedNode, ParsedScript, load_nk_into_dag, parse_nk_script};
+pub use tanova_kernel::dag::ProjectFeature;
 
 /// Everything that can go wrong while reading a `.nk` script or expression.
 #[derive(Debug, thiserror::Error)]

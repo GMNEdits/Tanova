@@ -25,7 +25,45 @@ use crate::types::{AnimationCurve, EvalContext, NodeError, NodeTrait, Packet, Pr
 /// Line 1 stays Nuke's own `version 15.0 v5` header so external Nuke keeps
 /// loading our files; line 2 is a TCL comment (`#`) carrying Tanova's schema,
 /// which Nuke ignores and Tanova uses to migrate or reject incompatible files.
-pub const TANOVA_SCHEMA_VERSION: u32 = 1;
+///
+/// `TANOVA_LEGACY_SCHEMA_VERSION` is the version understood by older binaries
+/// (byte-identical export when no new features are in use). `TANOVA_SCHEMA_VERSION`
+/// is the maximum schema version this binary writes and accepts on read.
+pub const TANOVA_LEGACY_SCHEMA_VERSION: u32 = 1;
+pub const TANOVA_SCHEMA_VERSION: u32 = 2;
+
+/// A project feature that requires a newer `.tnv` schema to serialize.
+///
+/// Sorted so feature tokens are emitted in deterministic order. Extensible
+/// for future milestones (e.g. `Tracker`, `RotoPaint`, `Ocio`, `Groups`) without
+/// breaking the format structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProjectFeature {
+    GradeChannels,
+    WeightedBezier,
+    RotoPaint,
+}
+
+impl ProjectFeature {
+    /// Returns the lowercase feature token written in `# tanova_features`.
+    pub fn as_token(self) -> &'static str {
+        match self {
+            ProjectFeature::GradeChannels => "grade_channels",
+            ProjectFeature::WeightedBezier => "weighted_bezier",
+            ProjectFeature::RotoPaint => "roto_paint",
+        }
+    }
+
+    /// Parses a feature token, returning `None` for unknown future features.
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "grade_channels" => Some(ProjectFeature::GradeChannels),
+            "weighted_bezier" => Some(ProjectFeature::WeightedBezier),
+            "roto_paint" => Some(ProjectFeature::RotoPaint),
+            _ => None,
+        }
+    }
+}
 
 /// Static cartridge default width for source nodes (`Constant`).
 ///
@@ -433,6 +471,19 @@ impl Dag {
         self.project_format
     }
 
+    /// Returns the frame requested by the most recent evaluation (defaults to
+    /// `1.0` before any pull or viewer-time note).
+    pub fn current_frame(&self) -> f64 {
+        self.current_frame
+    }
+
+    /// Sets the frame returned by [`Dag::current_frame`] without evaluating.
+    pub fn set_current_frame(&mut self, frame: f64) {
+        if frame.is_finite() {
+            self.current_frame = frame;
+        }
+    }
+
     /// Returns the project-wide settings persisted in `Root { ... }`, if any.
     pub fn project_settings(&self) -> Option<ProjectSettings> {
         self.project_settings
@@ -663,6 +714,53 @@ impl Dag {
         self.cached_bytes = self.cached_bytes.saturating_sub(removed_bytes);
     }
 
+    /// Returns the deterministically sorted, deduplicated set of project
+    /// features required to faithfully serialize this graph.
+    ///
+    /// `GradeChannels` is required when any `Grade` node has a non-default
+    /// `channels` knob (anything other than `"rgb"`). `WeightedBezier` is
+    /// required when any animated curve contains a keyframe with a custom
+    /// Bezier handle weight (`in_weight` or `out_weight`).
+    pub fn required_project_features(&self) -> Vec<ProjectFeature> {
+        let mut features: Vec<ProjectFeature> = Vec::new();
+        for node in self.nodes.values() {
+            if node.kind == "Grade" {
+                let has_non_default_channels = matches!(
+                    node.knobs.get("channels"),
+                    Some(KnobValue::Text(channels))
+                        if !channels.trim().is_empty()
+                            && !channels.trim().eq_ignore_ascii_case("rgb")
+                );
+                let has_channels_expr = node
+                    .expressions
+                    .get("channels")
+                    .is_some_and(|expr| !expr.trim().is_empty());
+                if (has_non_default_channels || has_channels_expr)
+                    && !features.contains(&ProjectFeature::GradeChannels)
+                {
+                    features.push(ProjectFeature::GradeChannels);
+                }
+            }
+            if node.kind == "RotoPaint" && !features.contains(&ProjectFeature::RotoPaint) {
+                features.push(ProjectFeature::RotoPaint);
+            }
+            for curves in node.curves.values() {
+                for curve in curves {
+                    for key in &curve.keys {
+                        if (key.in_weight.is_some() || key.out_weight.is_some())
+                            && !features.contains(&ProjectFeature::WeightedBezier)
+                        {
+                            features.push(ProjectFeature::WeightedBezier);
+                        }
+                    }
+                }
+            }
+        }
+        features.sort();
+        features.dedup();
+        features
+    }
+
     /// Serializes the whole graph back into Nuke `.nk` stack syntax.
     ///
     /// Nodes are emitted in topological order so every `push $N...` refers to
@@ -692,7 +790,23 @@ impl Dag {
         let mut out = String::from("version 15.0 v5\n");
         // Tanova's own schema marker. `#` is a TCL comment, so Nuke ignores
         // it while Tanova can version (and safely reject) its own scripts.
-        out.push_str(&format!("# tanova_schema {TANOVA_SCHEMA_VERSION}\n"));
+        // When no new features are in use we emit schema 1 for 100% byte-
+        // identical backward compatibility with older Tanova binaries. When
+        // any feature requires schema 2 we emit schema 2 plus a
+        // `# tanova_features` manifest so future versions never silently
+        // mis-render unknown features.
+        let features = self.required_project_features();
+        if features.is_empty() {
+            out.push_str("# tanova_schema 1\n");
+        } else {
+            out.push_str(&format!("# tanova_schema {}\n", TANOVA_SCHEMA_VERSION));
+            let tokens: Vec<&str> = features
+                .iter()
+                .copied()
+                .map(ProjectFeature::as_token)
+                .collect();
+            out.push_str(&format!("# tanova_features {}\n", tokens.join(" ")));
+        }
         // Emit a standard Nuke `Root { ... }` block for project-wide settings.
         // Only when settings exist and the graph has no explicit `Root` node,
         // so bare `Dag::new()` graphs keep their existing byte-for-byte export.
@@ -897,7 +1011,15 @@ impl Dag {
         } else {
             node.inherits_unset_extent = matches!(
                 kind.as_str(),
-                "Constant" | "CheckerBoard2" | "Ramp" | "Reformat" | "Crop" | "Noise" | "Text"
+                "Constant"
+                    | "CheckerBoard2"
+                    | "Ramp"
+                    | "Reformat"
+                    | "Crop"
+                    | "Noise"
+                    | "Text"
+                    | "Roto"
+                    | "RotoPaint"
             );
         }
         self.insert_node(node)
@@ -988,7 +1110,14 @@ impl Dag {
     fn stamp_format_extent(kind: &str, knobs: &mut KnobTable, format: ProjectFormat) {
         if matches!(
             kind,
-            "Constant" | "CheckerBoard2" | "Ramp" | "Reformat" | "Roto" | "Noise" | "Text"
+            "Constant"
+                | "CheckerBoard2"
+                | "Ramp"
+                | "Reformat"
+                | "Roto"
+                | "RotoPaint"
+                | "Noise"
+                | "Text"
         ) && knobs.get("format_width") == Some(&KnobValue::Int(DEFAULT_FORMAT_WIDTH))
             && knobs.get("format_height") == Some(&KnobValue::Int(DEFAULT_FORMAT_HEIGHT))
         {
@@ -1824,7 +1953,13 @@ impl Dag {
                 to_node,
                 to_port,
             } => {
-                self.disconnect_edge(&Edge::new(from_node, from_port, to_node, to_port));
+                let edge = Edge::new(from_node, from_port, to_node, to_port);
+                if !self.disconnect_edge(&edge) {
+                    return Err(NodeError::Other(format!(
+                        "cannot disconnect missing edge {}:{from_port:?} -> {}:{to_port:?}",
+                        from_node.0, to_node.0
+                    )));
+                }
                 Ok(command)
             }
             UndoableCommand::SetKnob { .. } => {
@@ -2670,6 +2805,7 @@ fn feed_eval_context(hasher: &mut blake3::Hasher, ctx: &EvalContext) {
         for bound in [roi.min_x, roi.min_y, roi.max_x, roi.max_y] {
             hasher.update(&bound.to_le_bytes());
         }
+        hasher.update(&roi.format_height.to_le_bytes());
     }
 
     if let Some(dir) = ctx.project_dir() {
@@ -4795,5 +4931,208 @@ mod tests {
             .evaluate_pull(NodeId(2), &ctx, &governor, &epoch, target_epoch)
             .unwrap();
         assert_eq!(updated.get::<f64>().copied(), Some(5.0));
+    }
+
+    #[test]
+    fn export_to_tcl_stays_schema_1_for_standard_graph_and_upgrades_to_schema_2_with_features() {
+        use crate::types::{AnimationCurve, InterpMode};
+
+        // --- Standard graph: Constant -> Grade(channels="rgb") -> Viewer ---
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").unwrap();
+        dag.add_node(NodeId(2), "Grade").unwrap();
+        dag.add_node(NodeId(3), "Viewer").unwrap();
+        dag.set_knob(NodeId(2), "channels", KnobValue::Text("rgb".to_string()))
+            .unwrap();
+
+        let tcl = dag.export_to_tcl();
+        assert!(
+            tcl.contains("# tanova_schema 1\n"),
+            "standard graph must export schema 1: {tcl}"
+        );
+        assert!(
+            !tcl.contains("# tanova_features"),
+            "standard graph must not emit features: {tcl}"
+        );
+
+        // --- Grade channels = "rgba" upgrades to schema 2 ---
+        dag.set_knob(NodeId(2), "channels", KnobValue::Text("rgba".to_string()))
+            .unwrap();
+
+        let tcl = dag.export_to_tcl();
+        assert!(
+            tcl.contains("# tanova_schema 2\n"),
+            "rgba Grade must export schema 2: {tcl}"
+        );
+        assert!(
+            tcl.contains("# tanova_features grade_channels\n"),
+            "rgba Grade must emit grade_channels feature: {tcl}"
+        );
+
+        // --- Case-insensitive "ALPHA" also upgrades ---
+        dag.set_knob(NodeId(2), "channels", KnobValue::Text("ALPHA".to_string()))
+            .unwrap();
+
+        let tcl = dag.export_to_tcl();
+        assert!(
+            tcl.contains("# tanova_schema 2\n"),
+            "ALPHA Grade must export schema 2: {tcl}"
+        );
+        assert!(
+            tcl.contains("# tanova_features grade_channels\n"),
+            "ALPHA Grade must emit grade_channels feature: {tcl}"
+        );
+
+        // --- Adding a weighted Bezier key adds weighted_bezier, sorted ---
+        let mut curve = AnimationCurve::new();
+        curve.set_key(1.0, 0.0, InterpMode::Smooth);
+        curve.set_key(10.0, 1.0, InterpMode::Smooth);
+        assert!(curve.set_key_weights(0, None, Some(0.75)));
+        dag.nodes
+            .get_mut(&NodeId(2))
+            .unwrap()
+            .curves
+            .entry("mix".to_string())
+            .or_default()
+            .push(curve);
+
+        let tcl = dag.export_to_tcl();
+        assert!(
+            tcl.contains("# tanova_schema 2\n"),
+            "weighted curve must export schema 2: {tcl}"
+        );
+        let features_line = tcl
+            .lines()
+            .find(|line| line.starts_with("# tanova_features "))
+            .expect("features line must exist");
+        assert_eq!(
+            features_line, "# tanova_features grade_channels weighted_bezier",
+            "feature tokens must be sorted and space-separated: {features_line}"
+        );
+
+        // --- Removing both features reverts to schema 1 ---
+        dag.set_knob(NodeId(2), "channels", KnobValue::Text("rgb".to_string()))
+            .unwrap();
+        dag.nodes.get_mut(&NodeId(2)).unwrap().curves.clear();
+
+        let tcl = dag.export_to_tcl();
+        assert!(
+            tcl.contains("# tanova_schema 1\n"),
+            "removing features must revert to schema 1: {tcl}"
+        );
+        assert!(
+            !tcl.contains("# tanova_features"),
+            "removing features must drop the manifest: {tcl}"
+        );
+    }
+
+    #[test]
+    fn stale_splice_batch_with_missing_disconnect_rolls_back_atomically() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").unwrap();
+        dag.add_node(NodeId(2), "Viewer").unwrap();
+        dag.add_node(NodeId(3), "Blur").unwrap();
+        // Live DAG has #3 -> #2 (NOT #1 -> #2).
+        dag.connect_edge(Edge::new(NodeId(3), PortId(0), NodeId(2), PortId(0)))
+            .unwrap();
+
+        let stale_splice = UndoableCommand::Batch(vec![
+            UndoableCommand::AddNode {
+                id: NodeId(4),
+                kind: "Grade".into(),
+                x: 0.0,
+                y: 80.0,
+            },
+            UndoableCommand::ConnectEdge {
+                from_node: NodeId(1),
+                from_port: PortId(0),
+                to_node: NodeId(4),
+                to_port: PortId(0),
+            },
+            UndoableCommand::DisconnectEdge {
+                from_node: NodeId(1),
+                from_port: PortId(0),
+                to_node: NodeId(2),
+                to_port: PortId(0),
+            },
+            UndoableCommand::ConnectEdge {
+                from_node: NodeId(4),
+                from_port: PortId(0),
+                to_node: NodeId(2),
+                to_port: PortId(0),
+            },
+        ]);
+
+        assert!(
+            dag.apply_command(stale_splice).is_err(),
+            "stale splice referencing absent wire must be rejected"
+        );
+        assert!(
+            dag.node(NodeId(4)).is_none(),
+            "failed splice batch must roll back newly added node"
+        );
+        let edges: Vec<Edge> = dag.edges().copied().collect();
+        assert_eq!(
+            edges,
+            vec![Edge::new(NodeId(3), PortId(0), NodeId(2), PortId(0))],
+            "live wire into destination must stay untouched with no duplicate edge"
+        );
+    }
+
+    #[test]
+    fn required_project_features_emits_roto_paint_token() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "Constant").expect("constant");
+        assert!(
+            dag.required_project_features().is_empty(),
+            "plain graph must have no features"
+        );
+
+        dag.add_node(NodeId(2), "RotoPaint").expect("roto paint");
+        let features = dag.required_project_features();
+        assert!(
+            features.contains(&ProjectFeature::RotoPaint),
+            "RotoPaint node must emit the roto_paint feature: {features:?}"
+        );
+        assert!(!features.contains(&ProjectFeature::GradeChannels));
+        assert!(!features.contains(&ProjectFeature::WeightedBezier));
+    }
+
+    #[test]
+    fn roto_paint_inherits_unset_extent_without_project_format() {
+        let mut dag = Dag::new();
+        // No project format is set.
+        assert!(dag.project_format().is_none());
+
+        dag.add_node(NodeId(1), "RotoPaint").expect("roto paint");
+        let node = dag.node(NodeId(1)).expect("roto paint node");
+        assert!(
+            node.inherits_unset_extent,
+            "RotoPaint must defer extent inheritance when no project format is set"
+        );
+
+        // Explicitly authored extents must not be deferred.
+        dag.set_knob(NodeId(1), "format_width", KnobValue::Int(640))
+            .expect("format_width");
+        let node = dag.node(NodeId(1)).expect("roto paint node");
+        assert!(
+            !node.inherits_unset_extent,
+            "authored format_width must cancel extent inheritance"
+        );
+    }
+
+    #[test]
+    fn roto_paint_export_emits_schema_2_feature_manifest() {
+        let mut dag = Dag::new();
+        dag.add_node(NodeId(1), "RotoPaint").expect("roto paint");
+        let tcl = dag.export_to_tcl();
+        assert!(
+            tcl.contains("# tanova_schema 2"),
+            "RotoPaint project must use schema 2: {tcl}"
+        );
+        assert!(
+            tcl.contains("# tanova_features roto_paint"),
+            "export must list the roto_paint feature: {tcl}"
+        );
     }
 }

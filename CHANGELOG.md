@@ -7,6 +7,180 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.8] - 2027-01-02
+
+**Compositor UX Parity, Dope Sheet, Batched GPU Rendering, 2D Patch Tracker, and Basic RotoPaint**
+
+### Milestone 58 - Basic `RotoPaint` & `v0.8.8` Release Preparation
+
+Pure-Rust dab-based `RotoPaint`, the 46th built-in cartridge, interactive Viewer and Properties authoring, schema-2 `roto_paint` project feature protection, review hardening, and `v0.8.8` release profile optimization.
+
+### Added
+
+- **Pure-Rust Dab-Based Paint Engine (`tanova-render/src/paint.rs`):** Added `PaintDocument`, `PaintStroke`, `PaintTool` (`Brush`, `Clone`, `Reveal`, `Eraser`), `PaintLifetimeMode` / `StrokeLifetime` (`SingleFrame`, `AllFrames`, `FrameRange`), a deterministic zero-whitespace TCL-safe `p1|` codec, radial smoothstep hardness falloff, stroke-local max-alpha capping (no blotchy dab overlap), pre-stroke working-canvas cloning (no self-smearing), fallible `try_sample_rgba` and bilinear reads, tile-preserving untouched tile copy, AOV zero-copy passthrough, and `f64` overflow-safe final `mix`.
+- **`RotoPaint` Node Cartridge (`tanova-nodes/src/roto_paint.rs`, 46th built-in node):** Added 2 optional inputs (`bg` primary plate plus `bg2` optional reveal plate) and 14 knobs (`paint_data`, `tool`, `brush_color`, `brush_size`, `brush_hardness`, `brush_opacity`, `brush_spacing`, `clone_offset`, `lifetime`, `lifetime_start`, `lifetime_end`, `mix`, `format_width`, `format_height`), zero-copy passthrough on inactive frames or `mix == 0.0`, standalone project-format inheritance (`stamp_format_extent` plus deferred `inherits_unset_extent`), clone-safe `spatial_input_contexts`, required project feature token `roto_paint` (schema >= 2 so older schema-1 readers reject instead of silently dropping paint), and 0/1/2-input `.tnv`/`.nk` round-trip support.
+- **Interactive Viewer Brush/Clone Overlay (`tanova-ui/src/overlay.rs`):** Added live screen-scaled brush radius and inner dashed hardness ring, real-time freehand stroke preview without panning the Viewer, `Ctrl+Click` Clone source reticle (`SRC` plus dashed tether) and offset picker, clone-root commit resolution, and isolated non-coalescing undo boundaries per completed stroke.
+- **Dedicated Properties `RotoPaint` Inspector (`tanova-ui/src/properties.rs`):** Added a top-mounted narrow-safe (`280 px`) Paint card with `Brush`/`Clone`/`Reveal`/`Eraser` tool pills, animation-aware single-undo `Clone Offset` plus `[Reset]` and `Lifetime` (`Single Frame` / `All Frames` / `Frame Range`) controls, a scrollable stroke manager with visibility toggle, dimmed inactive-frame rows, individual `[X]` delete, `[Undo Last]`, and `[Clear All]`, hiding raw `paint_data` and eliminating duplicated generic knobs.
+- **Release Build Optimization (`Cargo.toml`):** Enabled `[profile.release]` `lto = "thin"` and `codegen-units = 1` for faster shipped Linux/Windows release binaries with zero `unsafe` code, and bumped workspace crates to `v0.8.8`.
+
+### Fixed
+
+- **Paint Memory Governance (`tanova-render/src/paint.rs`):** Enforced `MemoryGovernor` hard caps before allocating retained paint working tiles and per-stroke mask tiles, retaining permits for buffer lifetimes and preventing ungoverned OOM on large or overlapping strokes.
+- **Final Mix HDR Overflow (`tanova-render/src/paint.rs`):** Used `f64` overflow-safe final `mix` interpolation for opposite-sign finite HDR extremes (`f32::MAX` vs `-f32::MAX`).
+- **Paint Undo Isolation (`tanova-ui/src/overlay.rs`, `tanova-ui/src/properties.rs`):** Wrapped Viewer paint strokes and Properties stroke-manager actions in isolated nested-batch undo boundaries so rapid actions within `400 ms` never coalesce into one Undo step.
+- **Animation-Aware Paint and Tracker Controls (`tanova-ui/src/properties.rs`, `tanova-ui/src/overlay.rs`):** Made `RotoPaint` `clone_offset`, `lifetime_start`, `lifetime_end`, and `Ctrl+Click` clone source picks update existing curves at the current frame in one undo step, while preserving animation-aware editing for animated `Tracker` pattern/search sizes.
+- **Tracker Resize, Key-Dot & Stale Tracking Fixes (`tanova-ui/src/overlay.rs`, `tanova-app/src/main.rs`):** Fixed `Tracker` Pattern/Search corner 2 and 3 horizontal resize sign inversion, Tracker Y-only key-dot X fallback when the X curve is empty, and invalidated `active_track` across script replacement/open/recovery so stale `TrackCancelled` events never jump the new script's playhead.
+- **Changelog Registry Path (`CHANGELOG.md`):** Fixed the Milestone 57 registry test path to `tanova-nodes/tests/core_cartridges.rs`.
+
+### Known Issues & Limitations
+
+- Stroke rasterization executes on the CPU (tile-aware, governor-capped) rather than a WGSL compute shader; very large brush sizes across 4K plates or high stroke counts will rasterize slower than GPU-resident nodes.
+- Basic freehand paint scope: stylus pressure/tilt curves, smear/blur/dodge/burn brushes, animated stroke transform/tracker linking, onion-skinning, and per-stroke blend modes are not yet implemented.
+- Strokes are rendered in sequential list order without drag-to-reorder layers or nested stroke groups.
+- Projects containing `RotoPaint` require schema >= 2 (`roto_paint` feature token) and are intentionally rejected by older `v0.8.7` / schema-1 readers.
+
+### Tests
+
+- Gate 4 passed with `1043 passed, 0 failed`: covered the `tanova-render/src/paint.rs` codec, all 4 tools, lifetimes, proxy scaling, mix overflow, governor hard cap, and unreadable GPU tile error propagation; `tanova-nodes/src/roto_paint.rs` plus `tanova-nodes/tests/core_cartridges.rs` (46 built-ins) and `tanova-nodes/tests/hdr_safety.rs`; `tanova-kernel` (`roto_paint` feature plus deferred format inheritance); `tanova-parse` (0/1/2-input `.tnv`/`.nk` round-trip); `tanova-ui` (overlay live drag, clone picker, isolated undo, clone-root persistence, narrow `280 px` properties, animated controls, Tracker 4-corner resize and Y-only key dots); and `tanova-app` (stale `TrackCancelled` script-replacement guard). Live GUI verification passed on `./target/release/tanova-app` (standalone plus wired `bg`, `Brush`, `Eraser` in `[RGB]`/`[RGBA]`, `Clone` `Ctrl+Click` reticle/copy, `Reveal`, lifetimes, and undo).
+
+### Milestone 57 - 2D Patch Tracker (`Tracker` Node)
+
+Pure-Rust ZNCC 2D point tracking, similarity and projective motion solvers, a 45th built-in `Tracker` cartridge, a background tracking worker with single-undo commits, atomic export baking to `Transform` / `CornerPin2D`, and interactive Viewer gizmos plus Properties transport.
+
+### Added
+
+- **Pure-Rust ZNCC Patch Tracker Engine (`tanova-render/src/{tracker.rs,lib.rs}`):** Added bilinear template sampling and zero-mean normalized cross-correlation (`track_patch_between_rasters`) with `f64` integral-image (`PrefixSums`) O(1) patch mean/variance queries, a two-level box-downsampled pyramid for search apertures `>= 16` pixels, 2D parabolic subpixel peak fitting, `luminance`/`red`/`green`/`blue` scalar channels, flat-patch low-confidence handling, HDR pedestal invariance, fallible GPU-resident readback via `try_sample_rgba` (returning `NodeError` on unreadable tiles), and finite-coordinate / clamped aperture validation (`pattern` `4..=64`, `search` `pattern + 4..=128`, confidence `0.0..=1.0`).
+- **Similarity & Projective Motion Solvers (`tanova-render/src/tracker.rs`):** Added centered `f64` Procrustes similarity solving (`solve_tracker_similarity`) with independent per-track translate/rotate/scale flags, separate centroids for translation versus rotation/scale subsets, `0.01..=100.0` scale clamping, and `solve_tracker_matrix` across `none`, `stabilize`, `match_move`, `corner_pin_match`, and `corner_pin_stabilize`; corner-pin modes solve a four-point homography via `Mat3x3::from_quad_to_quad` and fall back to similarity for fewer than four points or collinear/singular quads.
+- **`Tracker` Node (45th Built-in Cartridge) (`tanova-nodes/src/tracker.rs`, `tanova-nodes/tests/core_cartridges.rs`):** Added the single-input `Tracker` node with four independent tracks (`track{1..4}` position, `_ref` reference, `_enable`, `_t`/`_r`/`_s` component switches, `_pattern` and `_search` apertures, `_confidence`) plus global `transform`, `reference_frame`, `filter`, `track_channel`, `pattern_mode` (`keyframe`/`every_frame`), and `min_confidence` knobs; zero-copy `Arc` passthrough for `none` and identity/near-identity transforms, proxy-scaled track coordinates, and `perspective_warp_raster_with_gpu` with all 5 `SampleFilter` modes and AOV preservation.
+- **Background Tracking Worker & Atomic Commits (`tanova-kernel/src/bus.rs`, `tanova-app/src/main.rs`):** Added `PatchTrackerFn` / `with_patch_tracker`, `KernelMessage::StartTrack` / `CancelTrack`, `TrackDirection` (`Forward`, `Backward`, `StepForward`, `StepBackward`), and `TrackStarted` / `TrackProgress` / `TrackCompleted` / `TrackCancelled` / `TrackFailed` events; `ActiveTrackJob` pulls the upstream input with `ViewportRoi` / `ClipOutputToFormat` / `RenderForExport` stripped, applies `ProxyScale`, cancels cooperatively between frames, and commits keyframe curves plus confidence knobs in one nested `Batch` for an isolated undo boundary; layout-only edits such as `MoveNode` do not abort an active track, cancel commits the tracked prefix and invalidates `PlaybackRamCache`, and completion advances the playhead to the landed frame.
+- **Tracker Export Bake (`tanova-nodes/src/tracker.rs`, `tanova-app/src/main.rs`):** Added `build_tracker_export_batch` and `TrackerExportKind` to bake enabled track curves into a new `Transform` (`match_move` / `stabilize`) or `CornerPin2D` (`corner_pin_match` / `corner_pin_stabilize`) node in one atomic undoable batch, collecting frames from both `trackN` and `trackN_ref` curves, resolving clone-root curves and enable flags for cloned Trackers, unwrapping multi-turn rotation, and preserving the selected filter.
+- **Interactive Viewer Gizmos, Zoom Loupe & Properties Transport (`tanova-ui/src/{overlay.rs,properties.rs}`):** Added draggable per-track center handles, pattern/search corner handles with live pre-round-trip feedback, motion-path trails, keyframe dots, a clamped-UV 120 px magnified pixel loupe while dragging centers, and pointer grab-offset preservation; added a dedicated Tracker transport (`<<`, `<`, `>`, `>>`, `[Cancel]`, `[Set Ref]`), track table with T/R/S toggles and confidence badges, compact Pattern/Search editors, an export preset ComboBox, status feedback, and `is_tracker_point_knob` hiding of all 36 raw track knobs.
+
+### Fixed
+
+- **Tracking Pipeline, Cache & Export Correctness (`tanova-kernel/src/bus.rs`, `tanova-nodes/src/tracker.rs`, `tanova-app/src/main.rs`):** Tracking commits wrap knob edits in a nested `Batch` for an isolated undo boundary, and cancel-prefix commits invalidate `PlaybackRamCache` so the Viewer cannot reuse frames rendered with the prior transform; layout-only edits such as `MoveNode` no longer abort an active tracking job; export frame collection includes `trackN_ref` keys and cloned Trackers read curves and enable flags from their clone root; the app raises tracking `ProxyScale` across all enabled tracks to keep the pattern half-size at or above 4 proxy pixels, preventing matcher clamp expansion beyond the Viewer box.
+- **Viewer Gizmo & Overlay Interaction (`tanova-ui/src/overlay.rs`):** Live drag values update crosshair, pattern, and search geometry before the kernel round-trip; releases commit the final pointer position and preserve pointer grab offset on center drags; the loupe center marker follows clamped crop UV bounds; active tracker selection syncs from Properties; Tracker gestures commit in non-coalescing nested `Batch` commands; animated drags update curves while unanimated trail/key-dot axes fall back to base knob values; clones resolve to the clone root so commits target the correct node and undo restores the original.
+- **Tracker Properties, Transport & Step Tracking (`tanova-ui/src/properties.rs`, `tanova-app/src/main.rs`):** All 36 raw track knobs are hidden and replaced by the dedicated transport, track table, and compact Pattern/Search editors that fit the 280 px narrow Properties width; `[Set Ref]` is idempotent when already synced and reports status feedback; the export preset ComboBox persists across frames and tooltips explain `Transform` input-format clipping versus `CornerPin2D` full-frame preservation; `TrackCompleted`, `TrackCancelled`, and step tracking advance the playhead to the landed frame so consecutive `>`/`<` steps continue from the tracked position, and tracking keyframe commits remain dirty and undoable.
+
+### Known Issues & Limitations
+
+- ZNCC tracking runs on CPU per frame with a fixed 4-track layout, single scalar channel matching (`luminance`, `red`, `green`, or `blue`), and no GPU ZNCC compute shader; large search apertures use a two-level pyramid, but CPU cost still scales with search area and enabled tracks.
+- No planar tracking, occlusion/drift recovery, automatic pattern re-anchoring beyond `keyframe`/`every_frame`, or 3D camera solve; corner-pin modes solve a four-point homography and fall back to similarity when fewer than four points are valid or the quad is collinear/singular.
+- `Transform` export bakes similarity motion and clips at the input format bounds, while `CornerPin2D` export preserves the full frame via corner-pin curves; exports bake only at the union of existing enabled-track `trackN`/`trackN_ref` keys (or the current frame when no keys exist), and per-track `_confidence` is a scalar last-frame value rather than an animated curve.
+- Raw track point, aperture, TRS, and confidence knobs are hidden from the generic Properties grid and edited through the dedicated Tracker inspector and Viewer gizmos; live expression knob linking beyond `.tnv`/TCL expressions and baked `Transform`/`CornerPin2D` curves is not included.
+
+### Tests
+
+- Added engine tests covering integer and fractional subpixel ZNCC tracking precision (`< 0.12 px`), gain/offset invariance, HDR pedestal precision, two-level pyramid large offsets, flat-patch low confidence at the initial guess, non-finite coordinate rejection, and unreadable GPU-resident tile error propagation; solver tests cover single-point translation, two-point rotation + scale, mixed T/R/S flags, corner-pin round-trip identity, and collinear fallback.
+- Added Tracker node tests for default knobs, full `.tnv`/`.nk` serialization, zero-copy `none` passthrough, upstream context forwarding, proxy-scaled tracks, CPU/GPU match-move/stabilize warps, corner-pin AOV preservation, all four export kinds matching the Tracker node output, rotation unwrapping across a half turn, and the 45-cartridge registry assertion.
+- Added kernel/app/UI tests for background tracking and single-undo export, `StepForward`/`StepBackward` frame planning, tracker transport/export/cancel/Set Ref request draining, all 36 hidden track knobs and 280 px narrow layout, T/R/S checkbox edits, clone-root overlay behavior, live center/pattern drag previews, unkeyed versus animated drag reference syncing, pattern/search clamping, and loupe UV mapping; `1001` workspace tests passed with `0` failed and Linux + Windows CI green.
+
+### Milestone 56 - GPU Defocus, GPU Higher-Order Spatial Filters & Cooperative Mid-Encode EXR Cancel
+
+GPU Defocus, all-filter GPU spatial resampling for Transform and CornerPin2D, and cooperative mid-encode cancellation for EXR and still exports.
+
+### Added
+
+- **GPU `Defocus` (`DEFOCUS_WGSL`, `tanova-render/src/{shader.rs,ops.rs,lib.rs}`, `tanova-nodes/src/defocus.rs`):** Added batched GPU elliptical disk convolution (`DefocusParams`, `GpuComputeEngine::defocus_tiles`, `defocus_raster_with_roi_and_gpu`) wired into `DefocusNode` via `ctx.gpu()`, with exact CPU-matched `f64` normalization, TDR-safe chunk caps (`<= 2` tiles/submit for `apron > 12`, `<= 4` for `apron > 6`), bounded per-chunk host gather, uniform tile and implicit opaque-alpha fast paths, zero-copy non-RGBA AOV passthrough, and automatic CPU fallback.
+- **GPU Higher-Order Spatial Filters (`TRANSFORM_WGSL`, `tanova-render/src/{shader.rs,ops.rs,lib.rs}`, `tanova-nodes/src/{transform.rs,corner_pin.rs}`):** Extended `TransformParams` (`with_filter` packing filter code in `input_size[2]` with `0 = Bilinear` backwards compatibility) and `TRANSFORM_WGSL` to support all 5 `SampleFilter` modes (`Impulse`, `Bilinear`, `Cubic` Catmull-Rom, `Mitchell`-Netravali, and `Lanczos4` 8x8 windowed sinc with 4-tile TDR cap) using Rust-matching half-away-from-zero rounding, normalized separable taps, clamped alpha against negative-lobe ringing, and unclamped linear HDR RGB. Routed all filters in `TransformNode` to GPU and added `perspective_warp_raster_with_gpu` for `CornerPin2D` with lazy source tile access, bounded gather budgets, zero-copy AOV passthrough, and horizon-aware CPU fallback.
+- **Cooperative Mid-Encode EXR & Still Cancellation (`tanova-io/src/{exr.rs,image_io.rs,lib.rs}`, `tanova-kernel/src/{types.rs,bus.rs}`, `tanova-nodes/src/write.rs`):** Threaded `WriteCancelFlag` through `ActiveWriteJob` and `Write` into `write_exr_with_options_and_cancel` and `write_image_to_path_with_options_and_cancel`, adding row-stride cancel checks, chunked half-float conversion checks, and `CancellableSeekWriter` using a dedicated `WriteCancelledError` (`io::ErrorKind::Other`, avoiding `std::io::Write::write_all` infinite retries on `ErrorKind::Interrupted`) with RAII `TempFileGuard` cleanup so cancelled exports never leave `.tmp` or partial destination files.
+
+### Fixed
+
+- **Fallible Exporter Reads Before Atomic Rename (`tanova-io/src/{exr.rs,image_io.rs}`):** Switched EXR and PNG/JPEG/TIFF writers from silent-zero `sample`/`sample_rgba` to fallible `try_sample`/`try_sample_rgba` so GPU readback failures abort `Write` with `NodeError` instead of publishing black frames over valid outputs.
+- **Safe Temp-File Cleanup Ownership (`tanova-io/src/{exr.rs,image_io.rs}`):** Armed `TempFileGuard` strictly after `OpenOptions::create_new(true).open` succeeds so a collision on a shared output directory can never delete another worker's active temporary file.
+- **Typed Write Cancel vs Genuine Error Diagnostics (`tanova-kernel/src/bus.rs`):** Restricted `ActiveWriteJob::tick` to classify only typed `Err(NodeError::Cancelled)` as `WriteOutcome::Cancelled`, preserving genuine exporter failure messages (`WriteFailed`) even when cancellation coincides with an I/O or rename failure.
+- **CornerPin2D GPU Precision & Lazy Readback (`tanova-render/src/ops.rs`):** Switched `perspective_warp_raster_with_gpu` from eager source-grid readback to lazy per-tile `try_get` reads (so offscreen warps never trigger unnecessary GPU readbacks), aligned corner-hull/horizon checks with `tile_inverse` pixel centers (`+0.5` / `-0.5`), and preserved world-coordinate `Impulse` half-pixel rounding parity by falling back to CPU when the gathered origin is rebased (`gx0 != 0 || gy0 != 0`).
+- **Defocus `mix > 1` Mask Parity & Shader Compile Visibility (`tanova-render/src/{ops.rs,shader.rs}`):** Passed unclamped `op.mix` into `DefocusParams` so GPU matches CPU `(mix * mask).clamp(0.0, 1.0)`, and updated `shared_test_engine()` to return `Result<Option<GpuComputeEngine>, String>` so missing GPU hardware skips parity tests cleanly while shader compilation failures fail CI loudly.
+- **Viewer ROI Revision & Wipe Error Cleanup (`tanova-kernel/src/bus.rs`, `tanova-ui/src/viewer.rs`, `tanova-render/src/chroma_key_raster.rs`):** Advanced `graph_revision` on `KernelMessage::TriggerRender` (pending media ready) and `KernelMessage::RouteNukeViewer` (Viewer 2 active-ROI invalidation), cleared `wipe_readback_error` inside `ViewerPanel::clear_wipe()`, and fixed the ChromaKey mask readback regression test to use a readable plate so plate failure cannot preempt mask failure.
+
+### Known Issues & Limitations
+
+- `CornerPin2D` falls back to CPU on individual tiles that cross the perspective horizon (`w <= 1e-6`), exceed the per-tile source gather budget (`4 Mi` pixels or device storage binding limits), or use `SampleFilter::Impulse` with a non-zero rebased gather origin (`gx0 != 0 || gy0 != 0`).
+- `Defocus` GPU convolution supports radii up to `24` pixels with TDR-safe chunk limits (`2` tiles/submit for `apron > 12`, `4` tiles/submit for `apron > 6`); `Lanczos4` batches are capped at `4` tiles/submit.
+- `Write` cancellation is cooperative across scanline gathering, `f16` conversion chunks, and `CancellableSeekWriter` write/flush/seek calls; an already-started compression block inside the `exr` or `image` encoder finishes its current buffer chunk before the next write check aborts.
+- Remaining non-exporter zero-on-error GPU readback consumers (`Roto` cutout dense multiply and `Keyer` CPU scalar fallback) and `FrameNotification` producing-frame timestamp binding for out-of-order partial-ROI scrubbing remain tracked for pre-`v1.0.0` hardening.
+
+### Tests
+
+- Added GPU-vs-CPU parity tests for anamorphic `Defocus` (`aspect = 1.8`, `mix > 1` + mask, ROI, missing alpha, zero-copy AOV), all 5 `SampleFilter` modes across `TransformParams`/`TransformNode`/`perspective_warp_raster_with_gpu` (including HDR/negative RGB, alpha clamping, invalid filter rejection, horizon fallback, lazy offscreen readback, and half-pixel `Impulse` rounding), mid-encode EXR/PNG cancellation, unreadable GPU-resident export failure, and simultaneous cancel + exporter failure diagnostics (`958` passed, `0` failed across 28 test suites; Linux + Windows CI green).
+
+### Milestone 55 - Batched GPU Tile Dispatches, TileStorage::GpuResident & Expanded ROI / Smart Fit
+
+Batched GPU tile dispatches, zero-readback GPU tile chaining, expanded ROI culling with Smart Fit, 4K Viewer smoothness, and UI polish.
+
+### Added
+
+- **Batched GPU Tile Dispatches (`tanova-render/src/{shader.rs,ops.rs}`, `tanova-nodes/src/{blur.rs,glow.rs,transform.rs}`):** Batched `Grade`, `Merge2`, `Blur`, `Glow`, and bilinear `Transform` dense tiles into single `CommandEncoder` / `queue.submit` / staging readback chunks respecting device buffer/binding alignment and limits, preserving uniform fast paths, CPU fallback, and exact parity.
+- **`TileStorage::GpuResident` Zero-Readback Chaining (`tanova-render/src/{tile.rs,shader.rs,ops.rs,lib.rs}`):** Added `GpuResidentRgba` (erased behind an internal `Send + Sync` backend trait) with `OnceLock` lazy CPU readback and `MemoryGovernor` permit accounting, keeping chained `Grade` and `Merge2` tiles resident on GPU with zero intermediate CPU roundtrips.
+- **Expanded ROI Culling, Smart `Fit` & 4K Viewer Smoothness (`tanova-nodes/src/{color_correct.rs,constant.rs,checkerboard.rs,transform.rs}`, `tanova-kernel/src/bus.rs`, `tanova-ui/src/{viewer.rs,canvas.rs}`, `tanova-app/src/main.rs`):** Expanded `ViewportRoi` culling to `ColorCorrect`, `Constant`, and `Transform` (with Transform ROI tile culling, identity fast-path bypass for no-op transforms, and auto-center on connected spawn using upstream `format_width`/`format_height` with project-format fallback), added a 75% Smart `Fit` area threshold, stamped authoritative `FrameNotification.viewport_roi` for both `1V` and `2V` progressive partial-ROI texture uploads, added pre-paint pan/zoom navigation, `Nearest` mag / `Linear` min texture filtering, throttled in-flight-safe live pan ROI dispatch, parallel row-template `CheckerBoard2`, and parallel direct-slice `ColorCorrect` with `gamma == 1.0` `powf` bypass.
+- **UI Polish (`tanova-ui/src/{canvas.rs,viewer.rs}`):** Added interactive `StickyNote` corner/edge resize handles (`bdwidth`/`bdheight`) with UTF-8 line wrapping, fixed compact `2V` Viewer toolbar `[Bind]` wrapping at `475 px`, and fit the compact `1V` Viewer toolbar (`Proxy:`/`Overlays` layout) at `960 px` and `600 px` without clipping or wrapping.
+
+### Fixed
+
+- **Fallible GPU-Resident Readbacks & Memory Accounting (`tanova-render/src/{tile.rs,ops.rs,chroma_key_raster.rs}`, `tanova-nodes/src/{blur.rs,glow.rs,transform.rs}`, `tanova-ui/src/viewer.rs`):** Replaced silent zero-on-error readback caching with fallible `GpuResidentRgba` readback (`cached_planes` / `try_ensure_cpu_readable` / `try_channel_slice`) and `TileBuffer::try_get` / `try_as_dense_slice` / `Raster2D::try_sample*` propagation across `Blur`, `Glow`, `Transform`, `Merge2`, `ChromaKey`, and `Viewer` (reserving `MemoryGovernor` permits on persistent CPU readback caches, keeping primary and wipe readback errors distinct from kernel `active_error`, and clearing readback errors after successful retries).
+- **Authoritative Viewer ROI & Revision Invalidation (`tanova-kernel/src/bus.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):** Stamped kernel-authoritative `graph_revision` on `FrameNotification` (excluding layout-only commands from viewer invalidation), preserved exterior pixels during partial ROI uploads without reporting missing-tile probe values, and bounded host input gathering alongside GPU dispatch in `Blur`, `Merge2`, and `Transform`.
+- **Node ROI, Mask & UI Edge Cases (`tanova-nodes/src/{constant.rs,st_map.rs}`, `tanova-render/src/ops.rs`, `tanova-ui/src/canvas.rs`):** Remapped viewport ROI into each input format before `Constant` culling, applied ROI reference height in `STMap`, preserved zero for absent in-bounds mask tiles in `Defocus`, kept covered `StickyNote` resize handles behind foreground nodes, and stabilized Windows folder-move test assertions.
+
+### Known Issues & Limitations
+
+- `TileStorage::GpuResident` zero-readback chaining currently accelerates chained `Grade` and `Merge2` passes; spatial nodes (`Blur`, `Glow`, `Defocus`, `Transform`, `CornerPin2D`) still gather host-padded tiles before GPU dispatch.
+- Connected `Transform` auto-center derives upstream dimensions from `format_width`/`format_height` knobs and falls back to project format when wired directly to a `Read` node without format knobs.
+- Deferred post-M54/M55 backlog items remain open for pre-`v1.0.0` hardening: multi-desktop shared recovery-directory slot/claim races, rapid optimistic canvas splice replay divergence under delayed kernel acknowledgements, completed Dope Sheet Roto commit coalescing within `400 ms`, duplicate `ConnectEdge` no-op acknowledgement, pre-multiply overflow guard for extreme HDR `safe_repremult` in WGSL, and inactive empty-channel curve fallback preservation on RGB master edits.
+
+### Tests
+
+- Added GPU batching parity tests across chunk boundaries, `GpuResident` chaining and readback-failure propagation tests, `ViewportRoi` partial-upload and `graph_revision` invalidation tests, `Transform` ROI/auto-center and `StickyNote`/toolbar layout tests, and cross-platform Linux + Windows CI verification.
+
+### Milestone 54C - Forward-Safe Schema v2, Central Animation Keymap, Stretch Box & Dope Sheet Copy/Paste
+
+Forward-safe conditional `tanova_schema 2` feature manifests, isolated schema-2 crash-recovery snapshots, centralized animation shortcut routing, Curve Editor stretch-box retiming, Dope Sheet keyframe copy/paste, and cross-workflow round-trip verification.
+
+### Added
+
+- **Conditional `tanova_schema 2` & `tanova_features` Manifest (`tanova-kernel/src/dag.rs`, `tanova-parse/src/nk_stack.rs`, `tanova-app/src/main.rs`):** Standard projects remain `# tanova_schema 1` for backward compatibility, while projects using non-default `Grade.channels` (including live channel expressions) or weighted Bezier curve handles emit `# tanova_schema 2` with conditional `# tanova_features` tokens (`grade_channels` for non-default `Grade.channels`, `weighted_bezier` for weighted handles, or `# tanova_features grade_channels weighted_bezier` when both are used) and reject unknown future schema features cleanly. Schema-2 crash-recovery autosaves write to an isolated `autosave_v2.tnv` snapshot so rolling back to an older binary cannot delete newer unsaved work; concurrent schema-1 sessions whose canonical `autosave.tnv` slot is occupied isolate into `autosave_v1_<pid>.tnv` (recoverable in current Tanova or by opening directly and saving as).
+- **Centralized `KeymapRegistry` & Shortcut Isolation (`tanova-ui/src/{keymap.rs,lib.rs,curve_editor.rs,dope_sheet.rs}`, `tanova-app/src/main.rs`):** Unified `Standard` and `Spline` animation keymaps with zero intra-context collisions, kept `Ctrl+S` saving while hovering Curve Editor and Dope Sheet, blocked plain `S` from opening Project Settings over animation panels, wired `Reverse (R)` shortcut consumption, and isolated Dope Sheet `Ctrl+C` / `Ctrl+V` from the Node Graph clipboard.
+- **Curve Editor Stretch Box & Gesture Safety (`tanova-ui/src/curve_editor.rs`):** Added a top translucent stretch bracket with left/right resize grips (with horizontal resize cursor and key/handle hit priority) for proportional range stretching with inverse slope scaling (`slope / scale`), weight preservation, zero-undo return-to-origin restore, full gesture cancellation cleanup, and safe Reverse selection/interpolation handling.
+- **Dope Sheet Keyframe Copy/Paste & Roto Collision Priority (`tanova-ui/src/dope_sheet.rs`, `tanova-render/src/roto.rs`, `tanova-app/src/main.rs`):** Added playhead-relative Copy/Paste for numeric curves (initializing missing channels when pasting onto reset knobs) and animated Roto shapes in one atomic Undo batch, cleared project-bound Dope Sheet clipboard state on script replacement, and partitioned Roto index retiming so moved keys win collisions in both directions without disturbing unrelated stationary keys.
+
+### Milestone 54B - Collapsible Dope Sheet Node Span Bars, Curve Editor Ease/Reverse/All & Animation Keys Preset
+
+Collapsible Dope Sheet node headers with direct span-bar slipping, Curve Editor `Ease` weight controls, `Reverse` timing flip, `All` multi-node curve view, and workstation-local `Animation Keys` (`Standard` / `Spline`) preset.
+
+### Added
+
+- **Collapsible Dope Sheet Node Span Bars (`tanova-ui/src/dope_sheet.rs`, `tanova-render/src/roto.rs`):** Added collapsible node rows displaying full-node span bars that slide all child numeric and Roto keyframes in a single Undo batch, plus subframe-preserving numeric retiming and index-based Roto key retiming.
+- **Curve Editor `Ease`, `Reverse` & `All` Mode (`tanova-ui/src/curve_editor.rs`):** Added numeric `In`/`Out` Bezier handle weight strip with blur/Enter atomic Undo commits, multi-key `Reverse` mirroring timing, slopes, weights, and segment interpolation, and `All` mode to inspect curves across the entire graph.
+- **Workstation `Animation Keys` Preference (`tanova-io/src/preferences.rs`, `tanova-app/src/main.rs`):** Added local `Standard` and `Spline` animation keymap presets in Preferences (`Ctrl+,`), decoupled from `.tnv` project files and verified by the cross-workflow bit-identical round-trip contract test.
+
+### Milestone 54 - Dope Sheet Tab, Roto Key Visibility & Weighted Cubic Bezier Handles
+
+Weighted cubic Bezier curve evaluation with `u`/`v` TCL round-trip, an interactive Dope Sheet tab spanning numeric and Roto shape keys, safe Roto key deletion, and live preview commits.
+
+### Added
+
+- **Weighted Cubic Bezier Curve Math & TCL Round-Trip (`tanova-kernel/src/types.rs`, `tanova-parse/src/curve.rs`, `tanova-ui/src/curve_editor.rs`):** Added optional `in_weight` / `out_weight` (`0.01..=0.98`, default unweighted Hermite `1/3`) to `Keyframe`, safeguarded Newton-Raphson + bisection weighted cubic Bezier evaluation (keeping unweighted curves bit-identical), lossless `u<in_weight>` / `v<out_weight>` TCL round-trip tokens, draggable weighted tangent handles with `WIn`/`WOut` telemetry in `CurveEditorPanel`, and `Auto (Z)` weight reset.
+- **Interactive `Dope Sheet` Tab & Roto Key Visibility (`tanova-ui/src/{dope_sheet.rs,lib.rs}`, `tanova-render/src/roto.rs`, `tanova-kernel/src/bus.rs`, `tanova-app/src/main.rs`):** Upgraded the bottom dock to 3 tabs (`Node Graph` | `Curve Editor` | `Dope Sheet`) surfacing both numeric `[K]` curves and animated `Roto` shape keys (`[Add]` / `[Hole]`) in one reload-stable timeline grid with `All` / `Selected` filtering, top `All Keys` summary row, ruler scrubbing, wheel zoom + pan + `Fit (F)`, high-contrast selected diamond highlights + row tinting, track-label click selection, marquee + `Shift` multi-select, direct summary & track key sliding, range-bracket proportional stretch/scale, and safe Roto key deletion (preserving remaining keys and shape geometry). Added coalesced non-undoable `KernelMessage::PreviewKnob` for 60 FPS live `Roto` retime previews paired with single-step atomic `UndoableCommand::Batch` commits on release.
+
+### Tests
+
+- Added focused Dope Sheet tests for numeric + Roto track collection/filtering, summary and track drag retiming with live previews and one atomic undo batch, reload-stable track ordering, safe Roto key deletion animation state, scale retiming, and app-level tab/undo integration; added Curve Editor weighted-handle drag and TCL round-trip coverage.
+- All 8 verification gates green (`cargo fmt --check`, both clippy passes, targeted crate tests, workspace tests, CLI and app headless checks, release build).
+
+### Milestone 53 - Compositor UX Parity & Viewer Accuracy
+
+Inline auto-splicing on node spawn, Grade master slider plus R/G/B/A vector channel split toggle and channels mode, and opaque RGB default Viewer vs RGBA checkerboard.
+
+### Added
+
+- **Inline Auto-Splicing on Node Spawn (`tanova-ui/src/canvas.rs`, `tanova-app/src/main.rs`):** Extended automatic inline pipe-splicing from Dot/Blur to all main-trunk processing nodes (`input_port_count >= 1 && has_output_port`), connecting both `in` and `out` into the selected node's outgoing wire and shifting overlapping downstream nodes cleanly in one atomic Undo batch (while preserving CornerPin2D format stamping, BackdropNode wrapping, Roto workflows, and unconnected source spawning).
+- **Grade Single Master Slider, Vector R/G/B/A Split Toggle & channels Mode (`tanova-ui/src/properties.rs`, `tanova-nodes/src/grade.rs`, `tanova-render/src/ops.rs`, `tanova-render/src/shader.rs`, `tanova-render/src/lib.rs`):** Added `GradeChannels` (`rgb` default, `rgba`, `alpha`) across CPU and `GRADE_WGSL` (packed in `GradeParams.flags[3]` with zero buffer-size change) and exposed `Grade.channels` on the Settings tab with backward-compatible `.tnv`/`.nk` serialization. Collapsed Grade's 7 uniform grading knobs (`blackpoint`, `whitepoint`, `lift`, `gain`, `multiply`, `offset`, `gamma`) by default into a single linked master slider for neutral exposure adjustments without color shift, paired with a framed 18x18 pure-vector R/G/B/A 4-bar icon button right after the swatch to unfold/collapse per-channel R G B A controls (auto-unfolding when RGB channels differ).
+- **Opaque RGB Default Viewer vs RGBA Checkerboard Mode (`tanova-render/src/tile.rs`, `tanova-ui/src/viewer.rs`, `tanova-app/src/main.rs`):** Added `ViewerChannel::Rgb` as the new default Viewer mode (opaque alpha 255 over solid dark background) so un-premultiplied Keyer alpha channels no longer bleed checkerboard through dark image regions before Premult is applied. Kept RGBA checkerboard transparency inspection right beside RGB RGBA R G B A in both 1V and 2V toolbars, with R/G/B/A solo hotkeys toggling back to RGB.
+
+### Tests
+
+- All 8 verification gates green (`cargo fmt --check`, both clippy passes, targeted crate tests, workspace tests, CLI and app headless checks, release build).
+
 ## [0.8.7] - 2026-12-19
 
 **Live Expressions, Daily FX Nodes, Vector Text, Merge2 AOVs, and Viewer Scopes**

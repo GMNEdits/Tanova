@@ -405,9 +405,7 @@ impl NodeTrait for STMapNode {
                     factor
                 }
         };
-        let roi = ctx
-            .viewport_roi()
-            .map(|roi| BBox::new(roi.min_x, roi.min_y, roi.max_x, roi.max_y));
+        let roi = crate::blur::raster_roi(ctx, uv.bbox);
         let mut output = Raster2D::new(uv.format.clone(), uv.bbox, EdgeMode::BlackOutside);
         for tile in tile_coords_for_roi(uv.bbox, roi) {
             let bounds = tile.to_bbox();
@@ -746,12 +744,16 @@ mod tests {
 
     #[test]
     fn roi_keeps_source_unclipped_and_culls_output_tiles() {
+        // Top-down Viewer ROI y=0..1 with format_height=512 maps to bottom-up
+        // row 511..512, outside the 512x1 source's only row 0, so the output
+        // tile is culled and row 0 reads transparent black.
         let mut ctx = EvalContext::new();
         ctx.insert(ViewportRoi {
             min_x: 0,
             min_y: 0,
             max_x: 1,
             max_y: 1,
+            format_height: 512,
         });
         ctx.insert(ClipOutputToFormat);
         ctx.insert(MemoryGovernor::new(0));
@@ -775,11 +777,33 @@ mod tests {
             .entry(Channel::RgbaGreen)
             .or_default()
             .insert(tile, Arc::new(TileBuffer::new_uniform(0.5)));
+        let packet = eval(
+            &[],
+            &[raster_packet(src.clone()), raster_packet(uv.clone())],
+            &ctx,
+        );
+        let output = packet.get::<Raster2D>().unwrap();
+        // RGB culled (row 0 outside bottom-up ROI); alpha defaults opaque.
+        assert_eq!(output.sample_rgba(0, 0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(output.channel(&Channel::RgbaRed).map_or(0, |p| p.len()), 0);
+        assert_eq!(output.estimated_bytes(), 0);
+
+        // Top-down ROI y=511..512 with format_height=512 maps to bottom-up row
+        // 0..1, so the source tile is evaluated and the warped pixel is read.
+        let mut ctx = EvalContext::new();
+        ctx.insert(ViewportRoi {
+            min_x: 0,
+            min_y: 511,
+            max_x: 1,
+            max_y: 512,
+            format_height: 512,
+        });
+        ctx.insert(ClipOutputToFormat);
+        ctx.insert(MemoryGovernor::new(0));
         let packet = eval(&[], &[raster_packet(src), raster_packet(uv)], &ctx);
         let output = packet.get::<Raster2D>().unwrap();
         assert_eq!(output.sample_rgba(0, 0), [9.0, 0.0, 0.0, 1.0]);
         assert_eq!(output.channel(&Channel::RgbaRed).unwrap().len(), 1);
-        assert_eq!(output.estimated_bytes(), 0);
     }
 
     #[test]

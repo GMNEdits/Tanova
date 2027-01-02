@@ -7,7 +7,10 @@ use crate::util::{color_knob, format_color, int_knob};
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{Channel, ChannelPlane, Format, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer};
+use tanova_render::{
+    Channel, ChannelPlane, Format, Raster2D, TILE_PIXELS, TILE_SIZE, TileBuffer, TileCoord,
+    parallel_map_ordered,
+};
 
 const COLOR0: [f32; 4] = [0.1, 0.1, 0.1, 1.0];
 const COLOR1: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
@@ -95,36 +98,52 @@ impl NodeTrait for CheckerBoardNode {
             ((op.boxsize as f32 * scale).round() as i64).max(1)
         };
         let roi = crate::blur::raster_roi(ctx, output.format.to_bbox());
-        for tile in tanova_render::tile_coords_for_roi(output.bbox, roi) {
-            let mut samples: [Vec<f32>; 4] = std::array::from_fn(|c| {
-                if uniform[c].is_some() {
-                    Vec::new()
-                } else {
-                    Vec::with_capacity(TILE_PIXELS)
-                }
-            });
-            if uniform.iter().any(Option::is_none) {
+        let tiles = tanova_render::tile_coords_for_roi(output.bbox, roi);
+        let compute_tile =
+            |&tile: &TileCoord| -> Result<(TileCoord, [Arc<TileBuffer>; 4]), NodeError> {
                 let (ox, oy) = tile.origin_world();
-                for y in 0..i64::from(TILE_SIZE) {
-                    let row = (i64::from(oy) + y).div_euclid(boxsize);
-                    for x in 0..i64::from(TILE_SIZE) {
-                        let column = (i64::from(ox) + x).div_euclid(boxsize);
-                        let color = op.colors[(row + column).rem_euclid(2) as usize];
-                        for ((samples, uniform), value) in
-                            samples.iter_mut().zip(&uniform).zip(color)
-                        {
-                            if uniform.is_none() {
-                                samples.push(value);
-                            }
-                        }
+                let stride = TILE_SIZE as usize;
+                let mut col_parity = [0usize; TILE_SIZE as usize];
+                if uniform.iter().any(Option::is_none) {
+                    for (x, parity) in col_parity.iter_mut().enumerate() {
+                        *parity =
+                            ((i64::from(ox) + x as i64).div_euclid(boxsize)).rem_euclid(2) as usize;
                     }
                 }
-            }
-            for ((plane, samples), uniform) in planes.iter_mut().zip(samples).zip(&uniform) {
-                let buffer = match uniform {
-                    Some(buffer) => Arc::clone(buffer),
-                    None => Arc::new(TileBuffer::from_vec(samples, ctx.governor())?),
+                let compute_channel = |c: usize| -> Result<Arc<TileBuffer>, NodeError> {
+                    if let Some(buffer) = &uniform[c] {
+                        return Ok(Arc::clone(buffer));
+                    }
+                    let mut even_row = [0.0f32; TILE_SIZE as usize];
+                    let mut odd_row = [0.0f32; TILE_SIZE as usize];
+                    for (x, parity) in col_parity.iter().enumerate() {
+                        even_row[x] = op.colors[*parity][c];
+                        odd_row[x] = op.colors[1 - *parity][c];
+                    }
+                    let mut channel_data = vec![0.0f32; TILE_PIXELS];
+                    for y in 0..stride {
+                        let row_parity =
+                            (i64::from(oy) + y as i64).div_euclid(boxsize).rem_euclid(2);
+                        let row = if row_parity == 0 { &even_row } else { &odd_row };
+                        let start = y * stride;
+                        channel_data[start..start + stride].copy_from_slice(row);
+                    }
+                    Ok(Arc::new(TileBuffer::from_vec(
+                        channel_data,
+                        ctx.governor(),
+                    )?))
                 };
+                let buffers = [
+                    compute_channel(0)?,
+                    compute_channel(1)?,
+                    compute_channel(2)?,
+                    compute_channel(3)?,
+                ];
+                Ok((tile, buffers))
+            };
+        let results = parallel_map_ordered(&tiles, compute_tile)?;
+        for (tile, buffers) in results {
+            for (plane, buffer) in planes.iter_mut().zip(buffers) {
                 plane.insert(tile, buffer);
             }
         }

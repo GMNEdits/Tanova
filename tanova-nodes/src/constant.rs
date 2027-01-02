@@ -90,7 +90,8 @@ impl NodeTrait for ConstantNode {
         let mut blue = ChannelPlane::new();
         let mut alpha = ChannelPlane::new();
 
-        for tile in raster.bbox.tile_coords() {
+        let roi = crate::blur::raster_roi(ctx, raster.format.to_bbox());
+        for tile in tanova_render::tile_coords_for_roi(raster.bbox, roi) {
             red.insert(tile, Arc::new(TileBuffer::new_uniform(color[0])));
             green.insert(tile, Arc::new(TileBuffer::new_uniform(color[1])));
             blue.insert(tile, Arc::new(TileBuffer::new_uniform(color[2])));
@@ -197,5 +198,33 @@ mod tests {
 
         assert_eq!(raster.bbox.width(), 128);
         assert_eq!(raster.bbox.height(), 64);
+    }
+
+    #[test]
+    fn constant_culls_tiles_to_viewport_roi() {
+        use tanova_kernel::{EvalContext, ViewportRoi};
+        use tanova_render::{Channel, Raster2D};
+
+        let mut knobs = default_knobs();
+        knobs.insert("format_width", KnobValue::Int(512));
+        knobs.insert("format_height", KnobValue::Int(512));
+        let node = ConstantNode::from_knobs(knobs);
+
+        let mut ctx = EvalContext::new();
+        ctx.insert(ViewportRoi {
+            min_x: 0,
+            min_y: 0,
+            max_x: 256,
+            max_y: 256,
+            format_height: 512,
+        });
+        let out = node.evaluate(&ctx, &[]).expect("constant roi evaluate");
+        let raster = out.get::<Raster2D>().expect("output raster");
+        let red_plane = raster.channel(&Channel::RgbaRed).expect("red plane");
+        assert_eq!(
+            red_plane.len(),
+            1,
+            "only the single 256x256 tile inside ViewportRoi should be generated"
+        );
     }
 }

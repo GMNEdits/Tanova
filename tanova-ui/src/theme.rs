@@ -38,9 +38,8 @@ pub fn node_category(kind: &str) -> NodeCategory {
         "Merge2" | "Switch" | "Shuffle" | "Copy" => NodeCategory::Merge,
         "Blur" | "TimeOffset" | "FrameHold" | "Glow" | "Defocus" | "Erode" | "EdgeBlur"
         | "Grain" => NodeCategory::Filter,
-        "Transform" | "Crop" | "Reformat" | "Mirror" | "CornerPin2D" | "Roto" | "STMap" => {
-            NodeCategory::Transform
-        }
+        "Transform" | "Crop" | "Reformat" | "Mirror" | "CornerPin2D" | "Tracker" | "Roto"
+        | "RotoPaint" | "STMap" => NodeCategory::Transform,
         "Viewer" => NodeCategory::Viewer,
         "ChromaKey" | "Keyer" => NodeCategory::Keyer,
         _ => NodeCategory::Other,
@@ -253,6 +252,7 @@ mod tests {
         assert_eq!(node_category("Blur"), NodeCategory::Filter);
         assert_eq!(node_category("Transform"), NodeCategory::Transform);
         assert_eq!(node_category("Roto"), NodeCategory::Transform);
+        assert_eq!(node_category("RotoPaint"), NodeCategory::Transform);
         assert_eq!(node_category("Noise"), NodeCategory::Color);
         assert_eq!(node_category("Text"), NodeCategory::Color);
         assert_eq!(node_category("HueShift"), NodeCategory::Color);

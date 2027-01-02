@@ -6,7 +6,7 @@
 //! moment the last `Arc<TileBuffer>` is dropped.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use indexmap::IndexMap;
 use tanova_kernel::{MemoryGovernor, MemoryPermit, NodeError};
@@ -36,6 +36,218 @@ pub enum Channel {
     Custom(String),
 }
 
+/// Interleaved 256x256 RGBA tile resident in a `wgpu::Buffer`.
+///
+/// All four RGBA channel planes of a tile share one `Arc<GpuResidentRgba>`.
+/// GPU-to-GPU consumers bind [`Self::buffer`] directly without reading back
+/// to CPU; CPU consumers lazily read back and de-interleave all four planes
+/// at most once via [`OnceLock`].
+trait GpuResidentBackend: Send + Sync {
+    fn buffer(&self) -> &Arc<wgpu::Buffer>;
+    fn readback_planes(&self) -> Option<[Vec<f32>; 4]>;
+}
+
+struct WgpuResidentBackend {
+    buffer: Arc<wgpu::Buffer>,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+}
+
+impl GpuResidentBackend for WgpuResidentBackend {
+    fn buffer(&self) -> &Arc<wgpu::Buffer> {
+        &self.buffer
+    }
+
+    fn readback_planes(&self) -> Option<[Vec<f32>; 4]> {
+        let total_bytes = (TILE_BYTES * 4) as u64;
+        if self.buffer.size() < total_bytes {
+            return None;
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tanova-gpu-resident-readback"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tanova-gpu-resident-readback-encoder"),
+            });
+        encoder.copy_buffer_to_buffer(&self.buffer, 0, &staging, 0, total_bytes);
+        self.queue.submit(Some(encoder.finish()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        staging
+            .slice(..total_bytes)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        let result = (|| {
+            self.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+            receiver.recv().ok()?.ok()?;
+            let view = staging.slice(..total_bytes).get_mapped_range().ok()?;
+            let rgba = bytemuck::cast_slice::<u8, f32>(&view[..]);
+            if rgba.len() != TILE_PIXELS * 4 {
+                return None;
+            }
+            let mut planes = [
+                Vec::with_capacity(TILE_PIXELS),
+                Vec::with_capacity(TILE_PIXELS),
+                Vec::with_capacity(TILE_PIXELS),
+                Vec::with_capacity(TILE_PIXELS),
+            ];
+            for pixel in rgba.chunks_exact(4) {
+                planes[0].push(pixel[0]);
+                planes[1].push(pixel[1]);
+                planes[2].push(pixel[2]);
+                planes[3].push(pixel[3]);
+            }
+            Some(planes)
+        })();
+        staging.unmap();
+        result
+    }
+}
+
+struct CachedCpuPlanes {
+    planes: [Vec<f32>; 4],
+    _permit: Option<MemoryPermit>,
+}
+
+pub struct GpuResidentRgba {
+    backend: Arc<dyn GpuResidentBackend>,
+    governor: Option<MemoryGovernor>,
+    gpu_permit: Option<MemoryPermit>,
+    readback_lock: Mutex<()>,
+    cpu_planes: OnceLock<CachedCpuPlanes>,
+}
+
+impl std::fmt::Debug for GpuResidentRgba {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GpuResidentRgba")
+            .field("bytes", &self.backend.buffer().size())
+            .field("readback_cached", &self.cpu_planes.get().is_some())
+            .finish()
+    }
+}
+
+impl GpuResidentRgba {
+    /// Wraps a GPU buffer containing `TILE_PIXELS * 4` interleaved RGBA `f32`s.
+    ///
+    /// The shared handle owns the reservation for the complete interleaved
+    /// allocation, so the buffer stays governed for as long as any channel
+    /// handle keeps it alive.
+    pub fn new(
+        buffer: Arc<wgpu::Buffer>,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Self, NodeError> {
+        let gpu_permit = match governor {
+            Some(governor) => Some(governor.request_permit(4 * TILE_BYTES)?),
+            None => None,
+        };
+        Ok(Self {
+            backend: Arc::new(WgpuResidentBackend {
+                buffer,
+                device,
+                queue,
+            }),
+            governor: governor.cloned(),
+            gpu_permit,
+            readback_lock: Mutex::new(()),
+            cpu_planes: OnceLock::new(),
+        })
+    }
+
+    /// Underlying `wgpu::Buffer` (`STORAGE | COPY_SRC`).
+    pub fn buffer(&self) -> &Arc<wgpu::Buffer> {
+        self.backend.buffer()
+    }
+
+    /// Bytes this shared allocation currently reserves from the governor.
+    pub fn governed_bytes(&self) -> usize {
+        let gpu = self.gpu_permit.as_ref().map_or(0, MemoryPermit::bytes);
+        let cached = self
+            .cpu_planes
+            .get()
+            .and_then(|cached| cached._permit.as_ref())
+            .map_or(0, MemoryPermit::bytes);
+        gpu.saturating_add(cached)
+    }
+
+    /// Bytes held by the shared GPU allocation plus any cached CPU readback.
+    pub fn dense_bytes(&self) -> usize {
+        let cache = if self.cpu_planes.get().is_some() {
+            4 * TILE_BYTES
+        } else {
+            0
+        };
+        4 * TILE_BYTES + cache
+    }
+
+    fn cached_planes(&self) -> Result<&CachedCpuPlanes, NodeError> {
+        if let Some(cached) = self.cpu_planes.get() {
+            return Ok(cached);
+        }
+        let _guard = self
+            .readback_lock
+            .lock()
+            .map_err(|_| NodeError::Other("GPU readback lock poisoned".into()))?;
+        if let Some(cached) = self.cpu_planes.get() {
+            return Ok(cached);
+        }
+        let permit = match &self.governor {
+            Some(governor) => Some(governor.request_permit(4 * TILE_BYTES)?),
+            None => None,
+        };
+        let planes = self
+            .backend
+            .readback_planes()
+            .ok_or_else(|| NodeError::Other("GPU-resident tile readback failed".to_string()))?;
+        let cached = CachedCpuPlanes {
+            planes,
+            _permit: permit,
+        };
+        if self.cpu_planes.set(cached).is_err() {
+            return Err(NodeError::Other(
+                "GPU-resident tile readback cache was initialized concurrently".into(),
+            ));
+        }
+        self.cpu_planes
+            .get()
+            .ok_or_else(|| NodeError::Other("GPU-resident tile readback cache missing".into()))
+    }
+
+    /// Ensures the four CPU planes are read back and cached.
+    ///
+    /// Readback failures are returned as [`NodeError`] and are never cached;
+    /// a later call may retry.
+    pub fn try_ensure_cpu_readable(&self) -> Result<(), NodeError> {
+        self.cached_planes().map(|_| ())
+    }
+
+    /// Lazily reads back and de-interleaves one channel plane, propagating
+    /// readback or governor admission failures.
+    pub fn try_channel_slice(&self, channel: u8) -> Result<&[f32], NodeError> {
+        let index = usize::from(channel);
+        if index >= 4 {
+            return Err(NodeError::Other(format!(
+                "gpu-resident tile channel {channel} out of range (expected 0..4)"
+            )));
+        }
+        let planes = self.cached_planes()?;
+        Ok(planes.planes[index].as_slice())
+    }
+
+    /// Legacy infallible channel access. Prefer [`Self::try_channel_slice`].
+    pub fn channel_slice(&self, channel: u8) -> Option<&[f32]> {
+        self.try_channel_slice(channel).ok()
+    }
+}
+
 /// The backing storage of one tile.
 #[derive(Debug)]
 enum TileStorage {
@@ -45,6 +257,12 @@ enum TileStorage {
     Dense {
         data: Vec<f32>,
         permit: Option<MemoryPermit>,
+    },
+    /// One channel of a GPU-resident interleaved RGBA tile. The shared
+    /// [`GpuResidentRgba`] owns the allocation's governor reservation.
+    GpuResident {
+        rgba: Arc<GpuResidentRgba>,
+        channel: u8,
     },
 }
 
@@ -107,17 +325,52 @@ impl TileBuffer {
         Self::from_vec(data, governor)
     }
 
+    /// Wraps one channel (`0..4`) of a GPU-resident RGBA tile.
+    ///
+    /// The shared [`GpuResidentRgba`] owns the reservation for the complete
+    /// allocation; the channel handle does not reserve separately.
+    pub fn from_gpu_resident(
+        rgba: Arc<GpuResidentRgba>,
+        channel: u8,
+        _governor: Option<&MemoryGovernor>,
+    ) -> Result<Self, NodeError> {
+        if channel >= 4 {
+            return Err(NodeError::Other(format!(
+                "gpu-resident tile channel {channel} out of range (expected 0..4)"
+            )));
+        }
+        Ok(Self {
+            storage: TileStorage::GpuResident { rgba, channel },
+        })
+    }
+
     /// Returns the constant value if the tile is collapsed.
     pub fn is_uniform(&self) -> Option<f32> {
         match &self.storage {
             TileStorage::Uniform(value) => Some(*value),
-            TileStorage::Dense { .. } => None,
+            TileStorage::Dense { .. } | TileStorage::GpuResident { .. } => None,
         }
     }
 
-    /// Returns `true` if the tile owns a dense allocation.
+    /// Returns `true` if the tile owns a dense allocation (CPU or GPU-resident).
     pub fn is_dense(&self) -> bool {
-        matches!(self.storage, TileStorage::Dense { .. })
+        matches!(
+            self.storage,
+            TileStorage::Dense { .. } | TileStorage::GpuResident { .. }
+        )
+    }
+
+    /// Returns `true` if this tile's backing storage is GPU-resident.
+    pub fn is_gpu_resident(&self) -> bool {
+        matches!(self.storage, TileStorage::GpuResident { .. })
+    }
+
+    /// Returns the shared GPU-resident RGBA handle and channel index if resident on GPU.
+    pub fn gpu_resident_rgba(&self) -> Option<(&Arc<GpuResidentRgba>, u8)> {
+        match &self.storage {
+            TileStorage::GpuResident { rgba, channel, .. } => Some((rgba, *channel)),
+            TileStorage::Uniform(_) | TileStorage::Dense { .. } => None,
+        }
     }
 
     /// Bytes this tile currently reserves from the governor.
@@ -127,10 +380,11 @@ impl TileBuffer {
         match &self.storage {
             TileStorage::Uniform(_) => 0,
             TileStorage::Dense { permit, .. } => permit.as_ref().map_or(0, MemoryPermit::bytes),
+            TileStorage::GpuResident { rgba, .. } => rgba.governed_bytes(),
         }
     }
 
-    /// Bytes held by this tile's dense `Vec<f32>`, or `0` for a uniform tile.
+    /// Bytes held by this tile's dense storage, or `0` for a uniform tile.
     ///
     /// Unlike [`Self::governed_bytes`], this stays accurate when the tile was
     /// built without a governor (e.g. a unit test or an ungoverned caller).
@@ -138,19 +392,33 @@ impl TileBuffer {
         match &self.storage {
             TileStorage::Uniform(_) => 0,
             TileStorage::Dense { data, .. } => data.len() * std::mem::size_of::<f32>(),
+            TileStorage::GpuResident { rgba, .. } => rgba.dense_bytes(),
+        }
+    }
+
+    /// Reads one local pixel (`lx` right, `ly` up), propagating GPU readback
+    /// failures instead of substituting a placeholder value.
+    ///
+    /// Out-of-range reads return `0.0`.
+    pub fn try_get(&self, lx: u32, ly: u32) -> Result<f32, NodeError> {
+        match &self.storage {
+            TileStorage::Uniform(value) => Ok(*value),
+            TileStorage::Dense { data, .. } => {
+                Ok(data.get(local_index(lx, ly)).copied().unwrap_or(0.0))
+            }
+            TileStorage::GpuResident { rgba, channel } => {
+                let slice = rgba.try_channel_slice(*channel)?;
+                Ok(slice.get(local_index(lx, ly)).copied().unwrap_or(0.0))
+            }
         }
     }
 
     /// Reads one local pixel (`lx` right, `ly` up).
     ///
-    /// Out-of-range reads return `0.0`.
+    /// Compatibility wrapper for callers that cannot propagate readback
+    /// errors; in-repo render paths use [`Self::try_get`].
     pub fn get(&self, lx: u32, ly: u32) -> f32 {
-        match &self.storage {
-            TileStorage::Uniform(value) => *value,
-            TileStorage::Dense { data, .. } => {
-                data.get(local_index(lx, ly)).copied().unwrap_or(0.0)
-            }
-        }
+        self.try_get(lx, ly).unwrap_or(0.0)
     }
 
     /// Writes one local pixel, promoting a uniform tile to dense when needed.
@@ -167,9 +435,17 @@ impl TileBuffer {
             )));
         }
 
+        if let TileStorage::GpuResident { rgba, channel } = &self.storage {
+            let mut data = rgba.try_channel_slice(*channel)?.to_vec();
+            data[local_index(lx, ly)] = value;
+            let permit = request_tile_permit(governor)?;
+            self.storage = TileStorage::Dense { data, permit };
+            return Ok(());
+        }
+
         let uniform = match &self.storage {
             TileStorage::Uniform(current) => Some(*current),
-            TileStorage::Dense { .. } => None,
+            TileStorage::Dense { .. } | TileStorage::GpuResident { .. } => None,
         };
 
         if let Some(current) = uniform {
@@ -189,11 +465,15 @@ impl TileBuffer {
         Ok(())
     }
 
-    /// Dense pixel data, if the tile is not collapsed.
-    fn dense_slice(&self) -> Option<&[f32]> {
+    /// Dense pixel data, if the tile is not collapsed, propagating GPU
+    /// readback failures.
+    pub fn try_as_dense_slice(&self) -> Result<Option<&[f32]>, NodeError> {
         match &self.storage {
-            TileStorage::Dense { data, .. } => Some(data),
-            TileStorage::Uniform(_) => None,
+            TileStorage::Dense { data, .. } => Ok(Some(data)),
+            TileStorage::GpuResident { rgba, channel } => {
+                Ok(Some(rgba.try_channel_slice(*channel)?))
+            }
+            TileStorage::Uniform(_) => Ok(None),
         }
     }
 
@@ -204,13 +484,23 @@ impl TileBuffer {
     /// lookup per pixel; uniform tiles keep returning `None` so they can be
     /// filled without allocating.
     pub fn as_dense_slice(&self) -> Option<&[f32]> {
-        self.dense_slice()
+        self.try_as_dense_slice().ok().flatten()
     }
 
-    pub(crate) fn as_dense_slice_mut(&mut self) -> Option<&mut [f32]> {
+    /// Dense pixel data with GPU readback failures propagated, promoting a
+    /// resident tile to dense storage governed by `governor` when needed.
+    pub(crate) fn try_as_dense_slice_mut(
+        &mut self,
+        governor: Option<&MemoryGovernor>,
+    ) -> Result<Option<&mut [f32]>, NodeError> {
+        if let TileStorage::GpuResident { rgba, channel } = &self.storage {
+            let data = rgba.try_channel_slice(*channel)?.to_vec();
+            let permit = request_tile_permit(governor)?;
+            self.storage = TileStorage::Dense { data, permit };
+        }
         match &mut self.storage {
-            TileStorage::Dense { data, .. } => Some(data),
-            TileStorage::Uniform(_) => None,
+            TileStorage::Dense { data, .. } => Ok(Some(data)),
+            TileStorage::Uniform(_) | TileStorage::GpuResident { .. } => Ok(None),
         }
     }
 
@@ -220,7 +510,7 @@ impl TileBuffer {
     /// tile is already uniform or not uniformly valued.
     pub fn collapse_if_uniform(&mut self) -> bool {
         let value = match &self.storage {
-            TileStorage::Uniform(_) => return false,
+            TileStorage::Uniform(_) | TileStorage::GpuResident { .. } => return false,
             TileStorage::Dense { data, .. } => {
                 let first = data[0];
                 if !data.iter().all(|&v| v.to_bits() == first.to_bits()) {
@@ -299,15 +589,27 @@ impl ChannelPlane {
         self.tiles.is_empty()
     }
 
-    /// Samples a world-space pixel, resolving edge behaviour through `bbox`.
-    pub fn sample(&self, x: i32, y: i32, bbox: BBox, edge_mode: EdgeMode) -> f32 {
+    /// Samples a world-space pixel, propagating GPU readback failures.
+    pub fn try_sample(
+        &self,
+        x: i32,
+        y: i32,
+        bbox: BBox,
+        edge_mode: EdgeMode,
+    ) -> Result<f32, NodeError> {
         let Some((resolved_x, resolved_y)) = edge_mode.resolve_coord(x, y, bbox) else {
-            return self.outside_value;
+            return Ok(self.outside_value);
         };
         let (tile, lx, ly) = world_to_tile(resolved_x, resolved_y);
-        self.tiles
-            .get(&tile)
-            .map_or(0.0, |buffer| buffer.get(lx, ly))
+        match self.tiles.get(&tile) {
+            Some(buffer) => buffer.try_get(lx, ly),
+            None => Ok(0.0),
+        }
+    }
+
+    /// Samples a world-space pixel, resolving edge behaviour through `bbox`.
+    pub fn sample(&self, x: i32, y: i32, bbox: BBox, edge_mode: EdgeMode) -> f32 {
+        self.try_sample(x, y, bbox, edge_mode).unwrap_or(0.0)
     }
 
     /// Writes a world-space pixel, creating or promoting the owning tile.
@@ -341,9 +643,9 @@ fn copy_buffer(
     buffer: &TileBuffer,
     governor: Option<&MemoryGovernor>,
 ) -> Result<TileBuffer, NodeError> {
-    match buffer.dense_slice() {
+    match buffer.try_as_dense_slice()? {
         Some(data) => TileBuffer::from_vec(data.to_vec(), governor),
-        None => Ok(TileBuffer::new_uniform(buffer.get(0, 0))),
+        None => Ok(TileBuffer::new_uniform(buffer.try_get(0, 0)?)),
     }
 }
 
@@ -384,8 +686,10 @@ pub enum DisplayTransform {
 /// Viewer channel soloing applied after the display transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewerChannel {
-    /// Full `[r, g, b, a]` with raw alpha.
+    /// Full `[r, g, b]` with opaque alpha.
     #[default]
+    Rgb,
+    /// Full `[r, g, b, a]` with raw alpha.
     Rgba,
     /// Display-transformed red channel as luminance, opaque alpha.
     Red,
@@ -416,7 +720,7 @@ pub fn rec709_luma([r, g, b]: [f32; 3]) -> f32 {
 }
 
 fn viewer_inverse_gamma(gamma: f32) -> Option<f32> {
-    (gamma > 1e-6 && gamma != 1.0).then(|| 1.0 / gamma)
+    (gamma > 1e-6 && gamma != 1.0).then_some(1.0 / gamma)
 }
 
 fn viewer_display_channel(
@@ -516,9 +820,17 @@ impl Raster2D {
     /// result tracks what the raster actually holds alive.
     pub fn estimated_bytes(&self) -> usize {
         let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen_resident: HashSet<usize> = HashSet::new();
         let mut total = 0usize;
         for plane in self.channels.values() {
             for (_, tile) in plane.iter() {
+                if let Some((rgba, _)) = tile.gpu_resident_rgba() {
+                    let key = Arc::as_ptr(rgba) as usize;
+                    if seen_resident.insert(key) {
+                        total = total.saturating_add(rgba.dense_bytes());
+                    }
+                    continue;
+                }
                 let key = Arc::as_ptr(tile) as usize;
                 if seen.insert(key) {
                     total = total.saturating_add(tile.dense_bytes());
@@ -528,11 +840,35 @@ impl Raster2D {
         total
     }
 
+    /// Samples one channel at a world-space pixel, propagating GPU readback
+    /// failures.
+    pub fn try_sample(&self, channel: &Channel, x: i32, y: i32) -> Result<f32, NodeError> {
+        match self.channels.get(channel) {
+            Some(plane) => plane.try_sample(x, y, self.bbox, self.edge_mode),
+            None => Ok(0.0),
+        }
+    }
+
     /// Samples one channel at a world-space pixel.
     pub fn sample(&self, channel: &Channel, x: i32, y: i32) -> f32 {
-        self.channels
-            .get(channel)
-            .map_or(0.0, |plane| plane.sample(x, y, self.bbox, self.edge_mode))
+        self.try_sample(channel, x, y).unwrap_or(0.0)
+    }
+
+    /// Samples all four RGBA channels with readback failures propagated.
+    pub fn try_sample_rgba(&self, x: i32, y: i32) -> Result<[f32; 4], NodeError> {
+        let alpha = if self.channels.contains_key(&Channel::RgbaAlpha) {
+            self.try_sample(&Channel::RgbaAlpha, x, y)?
+        } else if self.bbox.contains(x, y) {
+            1.0
+        } else {
+            0.0
+        };
+        Ok([
+            self.try_sample(&Channel::RgbaRed, x, y)?,
+            self.try_sample(&Channel::RgbaGreen, x, y)?,
+            self.try_sample(&Channel::RgbaBlue, x, y)?,
+            alpha,
+        ])
     }
 
     /// Samples all four RGBA channels at one Bottom-Left `(x, y)` pixel.
@@ -541,19 +877,7 @@ impl Raster2D {
     /// transparent black (`0.0`) outside it for `BlackOutside`, matching the
     /// missing-plane policy used by the uniform and gathered paths.
     pub fn sample_rgba(&self, x: i32, y: i32) -> [f32; 4] {
-        let alpha = if self.channels.contains_key(&Channel::RgbaAlpha) {
-            self.sample(&Channel::RgbaAlpha, x, y)
-        } else if self.bbox.contains(x, y) {
-            1.0
-        } else {
-            0.0
-        };
-        [
-            self.sample(&Channel::RgbaRed, x, y),
-            self.sample(&Channel::RgbaGreen, x, y),
-            self.sample(&Channel::RgbaBlue, x, y),
-            alpha,
-        ]
+        self.try_sample_rgba(x, y).unwrap_or([0.0; 4])
     }
 
     /// Writes one channel pixel, creating the plane on demand.
@@ -617,6 +941,32 @@ impl Raster2D {
     /// while `Alpha` renders raw alpha as luminance (`[a_u8, a_u8, a_u8,
     /// 255]`) with no curve applied to alpha mattes.
     #[allow(clippy::too_many_arguments)]
+    pub fn try_to_top_left_rgba8_with_view(
+        &self,
+        display_bbox: BBox,
+        gain: f32,
+        gamma: f32,
+        transform: DisplayTransform,
+        channel: ViewerChannel,
+    ) -> Result<Vec<u8>, NodeError> {
+        if display_bbox.is_empty() {
+            return Ok(Vec::new());
+        }
+        let width = display_bbox.width() as usize;
+        let height = display_bbox.height() as usize;
+        let mut out = vec![0u8; width * height * 4];
+        self.try_write_top_left_rgba8_with_view_into(
+            display_bbox,
+            gain,
+            gamma,
+            transform,
+            channel,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn to_top_left_rgba8_with_view(
         &self,
         display_bbox: BBox,
@@ -625,25 +975,14 @@ impl Raster2D {
         transform: DisplayTransform,
         channel: ViewerChannel,
     ) -> Vec<u8> {
-        if display_bbox.is_empty() {
-            return Vec::new();
-        }
-        let width = display_bbox.width() as usize;
-        let height = display_bbox.height() as usize;
-        let mut out = vec![0u8; width * height * 4];
-        self.write_top_left_rgba8_with_view_into(
-            display_bbox,
-            gain,
-            gamma,
-            transform,
-            channel,
-            &mut out,
-        );
-        out
+        self.try_to_top_left_rgba8_with_view(display_bbox, gain, gamma, transform, channel)
+            .unwrap_or_default()
     }
 
-    /// Writes the display pixels into a reusable buffer. A short buffer is left untouched.
-    pub fn write_top_left_rgba8_with_view_into(
+    /// Writes the display pixels into a reusable buffer, propagating GPU
+    /// readback failures. A short buffer is left untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_write_top_left_rgba8_with_view_into(
         &self,
         display_bbox: BBox,
         gain: f32,
@@ -651,9 +990,9 @@ impl Raster2D {
         transform: DisplayTransform,
         channel: ViewerChannel,
         out: &mut [u8],
-    ) {
+    ) -> Result<(), NodeError> {
         if display_bbox.is_empty() {
-            return;
+            return Ok(());
         }
         let width = display_bbox.width() as usize;
         let height = display_bbox.height() as usize;
@@ -662,7 +1001,7 @@ impl Raster2D {
             .and_then(|pixels| pixels.checked_mul(4))
             .and_then(|bytes| out.get_mut(..bytes))
         else {
-            return;
+            return Ok(());
         };
         let planes = [
             Channel::RgbaRed,
@@ -686,19 +1025,29 @@ impl Raster2D {
             for ty in min_ty..=max_ty {
                 for tx in min_tx..=max_tx {
                     let tile = TileCoord::new(tx, ty);
-                    grid.push(std::array::from_fn::<_, 4, _>(|c| {
-                        match planes[c].and_then(|plane| plane.get(&tile)) {
-                            Some(buffer) => match buffer.as_dense_slice() {
-                                Some(slice) => DisplaySamples::Dense(slice),
-                                None => DisplaySamples::Uniform(buffer.get(0, 0)),
-                            },
-                            None => DisplaySamples::Uniform(if c == 3 && !has_alpha_plane {
+                    let mut samples = [DisplaySamples::Uniform(0.0); 4];
+                    for (c, slot) in samples.iter_mut().enumerate() {
+                        if let Some(buffer) = planes[c].and_then(|plane| plane.get(&tile)) {
+                            match buffer.try_as_dense_slice()? {
+                                Some(slice) => *slot = DisplaySamples::Dense(slice),
+                                None => {
+                                    let value = buffer.is_uniform().ok_or_else(|| {
+                                        NodeError::Other(
+                                            "tile without uniform value or dense slice".into(),
+                                        )
+                                    })?;
+                                    *slot = DisplaySamples::Uniform(value);
+                                }
+                            }
+                        } else {
+                            *slot = DisplaySamples::Uniform(if c == 3 && !has_alpha_plane {
                                 1.0
                             } else {
                                 0.0
-                            }),
+                            });
                         }
-                    }));
+                    }
+                    grid.push(samples);
                 }
             }
         }
@@ -713,6 +1062,7 @@ impl Raster2D {
         };
         let solo_pixel = |value| [value, value, value, 255];
         let encode = |[r, g, b, a]: [f32; 4]| match channel {
+            ViewerChannel::Rgb => [rgb8(r), rgb8(g), rgb8(b), 255],
             ViewerChannel::Rgba => [rgb8(r), rgb8(g), rgb8(b), to_unorm8(a)],
             ViewerChannel::Red => solo_pixel(rgb8(r)),
             ViewerChannel::Green => solo_pixel(rgb8(g)),
@@ -723,29 +1073,30 @@ impl Raster2D {
         // alpha plane is only implicitly opaque *inside* the bbox.
         let black = encode([0.0, 0.0, 0.0, 0.0]);
         let row_bytes = width * 4;
-        let render_rows = |dst: &mut [u8], row_start: usize| {
+        let render_rows = |dst: &mut [u8], row_start: usize| -> Result<(), NodeError> {
             for (row, line) in dst.chunks_exact_mut(row_bytes).enumerate() {
                 let y = display_bbox.max_y - 1 - (row_start + row) as i32;
-                let outside = |pixels: &mut [u8], x_start: i32| {
+                let outside = |pixels: &mut [u8], x_start: i32| -> Result<(), NodeError> {
                     if self.edge_mode == EdgeMode::BlackOutside || self.bbox.is_empty() {
                         fill_display_run(pixels, black);
+                        Ok(())
                     } else {
                         for (offset, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-                            pixel.copy_from_slice(&encode(
-                                self.sample_rgba(x_start + offset as i32, y),
-                            ));
+                            let rgba = self.try_sample_rgba(x_start + offset as i32, y)?;
+                            pixel.copy_from_slice(&encode(rgba));
                         }
+                        Ok(())
                     }
                 };
                 if grid.is_empty() || y < overlap.min_y || y >= overlap.max_y {
-                    outside(line, display_bbox.min_x);
+                    outside(line, display_bbox.min_x)?;
                     continue;
                 }
 
                 let left = (overlap.min_x - display_bbox.min_x) as usize * 4;
                 let right = (overlap.max_x - display_bbox.min_x) as usize * 4;
-                outside(&mut line[..left], display_bbox.min_x);
-                outside(&mut line[right..], overlap.max_x);
+                outside(&mut line[..left], display_bbox.min_x)?;
+                outside(&mut line[right..], overlap.max_x)?;
                 let tile_row = (y.div_euclid(tile_size) - min_ty) as usize * columns;
                 let row_offset = y.rem_euclid(tile_size) as usize * TILE_STRIDE;
                 let mut lx = overlap.min_x.rem_euclid(tile_size) as usize;
@@ -781,6 +1132,7 @@ impl Raster2D {
                     lx = 0;
                 }
             }
+            Ok(())
         };
         let workers = if width * height >= 512 * 512 {
             crate::pool::worker_thread_count()
@@ -789,19 +1141,70 @@ impl Raster2D {
         };
         if workers > 1 {
             let rows_per_worker = height.div_ceil(workers).max(1);
+            let error: Mutex<Option<NodeError>> = Mutex::new(None);
             std::thread::scope(|scope| {
                 for (i, chunk) in out.chunks_mut(rows_per_worker * row_bytes).enumerate() {
                     let render = &render_rows;
+                    let error = &error;
                     scope.spawn(move || {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            render(chunk, i * rows_per_worker);
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                render(chunk, i * rows_per_worker)
+                            }));
+                        match outcome {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                if let Ok(mut slot) = error.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(err);
+                                }
+                            }
+                            Err(_) => {
+                                if let Ok(mut slot) = error.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(NodeError::Other(
+                                        "viewer display conversion worker panicked".into(),
+                                    ));
+                                }
+                            }
+                        }
                     });
                 }
             });
+            if let Ok(slot) = error.lock()
+                && let Some(err) = slot.as_ref()
+            {
+                return Err(NodeError::Other(err.to_string()));
+            }
         } else {
-            render_rows(out, 0);
+            render_rows(out, 0)?;
         }
+        Ok(())
+    }
+
+    /// Compatibility wrapper for callers that cannot propagate readback
+    /// errors; in-repo viewer paths use
+    /// [`Self::try_write_top_left_rgba8_with_view_into`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_top_left_rgba8_with_view_into(
+        &self,
+        display_bbox: BBox,
+        gain: f32,
+        gamma: f32,
+        transform: DisplayTransform,
+        channel: ViewerChannel,
+        out: &mut [u8],
+    ) {
+        let _ = self.try_write_top_left_rgba8_with_view_into(
+            display_bbox,
+            gain,
+            gamma,
+            transform,
+            channel,
+            out,
+        );
     }
 }
 
@@ -851,13 +1254,13 @@ fn to_unorm8(value: f32) -> u8 {
 /// When `edge_mode` is `EdgeMode::BlackOutside` and the plane's
 /// `outside_value` is non-zero, out-of-`bbox` coordinates are filled with that
 /// value while absent tiles *inside* `bbox` remain `0.0`.
-pub fn extract_padded_tile(
+pub fn try_extract_padded_tile(
     plane: &ChannelPlane,
     tile: TileCoord,
     apron: u32,
     bbox: BBox,
     edge_mode: EdgeMode,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, NodeError> {
     let apron = apron as usize;
     let stride = TILE_STRIDE + 2 * apron;
     let (origin_x, origin_y) = tile.origin_world();
@@ -951,6 +1354,11 @@ pub fn extract_padded_tile(
                         let src_off = ly as usize * TILE_STRIDE + lx as usize;
                         dst.copy_from_slice(&src[src_off..src_off + run]);
                     }
+                    TileStorage::GpuResident { rgba, channel, .. } => {
+                        let src = rgba.try_channel_slice(*channel)?;
+                        let src_off = ly as usize * TILE_STRIDE + lx as usize;
+                        dst.copy_from_slice(&src[src_off..src_off + run]);
+                    }
                 }
             }
             // Absent tile inside bbox: leave the pre-zeroed span untouched.
@@ -959,7 +1367,20 @@ pub fn extract_padded_tile(
         }
     }
 
-    out
+    Ok(out)
+}
+
+/// Compatibility wrapper for callers that cannot propagate readback errors;
+/// in-repo render paths use [`try_extract_padded_tile`].
+pub fn extract_padded_tile(
+    plane: &ChannelPlane,
+    tile: TileCoord,
+    apron: u32,
+    bbox: BBox,
+    edge_mode: EdgeMode,
+) -> Vec<f32> {
+    try_extract_padded_tile(plane, tile, apron, bbox, edge_mode)
+        .unwrap_or_else(|_| vec![0.0; (TILE_STRIDE + 2 * apron as usize).pow(2)])
 }
 
 #[cfg(test)]
@@ -1137,6 +1558,7 @@ mod tests {
                     });
                     let alpha = to_unorm8(alpha);
                     bytes.extend_from_slice(&match solo {
+                        ViewerChannel::Rgb => [rgb[0], rgb[1], rgb[2], 255],
                         ViewerChannel::Rgba => [rgb[0], rgb[1], rgb[2], alpha],
                         ViewerChannel::Red => [rgb[0], rgb[0], rgb[0], 255],
                         ViewerChannel::Green => [rgb[1], rgb[1], rgb[1], 255],
@@ -1195,6 +1617,7 @@ mod tests {
                 (DisplayTransform::AcesTonemap, 1.8, 2.2),
             ] {
                 for channel in [
+                    ViewerChannel::Rgb,
                     ViewerChannel::Rgba,
                     ViewerChannel::Red,
                     ViewerChannel::Green,

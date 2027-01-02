@@ -17,10 +17,13 @@ pub use bus::{
     ContextFrameExporter, ContextFrameExporterFn, ContextFramePathResolver,
     ContextFramePathResolverFn, ExternalCachePurger, FrameExporter, FrameNotification,
     FramePathResolver, KernelEvent, KernelHandle, KernelMessage, NodeErrorInfo, NodeId,
-    NodePerfSample, PortId, UndoStack, UndoableCommand, atomic_write_string,
+    NodePerfSample, PatchTracker, PatchTrackerFn, PortId, TrackDirection, TrackPatchJobMatch,
+    TrackPatchJobSpec, UndoStack, UndoableCommand, atomic_write_string, with_patch_tracker,
 };
 pub use command::{EdgeSnapshot, NodeSnapshot};
-pub use dag::{Dag, DagNode, Edge, OpHash, TANOVA_SCHEMA_VERSION};
+pub use dag::{
+    Dag, DagNode, Edge, OpHash, ProjectFeature, TANOVA_LEGACY_SCHEMA_VERSION, TANOVA_SCHEMA_VERSION,
+};
 pub use expr::{ExprError, TclEvalEnv, eval_tcl_expr, expand_tcl_string};
 pub use governor::{
     MemoryGovernor, MemoryPermit, RenderEpoch, evaluate_with_airbag,

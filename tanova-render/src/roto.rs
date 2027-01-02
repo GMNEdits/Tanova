@@ -195,6 +195,241 @@ impl RotoShape {
         times.dedup();
         times
     }
+
+    /// Shifts every keyframe matching `selected_frames` by `delta_frames`,
+    /// rounding each moved frame to a whole frame.
+    ///
+    /// Returns `false` when the shape is not animated, `selected_frames` is
+    /// empty, `delta_frames` is non-finite or near zero, or no key matched.
+    /// Moved keys take precedence over stationary keys at the destination
+    /// frame, and duplicates are removed.
+    pub fn move_keys_by_frame(&mut self, selected_frames: &[f64], delta_frames: f64) -> bool {
+        if !self.animated
+            || selected_frames.is_empty()
+            || !delta_frames.is_finite()
+            || delta_frames.abs() < 1e-6
+        {
+            return false;
+        }
+        let keyframes = std::mem::take(&mut self.keyframes);
+        let (retimed, changed) = retime_roto_keys(keyframes, selected_frames, |frame| {
+            (frame + delta_frames).round()
+        });
+        self.keyframes = retimed;
+        changed
+    }
+
+    /// Scales every keyframe matching `selected_frames` around `pivot_frame`
+    /// by `scale`, rounding each retimed frame to a whole frame.
+    ///
+    /// Returns `false` when the shape is not animated, `selected_frames` is
+    /// empty, `pivot_frame` or `scale` is non-finite, `scale <= 0.0`, or no
+    /// key matched. Scaled keys take precedence over stationary keys at the
+    /// destination frame, and duplicates are removed.
+    pub fn scale_keys_around(
+        &mut self,
+        selected_frames: &[f64],
+        pivot_frame: f64,
+        scale: f64,
+    ) -> bool {
+        if !self.animated
+            || selected_frames.is_empty()
+            || !pivot_frame.is_finite()
+            || !scale.is_finite()
+            || scale <= 0.0
+            || (scale - 1.0).abs() < 1e-6
+        {
+            return false;
+        }
+        let keyframes = std::mem::take(&mut self.keyframes);
+        let (retimed, changed) = retime_roto_keys(keyframes, selected_frames, |frame| {
+            (pivot_frame + (frame - pivot_frame) * scale).round()
+        });
+        self.keyframes = retimed;
+        changed
+    }
+
+    /// Moves keyframes at the exact given indices by `delta_frames` frames,
+    /// returning the exact actual destination frames stored in `self.keyframes`.
+    /// Unlike `move_keys_by_frame`, this matches by index rather than frame
+    /// tolerance, so unselected stationary keys are never affected.
+    ///
+    /// Returns `false` when the shape is not animated, `indices` is empty,
+    /// `delta_frames` is non-finite or near zero, or no key matched.
+    fn retime_key_indices(&mut self, indices: &[usize], remap: impl Fn(f64) -> f64) -> Vec<f64> {
+        let selected_set: std::collections::BTreeSet<usize> = indices.iter().copied().collect();
+        let mut moved: Vec<RotoKeyframe> = Vec::new();
+        let mut stationary: Vec<RotoKeyframe> = Vec::new();
+        for (idx, mut key) in self.keyframes.drain(..).enumerate() {
+            if selected_set.contains(&idx) && key.frame.is_finite() {
+                key.frame = remap(key.frame).round();
+                moved.push(key);
+            } else {
+                stationary.push(key);
+            }
+        }
+        if moved.is_empty() {
+            self.keyframes = stationary;
+            return Vec::new();
+        }
+        // Sort and deduplicate only among moved keys collapsing onto the same destination.
+        moved.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        moved.dedup_by(|a, b| (a.frame - b.frame).abs() <= 1e-6);
+
+        // Selected keys win collisions regardless of direction; unrelated close
+        // stationary keys outside the touched destination frames stay untouched.
+        stationary.retain(|key| {
+            !moved
+                .iter()
+                .any(|moved_key| (key.frame - moved_key.frame).abs() <= 1e-6)
+        });
+
+        let destinations: Vec<f64> = moved.iter().map(|key| key.frame).collect();
+        let mut merged = stationary;
+        merged.extend(moved);
+        merged.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        self.keyframes = merged;
+        destinations
+    }
+
+    pub fn move_key_indices_by_frame(&mut self, indices: &[usize], delta_frames: f64) -> Vec<f64> {
+        if !self.animated
+            || indices.is_empty()
+            || !delta_frames.is_finite()
+            || delta_frames.abs() < 1e-6
+        {
+            return Vec::new();
+        }
+        self.retime_key_indices(indices, |frame| frame + delta_frames)
+    }
+
+    /// Scales keyframes at the exact given indices around `pivot_frame` by `scale`,
+    /// returning the exact actual destination frames stored in `self.keyframes`.
+    /// Unlike `scale_keys_around`, this matches by index rather than frame
+    /// tolerance, so unselected stationary keys are never affected.
+    ///
+    /// Returns an empty vector when the shape is not animated, `indices` is empty,
+    /// `pivot_frame` or `scale` is non-finite, `scale <= 0.0`,
+    /// `(scale - 1.0).abs() < 1e-6`, or no key matched.
+    pub fn scale_key_indices_around(
+        &mut self,
+        indices: &[usize],
+        pivot_frame: f64,
+        scale: f64,
+    ) -> Vec<f64> {
+        if !self.animated
+            || indices.is_empty()
+            || !pivot_frame.is_finite()
+            || !scale.is_finite()
+            || scale <= 0.0
+            || (scale - 1.0).abs() < 1e-6
+        {
+            return Vec::new();
+        }
+        self.retime_key_indices(indices, |frame| pivot_frame + (frame - pivot_frame) * scale)
+    }
+
+    /// Removes every keyframe matching `selected_frames`, keeping at least one
+    /// keyframe so the shape geometry is never deleted.
+    ///
+    /// Returns `true` when at least one selected keyframe matched. When any
+    /// keyframe survives, the shape stays `animated = true` so the remaining
+    /// key stays visible in the timeline and Dope Sheet. When every remaining
+    /// keyframe was selected, one keyframe is preserved for geometry and
+    /// `animated` is cleared back to a static shape.
+    /// Removes keyframes strictly by source index (no frame-tolerance
+    /// coalescing), keeping at least one keyframe so shape geometry is never
+    /// deleted.
+    pub fn remove_key_indices(&mut self, selected_indices: &[usize]) -> bool {
+        if selected_indices.is_empty() || self.keyframes.is_empty() {
+            return false;
+        }
+        let valid_selected: std::collections::BTreeSet<usize> = selected_indices
+            .iter()
+            .copied()
+            .filter(|&index| index < self.keyframes.len())
+            .collect();
+        if valid_selected.is_empty() {
+            return false;
+        }
+        if valid_selected.len() >= self.keyframes.len() {
+            if self.keyframes.len() > 1 {
+                self.keyframes.truncate(1);
+            }
+            self.animated = false;
+        } else {
+            let mut idx = 0usize;
+            self.keyframes.retain(|_| {
+                let keep = !valid_selected.contains(&idx);
+                idx += 1;
+                keep
+            });
+            self.animated = true;
+        }
+        true
+    }
+
+    pub fn remove_keys_by_frame(&mut self, selected_frames: &[f64]) -> bool {
+        if selected_frames.is_empty() || self.keyframes.is_empty() {
+            return false;
+        }
+        let indices: Vec<usize> = self
+            .keyframes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, key)| frame_is_selected(key.frame, selected_frames).then_some(idx))
+            .collect();
+        self.remove_key_indices(&indices)
+    }
+}
+
+/// `true` when `frame` sits within `1e-4` of any finite selected frame.
+fn frame_is_selected(frame: f64, selected_frames: &[f64]) -> bool {
+    selected_frames
+        .iter()
+        .any(|selected| selected.is_finite() && (frame - selected).abs() <= 1e-4)
+}
+
+/// Applies `retime` to selected keyframes, giving moved keys precedence over
+/// stationary keys that collide at the destination frame.
+fn retime_roto_keys(
+    keyframes: Vec<RotoKeyframe>,
+    selected_frames: &[f64],
+    retime: impl Fn(f64) -> f64,
+) -> (Vec<RotoKeyframe>, bool) {
+    if !keyframes
+        .iter()
+        .any(|key| frame_is_selected(key.frame, selected_frames))
+    {
+        return (keyframes, false);
+    }
+    let mut moved: Vec<RotoKeyframe> = Vec::new();
+    let mut stationary: Vec<RotoKeyframe> = Vec::new();
+    for mut key in keyframes {
+        if frame_is_selected(key.frame, selected_frames) {
+            key.frame = retime(key.frame);
+            if !moved
+                .iter()
+                .any(|existing| (existing.frame - key.frame).abs() <= 1e-4)
+            {
+                moved.push(key);
+            }
+        } else {
+            stationary.push(key);
+        }
+    }
+    stationary.retain(|key| {
+        !moved
+            .iter()
+            .any(|moved_key| (moved_key.frame - key.frame).abs() <= 1e-4)
+    });
+    moved.extend(stationary);
+    moved.sort_by(|a, b| {
+        a.frame
+            .partial_cmp(&b.frame)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    (moved, true)
 }
 
 impl RotoDocument {
@@ -209,6 +444,13 @@ impl RotoDocument {
         times.sort_unstable();
         times.dedup();
         times
+    }
+
+    /// `true` when at least one shape is animated and holds keyframes.
+    pub fn has_animated_shapes(&self) -> bool {
+        self.shapes
+            .iter()
+            .any(|shape| shape.animated && !shape.keyframes.is_empty())
     }
 }
 
@@ -1809,5 +2051,134 @@ mod tests {
             "edge pixel must be antialiased (0 < cov < 1), got {}",
             edge
         );
+    }
+
+    #[test]
+    fn roto_shape_move_scale_and_remove_keys_preserve_geometry_and_dedupe_collisions() {
+        let point_at = |x: f32| RotoPoint {
+            x,
+            y: 7.0,
+            in_dx: 0.0,
+            in_dy: 0.0,
+            out_dx: 0.0,
+            out_dy: 0.0,
+        };
+        let key_at = |frame: f64| RotoKeyframe {
+            frame,
+            points: vec![point_at(frame as f32)],
+        };
+        let mut shape = RotoShape {
+            op: RotoShapeOp::Add,
+            closed: true,
+            animated: true,
+            keyframes: vec![key_at(1.0), key_at(5.0), key_at(9.0)],
+        };
+
+        // Moving key 1 onto stationary key 5 lets the moved key win and leaves
+        // no duplicate frame behind.
+        assert!(shape.move_keys_by_frame(&[1.0], 4.0));
+        let frames: Vec<f64> = shape.keyframes.iter().map(|key| key.frame).collect();
+        assert_eq!(frames, vec![5.0, 9.0]);
+        assert_eq!(shape.keyframes[0].points[0].x, 1.0);
+        assert!(!shape.move_keys_by_frame(&[], 1.0));
+        assert!(!shape.move_keys_by_frame(&[5.0], f64::NAN));
+
+        // Moving key 9 onto key 5 again prefers the moved key.
+        assert!(shape.move_keys_by_frame(&[9.0], -4.0));
+        assert_eq!(shape.keyframes.len(), 1);
+        assert_eq!(shape.keyframes[0].frame, 5.0);
+        assert_eq!(shape.keyframes[0].points[0].x, 9.0);
+
+        // Scale a selected key around a pivot; a scaled collision overwrites
+        // the stationary key at the destination.
+        let mut scaled = RotoShape {
+            op: RotoShapeOp::Add,
+            closed: true,
+            animated: true,
+            keyframes: vec![key_at(2.0), key_at(4.0), key_at(8.0)],
+        };
+        assert!(scaled.scale_keys_around(&[4.0], 2.0, 3.0));
+        let frames: Vec<f64> = scaled.keyframes.iter().map(|key| key.frame).collect();
+        assert_eq!(frames, vec![2.0, 8.0]);
+        assert_eq!(scaled.keyframes[1].points[0].x, 4.0);
+        assert!(!scaled.scale_keys_around(&[2.0], 2.0, 0.0));
+        assert!(!scaled.scale_keys_around(&[2.0], f64::INFINITY, 2.0));
+
+        // Plain scaling across all keys stays sorted and animated.
+        let mut all_scaled = RotoShape {
+            op: RotoShapeOp::Add,
+            closed: true,
+            animated: true,
+            keyframes: vec![key_at(2.0), key_at(4.0), key_at(6.0)],
+        };
+        assert!(all_scaled.scale_keys_around(&[4.0, 6.0], 2.0, 2.0));
+        let frames: Vec<f64> = all_scaled.keyframes.iter().map(|key| key.frame).collect();
+        assert_eq!(frames, vec![2.0, 6.0, 10.0]);
+
+        // Removing one of two keys keeps the survivor visible and animated.
+        let mut two_keys = RotoShape {
+            op: RotoShapeOp::Add,
+            closed: true,
+            animated: true,
+            keyframes: vec![key_at(1.0), key_at(40.0)],
+        };
+        assert!(two_keys.remove_keys_by_frame(&[40.0]));
+        assert_eq!(two_keys.keyframes.len(), 1);
+        assert_eq!(two_keys.keyframes[0].frame, 1.0);
+        assert!(two_keys.animated);
+        assert_eq!(two_keys.keyframes[0].points[0].x, 1.0);
+
+        // Deleting the last remaining key keeps the keyframe geometry and
+        // clears animation back to a static shape.
+        assert!(two_keys.remove_keys_by_frame(&[1.0]));
+        assert_eq!(two_keys.keyframes.len(), 1);
+        assert_eq!(two_keys.keyframes[0].frame, 1.0);
+        assert!(!two_keys.animated);
+        assert_eq!(two_keys.keyframes[0].points.len(), 1);
+
+        // Removing all selected keys from a larger shape preserves geometry.
+        let mut document = RotoDocument {
+            shapes: vec![scaled.clone()],
+        };
+        assert!(document.has_animated_shapes());
+        assert!(scaled.remove_keys_by_frame(&[8.0]));
+        assert_eq!(scaled.keyframes.len(), 1);
+        assert!(scaled.animated);
+        assert!(scaled.remove_keys_by_frame(&[2.0]));
+        assert_eq!(scaled.keyframes.len(), 1);
+        assert!(!scaled.animated);
+        assert_eq!(scaled.keyframes[0].points.len(), 1);
+
+        let mut all_selected = RotoShape {
+            op: RotoShapeOp::Add,
+            closed: true,
+            animated: true,
+            keyframes: vec![key_at(1.0), key_at(3.0), key_at(5.0)],
+        };
+        assert!(all_selected.remove_keys_by_frame(&[1.0, 3.0, 5.0]));
+        assert_eq!(all_selected.keyframes.len(), 1);
+        assert!(!all_selected.animated);
+        assert_eq!(all_selected.keyframes[0].points[0].x, 1.0);
+        document.shapes = vec![all_selected];
+        assert!(!document.has_animated_shapes());
+        assert!(
+            !document
+                .shapes
+                .first()
+                .map(|s| s.keyframes.is_empty())
+                .unwrap_or(true)
+        );
+
+        // Exact-index deletion never deletes an unselected neighbor within 1e-4 frames.
+        let mut nearby = RotoShape {
+            op: RotoShapeOp::Add,
+            closed: true,
+            animated: true,
+            keyframes: vec![key_at(1.49996), key_at(1.50004), key_at(8.0)],
+        };
+        assert!(nearby.remove_key_indices(&[1]));
+        let surviving: Vec<f64> = nearby.keyframes.iter().map(|k| k.frame).collect();
+        assert_eq!(surviving, vec![1.49996, 8.0]);
+        assert!(nearby.animated);
     }
 }

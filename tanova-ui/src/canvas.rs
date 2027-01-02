@@ -72,7 +72,9 @@ const CONTEXT_MENU_KINDS: &[&str] = &[
     "Mirror",
     "Ramp",
     "Roto",
+    "RotoPaint",
     "CornerPin2D",
+    "Tracker",
     "Defocus",
     "Glow",
     "ChromaKey",
@@ -485,6 +487,11 @@ impl GraphMirror {
             | KernelEvent::WriteFailed { .. }
             | KernelEvent::WriteFrameRendered { .. }
             | KernelEvent::WriteCompleted { .. }
+            | KernelEvent::TrackStarted { .. }
+            | KernelEvent::TrackProgress { .. }
+            | KernelEvent::TrackCompleted { .. }
+            | KernelEvent::TrackCancelled { .. }
+            | KernelEvent::TrackFailed { .. }
             | KernelEvent::PlaybackCacheUpdated(_)
             | KernelEvent::MemoryStats { .. } => {}
             KernelEvent::PerfSnapshot(samples) => {
@@ -798,16 +805,17 @@ pub struct BackdropResize {
     start_pointer: Pos2,
     initial: Vec2,
     current: Vec2,
+    min_size: Vec2,
 }
 
 impl BackdropResize {
     fn update(&mut self, pointer: Pos2, zoom: f32) {
         let delta = (pointer - self.start_pointer) / zoom;
         if self.mode != BackdropResizeMode::BottomEdge {
-            self.current.x = (self.initial.x + delta.x).max(140.0);
+            self.current.x = (self.initial.x + delta.x).max(self.min_size.x);
         }
         if self.mode != BackdropResizeMode::RightEdge {
-            self.current.y = (self.initial.y + delta.y).max(90.0);
+            self.current.y = (self.initial.y + delta.y).max(self.min_size.y);
         }
     }
 
@@ -902,6 +910,11 @@ pub struct NodeCanvasState {
     double_clicked_node: Option<NodeId>,
     /// Set when `[Fit]` is clicked; applied after `canvas_rect` is allocated.
     pub fit_requested: bool,
+    /// Current timeline frame, synced from `TanovaApp::timeline.current`.
+    ///
+    /// Used to stamp `reference_frame` and other time-sensitive defaults on
+    /// newly spawned nodes (e.g. `Tracker`).
+    pub current_frame: f64,
 }
 
 impl Default for NodeCanvasState {
@@ -934,6 +947,7 @@ impl Default for NodeCanvasState {
             show_minimap: false,
             dragging_minimap: false,
             fit_requested: false,
+            current_frame: 1.0,
             pending_commands: Vec::new(),
             pending_clone_nodes: Vec::new(),
             double_clicked_node: None,
@@ -1733,6 +1747,26 @@ impl NodeCanvas {
                     state.box_selection = None;
                     state.box_dragging = false;
                     state.dragging_nodes = false;
+                } else if let Some((node, mode)) =
+                    hit_sticky_note_resize_handle(state, graph, pointer, rect)
+                {
+                    if !state.selected_nodes.contains(&node.id) {
+                        state.selected_nodes.clear();
+                        state.selected_nodes.insert(node.id);
+                    }
+                    state.primary_selected = Some(node.id);
+                    let initial = node_world_size(node);
+                    state.resizing_backdrop = Some(BackdropResize {
+                        node: node.id,
+                        mode,
+                        start_pointer: pointer,
+                        initial,
+                        current: initial,
+                        min_size: NODE_SIZE,
+                    });
+                    state.dragging_nodes = false;
+                    state.box_selection = None;
+                    state.box_dragging = false;
                 } else if let Some(node) = hit_node(state, graph, pointer, rect) {
                     apply_node_click(state, node, shift);
                     state.dragging_nodes = true;
@@ -1765,6 +1799,7 @@ impl NodeCanvas {
                         start_pointer: pointer,
                         initial,
                         current: initial,
+                        min_size: Vec2::new(140.0, 90.0),
                     });
                     state.dragging_nodes = false;
                     state.box_selection = None;
@@ -2144,6 +2179,7 @@ impl NodeCanvas {
                     kind,
                     position,
                     roto_workflow,
+                    state.current_frame,
                 ));
                 state.context_menu_open = false;
                 state.context_menu_pos = None;
@@ -2417,6 +2453,7 @@ impl NodeCanvas {
                     kind,
                     world_pos,
                     roto_workflow,
+                    state.current_frame,
                 ));
             }
         }
@@ -2443,8 +2480,15 @@ impl NodeCanvas {
                     if hit_dot_body(state, graph, point, rect).is_some()
                         || hit_input_port(state, graph, point, rect).is_some()
                         || hit_output_port(state, graph, point, rect).is_some()
-                        || hit_node(state, graph, point, rect).is_some()
                     {
+                        return None;
+                    }
+                    if let Some((node, mode)) =
+                        hit_sticky_note_resize_handle(state, graph, point, rect)
+                    {
+                        return Some((node.id, mode));
+                    }
+                    if hit_node(state, graph, point, rect).is_some() {
                         return None;
                     }
                     hit_backdrop_resize_handle(state, graph, point, rect)
@@ -2563,6 +2607,11 @@ impl NodeCanvas {
             } else {
                 "VIEWER 2"
             });
+            let node_rect = if let Some(resize) = resize_preview.filter(|r| r.node == node.id) {
+                Rect::from_min_size(node_rect.min, resize.current * state.zoom)
+            } else {
+                node_rect
+            };
             draw_node(
                 &painter,
                 node_rect,
@@ -3117,6 +3166,7 @@ fn draw_tab_search(
             kind,
             search.world_pos,
             roto_workflow,
+            state.current_frame,
         ));
     }
     if close {
@@ -3284,6 +3334,7 @@ pub fn spawn_node_message(
     state: &mut NodeCanvasState,
     kind: &str,
     cursor_world: Pos2,
+    current_frame: f64,
 ) -> KernelMessage {
     spawn_node_message_with_workflow(
         mirror,
@@ -3291,6 +3342,7 @@ pub fn spawn_node_message(
         kind,
         cursor_world,
         RotoWorkflowMode::default(),
+        current_frame,
     )
 }
 
@@ -3301,6 +3353,7 @@ pub fn spawn_node_message_with_workflow(
     kind: &str,
     cursor_world: Pos2,
     roto_workflow: RotoWorkflowMode,
+    current_frame: f64,
 ) -> KernelMessage {
     let max_id = mirror
         .nodes()
@@ -3596,13 +3649,14 @@ pub fn spawn_node_message_with_workflow(
                 };
                 let x = up_node.x + (up_size.x - new_size.x) * 0.5;
 
-                // `Dot` and `Blur` are splice tools. When the selected card
-                // already feeds a downstream node on its main pipe, insert the
-                // new node into that wire instead of leaving the old wire
-                // dangling. Every other cartridge keeps the historical
-                // leaf/branch behavior so `G`/`B`/`T` chains stay at the 90px
-                // pitch the Milestone 17 tests pin down.
-                let splice = is_dot_node(kind) || kind == "Blur";
+                // Any processing node with both an input and an output is an
+                // inline splice tool. When the selected card already feeds a
+                // downstream node on its main pipe, insert the new node into
+                // that wire instead of leaving the old wire dangling. Sources
+                // (no inputs) and Viewer never reach this branch; a processor
+                // whose upstream has no downstream edge still chains below at
+                // the leaf/branch spacing.
+                let splice = input_port_count(kind) >= 1 && has_output_port(kind);
                 let downstream: Vec<CanvasEdge> = if splice {
                     mirror
                         .edges()
@@ -3650,6 +3704,85 @@ pub fn spawn_node_message_with_workflow(
                             from_port: PortId(0),
                             to_node: edge.to_node,
                             to_port: edge.to_port,
+                        });
+                    }
+                    if kind == "CornerPin2D"
+                        && let Some(size) = infer_upstream_format(mirror, up_id)
+                    {
+                        let spawn_size = mirror
+                            .project_format()
+                            .map_or((256, 256), |format| (format.width, format.height));
+                        commands.extend(
+                            corner_pin_format_knobs(size)
+                                .into_iter()
+                                .zip(corner_pin_format_knobs(spawn_size))
+                                .map(|((name, value), (_, previous))| UndoableCommand::SetKnob {
+                                    node: new_id,
+                                    knob: name.into(),
+                                    value,
+                                    previous,
+                                }),
+                        );
+                    }
+                    if kind == "Transform" {
+                        if let Some((w, h)) = infer_upstream_format(mirror, up_id) {
+                            if w > 0 && h > 0 {
+                                commands.push(UndoableCommand::SetKnob {
+                                    node: new_id,
+                                    knob: "center".to_string(),
+                                    value: KnobValue::Color([
+                                        w as f32 * 0.5,
+                                        h as f32 * 0.5,
+                                        0.0,
+                                        0.0,
+                                    ]),
+                                    previous: KnobValue::Color([0.0, 0.0, 0.0, 0.0]),
+                                });
+                            }
+                        }
+                    }
+                    if kind == "Tracker" {
+                        let (w, h) = infer_upstream_format(mirror, up_id)
+                            .or(mirror.project_format().map(|f| (f.width, f.height)))
+                            .unwrap_or((256, 256));
+                        let positions = [
+                            ([w as f32 * 0.5, h as f32 * 0.5], [128.0, 128.0]),
+                            ([w as f32 * 0.25, h as f32 * 0.25], [384.0, 128.0]),
+                            ([w as f32 * 0.75, h as f32 * 0.25], [384.0, 384.0]),
+                            ([w as f32 * 0.75, h as f32 * 0.75], [128.0, 384.0]),
+                        ];
+                        for (index, (pos, default_pos)) in positions.iter().enumerate() {
+                            let track = index + 1;
+                            let knob_name = format!("track{track}");
+                            let ref_name = format!("track{track}_ref");
+                            commands.push(UndoableCommand::SetKnob {
+                                node: new_id,
+                                knob: knob_name.clone(),
+                                value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                                previous: KnobValue::Color([
+                                    default_pos[0],
+                                    default_pos[1],
+                                    0.0,
+                                    0.0,
+                                ]),
+                            });
+                            commands.push(UndoableCommand::SetKnob {
+                                node: new_id,
+                                knob: ref_name,
+                                value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                                previous: KnobValue::Color([
+                                    default_pos[0],
+                                    default_pos[1],
+                                    0.0,
+                                    0.0,
+                                ]),
+                            });
+                        }
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: "reference_frame".to_string(),
+                            value: KnobValue::Float(current_frame),
+                            previous: KnobValue::Float(1.0),
                         });
                     }
 
@@ -3751,6 +3884,52 @@ pub fn spawn_node_message_with_workflow(
                             }),
                     );
                 }
+                if kind == "Transform" {
+                    if let Some((w, h)) = infer_upstream_format(mirror, up_id) {
+                        if w > 0 && h > 0 {
+                            commands.push(UndoableCommand::SetKnob {
+                                node: new_id,
+                                knob: "center".to_string(),
+                                value: KnobValue::Color([w as f32 * 0.5, h as f32 * 0.5, 0.0, 0.0]),
+                                previous: KnobValue::Color([0.0, 0.0, 0.0, 0.0]),
+                            });
+                        }
+                    }
+                }
+                if kind == "Tracker" {
+                    let (w, h) = infer_upstream_format(mirror, up_id)
+                        .or(mirror.project_format().map(|f| (f.width, f.height)))
+                        .unwrap_or((256, 256));
+                    let positions = [
+                        ([w as f32 * 0.5, h as f32 * 0.5], [128.0, 128.0]),
+                        ([w as f32 * 0.25, h as f32 * 0.25], [384.0, 128.0]),
+                        ([w as f32 * 0.75, h as f32 * 0.25], [384.0, 384.0]),
+                        ([w as f32 * 0.75, h as f32 * 0.75], [128.0, 384.0]),
+                    ];
+                    for (index, (pos, default_pos)) in positions.iter().enumerate() {
+                        let track = index + 1;
+                        let knob_name = format!("track{track}");
+                        let ref_name = format!("track{track}_ref");
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: knob_name.clone(),
+                            value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                            previous: KnobValue::Color([default_pos[0], default_pos[1], 0.0, 0.0]),
+                        });
+                        commands.push(UndoableCommand::SetKnob {
+                            node: new_id,
+                            knob: ref_name,
+                            value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                            previous: KnobValue::Color([default_pos[0], default_pos[1], 0.0, 0.0]),
+                        });
+                    }
+                    commands.push(UndoableCommand::SetKnob {
+                        node: new_id,
+                        knob: "reference_frame".to_string(),
+                        value: KnobValue::Float(current_frame),
+                        previous: KnobValue::Float(1.0),
+                    });
+                }
                 return KernelMessage::Execute(UndoableCommand::Batch(commands));
             }
         }
@@ -3775,6 +3954,72 @@ pub fn spawn_node_message_with_workflow(
     state.selected_nodes.clear();
     state.selected_nodes.insert(new_id);
     state.primary_selected = Some(new_id);
+
+    // Auto-center Transform on the project format when spawning standalone.
+    if kind == "Tracker" {
+        let (w, h) = mirror
+            .project_format()
+            .map(|f| (f.width, f.height))
+            .unwrap_or((256, 256));
+        let positions = [
+            ([w as f32 * 0.5, h as f32 * 0.5], [128.0, 128.0]),
+            ([w as f32 * 0.25, h as f32 * 0.25], [384.0, 128.0]),
+            ([w as f32 * 0.75, h as f32 * 0.25], [384.0, 384.0]),
+            ([w as f32 * 0.75, h as f32 * 0.75], [128.0, 384.0]),
+        ];
+        let mut commands = Vec::new();
+        commands.push(UndoableCommand::AddNode {
+            id: new_id,
+            kind: kind.to_string(),
+            x,
+            y,
+        });
+        for (index, (pos, default_pos)) in positions.iter().enumerate() {
+            let track = index + 1;
+            let knob_name = format!("track{track}");
+            let ref_name = format!("track{track}_ref");
+            commands.push(UndoableCommand::SetKnob {
+                node: new_id,
+                knob: knob_name.clone(),
+                value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                previous: KnobValue::Color([default_pos[0], default_pos[1], 0.0, 0.0]),
+            });
+            commands.push(UndoableCommand::SetKnob {
+                node: new_id,
+                knob: ref_name,
+                value: KnobValue::Color([pos[0], pos[1], 0.0, 0.0]),
+                previous: KnobValue::Color([default_pos[0], default_pos[1], 0.0, 0.0]),
+            });
+        }
+        commands.push(UndoableCommand::SetKnob {
+            node: new_id,
+            knob: "reference_frame".to_string(),
+            value: KnobValue::Float(current_frame),
+            previous: KnobValue::Float(1.0),
+        });
+        return KernelMessage::Execute(UndoableCommand::Batch(commands));
+    }
+    if kind == "Transform" {
+        if let Some((w, h)) = mirror.project_format().map(|f| (f.width, f.height)) {
+            if w > 0 && h > 0 {
+                return KernelMessage::Execute(UndoableCommand::Batch(vec![
+                    UndoableCommand::AddNode {
+                        id: new_id,
+                        kind: kind.to_string(),
+                        x,
+                        y,
+                    },
+                    UndoableCommand::SetKnob {
+                        node: new_id,
+                        knob: "center".to_string(),
+                        value: KnobValue::Color([w as f32 * 0.5, h as f32 * 0.5, 0.0, 0.0]),
+                        previous: KnobValue::Color([0.0, 0.0, 0.0, 0.0]),
+                    },
+                ]));
+            }
+        }
+    }
+
     message
 }
 
@@ -4180,7 +4425,7 @@ fn input_port_count(kind: &str) -> usize {
         "Merge2" | "Copy" | "STMap" => 3,
         "Grade" | "ColorCorrect" | "Invert" | "Colorspace" | "CubeLUT" | "Switch" | "Clamp"
         | "Saturation" | "Glow" | "Defocus" | "ChromaKey" | "Erode" | "Keyer" | "EdgeBlur"
-        | "Noise" | "Grain" | "HueShift" | "Text" => 2,
+        | "Noise" | "Grain" | "HueShift" | "Text" | "RotoPaint" => 2,
         _ => 1,
     }
 }
@@ -4240,6 +4485,10 @@ pub fn node_world_size(node: &CanvasNode) -> Vec2 {
 /// punctuation-broken strings, and larger fonts expand smoothly up to 640.0
 /// px with generous clearance above the `#id` footer.
 fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
+    let width = match node.knobs.get("bdwidth") {
+        Some(KnobValue::Float(w)) if w.is_finite() => (*w as f32).clamp(NODE_W, 960.0),
+        _ => NODE_W,
+    };
     let font_size = match node.knobs.get("note_font_size") {
         Some(KnobValue::Float(size)) if size.is_finite() => size.clamp(9.0, 36.0) as f32,
         _ => 13.0_f32,
@@ -4251,7 +4500,7 @@ fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
     // Split on raw newlines BEFORE printable_node_label escapes them into
     // literal "\n" text, so multi-line labels keep their true line count.
     let raw_lines: Vec<&str> = label.split('\n').collect();
-    let usable_w = (NODE_W - 22.0_f32).max(60.0_f32);
+    let usable_w = (width - 22.0_f32).max(60.0_f32);
     // Conservative proportional-wrap factor (0.72 vs egui's ~0.68) so
     // unbroken strings, punctuation-broken strings, and wide glyphs never
     // undercount lines.
@@ -4266,7 +4515,7 @@ fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
         // boundaries so every chunk gets its own line.
         let mut line_len = 0;
         for word in line.split_whitespace() {
-            let wlen = word.len();
+            let wlen = word.chars().count();
             if wlen > max_chars {
                 if line_len > 0 {
                     total_lines += 1;
@@ -4289,9 +4538,14 @@ fn sticky_note_world_size(node: &CanvasNode) -> Vec2 {
     let total_lines = total_lines.max(1);
     // Line advance ~1.48 * font_size; 42.0 px reserves room for the `#id`
     // footer and top/bottom padding.
-    let height = (total_lines as f32) * (font_size * 1.48_f32) + 42.0;
-    let height = height.clamp(NODE_H, 640.0);
-    Vec2::new(NODE_W, height)
+    let auto_height = ((total_lines as f32) * (font_size * 1.48_f32) + 42.0).clamp(NODE_H, 640.0);
+    let height = match node.knobs.get("bdheight") {
+        Some(KnobValue::Float(h)) if h.is_finite() => {
+            (*h as f32).clamp(NODE_H, 960.0).max(auto_height)
+        }
+        _ => auto_height,
+    };
+    Vec2::new(width, height)
 }
 
 const BACKDROP_PADDING_START: Vec2 = Vec2::new(36.0, 44.0);
@@ -4639,6 +4893,49 @@ fn hit_backdrop_resize_handle<'a>(
         })
 }
 
+fn hit_sticky_note_resize_handle<'a>(
+    state: &NodeCanvasState,
+    graph: &'a GraphMirror,
+    pointer: Pos2,
+    rect: Rect,
+) -> Option<(&'a CanvasNode, BackdropResizeMode)> {
+    graph
+        .nodes()
+        .iter()
+        .rev()
+        .filter(|node| node.kind == "StickyNote")
+        .find_map(|node| {
+            let bounds = node_screen_rect(state, node.id, rect, graph);
+            let corner_size = (14.0 * state.zoom).clamp(10.0, 22.0);
+            let corner = Rect::from_min_max(
+                bounds.right_bottom() - Vec2::splat(corner_size),
+                bounds.right_bottom() + Vec2::splat(4.0),
+            );
+            let band = (8.0 * state.zoom).clamp(6.0, 12.0);
+            let right = Rect::from_min_max(
+                Pos2::new(bounds.right() - band * 0.5, bounds.top()),
+                Pos2::new(bounds.right() + band * 0.5, bounds.bottom()),
+            );
+            let bottom = Rect::from_min_max(
+                Pos2::new(bounds.left(), bounds.bottom() - band * 0.5),
+                Pos2::new(bounds.right(), bounds.bottom() + band * 0.5),
+            );
+            let mode = if corner.contains(pointer) {
+                Some(BackdropResizeMode::Corner)
+            } else if right.contains(pointer) {
+                Some(BackdropResizeMode::RightEdge)
+            } else if bottom.contains(pointer) {
+                Some(BackdropResizeMode::BottomEdge)
+            } else {
+                None
+            }?;
+            match hit_node(state, graph, pointer, rect) {
+                Some(frontmost) if frontmost != node.id => None,
+                _ => Some((node, mode)),
+            }
+        })
+}
+
 /// Non-backdrop nodes whose world-space center lies inside `backdrop`'s rect.
 ///
 /// Used to move a backdrop's contents with it when its header is dragged.
@@ -4773,6 +5070,13 @@ pub fn input_port_label(kind: &str, input_count: usize, port_index: usize) -> &'
             0 => "src",
             1 => "uv",
             2 => "M",
+            _ => "",
+        };
+    }
+    if kind == "RotoPaint" {
+        return match port_index {
+            0 => "bg",
+            1 => "bg2",
             _ => "",
         };
     }
@@ -5035,9 +5339,10 @@ fn draw_sticky_note(
     if zoom < 0.28 {
         return;
     }
+    let text_pos = Pos2::new(body.min.x.round(), body.min.y.round());
     painter
         .with_clip_rect(body)
-        .galley(body.min, text, Color32::WHITE);
+        .galley(text_pos, text, Color32::WHITE);
     painter.with_clip_rect(paint_rect).text(
         paint_rect.left_bottom() + Vec2::new(pad, -3.0 * zoom),
         Align2::LEFT_BOTTOM,
@@ -5045,6 +5350,25 @@ fn draw_sticky_note(
         FontId::proportional((10.0 * zoom).max(5.0)),
         Color32::from_gray(210),
     );
+    if zoom >= 0.4 {
+        let grip = (8.0 * zoom).clamp(4.0, 12.0);
+        let br = paint_rect.right_bottom() - Vec2::splat(3.0 * zoom);
+        let grip_stroke = Stroke::new(
+            1.0,
+            Color32::from_white_alpha(if selected { 160 } else { 80 }),
+        );
+        painter.line_segment(
+            [br - Vec2::new(grip, 0.0), br - Vec2::new(0.0, grip)],
+            grip_stroke,
+        );
+        painter.line_segment(
+            [
+                br - Vec2::new(grip * 0.5, 0.0),
+                br - Vec2::new(0.0, grip * 0.5),
+            ],
+            grip_stroke,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6251,7 +6575,7 @@ mod tests {
         let mut state = NodeCanvasState::default();
 
         // No selection: a processor spawns unconnected at the cursor.
-        match spawn_node_message(&graph, &mut state, "Grade", Pos2::new(300.0, 200.0)) {
+        match spawn_node_message(&graph, &mut state, "Grade", Pos2::new(300.0, 200.0), 1.0) {
             KernelMessage::Execute(UndoableCommand::AddNode { id, kind, x, y }) => {
                 assert_eq!(id, NodeId(2));
                 assert_eq!(kind, "Grade");
@@ -6268,7 +6592,7 @@ mod tests {
         });
 
         // A selected processor chains below it at y + 90 in one atomic batch.
-        match spawn_node_message(&graph, &mut state, "Blur", Pos2::new(0.0, 0.0)) {
+        match spawn_node_message(&graph, &mut state, "Blur", Pos2::new(0.0, 0.0), 1.0) {
             KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
                 assert_eq!(commands.len(), 2);
                 match &commands[0] {
@@ -6315,7 +6639,7 @@ mod tests {
         }
 
         // Sources never chain, even with a processor selected.
-        match spawn_node_message(&graph, &mut state, "Constant", Pos2::new(500.0, 500.0)) {
+        match spawn_node_message(&graph, &mut state, "Constant", Pos2::new(500.0, 500.0), 1.0) {
             KernelMessage::Execute(UndoableCommand::AddNode { id, kind, x, y }) => {
                 assert_eq!(id, NodeId(4));
                 assert_eq!(kind, "Constant");
@@ -6323,6 +6647,86 @@ mod tests {
             }
             other => panic!("expected an unconnected source AddNode, got {other:?}"),
         }
+    }
+
+    /// Spawning a `Tracker` with `current_frame = 42.0` stamps `reference_frame`
+    /// to 42.0 and places all four tracks at format-scaled interior sites.
+    #[test]
+    fn tracker_spawn_stamps_current_frame_and_track_defaults() {
+        use tanova_kernel::UndoableCommand;
+
+        let mut graph = GraphMirror::default();
+        graph.set_project_format(ProjectFormat::new(512, 512));
+        let mut state = NodeCanvasState {
+            current_frame: 42.0,
+            ..Default::default()
+        };
+
+        let KernelMessage::Execute(UndoableCommand::Batch(commands)) =
+            spawn_node_message(&graph, &mut state, "Tracker", Pos2::new(0.0, 0.0), 42.0)
+        else {
+            panic!("expected a Batch spawn message for Tracker");
+        };
+
+        // Collect knob-setting commands into a map for inspection.
+        let mut knobs: std::collections::BTreeMap<String, KnobValue> =
+            std::collections::BTreeMap::new();
+        for cmd in &commands {
+            if let UndoableCommand::SetKnob {
+                node, knob, value, ..
+            } = cmd
+            {
+                assert_eq!(*node, state.primary_selected.expect("primary selected"));
+                knobs.insert(knob.clone(), value.clone());
+            }
+        }
+
+        // reference_frame should be 42.0.
+        assert_eq!(
+            knobs.get("reference_frame"),
+            Some(&KnobValue::Float(42.0)),
+            "reference_frame must equal current_frame"
+        );
+
+        // track1 at format center (256, 256).
+        assert_eq!(
+            knobs.get("track1"),
+            Some(&KnobValue::Color([256.0, 256.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            knobs.get("track1_ref"),
+            Some(&KnobValue::Color([256.0, 256.0, 0.0, 0.0]))
+        );
+
+        // track2 at (w*0.25, h*0.25) = (128, 128).
+        assert_eq!(
+            knobs.get("track2"),
+            Some(&KnobValue::Color([128.0, 128.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            knobs.get("track2_ref"),
+            Some(&KnobValue::Color([128.0, 128.0, 0.0, 0.0]))
+        );
+
+        // track3 at (w*0.75, h*0.25) = (384, 128).
+        assert_eq!(
+            knobs.get("track3"),
+            Some(&KnobValue::Color([384.0, 128.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            knobs.get("track3_ref"),
+            Some(&KnobValue::Color([384.0, 128.0, 0.0, 0.0]))
+        );
+
+        // track4 at (w*0.75, h*0.75) = (384, 384).
+        assert_eq!(
+            knobs.get("track4"),
+            Some(&KnobValue::Color([384.0, 384.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            knobs.get("track4_ref"),
+            Some(&KnobValue::Color([384.0, 384.0, 0.0, 0.0]))
+        );
     }
 
     #[test]
@@ -7057,6 +7461,77 @@ mod tests {
         );
         assert_eq!(canvas.primary_selected, Some(NodeId(3)));
         assert!(canvas.dragging_nodes && canvas.resizing_backdrop.is_none());
+    }
+
+    #[test]
+    fn sticky_note_resize_handles_respect_frontmost_occlusion() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut graph = GraphMirror::default();
+        graph.apply_event(&KernelEvent::Applied(UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            x: 100.0,
+            y: 100.0,
+        }));
+        let mut canvas = NodeCanvasState::default();
+        run_canvas_pass(&ctx, screen, vec![], &mut canvas, &graph);
+        let rect = canvas.last_canvas_rect.expect("canvas bounds");
+        let note_bounds = node_screen_rect(&canvas, NodeId(1), rect, &graph);
+        let corner = note_bounds.right_bottom() - Vec2::splat(6.0);
+        let hit = hit_sticky_note_resize_handle(&canvas, &graph, corner, rect)
+            .expect("uncovered sticky handle should be hit-testable");
+        assert_eq!((hit.0.id, hit.1), (NodeId(1), BackdropResizeMode::Corner));
+
+        let world = canvas.screen_to_world(rect, corner) - NODE_SIZE * 0.5;
+        graph.apply_event(&KernelEvent::Applied(add_node(2, world.x, world.y)));
+        canvas.layout_nodes(&graph);
+        assert!(
+            hit_sticky_note_resize_handle(&canvas, &graph, corner, rect).is_none(),
+            "covered sticky handle must not win hit testing"
+        );
+        let messages = run_canvas_pass(
+            &ctx,
+            screen,
+            vec![egui::Event::PointerMoved(corner), button(corner, true)],
+            &mut canvas,
+            &graph,
+        );
+        assert!(messages.is_empty());
+        assert_eq!(canvas.primary_selected, Some(NodeId(2)));
+        assert!(canvas.dragging_nodes && canvas.resizing_backdrop.is_none());
+
+        let mut solo_graph = GraphMirror::default();
+        solo_graph.apply_event(&KernelEvent::Applied(UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "StickyNote".into(),
+            x: 100.0,
+            y: 100.0,
+        }));
+        let mut solo_canvas = NodeCanvasState::default();
+        run_canvas_pass(&ctx, screen, vec![], &mut solo_canvas, &solo_graph);
+        let rect = solo_canvas.last_canvas_rect.expect("canvas bounds");
+        let bounds = node_screen_rect(&solo_canvas, NodeId(1), rect, &solo_graph);
+        let corner = bounds.right_bottom() - Vec2::splat(6.0);
+        let messages = run_canvas_pass(
+            &ctx,
+            screen,
+            vec![egui::Event::PointerMoved(corner), button(corner, true)],
+            &mut solo_canvas,
+            &solo_graph,
+        );
+        assert!(messages.is_empty());
+        let resize = solo_canvas
+            .resizing_backdrop
+            .expect("uncovered sticky handle should start a resize");
+        assert_eq!(resize.node, NodeId(1));
+        assert_eq!(resize.mode, BackdropResizeMode::Corner);
     }
 
     /// Sweeping an empty backdrop across existing cards must never capture or
@@ -8291,6 +8766,8 @@ mod tests {
                 "Ramp",
                 "Crop",
                 "CornerPin2D",
+                "Roto",
+                "RotoPaint",
                 "Noise",
                 "Text",
             ] {
@@ -8308,7 +8785,14 @@ mod tests {
                 let h = height as f32;
                 if matches!(
                     kind,
-                    "Constant" | "CheckerBoard2" | "Reformat" | "Ramp" | "Noise" | "Text"
+                    "Constant"
+                        | "CheckerBoard2"
+                        | "Reformat"
+                        | "Ramp"
+                        | "Roto"
+                        | "RotoPaint"
+                        | "Noise"
+                        | "Text"
                 ) {
                     let knobs = &graph.node(id).unwrap().knobs;
                     assert_eq!(
@@ -8935,7 +9419,7 @@ mod tests {
         cursor: Pos2,
         mode: RotoWorkflowMode,
     ) -> Vec<UndoableCommand> {
-        let message = spawn_node_message_with_workflow(graph, state, kind, cursor, mode);
+        let message = spawn_node_message_with_workflow(graph, state, kind, cursor, mode, 1.0);
         match message {
             KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
                 for command in &commands {
@@ -9037,6 +9521,65 @@ mod tests {
             assert_eq!(input_port_label(kind, 2, 1), "M");
             assert_eq!(mask_port_for_kind(kind), Some(PortId(1)));
         }
+    }
+
+    #[test]
+    fn roto_paint_exposes_bg_and_bg2_ports_without_a_mask_port() {
+        assert_eq!(input_port_count("RotoPaint"), 2);
+        assert_eq!(input_port_side("RotoPaint", 2, 0), PortSide::Top);
+        assert_eq!(input_port_side("RotoPaint", 2, 1), PortSide::Right);
+        assert_eq!(input_port_label("RotoPaint", 2, 0), "bg");
+        assert_eq!(input_port_label("RotoPaint", 2, 1), "bg2");
+        assert_eq!(mask_port_for_kind("RotoPaint"), None);
+        assert!(CONTEXT_MENU_KINDS.contains(&"RotoPaint"));
+        assert!(spawnable_kinds(ViewerWorkflow::Nuke).contains(&"RotoPaint"));
+        assert!(spawnable_kinds(ViewerWorkflow::Fusion).contains(&"RotoPaint"));
+        assert!(
+            matching_kinds(ViewerWorkflow::Nuke, "rotopaint").contains(&"RotoPaint"),
+            "Tab quick search must find RotoPaint"
+        );
+        assert!(
+            matching_kinds(ViewerWorkflow::Fusion, "paint").contains(&"RotoPaint"),
+            "Tab quick search abbreviations must find RotoPaint"
+        );
+        assert_eq!(node_category("RotoPaint"), NodeCategory::Transform);
+    }
+
+    #[test]
+    fn roto_paint_standalone_spawn_inherits_project_format() {
+        tanova_nodes::ensure_linked();
+        let mut graph = GraphMirror::default();
+        graph.set_project_format(ProjectFormat::new(2048, 1556));
+        let mut state = NodeCanvasState::default();
+        let message = spawn_node_message_with_workflow(
+            &graph,
+            &mut state,
+            "RotoPaint",
+            Pos2::new(120.0, 80.0),
+            RotoWorkflowMode::default(),
+            1.0,
+        );
+        let commands = match message {
+            KernelMessage::Execute(UndoableCommand::Batch(commands)) => commands,
+            KernelMessage::Execute(command) => vec![command],
+            other => panic!("unexpected spawn message: {other:?}"),
+        };
+        for command in &commands {
+            graph.apply_command(command);
+        }
+        let id = state.primary_selected.expect("spawned RotoPaint selected");
+        let node = graph.node(id).expect("spawned RotoPaint node");
+        assert_eq!(node.kind, "RotoPaint");
+        assert_eq!(
+            node.knobs.get("format_width"),
+            Some(&KnobValue::Int(2048)),
+            "standalone RotoPaint must inherit project width like Roto"
+        );
+        assert_eq!(
+            node.knobs.get("format_height"),
+            Some(&KnobValue::Int(1556)),
+            "standalone RotoPaint must inherit project height like Roto"
+        );
     }
 
     #[test]
@@ -9188,6 +9731,7 @@ mod tests {
             "Roto",
             Pos2::ZERO,
             RotoWorkflowMode::DirectMaskPin,
+            1.0,
         );
         let commands = match message {
             KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
@@ -9322,5 +9866,119 @@ mod tests {
             Some(NodeId(9))
         );
         assert_eq!(graph.edge_count(), 1);
+    }
+
+    #[test]
+    fn transform_spawn_autocenters_to_upstream_format() {
+        use tanova_kernel::ProjectFormat;
+
+        // 2048x2048 project format with a CheckerBoard2 upstream.
+        let mut graph = GraphMirror::default();
+        graph.apply_command(&UndoableCommand::AddNode {
+            id: NodeId(1),
+            kind: "CheckerBoard2".to_string(),
+            x: 100.0,
+            y: 100.0,
+        });
+        // Set format knobs on the CheckerBoard2 so infer_upstream_format finds 2048x2048.
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(1),
+            knob: "format_width".to_string(),
+            value: KnobValue::Int(2048),
+            previous: KnobValue::Int(256),
+        });
+        graph.apply_command(&UndoableCommand::SetKnob {
+            node: NodeId(1),
+            knob: "format_height".to_string(),
+            value: KnobValue::Int(2048),
+            previous: KnobValue::Int(256),
+        });
+        graph.set_project_format(ProjectFormat::new(2048, 2048));
+
+        let mut state = NodeCanvasState::default();
+        state.selected_nodes.insert(NodeId(1));
+        state.primary_selected = Some(NodeId(1));
+
+        match spawn_node_message_with_workflow(
+            &graph,
+            &mut state,
+            "Transform",
+            Pos2::ZERO,
+            RotoWorkflowMode::default(),
+            1.0,
+        ) {
+            KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
+                assert!(
+                    commands.len() >= 2,
+                    "expected AddNode + SetKnob batch, got {commands:?}"
+                );
+                match &commands[0] {
+                    UndoableCommand::AddNode { id, kind, .. } => {
+                        assert_eq!(*id, NodeId(2));
+                        assert_eq!(kind, "Transform");
+                    }
+                    other => panic!("expected AddNode first, got {other:?}"),
+                }
+                // Find the SetKnob(center) anywhere in the batch.
+                let center_knob = commands.iter().find(|cmd| {
+                    matches!(
+                        cmd,
+                        UndoableCommand::SetKnob { knob, .. } if knob == "center"
+                    )
+                });
+                match center_knob {
+                    Some(UndoableCommand::SetKnob {
+                        node,
+                        knob,
+                        value,
+                        previous,
+                    }) => {
+                        assert_eq!(*node, NodeId(2));
+                        assert_eq!(knob, "center");
+                        assert_eq!(value, &KnobValue::Color([1024.0, 1024.0, 0.0, 0.0]));
+                        assert_eq!(previous, &KnobValue::Color([0.0, 0.0, 0.0, 0.0]));
+                    }
+                    other => panic!("expected SetKnob(center) in batch, got {other:?}"),
+                }
+            }
+            other => panic!("expected an atomic AddNode + SetKnob batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transform_spawn_autocenters_to_project_format_standalone() {
+        use tanova_kernel::ProjectFormat;
+
+        let mut graph = GraphMirror::default();
+        graph.set_project_format(ProjectFormat::new(2048, 2048));
+
+        let mut state = NodeCanvasState::default();
+
+        match spawn_node_message_with_workflow(
+            &graph,
+            &mut state,
+            "Transform",
+            Pos2::new(300.0, 200.0),
+            RotoWorkflowMode::default(),
+            1.0,
+        ) {
+            KernelMessage::Execute(UndoableCommand::Batch(commands)) => {
+                assert!(
+                    commands.len() >= 2,
+                    "expected AddNode + SetKnob batch, got {commands:?}"
+                );
+                match &commands[1] {
+                    UndoableCommand::SetKnob {
+                        node, knob, value, ..
+                    } => {
+                        assert_eq!(*node, NodeId(1));
+                        assert_eq!(knob, "center");
+                        assert_eq!(value, &KnobValue::Color([1024.0, 1024.0, 0.0, 0.0]));
+                    }
+                    other => panic!("expected SetKnob second, got {other:?}"),
+                }
+            }
+            other => panic!("expected an atomic AddNode + SetKnob batch, got {other:?}"),
+        }
     }
 }

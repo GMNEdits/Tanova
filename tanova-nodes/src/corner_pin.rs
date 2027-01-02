@@ -10,7 +10,9 @@
 use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, NodeCartridgeDescriptor, NodeError, NodeTrait, Packet,
 };
-use tanova_render::{BBox, Mat3x3, Raster2D, SampleFilter, perspective_warp_raster};
+use tanova_render::{
+    BBox, EvalContextGpu, Mat3x3, Raster2D, SampleFilter, perspective_warp_raster_with_gpu,
+};
 
 use crate::util::{color_knob, format_color, raster_input, text_knob};
 
@@ -154,7 +156,15 @@ impl NodeTrait for CornerPinNode {
         let output_bbox = output_bbox(from, to, fw, fh);
 
         let governor = ctx.governor();
-        let output = perspective_warp_raster(input, &homography, output_bbox, filter, governor)?;
+        let gpu = ctx.gpu();
+        let output = perspective_warp_raster_with_gpu(
+            input,
+            &homography,
+            output_bbox,
+            filter,
+            governor,
+            gpu,
+        )?;
 
         Ok(crate::util::raster_packet(output))
     }

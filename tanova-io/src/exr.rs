@@ -12,7 +12,7 @@
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use exr::prelude::{
     AnyChannel, AnyChannels, Blocks, Compression, Encoding, FlatSamples, Image, ImageAttributes,
@@ -397,33 +397,162 @@ pub struct ExrWriteOptions {
     pub compression: ExrCompression,
 }
 
+const ROW_CANCEL_STRIDE: usize = 16;
+const F16_CANCEL_CHUNK: usize = 65_536;
+
+pub(crate) fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+pub(crate) fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), NodeError> {
+    if is_cancelled(cancel) {
+        Err(NodeError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Marker error returned by [`CancellableSeekWriter`] when cancellation is
+/// requested mid-write. `std::io::Write::write_all` retries
+/// `io::ErrorKind::Interrupted` indefinitely, so we use `io::ErrorKind::Other`
+/// wrapping this distinct type instead — the outer kind signals "not an
+/// ordinary I/O failure" while `is_write_cancelled_io_error` recovers the
+/// cancellation cause regardless of how the error is surfaced downstream.
+#[derive(Debug)]
+pub(crate) struct WriteCancelledError;
+
+impl std::fmt::Display for WriteCancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("write cancelled")
+    }
+}
+
+impl std::error::Error for WriteCancelledError {}
+
+/// Returns `true` when `error` wraps a [`WriteCancelledError`] as its source.
+pub(crate) fn is_write_cancelled_io_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<WriteCancelledError>())
+}
+
+pub(crate) struct CancellableSeekWriter<'a, W> {
+    inner: W,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a, W> CancellableSeekWriter<'a, W> {
+    pub(crate) fn new(inner: W, cancel: Option<&'a AtomicBool>) -> Self {
+        Self { inner, cancel }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if is_cancelled(self.cancel) {
+            Err(io::Error::other(WriteCancelledError))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<W: Write> Write for CancellableSeekWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check()?;
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for CancellableSeekWriter<'_, W> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.check()?;
+        self.inner.seek(pos)
+    }
+}
+
+pub(crate) struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn map_exr_write_error(
+    path: &Path,
+    error: exr::error::Error,
+    cancel: Option<&AtomicBool>,
+) -> NodeError {
+    match error {
+        exr::error::Error::Aborted => NodeError::Cancelled,
+        exr::error::Error::Io(io_error) => {
+            if is_write_cancelled_io_error(&io_error)
+                || (is_cancelled(cancel) && io_error.kind() == io::ErrorKind::Other)
+            {
+                NodeError::Cancelled
+            } else {
+                write_io_error(path, "Encode EXR", io_error)
+            }
+        }
+        other => NodeError::ExecutionFailed(format!("Encode EXR {}: {other}", path.display())),
+    }
+}
+
 /// Converts f32 samples into the selected on-disk datatype.
 ///
 /// Half floats are clamped to the finite `f16` range so bright HDR pixels
 /// never turn into `Inf` or `NaN`; non-finite inputs become `0.0`.
-fn f32_vec_to_samples(values: Vec<f32>, datatype: ExrDatatype) -> FlatSamples {
+fn f32_vec_to_samples(
+    values: Vec<f32>,
+    datatype: ExrDatatype,
+    cancel: Option<&AtomicBool>,
+) -> Result<FlatSamples, NodeError> {
+    check_cancelled(cancel)?;
     match datatype {
-        ExrDatatype::F32 => FlatSamples::F32(values),
-        ExrDatatype::F16 => FlatSamples::F16(
-            values
-                .into_iter()
-                .map(|value| {
+        ExrDatatype::F32 => Ok(FlatSamples::F32(values)),
+        ExrDatatype::F16 => {
+            let mut half = Vec::with_capacity(values.len());
+            for chunk in values.chunks(F16_CANCEL_CHUNK) {
+                check_cancelled(cancel)?;
+                for &value in chunk {
                     let finite = if value.is_finite() {
                         value.clamp(-65504.0, 65504.0)
                     } else {
                         0.0
                     };
-                    f16::from_f32(finite)
-                })
-                .collect(),
-        ),
+                    half.push(f16::from_f32(finite));
+                }
+            }
+            Ok(FlatSamples::F16(half))
+        }
     }
 }
 
 fn write_atomically(
     path: &Path,
+    cancel: Option<&AtomicBool>,
     encode: impl FnOnce(&mut BufWriter<std::fs::File>) -> Result<(), NodeError>,
 ) -> Result<(), NodeError> {
+    check_cancelled(cancel)?;
     let serial = NEXT_WRITE_TEMP.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(".tanova_tmp_{}_{serial}.tmp", std::process::id()));
     let file = std::fs::OpenOptions::new()
@@ -431,22 +560,33 @@ fn write_atomically(
         .create_new(true)
         .open(&temp)
         .map_err(|error| write_io_error(path, "Create EXR temporary file for", error))?;
+    let mut temp_guard = TempFileGuard::new(temp.clone());
     let mut writer = BufWriter::new(file);
     let result = encode(&mut writer).and_then(|()| {
+        check_cancelled(cancel)?;
         writer
             .flush()
             .and_then(|()| writer.get_ref().sync_all())
-            .map_err(|error| write_io_error(path, "Flush EXR", error))
+            .map_err(|error| {
+                if is_write_cancelled_io_error(&error)
+                    || (is_cancelled(cancel) && error.kind() == io::ErrorKind::Other)
+                {
+                    NodeError::Cancelled
+                } else {
+                    write_io_error(path, "Flush EXR", error)
+                }
+            })
     });
     drop(writer);
     let result = result.and_then(|()| {
+        check_cancelled(cancel)?;
         // Same-directory rename is atomic on Unix and on Windows NTFS, so the
         // destination is either the old complete file or the new complete
-        // file — never a missing file between a delete and a rename.
+        // file - never a missing file between a delete and a rename.
         std::fs::rename(&temp, path).map_err(|error| write_io_error(path, "Replace EXR", error))
     });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    if result.is_ok() {
+        temp_guard.disarm();
     }
     result
 }
@@ -463,7 +603,13 @@ pub fn write_exr_to_path(
     raster: &Raster2D,
     channels_mode: &str,
 ) -> Result<(), NodeError> {
-    write_exr_with_options(path, raster, channels_mode, ExrWriteOptions::default())
+    write_exr_with_options_and_cancel(
+        path,
+        raster,
+        channels_mode,
+        ExrWriteOptions::default(),
+        None,
+    )
 }
 
 /// Writes a [`Raster2D`] to an OpenEXR file with explicit datatype and
@@ -479,6 +625,25 @@ pub fn write_exr_with_options(
     channels_mode: &str,
     options: ExrWriteOptions,
 ) -> Result<(), NodeError> {
+    write_exr_with_options_and_cancel(path, raster, channels_mode, options, None)
+}
+
+/// Writes a [`Raster2D`] to an OpenEXR file with explicit datatype,
+/// compression options, and cooperative cancellation.
+///
+/// When `cancel` becomes `true` before or during encoding, any temporary file
+/// is removed and the destination path is left untouched.
+///
+/// Parent directories are created automatically.
+pub fn write_exr_with_options_and_cancel(
+    path: &Path,
+    raster: &Raster2D,
+    channels_mode: &str,
+    options: ExrWriteOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), NodeError> {
+    check_cancelled(cancel)?;
+
     // Create parent directories.
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -494,6 +659,7 @@ pub fn write_exr_with_options(
     // Compression makes the final size uncertain. Use a modest floor before
     // allocating the frame, then report any actual storage errors from I/O.
     check_free_disk_space(path, 1024 * 1024)?;
+    check_cancelled(cancel)?;
 
     // Build f32 pixel data for each channel, inverting Y from Bottom-Left
     // (Tanova) to Top-Left (OpenEXR).
@@ -503,13 +669,16 @@ pub fn write_exr_with_options(
     let mut a_data = Vec::with_capacity(width * height);
 
     for exr_y in 0..height {
+        if exr_y % ROW_CANCEL_STRIDE == 0 {
+            check_cancelled(cancel)?;
+        }
         let nuke_y = (bounds.max_y - 1) - exr_y as i32;
         for exr_x in 0..width {
             let nuke_x = bounds.min_x + exr_x as i32;
-            r_data.push(raster.sample(&Channel::RgbaRed, nuke_x, nuke_y));
-            g_data.push(raster.sample(&Channel::RgbaGreen, nuke_x, nuke_y));
-            b_data.push(raster.sample(&Channel::RgbaBlue, nuke_x, nuke_y));
-            a_data.push(raster.sample(&Channel::RgbaAlpha, nuke_x, nuke_y));
+            r_data.push(raster.try_sample(&Channel::RgbaRed, nuke_x, nuke_y)?);
+            g_data.push(raster.try_sample(&Channel::RgbaGreen, nuke_x, nuke_y)?);
+            b_data.push(raster.try_sample(&Channel::RgbaBlue, nuke_x, nuke_y)?);
+            a_data.push(raster.try_sample(&Channel::RgbaAlpha, nuke_x, nuke_y)?);
         }
     }
 
@@ -517,19 +686,19 @@ pub fn write_exr_with_options(
     let mut channel_list: SmallVec<[AnyChannel<FlatSamples>; 4]> = SmallVec::new();
     channel_list.push(AnyChannel::new(
         "A",
-        f32_vec_to_samples(a_data, options.datatype),
+        f32_vec_to_samples(a_data, options.datatype, cancel)?,
     ));
     channel_list.push(AnyChannel::new(
         "B",
-        f32_vec_to_samples(b_data, options.datatype),
+        f32_vec_to_samples(b_data, options.datatype, cancel)?,
     ));
     channel_list.push(AnyChannel::new(
         "G",
-        f32_vec_to_samples(g_data, options.datatype),
+        f32_vec_to_samples(g_data, options.datatype, cancel)?,
     ));
     channel_list.push(AnyChannel::new(
         "R",
-        f32_vec_to_samples(r_data, options.datatype),
+        f32_vec_to_samples(r_data, options.datatype, cancel)?,
     ));
 
     // Add extra channels when mode is "all".
@@ -537,17 +706,26 @@ pub fn write_exr_with_options(
         for (channel, plane) in raster.channels.iter() {
             match channel {
                 Channel::DepthZ => {
+                    check_cancelled(cancel)?;
                     let mut z_data = Vec::with_capacity(width * height);
                     for exr_y in 0..height {
+                        if exr_y % ROW_CANCEL_STRIDE == 0 {
+                            check_cancelled(cancel)?;
+                        }
                         let nuke_y = (bounds.max_y - 1) - exr_y as i32;
                         for exr_x in 0..width {
                             let nuke_x = bounds.min_x + exr_x as i32;
-                            z_data.push(plane.sample(nuke_x, nuke_y, bounds, raster.edge_mode));
+                            z_data.push(plane.try_sample(
+                                nuke_x,
+                                nuke_y,
+                                bounds,
+                                raster.edge_mode,
+                            )?);
                         }
                     }
                     channel_list.push(AnyChannel::new(
                         "Z",
-                        f32_vec_to_samples(z_data, options.datatype),
+                        f32_vec_to_samples(z_data, options.datatype, cancel)?,
                     ));
                 }
                 Channel::Custom(name) => {
@@ -558,22 +736,26 @@ pub fn write_exr_with_options(
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
                     {
+                        check_cancelled(cancel)?;
                         let mut custom_data = Vec::with_capacity(width * height);
                         for exr_y in 0..height {
+                            if exr_y % ROW_CANCEL_STRIDE == 0 {
+                                check_cancelled(cancel)?;
+                            }
                             let nuke_y = (bounds.max_y - 1) - exr_y as i32;
                             for exr_x in 0..width {
                                 let nuke_x = bounds.min_x + exr_x as i32;
-                                custom_data.push(plane.sample(
+                                custom_data.push(plane.try_sample(
                                     nuke_x,
                                     nuke_y,
                                     bounds,
                                     raster.edge_mode,
-                                ));
+                                )?);
                             }
                         }
                         channel_list.push(AnyChannel::new(
                             name.as_str(),
-                            f32_vec_to_samples(custom_data, options.datatype),
+                            f32_vec_to_samples(custom_data, options.datatype, cancel)?,
                         ));
                     }
                 }
@@ -600,16 +782,12 @@ pub fn write_exr_with_options(
     );
 
     let image = Image::new(image_attributes, layer);
-    write_atomically(path, |writer| {
+    write_atomically(path, cancel, |writer| {
+        let mut cancellable = CancellableSeekWriter::new(writer, cancel);
         (&image)
             .write()
-            .to_buffered(writer)
-            .map_err(|error| match error {
-                exr::error::Error::Io(error) => write_io_error(path, "Encode EXR", error),
-                error => {
-                    NodeError::ExecutionFailed(format!("Encode EXR {}: {error}", path.display()))
-                }
-            })
+            .to_buffered(&mut cancellable)
+            .map_err(|error| map_exr_write_error(path, error, cancel))
     })
 }
 
@@ -1070,7 +1248,7 @@ fn i32_from_usize(value: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use exr::prelude::{write_rgb_file, write_rgba_file};
 
@@ -1114,7 +1292,7 @@ mod tests {
         write_exr_to_path(&path, &raster, "rgba").expect("atomic EXR");
         let original = std::fs::read(&path).expect("written EXR");
         assert!(!original.is_empty());
-        let error = write_atomically(&path, |writer| {
+        let error = write_atomically(&path, None, |writer| {
             writer
                 .write_all(b"partial")
                 .expect("partial temporary data");
@@ -1898,5 +2076,92 @@ mod tests {
         {
             let _ = reported;
         }
+    }
+
+    #[test]
+    fn write_exr_cancelled_before_start_creates_no_file() {
+        let root = temp_exr("cancel-before");
+        let path = root.join("nested").join("frame.exr");
+        let raster = Raster2D::new(
+            Format::new("test", 16, 16, 1.0),
+            BBox::new(0, 0, 16, 16),
+            EdgeMode::BlackOutside,
+        );
+        let cancel = AtomicBool::new(true);
+
+        let err = write_exr_with_options_and_cancel(
+            &path,
+            &raster,
+            "all",
+            ExrWriteOptions::default(),
+            Some(&cancel),
+        )
+        .expect_err("pre-cancelled write must abort");
+        assert_eq!(err, NodeError::Cancelled);
+        assert!(!path.exists());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn write_exr_cancelled_mid_encode_aborts_and_cleans_up_temp_file() {
+        let root = temp_exr("cancel-mid");
+        let path = root.join("plate.exr");
+        let raster = Raster2D::new(
+            Format::new("test", 32, 32, 1.0),
+            BBox::new(0, 0, 32, 32),
+            EdgeMode::BlackOutside,
+        );
+
+        // Seed a valid pre-existing target file that must remain intact.
+        write_exr_to_path(&path, &raster, "rgba").expect("seed EXR");
+        let original = std::fs::read(&path).expect("read seeded EXR");
+
+        let cancel = AtomicBool::new(false);
+        let err = write_atomically(&path, Some(&cancel), |writer| {
+            let mut cancellable = CancellableSeekWriter::new(writer, Some(&cancel));
+            cancellable
+                .write_all(b"partial-header")
+                .expect("first write before cancel");
+            cancel.store(true, Ordering::Relaxed);
+            cancellable.write_all(b"after-cancel").map_err(|io_err| {
+                map_exr_write_error(&path, exr::error::Error::Io(io_err), Some(&cancel))
+            })
+        })
+        .expect_err("mid-encode cancel must abort");
+        assert_eq!(err, NodeError::Cancelled);
+
+        // Also verify half-float conversion aborts when cancelled mid-chunk.
+        let mut big = vec![0.25_f32; F16_CANCEL_CHUNK + 16];
+        big[0] = f32::NAN;
+        assert_eq!(
+            f32_vec_to_samples(big, ExrDatatype::F16, Some(&cancel)).expect_err("f16 cancel"),
+            NodeError::Cancelled
+        );
+
+        // Verify CancellableSeekWriter blocks flush and seek as well.
+        let mut sink = io::Cursor::new(Vec::new());
+        let mut cancellable = CancellableSeekWriter::new(&mut sink, Some(&cancel));
+        let flush_err = cancellable.flush().expect_err("flush cancelled");
+        assert_eq!(flush_err.kind(), io::ErrorKind::Other);
+        assert!(is_write_cancelled_io_error(&flush_err));
+        let seek_err = cancellable
+            .seek(SeekFrom::Start(0))
+            .expect_err("seek cancelled");
+        assert_eq!(seek_err.kind(), io::ErrorKind::Other);
+        assert!(is_write_cancelled_io_error(&seek_err));
+
+        // Pre-existing target file is unchanged and no `.tmp` files remain.
+        assert_eq!(
+            std::fs::read(&path).expect("read target after cancel"),
+            original
+        );
+        assert!(std::fs::read_dir(&root).expect("list dir").all(|entry| {
+            entry
+                .expect("dir entry")
+                .path()
+                .extension()
+                .is_some_and(|ext| ext != "tmp")
+        }));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

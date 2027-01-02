@@ -11,10 +11,11 @@ use tanova_kernel::{
     EvalContext, KnobTable, KnobValue, MemoryGovernor, NodeCartridgeDescriptor, NodeError,
     NodeTrait, Packet,
 };
+use tanova_render::tile::try_extract_padded_tile;
 use tanova_render::{
     BBox, BlurParams, Channel, ChannelPlane, EdgeMode, EvalContextGpu, Raster2D, TILE_SIZE,
-    TileBuffer, TileCoord, TileRange, blur_padded_planes_serial, extract_padded_tile,
-    is_rgba_channel, parallel_map_ordered,
+    TileBuffer, TileCoord, TileRange, blur_padded_planes_serial, is_rgba_channel,
+    parallel_map_ordered,
 };
 
 use crate::util::{float_knob, format_float, raster_input};
@@ -67,13 +68,22 @@ impl BlurNode {
 }
 
 /// Converts top-down Viewer coordinates to the raster engine's bottom-up space.
+///
+/// The top-down ROI is referenced to the viewer's raster height rather than
+/// the consumer's own format height, so mismatched-height inputs are culled in
+/// the same world-space rows the consumer samples.
 pub(crate) fn raster_roi(ctx: &EvalContext, format: BBox) -> Option<BBox> {
     ctx.viewport_roi().map(|roi| {
+        let reference_height = if roi.format_height == 0 {
+            format.max_y.max(0)
+        } else {
+            roi.format_height.min(i32::MAX as u32) as i32
+        };
         BBox::new(
             roi.min_x,
-            format.max_y.saturating_sub(roi.max_y),
+            reference_height.saturating_sub(roi.max_y),
             roi.max_x,
-            format.max_y.saturating_sub(roi.min_y),
+            reference_height.saturating_sub(roi.min_y),
         )
     })
 }
@@ -96,6 +106,7 @@ pub(crate) fn spatial_input_contexts(
                 min_y: roi.min_y.saturating_sub(y),
                 max_x: roi.max_x.saturating_add(x),
                 max_y: roi.max_y.saturating_add(y),
+                format_height: roi.format_height,
             });
         }
         _ => {
@@ -188,13 +199,13 @@ impl NodeTrait for BlurNode {
             if let [Some(r), Some(g), Some(b), Some(a)] = uniform {
                 return Ok(BlurTile::Uniform([r, g, b, a]));
             }
-            let red_values = padded_channel(input, &Channel::RgbaRed, tile, radius, padded_pixels);
+            let red_values = padded_channel(input, &Channel::RgbaRed, tile, radius, padded_pixels)?;
             let green_values =
-                padded_channel(input, &Channel::RgbaGreen, tile, radius, padded_pixels);
+                padded_channel(input, &Channel::RgbaGreen, tile, radius, padded_pixels)?;
             let blue_values =
-                padded_channel(input, &Channel::RgbaBlue, tile, radius, padded_pixels);
+                padded_channel(input, &Channel::RgbaBlue, tile, radius, padded_pixels)?;
             let alpha_values =
-                padded_channel(input, &Channel::RgbaAlpha, tile, radius, padded_pixels);
+                padded_channel(input, &Channel::RgbaAlpha, tile, radius, padded_pixels)?;
 
             // A constant apron stays constant under a normalized Gaussian, so
             // uniform tiles skip the convolution entirely.
@@ -219,37 +230,79 @@ impl NodeTrait for BlurNode {
 
             let params = BlurParams::new(radius, sigma, padded_width, true);
             let planes = [&red_values[..], &green_values, &blue_values, &alpha_values];
-            if let Some(engine) = gpu {
+            if gpu.is_some() {
                 let padded: Vec<_> = (0..padded_pixels)
                     .map(|index| planes.map(|plane| plane[index]))
                     .collect();
-                engine.blur_tile(&padded, &params).map(BlurTile::Gpu)
+                Ok(BlurTile::GpuPending(padded))
             } else {
                 Ok(BlurTile::Cpu(blur_padded_planes_serial(planes, &params)))
             }
         };
 
-        let results = if gpu.is_none() && tiles.len() >= 2 {
-            parallel_map_ordered(&tiles, compute_tile)?
-        } else {
-            tiles
-                .iter()
-                .map(compute_tile)
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for (tile, result) in tiles.into_iter().zip(results) {
-            let planes = [&mut red, &mut green, &mut blue, &mut alpha];
-            match result {
-                BlurTile::Uniform(values) => {
-                    for (plane, value) in planes.into_iter().zip(values) {
-                        insert_uniform(plane, tile, value);
+        let chunk_capacity = gpu
+            .map(|engine| engine.batch_tile_capacity().max(1))
+            .unwrap_or(8)
+            .max(1);
+        for chunk in tiles.chunks(chunk_capacity) {
+            let mut results = if chunk.len() >= 2 {
+                parallel_map_ordered(chunk, compute_tile)?
+            } else {
+                chunk
+                    .iter()
+                    .map(compute_tile)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            if let Some(engine) = gpu {
+                let params = BlurParams::new(radius, sigma, padded_width, true);
+                let pending_indices: Vec<usize> = results
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, tile)| {
+                        matches!(tile, BlurTile::GpuPending(_)).then_some(idx)
+                    })
+                    .collect();
+                if !pending_indices.is_empty() {
+                    let padded_refs: Vec<&[[f32; 4]]> = pending_indices
+                        .iter()
+                        .filter_map(|&idx| match &results[idx] {
+                            BlurTile::GpuPending(padded) => Some(padded.as_slice()),
+                            _ => None,
+                        })
+                        .collect();
+                    let gpu_outputs = engine.blur_tiles(&padded_refs, &params)?;
+                    if gpu_outputs.len() != pending_indices.len() {
+                        return Err(NodeError::Other(format!(
+                            "blur batch returned {} tile results for {} tiles",
+                            gpu_outputs.len(),
+                            pending_indices.len()
+                        )));
+                    }
+                    for (idx, pixels) in pending_indices.into_iter().zip(gpu_outputs) {
+                        results[idx] = BlurTile::Gpu(pixels);
                     }
                 }
-                BlurTile::Gpu(pixels) => insert_dense(planes, tile, &pixels, governor)?,
-                BlurTile::Cpu(pixels) => {
-                    for (plane, values) in planes.into_iter().zip(pixels) {
-                        let buffer = TileBuffer::from_vec_or_uniform(values, governor)?;
-                        plane.insert(tile, Arc::new(buffer));
+            }
+            for (tile, result) in chunk.iter().copied().zip(results) {
+                let planes = [&mut red, &mut green, &mut blue, &mut alpha];
+                match result {
+                    BlurTile::Uniform(values) => {
+                        for (plane, value) in planes.into_iter().zip(values) {
+                            insert_uniform(plane, tile, value);
+                        }
+                    }
+                    BlurTile::Gpu(pixels) => insert_dense(planes, tile, &pixels, governor)?,
+                    BlurTile::GpuPending(_) => {
+                        return Err(NodeError::Other(
+                            "internal error: unresolved GPU blur tile".to_string(),
+                        ));
+                    }
+                    BlurTile::Cpu(pixels) => {
+                        for (plane, values) in planes.into_iter().zip(pixels) {
+                            let buffer = TileBuffer::from_vec_or_uniform(values, governor)?;
+                            plane.insert(tile, Arc::new(buffer));
+                        }
                     }
                 }
             }
@@ -271,6 +324,7 @@ impl NodeTrait for BlurNode {
 
 enum BlurTile {
     Uniform([f32; 4]),
+    GpuPending(Vec<[f32; 4]>),
     Gpu(Vec<f32>),
     Cpu([Vec<f32>; 4]),
 }
@@ -326,9 +380,9 @@ fn padded_channel(
     tile: TileCoord,
     apron: u32,
     padded_pixels: usize,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, NodeError> {
     match input.channel(channel) {
-        Some(plane) => extract_padded_tile(plane, tile, apron, input.bbox, input.edge_mode),
+        Some(plane) => try_extract_padded_tile(plane, tile, apron, input.bbox, input.edge_mode),
         None => {
             if *channel == Channel::RgbaAlpha {
                 // Missing alpha plane: implicit opaque (`1.0`) strictly inside
@@ -349,9 +403,9 @@ fn padded_channel(
                         }
                     }
                 }
-                out
+                Ok(out)
             } else {
-                vec![0.0; padded_pixels]
+                Ok(vec![0.0; padded_pixels])
             }
         }
     }
